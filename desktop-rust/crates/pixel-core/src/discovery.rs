@@ -14,6 +14,8 @@ pub struct SavedDevice {
     pub ip: String,
     pub port: u16,
     #[serde(default)]
+    pub serial: String,
+    #[serde(default)]
     pub android_version: String,
     #[serde(default)]
     pub last_seen_ms: u128,
@@ -35,6 +37,26 @@ pub struct StreamPrefs {
     pub bitrate_bps: i32,
     #[serde(default = "default_gpu_pref")]
     pub gpu_preference: String,
+    #[serde(default = "default_connection_mode")]
+    pub connection_mode: String,
+    #[serde(default)]
+    pub media_audio_mode: u8,
+    #[serde(default)]
+    pub call_audio_mode: u8,
+    #[serde(default = "default_sync_delay_ms")]
+    pub audio_sync_delay_ms: i32,
+    #[serde(default)]
+    pub mic_uplink_enabled: bool,
+    #[serde(default)]
+    pub prefer_bt_hfp: bool,
+    #[serde(default)]
+    pub orientation_mode: u8,
+    #[serde(default)]
+    pub force_ignore_app_orient: bool,
+    #[serde(default)]
+    pub remote_local_rot: u8,
+    #[serde(default)]
+    pub use_scrcpy_fallback: bool,
 }
 
 fn default_true() -> bool {
@@ -49,6 +71,12 @@ fn default_bitrate() -> i32 {
 fn default_gpu_pref() -> String {
     "auto".to_string()
 }
+fn default_connection_mode() -> String {
+    "udp".to_string()
+}
+fn default_sync_delay_ms() -> i32 {
+    25
+}
 
 impl Default for StreamPrefs {
     fn default() -> Self {
@@ -59,6 +87,16 @@ impl Default for StreamPrefs {
             max_size: 1920,
             bitrate_bps: 5_000_000,
             gpu_preference: "auto".to_string(),
+            connection_mode: "udp".to_string(),
+            media_audio_mode: 0,
+            call_audio_mode: 0,
+            audio_sync_delay_ms: 25,
+            mic_uplink_enabled: false,
+            prefer_bt_hfp: false,
+            orientation_mode: 0,
+            force_ignore_app_orient: false,
+            remote_local_rot: 0,
+            use_scrcpy_fallback: false,
         }
     }
 }
@@ -155,6 +193,7 @@ impl DeviceStore {
                     },
                     ip: ip.to_string(),
                     port,
+                    serial: String::new(),
                     android_version: normalize_android_ver(android_ver),
                     last_seen_ms: now,
                     online: false,

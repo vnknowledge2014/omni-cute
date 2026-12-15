@@ -11,8 +11,12 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.database.Cursor;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Binder;
@@ -44,6 +48,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import local.mike.pixel3controller.core.AdbCrypto;
 import local.mike.pixel3controller.core.AdbTcpClient;
+import local.mike.pixel3controller.core.AudioStreamClient;
 import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.UdpVideoReceiver;
@@ -79,6 +84,7 @@ public final class VmSessionService extends Service {
         void onVideoSizeChanged(int width, int height);
         void onFirstFrameRendered();
         void onTelemetryUpdated(int fps, long fecRecovered);
+        void onAudioStatusUpdated(ControlClient.AudioStatus status);
         void onStatusNotice(String msg);
     }
 
@@ -288,10 +294,14 @@ public final class VmSessionService extends Service {
 
     private volatile H264SurfaceDecoder decoder;
     private volatile UdpVideoReceiver videoReceiver;
+    private volatile AudioStreamClient audioClient;
+    private volatile ControlClient.AudioStatus lastAudioStatus;
     private volatile AdbTcpClient adbClient;
     private volatile AdbTcpClient.AdbStream serverShellStream;
     private volatile ControlClient controlClient;
     private ScheduledExecutorService keepaliveScheduler;
+    private volatile boolean micUplinkRunning = false;
+    private volatile Thread micUplinkThread;
 
     private final Runnable reconnectRunnable = () -> {
         if (sessionDesired.get() && !targetIp.isEmpty()) {
@@ -399,6 +409,7 @@ public final class VmSessionService extends Service {
     public boolean isAutoClipboardEnabled() { return store == null || store.loadPrefs().autoSyncClipboard; }
     public ControlClient getControlClient() { return controlClient; }
     public AdbTcpClient getAdbClient() { return adbClient; }
+    public ControlClient.AudioStatus getLastAudioStatus() { return lastAudioStatus; }
 
     public void setUiCallback(UiCallback cb) {
         this.uiCallback = cb;
@@ -412,6 +423,10 @@ public final class VmSessionService extends Service {
                     cb.onFirstFrameRendered();
                 }
                 cb.onTelemetryUpdated(lastFps, lastFec);
+                ControlClient.AudioStatus st = lastAudioStatus;
+                if (st != null) {
+                    cb.onAudioStatusUpdated(st);
+                }
             });
         }
     }
@@ -459,7 +474,57 @@ public final class VmSessionService extends Service {
             } else {
                 cc.sendResetVmDisplay();
             }
+            if (prefs != null && prefs.orientationMode >= ControlClient.ORIENT_FORCE_PORTRAIT) {
+                cc.sendOrientation(prefs.orientationMode, prefs.forceIgnoreAppOrient);
+            }
         }
+    }
+
+    public void updateAudioConfig(int mediaMode, int callMode, int syncDelayMs, boolean micUplink, boolean preferBtHfp) {
+        DeviceStore.Prefs p = store.loadPrefs();
+        p.mediaAudioMode = mediaMode;
+        p.callAudioMode = callMode;
+        p.audioSyncDelayMs = syncDelayMs;
+        p.micUplinkEnabled = micUplink;
+        p.preferBtHfp = preferBtHfp;
+        store.savePrefs(p);
+        this.prefs = p;
+
+        ControlClient cc = controlClient;
+        if (cc != null) {
+            int flags = ControlClient.buildAudioFlags(micUplink, true, preferBtHfp);
+            cc.sendAudioConfig(mediaMode, callMode, syncDelayMs, flags);
+        }
+        refreshMicUplinkLoopState();
+    }
+
+    public void updateAudioSyncOffset(int syncDelayMs) {
+        DeviceStore.Prefs p = store.loadPrefs();
+        p.audioSyncDelayMs = syncDelayMs;
+        store.savePrefs(p);
+        this.prefs = p;
+
+        ControlClient cc = controlClient;
+        if (cc != null) {
+            cc.sendAudioSyncOffset(syncDelayMs);
+        }
+    }
+
+    public void updateOrientationMode(int mode, boolean forceIgnoreApp) {
+        DeviceStore.Prefs p = store.loadPrefs();
+        p.orientationMode = mode;
+        p.forceIgnoreAppOrient = forceIgnoreApp;
+        store.savePrefs(p);
+        this.prefs = p;
+
+        ControlClient cc = controlClient;
+        if (cc != null) {
+            cc.sendOrientation(mode, forceIgnoreApp);
+        }
+    }
+
+    public void notifyMicPermissionChanged() {
+        refreshMicUplinkLoopState();
     }
 
     public void syncHostClipboardNow() {
@@ -695,6 +760,16 @@ public final class VmSessionService extends Service {
                 this.videoReceiver = rx;
                 int udpPort = rx.localPort;
 
+                AudioStreamClient ac = new AudioStreamClient(true, new AndroidAudioSink(), wifi);
+                if (gen != connectGen || !sessionDesired.get()) {
+                    ac.stop();
+                    rx.stop();
+                    return;
+                }
+                this.audioClient = ac;
+                int audioPort = ac.localPort;
+                ac.start();
+
                 updateState(currentState, "Đang xác thực ADB tới " + targetName + " (" + targetIp + ":" + targetPort + ")...", false);
                 AdbTcpClient client = AdbTcpClient.connect(targetIp, targetPort, crypto, 45_000, () ->
                         updateState(currentState,
@@ -708,7 +783,7 @@ public final class VmSessionService extends Service {
                 this.adbClient = client;
                 bgPool.execute(() -> queryDeviceMetadata(client));
 
-                updateState(currentState, "Đang nạp engine LMAX v3.9...", false);
+                updateState(currentState, "Đang nạp engine LMAX v4.0...", false);
                 try {
                     client.execShellCommand("pkill -f local.mike.udpmirror.Server || true", 2000L);
                 } catch (Throwable ignored) {}
@@ -719,6 +794,7 @@ public final class VmSessionService extends Service {
 
                 String localIp = LanScanner.localIPv4ForTarget(targetIp);
                 String sockName = "udpmirror_" + (100000 + new Random().nextInt(899999));
+                int audioFlags = ControlClient.buildAudioFlags(prefs.micUplinkEnabled, true, prefs.preferBtHfp);
 
                 StringBuilder cmd = new StringBuilder();
                 cmd.append("CLASSPATH=").append(REMOTE_JAR_PATH)
@@ -732,6 +808,13 @@ public final class VmSessionService extends Service {
                 if (autoFitVm && vmWidth >= 480 && vmHeight >= 480) {
                     cmd.append(" ").append(vmWidth).append("x").append(vmHeight).append(" ").append(vmDpi);
                 }
+                cmd.append(" audio_port=").append(audioPort)
+                        .append(" audio_mode=").append(prefs.mediaAudioMode)
+                        .append(",").append(prefs.callAudioMode)
+                        .append(",").append(prefs.audioSyncDelayMs)
+                        .append(",").append(audioFlags)
+                        .append(" orient=").append(prefs.orientationMode)
+                        .append(",").append(prefs.forceIgnoreAppOrient ? "1" : "0");
 
                 updateState(currentState, "Đang khớp màn hình " + vmWidth + "×" + vmHeight + " & mở luồng LMAX...", false);
                 final AdbTcpClient.AdbStream shellStream = client.openStream("shell:" + cmd.toString(), 5000L);
@@ -773,6 +856,17 @@ public final class VmSessionService extends Service {
 
                     @Override
                     public void onPongReceived(int seq) {}
+
+                    @Override
+                    public void onAudioStatusReceived(ControlClient.AudioStatus status) {
+                        if (gen != connectGen || status == null) return;
+                        lastAudioStatus = status;
+                        refreshMicUplinkLoopState();
+                        UiCallback cb = uiCallback;
+                        if (cb != null) {
+                            mainHandler.post(() -> cb.onAudioStatusUpdated(status));
+                        }
+                    }
 
                     @Override
                     public void onDisconnected() {
@@ -860,6 +954,8 @@ public final class VmSessionService extends Service {
     }
 
     private void teardownTransportOnly() {
+        stopMicUplinkLoop();
+        lastAudioStatus = null;
         if (keepaliveScheduler != null) {
             keepaliveScheduler.shutdownNow();
             keepaliveScheduler = null;
@@ -868,6 +964,8 @@ public final class VmSessionService extends Service {
         controlClient = null;
         final UdpVideoReceiver rx = videoReceiver;
         videoReceiver = null;
+        final AudioStreamClient ac = audioClient;
+        audioClient = null;
         final AdbTcpClient.AdbStream shell = serverShellStream;
         serverShellStream = null;
         final AdbTcpClient adb = adbClient;
@@ -879,11 +977,91 @@ public final class VmSessionService extends Service {
         Thread bye = new Thread(() -> {
             if (cc != null) cc.sendStopAndClose();
             if (rx != null) rx.stop();
+            if (ac != null) ac.stop();
             if (shell != null) shell.close();
             if (adb != null) adb.close();
         }, "vm-svc-teardown");
         bye.setDaemon(true);
         bye.start();
+    }
+
+    private synchronized void refreshMicUplinkLoopState() {
+        DeviceStore.Prefs p = this.prefs;
+        ControlClient.AudioStatus st = this.lastAudioStatus;
+        boolean shouldRun = sessionDesired.get()
+                && audioClient != null
+                && p != null
+                && p.micUplinkEnabled
+                && st != null
+                && st.micState == ControlClient.MIC_SOFTWARE_INJECTOR
+                && checkSelfPermission("android.permission.RECORD_AUDIO") == PackageManager.PERMISSION_GRANTED;
+
+        if (shouldRun && !micUplinkRunning) {
+            micUplinkRunning = true;
+            Thread t = new Thread(this::runMicUplinkLoop, "aud-mic-tx");
+            t.setDaemon(true);
+            micUplinkThread = t;
+            t.start();
+        } else if (!shouldRun && micUplinkRunning) {
+            stopMicUplinkLoop();
+        }
+    }
+
+    private synchronized void stopMicUplinkLoop() {
+        micUplinkRunning = false;
+        Thread t = micUplinkThread;
+        micUplinkThread = null;
+        if (t != null) {
+            t.interrupt();
+        }
+    }
+
+    private void runMicUplinkLoop() {
+        final int rate = 16000;
+        final int blockFrames = 160; // 10ms
+        int minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        if (minBuf <= 0) minBuf = 1280;
+        AudioRecord rec = null;
+        try {
+            rec = new AudioRecord.Builder()
+                    .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(rate)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                            .build())
+                    .setBufferSizeInBytes(Math.max(minBuf * 2, blockFrames * 8))
+                    .build();
+            if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+                return;
+            }
+            rec.startRecording();
+            short[] pcm = new short[blockFrames];
+            while (micUplinkRunning && sessionDesired.get()) {
+                int off = 0;
+                while (off < blockFrames && micUplinkRunning) {
+                    int n = rec.read(pcm, off, blockFrames - off);
+                    if (n > 0) {
+                        off += n;
+                    } else if (n == 0) {
+                        Thread.sleep(2L);
+                    } else {
+                        return;
+                    }
+                }
+                AudioStreamClient ac = audioClient;
+                if (ac != null && off == blockFrames) {
+                    ac.sendUplinkPcm16(pcm, blockFrames, 1, rate, true);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            micUplinkRunning = false;
+            if (rec != null) {
+                try { rec.stop(); } catch (Throwable ignored) {}
+                try { rec.release(); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     private void updateState(State s, String msg, boolean showErrorControls) {

@@ -1,21 +1,23 @@
 package local.mike.pixel3controller;
 
 import android.content.Context;
+import android.graphics.Matrix;
+import android.graphics.SurfaceTexture;
 import android.view.MotionEvent;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
+import android.view.Surface;
+import android.view.TextureView;
 
 import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.ControlEventRing;
 import local.mike.pixel3controller.core.CoordinateMapper;
 
 /**
- * Aspect-fitted SurfaceView forwarding single-touch and true 2-finger pinch gestures
- * to Pixel 3 XL without stretching.
+ * Aspect-fitted TextureView supporting independent 0°/90°/180°/270° client-side rotation
+ * with inverse touch/scroll coordinate mapping and zero MediaCodec surface churn on resize.
  */
-public final class MirrorSurfaceView extends SurfaceView implements SurfaceHolder.Callback {
+public final class MirrorSurfaceView extends TextureView implements TextureView.SurfaceTextureListener {
     public interface SurfaceListener {
-        void onSurfaceAvailable(android.view.Surface surface);
+        void onSurfaceAvailable(Surface surface);
         void onSurfaceLost();
     }
 
@@ -23,13 +25,18 @@ public final class MirrorSurfaceView extends SurfaceView implements SurfaceHolde
     private volatile ControlClient controlClient;
     private float videoAspect = 1440f / 2960f;
     private boolean fullBleedWhenClose = true;
+    private int rotQuarter = 0;
+
+    private SurfaceTexture boundTexture;
+    private Surface activeSurface;
     private boolean singleActive = false;
     private boolean pinchActive = false;
 
     public MirrorSurfaceView(Context context, SurfaceListener listener) {
         super(context);
         this.surfaceListener = listener;
-        getHolder().addCallback(this);
+        setSurfaceTextureListener(this);
+        setOpaque(true);
         setFocusable(true);
         setFocusableInTouchMode(true);
     }
@@ -40,6 +47,10 @@ public final class MirrorSurfaceView extends SurfaceView implements SurfaceHolde
 
     public float getVideoAspect() {
         return videoAspect;
+    }
+
+    public int getRotQuarter() {
+        return rotQuarter;
     }
 
     public void setFullBleedWhenClose(boolean enabled) {
@@ -53,6 +64,17 @@ public final class MirrorSurfaceView extends SurfaceView implements SurfaceHolde
         if (aspect > 0.1f && Math.abs(aspect - this.videoAspect) > 0.002f) {
             this.videoAspect = aspect;
             requestLayout();
+            updateTransformMatrix();
+        }
+    }
+
+    public void setRotQuarter(int rotQuarter) {
+        int norm = CoordinateMapper.normalizeQuarter(rotQuarter);
+        if (this.rotQuarter != norm) {
+            this.rotQuarter = norm;
+            requestLayout();
+            updateTransformMatrix();
+            invalidate();
         }
     }
 
@@ -62,7 +84,8 @@ public final class MirrorSurfaceView extends SurfaceView implements SurfaceHolde
         int maxH = MeasureSpec.getSize(heightMeasureSpec);
         if (maxW > 0 && maxH > 0) {
             float tol = fullBleedWhenClose ? CoordinateMapper.DEFAULT_VM_SNAP_TOLERANCE : 0f;
-            CoordinateMapper.VideoRect r = CoordinateMapper.computeVideoRect(maxW, maxH, videoAspect, tol);
+            CoordinateMapper.VideoRect r = CoordinateMapper.computeVideoRect(
+                    maxW, maxH, videoAspect, tol, rotQuarter);
             setMeasuredDimension(Math.max(1, Math.round(r.width)), Math.max(1, Math.round(r.height)));
         } else {
             super.onMeasure(widthMeasureSpec, heightMeasureSpec);
@@ -70,24 +93,72 @@ public final class MirrorSurfaceView extends SurfaceView implements SurfaceHolde
     }
 
     @Override
-    public void surfaceCreated(SurfaceHolder holder) {
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        updateTransformMatrix();
+    }
+
+    @Override
+    public void onSurfaceTextureAvailable(SurfaceTexture surfaceTexture, int width, int height) {
+        if (boundTexture != surfaceTexture || activeSurface == null) {
+            releaseActiveSurface();
+            boundTexture = surfaceTexture;
+            activeSurface = new Surface(surfaceTexture);
+        }
+        updateTransformMatrix();
         if (surfaceListener != null) {
-            surfaceListener.onSurfaceAvailable(holder.getSurface());
+            surfaceListener.onSurfaceAvailable(activeSurface);
         }
     }
 
     @Override
-    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-        if (surfaceListener != null) {
-            surfaceListener.onSurfaceAvailable(holder.getSurface());
-        }
+    public void onSurfaceTextureSizeChanged(SurfaceTexture surfaceTexture, int width, int height) {
+        updateTransformMatrix();
     }
 
     @Override
-    public void surfaceDestroyed(SurfaceHolder holder) {
+    public boolean onSurfaceTextureDestroyed(SurfaceTexture surfaceTexture) {
         if (surfaceListener != null) {
             surfaceListener.onSurfaceLost();
         }
+        releaseActiveSurface();
+        return true;
+    }
+
+    @Override
+    public void onSurfaceTextureUpdated(SurfaceTexture surfaceTexture) {
+        // No-op per frame
+    }
+
+    private void releaseActiveSurface() {
+        Surface s = activeSurface;
+        activeSurface = null;
+        boundTexture = null;
+        if (s != null) {
+            try {
+                s.release();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void updateTransformMatrix() {
+        int w = getWidth();
+        int h = getHeight();
+        if (w <= 0 || h <= 0 || !isAvailable()) return;
+        Matrix m = new Matrix();
+        float cx = w * 0.5f;
+        float cy = h * 0.5f;
+        int r = CoordinateMapper.normalizeQuarter(rotQuarter);
+        if (r == 1) {
+            m.setRotate(90f, cx, cy);
+            m.postScale((float) w / (float) h, (float) h / (float) w, cx, cy);
+        } else if (r == 2) {
+            m.setRotate(180f, cx, cy);
+        } else if (r == 3) {
+            m.setRotate(270f, cx, cy);
+            m.postScale((float) w / (float) h, (float) h / (float) w, cx, cy);
+        }
+        setTransform(m);
     }
 
     @Override
@@ -158,10 +229,24 @@ public final class MirrorSurfaceView extends SurfaceView implements SurfaceHolde
         return true;
     }
 
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent ev) {
+        ControlClient cc = controlClient;
+        if (cc != null && ev.getActionMasked() == MotionEvent.ACTION_SCROLL && getWidth() > 0 && getHeight() > 0) {
+            CoordinateMapper.NormPoint p = mapPointer(ev, 0);
+            int vMilli = Math.round(ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 1000f);
+            int hMilli = Math.round(ev.getAxisValue(MotionEvent.AXIS_HSCROLL) * 1000f);
+            CoordinateMapper.ScrollDelta sd = CoordinateMapper.rotateScrollDelta(hMilli, vMilli, rotQuarter);
+            cc.sendScroll(p.nx, p.ny, sd.vDelta, sd.hDelta);
+            return true;
+        }
+        return super.onGenericMotionEvent(ev);
+    }
+
     private CoordinateMapper.NormPoint mapPointer(MotionEvent ev, int index) {
         float tol = fullBleedWhenClose ? CoordinateMapper.DEFAULT_VM_SNAP_TOLERANCE : 0f;
         return CoordinateMapper.mapTouchToNormalized(
-                ev.getX(index), ev.getY(index), getWidth(), getHeight(), videoAspect, tol
+                ev.getX(index), ev.getY(index), getWidth(), getHeight(), videoAspect, tol, rotQuarter
         );
     }
 }

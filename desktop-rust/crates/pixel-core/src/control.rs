@@ -1,10 +1,11 @@
-use crate::adb::AdbStream;
+use crate::adb_usb::AdbByteStream;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 pub const CTRL_MAGIC: u32 = 0x55445043; // "UDPC"
 pub const REPLY_CLIPBOARD: u32 = 0x55445052; // "UDPR"
 pub const REPLY_PONG: u32 = 0x55445050; // "UDPP"
+pub const REPLY_AUDIO_STATUS: u32 = 0x55445045; // "UDPE"
 
 pub const CMD_DOWN: i32 = 1;
 pub const CMD_MOVE: i32 = 2;
@@ -25,6 +26,68 @@ pub const CMD_GET_CLIPBOARD: i32 = 16;
 pub const CMD_PING: i32 = 17;
 pub const CMD_SET_CLIPBOARD: i32 = 18;
 pub const CMD_SET_VM_DISPLAY: i32 = 19;
+pub const CMD_SET_AUDIO_CONFIG: i32 = 20;
+pub const CMD_SET_AUDIO_SYNC_OFFSET: i32 = 21;
+pub const CMD_SET_ORIENTATION: i32 = 22;
+
+pub const AUDIO_MODE_SOURCE_ONLY: u8 = 0;
+pub const AUDIO_MODE_SYNC_BOTH: u8 = 1;
+pub const AUDIO_MODE_REMOTE_ONLY: u8 = 2;
+
+pub const MIC_STATE_OFF: u8 = 0;
+pub const MIC_STATE_SW_INJ: u8 = 1;
+pub const MIC_STATE_BT_HFP_ACTIVE: u8 = 2;
+pub const MIC_STATE_NONROOT_USE_BT_HFP: u8 = 3;
+
+pub const BACKEND_NONE: u8 = 0;
+pub const BACKEND_REMOTE_SUBMIX: u8 = 1;
+pub const BACKEND_AUDIO_POLICY_DUP: u8 = 2;
+pub const BACKEND_VOICE_DOWNLINK: u8 = 3;
+pub const BACKEND_VOICE_CALL: u8 = 4;
+
+pub const ORIENT_FOLLOW_SOURCE: i32 = 0;
+pub const ORIENT_INDEPENDENT_REMOTE: i32 = 1;
+pub const ORIENT_FORCE_PORTRAIT: i32 = 2;
+pub const ORIENT_FORCE_LANDSCAPE: i32 = 3;
+pub const ORIENT_FORCE_REV_PORTRAIT: i32 = 4;
+pub const ORIENT_FORCE_REV_LANDSCAPE: i32 = 5;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioStatus {
+    pub media_mode: u8,
+    pub call_mode: u8,
+    pub in_call: bool,
+    pub mic_uplink_state: u8,
+    pub feedback_tripped: bool,
+    pub capture_backend: u8,
+    pub sync_delay_ms: u16,
+    pub source_rotation: u8,
+}
+
+impl AudioStatus {
+    pub fn from_words(w0: u32, w1: u32, w2: u32, _w3: u32) -> Self {
+        Self {
+            media_mode: (w0 & 0xFF) as u8,
+            call_mode: ((w0 >> 8) & 0xFF) as u8,
+            in_call: ((w0 >> 16) & 0x01) != 0,
+            mic_uplink_state: ((w0 >> 24) & 0xFF) as u8,
+            feedback_tripped: (w1 & 0x01) != 0,
+            capture_backend: ((w1 >> 8) & 0xFF) as u8,
+            sync_delay_ms: ((w1 >> 16) & 0xFFFF) as u16,
+            source_rotation: (w2 & 0x03) as u8,
+        }
+    }
+
+    pub fn backend_label(&self) -> &'static str {
+        match self.capture_backend {
+            BACKEND_REMOTE_SUBMIX => "RemoteSubmix",
+            BACKEND_AUDIO_POLICY_DUP => "AudioPolicy Dup",
+            BACKEND_VOICE_DOWNLINK => "VoiceDownlink",
+            BACKEND_VOICE_CALL => "VoiceCall",
+            _ => "Chưa kích hoạt",
+        }
+    }
+}
 
 const RING_SIZE: usize = 256;
 
@@ -128,6 +191,7 @@ pub trait ControlListener: Send + Sync {
     fn on_clipboard(&self, text: String);
     fn on_pong(&self, seq: i32);
     fn on_disconnected(&self);
+    fn on_audio_status(&self, _status: AudioStatus) {}
 }
 
 struct SharedState {
@@ -140,11 +204,12 @@ struct SharedState {
 
 pub struct ControlClient {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
-    stream: Arc<AdbStream>,
+    stream: AdbByteStream,
 }
 
 impl ControlClient {
-    pub fn start(stream: Arc<AdbStream>, listener: Option<Arc<dyn ControlListener>>) -> Self {
+    pub fn start(stream: impl Into<AdbByteStream>, listener: Option<Arc<dyn ControlListener>>) -> Self {
+        let stream: AdbByteStream = stream.into();
         let shared = Arc::new((
             Mutex::new(SharedState {
                 ring: ControlEventRing::new(),
@@ -158,7 +223,7 @@ impl ControlClient {
 
         // Writer thread
         let w_shared = Arc::clone(&shared);
-        let w_stream = Arc::clone(&stream);
+        let w_stream = stream.clone();
         std::thread::Builder::new()
             .name("ctrl-tx".into())
             .spawn(move || {
@@ -197,7 +262,7 @@ impl ControlClient {
 
         // Reader thread
         let r_shared = Arc::clone(&shared);
-        let r_stream = Arc::clone(&stream);
+        let r_stream = stream.clone();
         std::thread::Builder::new()
             .name("ctrl-rx".into())
             .spawn(move || {
@@ -242,6 +307,19 @@ impl ControlClient {
                         let seq = i32::from_be_bytes(hdr);
                         if let Some(l) = &listener {
                             l.on_pong(seq);
+                        }
+                    } else if magic == REPLY_AUDIO_STATUS {
+                        let mut words = [0u8; 16];
+                        if r_stream.read_exact(&mut words).is_err() {
+                            break;
+                        }
+                        let w0 = u32::from_be_bytes(words[0..4].try_into().unwrap());
+                        let w1 = u32::from_be_bytes(words[4..8].try_into().unwrap());
+                        let w2 = u32::from_be_bytes(words[8..12].try_into().unwrap());
+                        let w3 = u32::from_be_bytes(words[12..16].try_into().unwrap());
+                        let status = AudioStatus::from_words(w0, w1, w2, w3);
+                        if let Some(l) = &listener {
+                            l.on_audio_status(status);
                         }
                     } else {
                         break;
@@ -352,6 +430,45 @@ impl ControlClient {
         self.enqueue(CMD_SET_VM_DISPLAY, 0, 0, 0, None);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_audio_config(
+        &self,
+        media_mode: i32,
+        call_mode: i32,
+        sync_delay_ms: i32,
+        mic_uplink: bool,
+        prefer_pcm: bool,
+        auto_call_detect: bool,
+        prefer_bt_hfp: bool,
+    ) {
+        let flags: u32 = (if mic_uplink { 0x01 } else { 0 })
+            | (if prefer_pcm { 0x02 } else { 0 })
+            | (if auto_call_detect { 0x04 } else { 0 })
+            | (if prefer_bt_hfp { 0x08 } else { 0 });
+        let p3 = ((sync_delay_ms.clamp(0, 150) as u32) & 0xFFFF) | ((flags & 0xFFFF) << 16);
+        self.enqueue(
+            CMD_SET_AUDIO_CONFIG,
+            media_mode.clamp(0, 2),
+            call_mode.clamp(0, 2),
+            p3 as i32,
+            None,
+        );
+    }
+
+    pub fn send_audio_sync_offset(&self, sync_delay_ms: i32) {
+        self.enqueue(CMD_SET_AUDIO_SYNC_OFFSET, sync_delay_ms.clamp(0, 150), 0, 0, None);
+    }
+
+    pub fn send_orientation(&self, mode: i32, force_ignore_app: bool) {
+        self.enqueue(
+            CMD_SET_ORIENTATION,
+            mode.clamp(0, 5),
+            if force_ignore_app { 1 } else { 0 },
+            0,
+            None,
+        );
+    }
+
     fn send_text_cmd(&self, cmd: i32, text: &str) {
         if text.is_empty() {
             return;
@@ -438,5 +555,35 @@ mod tests {
         ];
         ControlEventRing::serialize(&events, &mut wire);
         assert_eq!(wire.len(), 19 + 24);
+    }
+
+    #[test]
+    fn v4_audio_and_orientation_commands_and_status_parse() {
+        let mut wire = Vec::new();
+        let flags: u32 = 0x01 | 0x02 | 0x04 | 0x08;
+        let p3 = (45u32 & 0xFFFF) | ((flags & 0xFFFF) << 16);
+        let events = vec![
+            ControlEvent { seq: 1, cmd: CMD_SET_AUDIO_CONFIG, p1: 1, p2: 2, p3: p3 as i32, text: None },
+            ControlEvent { seq: 2, cmd: CMD_SET_AUDIO_SYNC_OFFSET, p1: 80, p2: 0, p3: 0, text: None },
+            ControlEvent { seq: 3, cmd: CMD_SET_ORIENTATION, p1: ORIENT_FORCE_LANDSCAPE, p2: 1, p3: 0, text: None },
+        ];
+        ControlEventRing::serialize(&events, &mut wire);
+        assert_eq!(wire.len(), 72);
+        assert_eq!(i32::from_be_bytes(wire[8..12].try_into().unwrap()), CMD_SET_AUDIO_CONFIG);
+        assert_eq!(i32::from_be_bytes(wire[20..24].try_into().unwrap()), p3 as i32);
+        assert_eq!(i32::from_be_bytes(wire[32..36].try_into().unwrap()), CMD_SET_AUDIO_SYNC_OFFSET);
+        assert_eq!(i32::from_be_bytes(wire[56..60].try_into().unwrap()), CMD_SET_ORIENTATION);
+
+        let w0 = 2u32 | (1u32 << 8) | (1u32 << 16) | (3u32 << 24);
+        let w1 = 1u32 | (2u32 << 8) | (65u32 << 16);
+        let st = AudioStatus::from_words(w0, w1, 2, 0);
+        assert_eq!(st.media_mode, 2);
+        assert_eq!(st.call_mode, 1);
+        assert!(st.in_call);
+        assert_eq!(st.mic_uplink_state, 3);
+        assert!(st.feedback_tripped);
+        assert_eq!(st.capture_backend, 2);
+        assert_eq!(st.sync_delay_ms, 65);
+        assert_eq!(st.source_rotation, 2);
     }
 }

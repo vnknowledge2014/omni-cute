@@ -42,10 +42,10 @@ pub fn enumerate_gpu_adapters() -> Vec<GpuAdapterSummary> {
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct YuvUniforms {
-    mode: u32,       // 0 = NV12, 1 = I420
-    full_range: u32, // 0 = studio/video range (16..235), 1 = full range (0..255)
-    is_srgb: u32,    // 1 if target framebuffer applies sRGB encoding
-    _pad: u32,
+    mode: u32,        // 0 = NV12, 1 = I420
+    full_range: u32,  // 0 = studio/video range (16..235), 1 = full range (0..255)
+    is_srgb: u32,     // 1 if target framebuffer applies sRGB encoding
+    rot_quarter: u32, // 0 = 0°, 1 = 90°CW, 2 = 180°, 3 = 270°CW
 }
 
 const YUV_WGSL: &str = r#"
@@ -53,7 +53,7 @@ struct Uniforms {
     mode: u32,
     full_range: u32,
     is_srgb: u32,
-    _pad: u32,
+    rot_quarter: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -94,16 +94,25 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let raw_y = textureSample(tex_y, samp, in.uv).r;
+    var uv = in.uv;
+    let rq = u.rot_quarter & 3u;
+    if (rq == 1u) {
+        uv = vec2<f32>(in.uv.y, 1.0 - in.uv.x);
+    } else if (rq == 2u) {
+        uv = vec2<f32>(1.0 - in.uv.x, 1.0 - in.uv.y);
+    } else if (rq == 3u) {
+        uv = vec2<f32>(1.0 - in.uv.y, in.uv.x);
+    }
+    let raw_y = textureSample(tex_y, samp, uv).r;
     var cb: f32;
     var cr: f32;
     if (u.mode == 0u) {
-        let uv_val = textureSample(tex_uv, samp, in.uv).rg;
+        let uv_val = textureSample(tex_uv, samp, uv).rg;
         cb = uv_val.x;
         cr = uv_val.y;
     } else {
-        cb = textureSample(tex_u, samp, in.uv).r;
-        cr = textureSample(tex_v, samp, in.uv).r;
+        cb = textureSample(tex_u, samp, uv).r;
+        cr = textureSample(tex_v, samp, uv).r;
     }
 
     var y: f32;
@@ -146,6 +155,8 @@ pub struct GpuVideoResources {
     cur_w: u32,
     cur_h: u32,
     cur_format: PixelFormat,
+    cur_full_range: bool,
+    cur_rot_quarter: u32,
     cur_session_id: usize,
     last_uploaded_seq: u64,
     is_srgb: bool,
@@ -271,13 +282,32 @@ impl GpuVideoResources {
             cur_w: 0,
             cur_h: 0,
             cur_format: PixelFormat::Nv12,
+            cur_full_range: false,
+            cur_rot_quarter: 0,
             cur_session_id: 0,
             last_uploaded_seq: 0,
             is_srgb: target_format.is_srgb(),
         }
     }
 
-    fn ensure_textures_and_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &DecodedFrame) {
+    fn update_uniforms(&mut self, queue: &wgpu::Queue, rot_quarter: u32) {
+        self.cur_rot_quarter = rot_quarter & 3;
+        let uniforms = YuvUniforms {
+            mode: if self.cur_format == PixelFormat::Nv12 { 0 } else { 1 },
+            full_range: if self.cur_full_range { 1 } else { 0 },
+            is_srgb: if self.is_srgb { 1 } else { 0 },
+            rot_quarter: self.cur_rot_quarter,
+        };
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    fn ensure_textures_and_upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &DecodedFrame,
+        rot_quarter: u32,
+    ) {
         let w = frame.width as u32;
         let h = frame.height as u32;
         if w == 0 || h == 0 {
@@ -357,13 +387,8 @@ impl GpuVideoResources {
             self.cur_format = frame.format;
         }
 
-        let uniforms = YuvUniforms {
-            mode: if frame.format == PixelFormat::Nv12 { 0 } else { 1 },
-            full_range: if frame.full_range { 1 } else { 0 },
-            is_srgb: if self.is_srgb { 1 } else { 0 },
-            _pad: 0,
-        };
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        self.cur_full_range = frame.full_range;
+        self.update_uniforms(queue, rot_quarter);
 
         if let Some(ty) = &self.tex_y {
             upload_plane(queue, ty, &frame.y_plane, w, h, w);
@@ -440,6 +465,7 @@ pub struct VideoPaintCallback {
     pub decoder: Arc<H264Decoder>,
     pub target_format: wgpu::TextureFormat,
     pub session_id: usize,
+    pub rot_quarter: u8,
 }
 
 impl egui_wgpu::CallbackTrait for VideoPaintCallback {
@@ -459,9 +485,12 @@ impl egui_wgpu::CallbackTrait for VideoPaintCallback {
                 res.cur_session_id = self.session_id;
                 res.last_uploaded_seq = 0;
             }
+            let rq = (self.rot_quarter & 3) as u32;
             if let Some(frame) = self.decoder.take_latest_if_newer(res.last_uploaded_seq) {
-                res.ensure_textures_and_upload(device, queue, &frame);
+                res.ensure_textures_and_upload(device, queue, &frame, rq);
                 self.decoder.recycle_frame(frame);
+            } else if res.cur_rot_quarter != rq && res.bind_group.is_some() {
+                res.update_uniforms(queue, rq);
             }
         }
         Vec::new()
@@ -487,6 +516,7 @@ pub fn make_video_paint_callback(
     rect: egui::Rect,
     decoder: Arc<H264Decoder>,
     target_format: wgpu::TextureFormat,
+    rot_quarter: u8,
 ) -> egui::PaintCallback {
     let session_id = Arc::as_ptr(&decoder) as usize;
     egui_wgpu::Callback::new_paint_callback(
@@ -495,6 +525,7 @@ pub fn make_video_paint_callback(
             decoder,
             target_format,
             session_id,
+            rot_quarter: rot_quarter & 3,
         },
     )
 }

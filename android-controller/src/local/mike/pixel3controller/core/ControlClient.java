@@ -8,12 +8,79 @@ import java.util.List;
  * Bidirectional LMAX-queued control client over an ADB localabstract stream.
  */
 public final class ControlClient {
-    public static final int REPLY_CLIPBOARD = 0x55445052; // "UDPR"
-    public static final int REPLY_PONG = 0x55445050;      // "UDPP"
+    public static final int REPLY_CLIPBOARD = 0x55445052;    // "UDPR"
+    public static final int REPLY_PONG = 0x55445050;         // "UDPP"
+    public static final int REPLY_AUDIO_STATUS = 0x55445045; // "UDPE"
+
+    public static final int AUDIO_MODE_SOURCE_ONLY = 0;
+    public static final int AUDIO_MODE_SYNC_BOTH = 1;
+    public static final int AUDIO_MODE_REMOTE_ONLY = 2;
+
+    public static final int ORIENT_FOLLOW_SOURCE = 0;
+    public static final int ORIENT_INDEPENDENT_REMOTE = 1;
+    public static final int ORIENT_FORCE_PORTRAIT = 2;
+    public static final int ORIENT_FORCE_LANDSCAPE = 3;
+    public static final int ORIENT_FORCE_REV_PORTRAIT = 4;
+    public static final int ORIENT_FORCE_REV_LANDSCAPE = 5;
+
+    public static final int MIC_OFF = 0;
+    public static final int MIC_SOFTWARE_INJECTOR = 1;
+    public static final int MIC_BT_HFP_ACTIVE = 2;
+    public static final int MIC_NONROOT_USE_BT_HFP = 3;
+
+    public static final int BACKEND_NONE = 0;
+    public static final int BACKEND_REMOTE_SUBMIX = 1;
+    public static final int BACKEND_AUDIO_POLICY_DUP = 2;
+    public static final int BACKEND_VOICE_DOWNLINK = 3;
+    public static final int BACKEND_VOICE_CALL = 4;
+
+    public static final class AudioStatus {
+        public final int mediaMode;
+        public final int callMode;
+        public final boolean inCall;
+        public final int micState;
+        public final boolean feedbackTripped;
+        public final int backend;
+        public final int syncDelayMs;
+        public final int sourceRotation;
+
+        public AudioStatus(
+                int mediaMode,
+                int callMode,
+                boolean inCall,
+                int micState,
+                boolean feedbackTripped,
+                int backend,
+                int syncDelayMs,
+                int sourceRotation
+        ) {
+            this.mediaMode = mediaMode;
+            this.callMode = callMode;
+            this.inCall = inCall;
+            this.micState = micState;
+            this.feedbackTripped = feedbackTripped;
+            this.backend = backend;
+            this.syncDelayMs = syncDelayMs;
+            this.sourceRotation = sourceRotation;
+        }
+
+        public static AudioStatus fromWords(int w0, int w1, int w2, int w3) {
+            int mediaMode = w0 & 0xFF;
+            int callMode = (w0 >>> 8) & 0xFF;
+            boolean inCall = ((w0 >>> 16) & 0xFF) != 0;
+            int micState = (w0 >>> 24) & 0xFF;
+            boolean feedbackTripped = (w1 & 0xFF) != 0;
+            int backend = (w1 >>> 8) & 0xFF;
+            int syncDelayMs = (w1 >>> 16) & 0xFFFF;
+            int sourceRotation = w2 & 0x03;
+            return new AudioStatus(mediaMode, callMode, inCall, micState, feedbackTripped, backend, syncDelayMs, sourceRotation);
+        }
+    }
 
     public interface Listener {
         void onClipboardReceived(String text);
         void onPongReceived(int seq);
+        default void onAudioStatusReceived(AudioStatus status) {}
         void onDisconnected();
     }
 
@@ -111,6 +178,30 @@ public final class ControlClient {
         enqueue(ControlEventRing.CMD_SET_VM_DISPLAY, 0, 0, 0, null);
     }
 
+    public static int buildAudioFlags(boolean micUplink, boolean autoCallDetect, boolean preferBtHfp) {
+        return (micUplink ? 0x01 : 0)
+                | (autoCallDetect ? 0x04 : 0)
+                | (preferBtHfp ? 0x08 : 0);
+    }
+
+    public void sendAudioConfig(int mediaMode, int callMode, int syncDelayMs, int flags) {
+        int m = clampRange(mediaMode, 0, 2);
+        int c = clampRange(callMode, 0, 2);
+        int d = clampRange(syncDelayMs, 0, 150);
+        int p3 = (d & 0xFFFF) | ((flags & 0xFFFF) << 16);
+        enqueue(ControlEventRing.CMD_SET_AUDIO_CONFIG, m, c, p3, null);
+    }
+
+    public void sendAudioSyncOffset(int syncDelayMs) {
+        int d = clampRange(syncDelayMs, 0, 150);
+        enqueue(ControlEventRing.CMD_SET_AUDIO_SYNC_OFFSET, d, 0, 0, null);
+    }
+
+    public void sendOrientation(int mode, boolean forceIgnoreApp) {
+        int m = clampRange(mode, 0, 5);
+        enqueue(ControlEventRing.CMD_SET_ORIENTATION, m, forceIgnoreApp ? 1 : 0, 0, null);
+    }
+
     private void sendTextCommand(int cmd, String text) {
         if (text == null || text.isEmpty()) return;
         byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
@@ -196,6 +287,14 @@ public final class ControlClient {
                 } else if (magic == REPLY_PONG) {
                     int pongSeq = stream.readIntBE();
                     if (listener != null) listener.onPongReceived(pongSeq);
+                } else if (magic == REPLY_AUDIO_STATUS) {
+                    int w0 = stream.readIntBE();
+                    int w1 = stream.readIntBE();
+                    int w2 = stream.readIntBE();
+                    int w3 = stream.readIntBE();
+                    if (listener != null) {
+                        listener.onAudioStatusReceived(AudioStatus.fromWords(w0, w1, w2, w3));
+                    }
                 } else {
                     break;
                 }
@@ -237,5 +336,9 @@ public final class ControlClient {
 
     private static int clampNorm(int v) {
         return Math.max(0, Math.min(65535, v));
+    }
+
+    private static int clampRange(int v, int min, int max) {
+        return Math.max(min, Math.min(max, v));
     }
 }

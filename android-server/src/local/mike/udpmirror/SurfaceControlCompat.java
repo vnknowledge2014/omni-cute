@@ -13,6 +13,19 @@ public final class SurfaceControlCompat {
     public static final int POWER_MODE_OFF = 0;
     public static final int POWER_MODE_NORMAL = 2;
 
+    public static final int ORIENT_FOLLOW_SOURCE = 0;
+    public static final int ORIENT_INDEPENDENT_REMOTE = 1;
+    public static final int ORIENT_FORCE_PORTRAIT = 2;
+    public static final int ORIENT_FORCE_LANDSCAPE = 3;
+    public static final int ORIENT_FORCE_REVERSE_PORTRAIT = 4;
+    public static final int ORIENT_FORCE_REVERSE_LANDSCAPE = 5;
+
+    private static volatile boolean orientCaptured = false;
+    private static volatile int origAccelRotation = 1;
+    private static volatile int origUserRotation = 0;
+    private static volatile boolean orientModified = false;
+    private static volatile boolean forceIgnoreAppApplied = false;
+
     public static final class DisplayInfoData {
         public final int width;
         public final int height;
@@ -294,6 +307,152 @@ public final class SurfaceControlCompat {
         if (!clearedDensity) execQuiet("wm", "density", "reset");
         if (!thawedRot) execQuiet("wm", "user-rotation", "free");
         execQuiet("cmd", "overlay", "disable", "com.android.internal.display.cutout.emulation.noCutout");
+    }
+
+    public static void captureOriginalOrientation() {
+        if (orientCaptured) return;
+        orientCaptured = true;
+        try {
+            FakeContext fc = FakeContext.get();
+            if (fc != null && fc.getContentResolver() != null) {
+                origAccelRotation = android.provider.Settings.System.getInt(
+                        fc.getContentResolver(),
+                        android.provider.Settings.System.ACCELEROMETER_ROTATION,
+                        1
+                );
+                origUserRotation = android.provider.Settings.System.getInt(
+                        fc.getContentResolver(),
+                        android.provider.Settings.System.USER_ROTATION,
+                        0
+                );
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static boolean applyOrientationMode(int mode, boolean forceIgnoreApp) {
+        captureOriginalOrientation();
+        if (mode == ORIENT_INDEPENDENT_REMOTE) {
+            return true;
+        }
+        orientModified = true;
+        try {
+            Object wm = getWindowManagerInterface();
+            if (mode == ORIENT_FOLLOW_SOURCE) {
+                if (forceIgnoreAppApplied) {
+                    setForceIgnoreAppAsync(false);
+                }
+                if (wm != null) {
+                    try {
+                        wm.getClass().getMethod("thawDisplayRotation", int.class).invoke(wm, 0);
+                    } catch (NoSuchMethodException ignored) {
+                        try {
+                            wm.getClass().getMethod("thawRotation").invoke(wm);
+                        } catch (Throwable ignored2) {
+                            execQuietAsync("wm", "user-rotation", "free");
+                        }
+                    }
+                } else {
+                    execQuietAsync("wm", "user-rotation", "free");
+                }
+                return true;
+            }
+
+            int rot;
+            switch (mode) {
+                case ORIENT_FORCE_LANDSCAPE:
+                    rot = 1;
+                    break;
+                case ORIENT_FORCE_REVERSE_PORTRAIT:
+                    rot = 2;
+                    break;
+                case ORIENT_FORCE_REVERSE_LANDSCAPE:
+                    rot = 3;
+                    break;
+                case ORIENT_FORCE_PORTRAIT:
+                default:
+                    rot = 0;
+                    break;
+            }
+
+            boolean froze = false;
+            if (wm != null) {
+                try {
+                    wm.getClass().getMethod("freezeDisplayRotation", int.class, int.class).invoke(wm, 0, rot);
+                    froze = true;
+                } catch (NoSuchMethodException ignored) {
+                    try {
+                        wm.getClass().getMethod("freezeRotation", int.class).invoke(wm, rot);
+                        froze = true;
+                    } catch (Throwable ignored2) {}
+                }
+            }
+            if (!froze) {
+                execQuietAsync("wm", "user-rotation", "lock", String.valueOf(rot));
+            }
+            if (forceIgnoreApp != forceIgnoreAppApplied) {
+                setForceIgnoreAppAsync(forceIgnoreApp);
+            }
+            return true;
+        } catch (Throwable t) {
+            System.err.println("applyOrientationMode error: " + t);
+            return false;
+        }
+    }
+
+    public static void restoreOriginalOrientation() {
+        if (!orientModified) return;
+        orientModified = false;
+        try {
+            if (forceIgnoreAppApplied) {
+                execQuiet("wm", "fixed-to-user-rotation", "disabled");
+                execQuiet("cmd", "window", "set-ignore-orientation-request", "false");
+                forceIgnoreAppApplied = false;
+            }
+            Object wm = getWindowManagerInterface();
+            if (origAccelRotation == 0) {
+                if (wm != null) {
+                    try {
+                        wm.getClass().getMethod("freezeDisplayRotation", int.class, int.class).invoke(wm, 0, origUserRotation);
+                        return;
+                    } catch (NoSuchMethodException ignored) {
+                        try {
+                            wm.getClass().getMethod("freezeRotation", int.class).invoke(wm, origUserRotation);
+                            return;
+                        } catch (Throwable ignored2) {}
+                    }
+                }
+                execQuiet("wm", "user-rotation", "lock", String.valueOf(origUserRotation));
+            } else {
+                if (wm != null) {
+                    try {
+                        wm.getClass().getMethod("thawDisplayRotation", int.class).invoke(wm, 0);
+                        return;
+                    } catch (NoSuchMethodException ignored) {
+                        try {
+                            wm.getClass().getMethod("thawRotation").invoke(wm);
+                            return;
+                        } catch (Throwable ignored2) {}
+                    }
+                }
+                execQuiet("wm", "user-rotation", "free");
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void setForceIgnoreAppAsync(boolean enable) {
+        forceIgnoreAppApplied = enable;
+        Thread t = new Thread(() -> {
+            execQuiet("wm", "fixed-to-user-rotation", enable ? "enabled" : "disabled");
+            execQuiet("cmd", "window", "set-ignore-orientation-request", enable ? "true" : "false");
+        }, "orient-cmd");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void execQuietAsync(String... cmd) {
+        Thread t = new Thread(() -> execQuiet(cmd), "wm-cmd");
+        t.setDaemon(true);
+        t.start();
     }
 
     public static boolean toggleRotation(int currentRot) {

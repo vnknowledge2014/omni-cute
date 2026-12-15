@@ -1,0 +1,856 @@
+use crate::adb::{
+    stream_exec_shell, stream_sync_list_dir, stream_sync_pull_to, stream_sync_push, AdbStream,
+    AdbTcpClient, RemoteFile,
+};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+pub const ADB_HOST_DEFAULT_PORT: u16 = 5037;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbAdbDevice {
+    pub serial: String,
+    pub state: String,
+    pub model: String,
+    pub product: String,
+    pub device: String,
+    pub transport_id: String,
+    pub usb_path: String,
+}
+
+impl UsbAdbDevice {
+    pub fn is_ready(&self) -> bool {
+        self.state == "device"
+    }
+
+    pub fn display_name(&self) -> String {
+        if !self.model.is_empty() {
+            self.model.clone()
+        } else if !self.product.is_empty() {
+            self.product.clone()
+        } else {
+            self.serial.clone()
+        }
+    }
+}
+
+pub struct HostAdbStream {
+    rx_sock: Mutex<TcpStream>,
+    tx_sock: Mutex<TcpStream>,
+    shutdown_sock: TcpStream,
+    closed: AtomicBool,
+}
+
+impl HostAdbStream {
+    fn from_tcp(sock: TcpStream) -> io::Result<Arc<Self>> {
+        let _ = sock.set_nodelay(true);
+        let _ = sock.set_read_timeout(None);
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(10)));
+        let rx_sock = sock.try_clone()?;
+        let shutdown_sock = sock.try_clone()?;
+        Ok(Arc::new(Self {
+            rx_sock: Mutex::new(rx_sock),
+            tx_sock: Mutex::new(sock),
+            shutdown_sock,
+            closed: AtomicBool::new(false),
+        }))
+    }
+
+    pub fn read_bytes(&self, dst: &mut [u8]) -> io::Result<usize> {
+        if dst.is_empty() || self.closed.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+        let mut guard = self.rx_sock.lock().unwrap();
+        guard.read(dst)
+    }
+
+    pub fn read_exact(&self, mut dst: &mut [u8]) -> io::Result<()> {
+        while !dst.is_empty() {
+            let n = self.read_bytes(dst)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "ADB host stream EOF",
+                ));
+            }
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    }
+
+    pub fn read_be_u32(&self) -> io::Result<u32> {
+        let mut b = [0u8; 4];
+        self.read_exact(&mut b)?;
+        Ok(u32::from_be_bytes(b))
+    }
+
+    pub fn write_all(&self, buf: &[u8]) -> io::Result<()> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ADB host stream closed",
+            ));
+        }
+        let mut guard = self.tx_sock.lock().unwrap();
+        guard.write_all(buf)?;
+        guard.flush()
+    }
+
+    pub fn close(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            let _ = self.shutdown_sock.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+impl Drop for HostAdbStream {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[derive(Clone)]
+pub enum AdbByteStream {
+    Tcp(Arc<AdbStream>),
+    Host(Arc<HostAdbStream>),
+}
+
+impl AdbByteStream {
+    pub fn write_all(&self, buf: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.write_all(buf),
+            Self::Host(s) => s.write_all(buf),
+        }
+    }
+
+    pub fn read_bytes(&self, dst: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read_bytes(dst),
+            Self::Host(s) => s.read_bytes(dst),
+        }
+    }
+
+    pub fn read_exact(&self, dst: &mut [u8]) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.read_exact(dst),
+            Self::Host(s) => s.read_exact(dst),
+        }
+    }
+
+    pub fn read_be_u32(&self) -> io::Result<u32> {
+        match self {
+            Self::Tcp(s) => s.read_be_u32(),
+            Self::Host(s) => s.read_be_u32(),
+        }
+    }
+
+    pub fn close(&self) {
+        match self {
+            Self::Tcp(s) => s.close(),
+            Self::Host(s) => s.close(),
+        }
+    }
+}
+
+impl From<Arc<AdbStream>> for AdbByteStream {
+    fn from(s: Arc<AdbStream>) -> Self {
+        Self::Tcp(s)
+    }
+}
+
+impl From<Arc<HostAdbStream>> for AdbByteStream {
+    fn from(s: Arc<HostAdbStream>) -> Self {
+        Self::Host(s)
+    }
+}
+
+#[derive(Clone)]
+pub enum AdbSession {
+    Tcp(Arc<AdbTcpClient>),
+    Usb(Arc<AdbHostClient>),
+}
+
+impl AdbSession {
+    pub fn is_usb(&self) -> bool {
+        matches!(self, Self::Usb(_))
+    }
+
+    pub fn open_stream(&self, destination: &str, timeout: Duration) -> io::Result<AdbByteStream> {
+        match self {
+            Self::Tcp(c) => c.open_stream(destination, timeout).map(AdbByteStream::Tcp),
+            Self::Usb(c) => c.open_stream(destination, timeout).map(AdbByteStream::Host),
+        }
+    }
+
+    pub fn exec_shell(&self, command: &str, timeout: Duration) -> io::Result<String> {
+        match self {
+            Self::Tcp(c) => c.exec_shell(command, timeout),
+            Self::Usb(c) => c.exec_shell(command, timeout),
+        }
+    }
+
+    pub fn push_file_sync(&self, data: &[u8], remote_path: &str, unix_mode: u32) -> io::Result<()> {
+        match self {
+            Self::Tcp(c) => c.push_file_sync(data, remote_path, unix_mode),
+            Self::Usb(c) => c.push_file_sync(data, remote_path, unix_mode),
+        }
+    }
+
+    pub fn pull_file_sync(&self, remote_path: &str) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Tcp(c) => c.pull_file_sync(remote_path),
+            Self::Usb(c) => c.pull_file_sync(remote_path),
+        }
+    }
+
+    pub fn pull_file_sync_to(&self, remote_path: &str, dst: &mut dyn Write) -> io::Result<()> {
+        match self {
+            Self::Tcp(c) => c.pull_file_sync_to(remote_path, dst),
+            Self::Usb(c) => c.pull_file_sync_to(remote_path, dst),
+        }
+    }
+
+    pub fn list_dir_sync(&self, remote_dir: &str) -> io::Result<Vec<RemoteFile>> {
+        match self {
+            Self::Tcp(c) => c.list_dir_sync(remote_dir),
+            Self::Usb(c) => c.list_dir_sync(remote_dir),
+        }
+    }
+
+    pub fn open_localabstract_with_retry(
+        &self,
+        socket_name: &str,
+        timeout: Duration,
+    ) -> io::Result<AdbByteStream> {
+        match self {
+            Self::Tcp(c) => c
+                .open_localabstract_with_retry(socket_name, timeout)
+                .map(AdbByteStream::Tcp),
+            Self::Usb(c) => c
+                .open_localabstract_with_retry(socket_name, timeout)
+                .map(AdbByteStream::Host),
+        }
+    }
+
+    pub fn open_localabstract_raw_with_retry(
+        &self,
+        socket_name: &str,
+        timeout: Duration,
+    ) -> io::Result<AdbByteStream> {
+        match self {
+            Self::Tcp(c) => c
+                .open_localabstract_raw_with_retry(socket_name, timeout)
+                .map(AdbByteStream::Tcp),
+            Self::Usb(c) => c
+                .open_localabstract_raw_with_retry(socket_name, timeout)
+                .map(AdbByteStream::Host),
+        }
+    }
+
+    pub fn install_apk(&self, apk_bytes: &[u8]) -> io::Result<String> {
+        match self {
+            Self::Tcp(c) => c.install_apk(apk_bytes),
+            Self::Usb(c) => c.install_apk(apk_bytes),
+        }
+    }
+
+    pub fn reset_display(&self) -> io::Result<String> {
+        match self {
+            Self::Tcp(c) => c.reset_display(),
+            Self::Usb(c) => c.reset_display(),
+        }
+    }
+
+    pub fn reboot(&self) -> io::Result<String> {
+        match self {
+            Self::Tcp(c) => c.reboot(),
+            Self::Usb(c) => c.reboot(),
+        }
+    }
+
+    pub fn close(&self) {
+        match self {
+            Self::Tcp(c) => c.close(),
+            Self::Usb(c) => c.close(),
+        }
+    }
+}
+
+pub struct AdbHostClient {
+    addr: SocketAddr,
+    pub serial: String,
+    auto_spawn: bool,
+    closed: AtomicBool,
+}
+
+impl AdbHostClient {
+    pub fn new(serial: impl Into<String>) -> Self {
+        Self {
+            addr: default_adb_host_addr(),
+            serial: serial.into(),
+            auto_spawn: true,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn with_addr(addr: SocketAddr, serial: impl Into<String>, auto_spawn: bool) -> Self {
+        Self {
+            addr,
+            serial: serial.into(),
+            auto_spawn,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn connect(serial: &str) -> io::Result<Self> {
+        let client = Self::new(serial);
+        ensure_server_if_needed(client.addr, client.auto_spawn)?;
+        Ok(client)
+    }
+
+    pub fn open_stream(&self, destination: &str, timeout: Duration) -> io::Result<Arc<HostAdbStream>> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "ADB host client is closed",
+            ));
+        }
+        let mut sock = connect_adb_host(self.addr, timeout.min(Duration::from_secs(5)), self.auto_spawn)?;
+        let _ = sock.set_nodelay(true);
+        let _ = sock.set_read_timeout(Some(timeout));
+        let _ = sock.set_write_timeout(Some(timeout));
+
+        let transport_cmd = format!("host:transport:{}", self.serial);
+        send_host_cmd(&mut sock, &transport_cmd)?;
+        read_host_status(&mut sock)?;
+
+        send_host_cmd(&mut sock, destination)?;
+        read_host_status(&mut sock)?;
+
+        HostAdbStream::from_tcp(sock)
+    }
+
+    pub fn exec_shell(&self, command: &str, timeout: Duration) -> io::Result<String> {
+        let stream = self.open_stream(&format!("shell:{command}"), timeout)?;
+        let wrapped = AdbByteStream::Host(stream);
+        stream_exec_shell(&wrapped)
+    }
+
+    pub fn open_localabstract_with_retry(
+        &self,
+        socket_name: &str,
+        timeout: Duration,
+    ) -> io::Result<Arc<HostAdbStream>> {
+        let deadline = Instant::now() + timeout;
+        let dest = format!("localabstract:{socket_name}");
+        while Instant::now() < deadline && !self.closed.load(Ordering::SeqCst) {
+            if let Ok(stream) = self.open_stream(&dest, Duration::from_millis(1200)) {
+                match stream.read_be_u32() {
+                    Ok(0x5544_5041) => return Ok(stream), // "UDPA"
+                    _ => stream.close(),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(90));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("Timeout waiting for USB {dest} UDPA handshake"),
+        ))
+    }
+
+    pub fn open_localabstract_raw_with_retry(
+        &self,
+        socket_name: &str,
+        timeout: Duration,
+    ) -> io::Result<Arc<HostAdbStream>> {
+        let deadline = Instant::now() + timeout;
+        let dest = format!("localabstract:{socket_name}");
+        while Instant::now() < deadline && !self.closed.load(Ordering::SeqCst) {
+            if let Ok(stream) = self.open_stream(&dest, Duration::from_millis(1200)) {
+                return Ok(stream);
+            }
+            std::thread::sleep(Duration::from_millis(70));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("Timeout waiting for USB {dest}"),
+        ))
+    }
+
+    pub fn push_file_sync(&self, data: &[u8], remote_path: &str, unix_mode: u32) -> io::Result<()> {
+        let stream = AdbByteStream::Host(self.open_stream("sync:", Duration::from_secs(6))?);
+        stream_sync_push(&stream, data, remote_path, unix_mode)
+    }
+
+    pub fn pull_file_sync(&self, remote_path: &str) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.pull_file_sync_to(remote_path, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn pull_file_sync_to(&self, remote_path: &str, dst: &mut dyn Write) -> io::Result<()> {
+        let stream = AdbByteStream::Host(self.open_stream("sync:", Duration::from_secs(6))?);
+        stream_sync_pull_to(&stream, remote_path, dst)
+    }
+
+    pub fn list_dir_sync(&self, remote_dir: &str) -> io::Result<Vec<RemoteFile>> {
+        let stream = AdbByteStream::Host(self.open_stream("sync:", Duration::from_secs(6))?);
+        stream_sync_list_dir(&stream, remote_dir)
+    }
+
+    pub fn enable_tcpip_5555(&self) -> io::Result<String> {
+        let stream = AdbByteStream::Host(self.open_stream("tcpip:5555", Duration::from_secs(8))?);
+        stream_exec_shell(&stream)
+    }
+
+    pub fn install_apk(&self, apk_bytes: &[u8]) -> io::Result<String> {
+        self.push_file_sync(
+            apk_bytes,
+            "/data/local/tmp/pixel_mirror_install.apk",
+            0o644,
+        )?;
+        self.exec_shell(
+            "pm install -r /data/local/tmp/pixel_mirror_install.apk; rm -f /data/local/tmp/pixel_mirror_install.apk",
+            Duration::from_secs(60),
+        )
+    }
+
+    pub fn reset_display(&self) -> io::Result<String> {
+        self.exec_shell(
+            "wm size reset; wm density reset; wm user-rotation free; cmd overlay disable com.android.internal.display.cutout.emulation.noCutout || true",
+            Duration::from_secs(5),
+        )
+    }
+
+    pub fn reboot(&self) -> io::Result<String> {
+        self.exec_shell("svc power reboot || reboot", Duration::from_secs(4))
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn list_usb_devices() -> io::Result<Vec<UsbAdbDevice>> {
+    list_usb_devices_at(default_adb_host_addr(), true)
+}
+
+pub fn list_usb_devices_at(addr: SocketAddr, auto_spawn: bool) -> io::Result<Vec<UsbAdbDevice>> {
+    let mut sock = connect_adb_host(addr, Duration::from_secs(2), auto_spawn)?;
+    let _ = sock.set_nodelay(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(3)));
+
+    send_host_cmd(&mut sock, "host:devices-l")?;
+    read_host_status(&mut sock)?;
+    let payload = read_host_string_payload(&mut sock)?;
+    Ok(parse_devices_l(&payload))
+}
+
+pub fn parse_devices_l(raw: &str) -> Vec<UsbAdbDevice> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let serial = parts[0];
+        let state = parts[1];
+        let mut model = String::new();
+        let mut product = String::new();
+        let mut device = String::new();
+        let mut transport_id = String::new();
+        let mut usb_path = String::new();
+
+        for tok in &parts[2..] {
+            if let Some(v) = tok.strip_prefix("model:") {
+                model = v.replace('_', " ");
+            } else if let Some(v) = tok.strip_prefix("product:") {
+                product = v.to_string();
+            } else if let Some(v) = tok.strip_prefix("device:") {
+                device = v.to_string();
+            } else if let Some(v) = tok.strip_prefix("transport_id:") {
+                transport_id = v.to_string();
+            } else if let Some(v) = tok.strip_prefix("usb:") {
+                usb_path = v.to_string();
+            }
+        }
+
+        let is_usb = !usb_path.is_empty()
+            || (!serial.contains(':')
+                && !serial.starts_with("adb-")
+                && !serial.contains("._adb"));
+        if !is_usb {
+            continue;
+        }
+        out.push(UsbAdbDevice {
+            serial: serial.to_string(),
+            state: state.to_string(),
+            model,
+            product,
+            device,
+            transport_id,
+            usb_path,
+        });
+    }
+    out
+}
+
+fn default_adb_host_addr() -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ADB_HOST_DEFAULT_PORT)
+}
+
+fn connect_adb_host(addr: SocketAddr, timeout: Duration, auto_spawn: bool) -> io::Result<TcpStream> {
+    match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => Ok(s),
+        Err(e) if !auto_spawn => Err(e),
+        Err(_) => {
+            if let Some(adb_bin) = find_adb_executable() {
+                let mut cmd = Command::new(&adb_bin);
+                cmd.arg("start-server")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                let _ = cmd.status();
+            }
+            TcpStream::connect_timeout(&addr, timeout)
+        }
+    }
+}
+
+fn ensure_server_if_needed(addr: SocketAddr, auto_spawn: bool) -> io::Result<()> {
+    connect_adb_host(addr, Duration::from_millis(500), auto_spawn).map(|_| ())
+}
+
+pub fn find_adb_executable() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) { "adb.exe" } else { "adb" };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join(bin_name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for env_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(root) = std::env::var_os(env_key) {
+            let p = PathBuf::from(root).join("platform-tools").join(bin_name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".local/bin").join(bin_name));
+        candidates.push(home.join("Library/Android/sdk/platform-tools").join(bin_name));
+        candidates.push(home.join("Android/Sdk/platform-tools").join(bin_name));
+    }
+    #[cfg(not(windows))]
+    {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/adb"));
+        candidates.push(PathBuf::from("/usr/local/bin/adb"));
+        candidates.push(PathBuf::from("/usr/bin/adb"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(local).join("Android\\Sdk\\platform-tools\\adb.exe"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn send_host_cmd(sock: &mut TcpStream, cmd: &str) -> io::Result<()> {
+    let bytes = cmd.as_bytes();
+    let header = format!("{:04x}", bytes.len());
+    sock.write_all(header.as_bytes())?;
+    sock.write_all(bytes)?;
+    sock.flush()
+}
+
+fn read_host_status(sock: &mut TcpStream) -> io::Result<()> {
+    let mut tag = [0u8; 4];
+    sock.read_exact(&mut tag)?;
+    if &tag == b"OKAY" {
+        return Ok(());
+    }
+    if &tag == b"FAIL" {
+        let msg = read_host_string_payload(sock).unwrap_or_else(|_| "unknown FAIL".into());
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("ADB host FAIL: {msg}"),
+        ));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "Unexpected ADB host status: {:?}",
+            String::from_utf8_lossy(&tag)
+        ),
+    ))
+}
+
+fn read_host_string_payload(sock: &mut TcpStream) -> io::Result<String> {
+    let mut len_hex = [0u8; 4];
+    sock.read_exact(&mut len_hex)?;
+    let len_str = std::str::from_utf8(&len_hex)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid ADB host length hex"))?;
+    let len = usize::from_str_radix(len_str, 16)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Bad ADB host hex length"))?;
+    if len > 8 * 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("ADB host payload too large: {len}"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+        sock.read_exact(&mut buf)?;
+    }
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::{
+        AudioStatus, ControlClient, ControlListener, CMD_PING, CMD_SET_AUDIO_CONFIG, CMD_STOP,
+        CTRL_MAGIC, REPLY_AUDIO_STATUS, REPLY_PONG,
+    };
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    fn read_host_req(sock: &mut TcpStream) -> io::Result<String> {
+        let mut lbuf = [0u8; 4];
+        sock.read_exact(&mut lbuf)?;
+        let len = usize::from_str_radix(std::str::from_utf8(&lbuf).unwrap(), 16).unwrap();
+        let mut data = vec![0u8; len];
+        sock.read_exact(&mut data)?;
+        Ok(String::from_utf8(data).unwrap())
+    }
+
+    fn write_host_payload(sock: &mut TcpStream, body: &[u8]) {
+        sock.write_all(b"OKAY").unwrap();
+        sock.write_all(format!("{:04x}", body.len()).as_bytes())
+            .unwrap();
+        sock.write_all(body).unwrap();
+        sock.flush().unwrap();
+    }
+
+    #[test]
+    fn mock_5037_usb_discovery_sync_shell_tcpip_and_duplex_control() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let test_payload: Vec<u8> = (0..20480).map(|i| ((i * 7 + 11) & 0xFF) as u8).collect();
+        let expected_push = test_payload.clone();
+
+        let (srv_tx, srv_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut pushed_bytes = Vec::new();
+            let mut saw_tcpip = false;
+            let mut saw_audio_cfg = false;
+            let mut saw_stop = false;
+
+            loop {
+                let (mut s, _) = match listener.accept() {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let req = match read_host_req(&mut s) {
+                    Ok(r) => r,
+                    Err(_) => break,
+                };
+                if req == "host:devices-l" {
+                    let list = b"USB123456 device usb:1-1.2 product:crosshatch model:Pixel_3_XL transport_id:1\n\
+                                 192.0.2.40:5555 device product:felix model:Pixel_Fold transport_id:2\n\
+                                 USB999999 unauthorized usb:1-1.3 transport_id:3\n";
+                    write_host_payload(&mut s, list);
+                    continue;
+                }
+                if req == "host:transport:USB123456" {
+                    s.write_all(b"OKAY").unwrap();
+                    let svc = read_host_req(&mut s).unwrap();
+                    if svc == "shell:getprop ro.product.model" {
+                        s.write_all(b"OKAY").unwrap();
+                        s.write_all(b"Pixel 3 XL\n").unwrap();
+                        let _ = s.shutdown(Shutdown::Both);
+                    } else if svc == "tcpip:5555" {
+                        s.write_all(b"OKAY").unwrap();
+                        s.write_all(b"restarting in TCP mode port: 5555\n").unwrap();
+                        saw_tcpip = true;
+                        let _ = s.shutdown(Shutdown::Both);
+                    } else if svc == "sync:" {
+                        s.write_all(b"OKAY").unwrap();
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 8192];
+                        while let Ok(n) = s.read(&mut tmp) {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.starts_with(b"SEND") {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"DONE") {
+                                    // Parse SEND + DATA chunks
+                                    let mut p = 4usize;
+                                    let slen = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()) as usize;
+                                    p += 4 + slen;
+                                    while p < pos {
+                                        assert_eq!(&buf[p..p + 4], b"DATA");
+                                        let dlen = u32::from_le_bytes(buf[p + 4..p + 8].try_into().unwrap()) as usize;
+                                        p += 8;
+                                        pushed_bytes.extend_from_slice(&buf[p..p + dlen]);
+                                        p += dlen;
+                                    }
+                                    s.write_all(b"OKAY\0\0\0\0").unwrap();
+                                    s.flush().unwrap();
+                                    break;
+                                }
+                            } else if buf.starts_with(b"LIST") && buf.len() >= 8 {
+                                let name = b"usb_ok.bin";
+                                let mut rep = Vec::new();
+                                rep.extend_from_slice(b"DENT");
+                                rep.extend_from_slice(&0x81A4u32.to_le_bytes());
+                                rep.extend_from_slice(&12u32.to_le_bytes());
+                                rep.extend_from_slice(&1700000000u32.to_le_bytes());
+                                rep.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                                rep.extend_from_slice(name);
+                                rep.extend_from_slice(b"DONE\0\0\0\0");
+                                s.write_all(&rep).unwrap();
+                                break;
+                            } else if buf.starts_with(b"RECV") && buf.len() >= 8 {
+                                let body = b"usb_pull_ok";
+                                let mut rep = Vec::new();
+                                rep.extend_from_slice(b"DATA");
+                                rep.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                                rep.extend_from_slice(body);
+                                rep.extend_from_slice(b"DONE\0\0\0\0");
+                                s.write_all(&rep).unwrap();
+                                break;
+                            }
+                        }
+                    } else if svc == "localabstract:udpmirror_usb_test" {
+                        s.write_all(b"OKAY").unwrap();
+                        s.write_all(b"UDPA").unwrap();
+                        // Send initial UDPE status proactively (tests full-duplex non-deadlock)
+                        let mut udpe = Vec::with_capacity(20);
+                        udpe.extend_from_slice(&REPLY_AUDIO_STATUS.to_be_bytes());
+                        let w0: u32 = 1 | (2 << 8) | (1 << 16) | (2 << 24);
+                        let w1: u32 = 0 | (2 << 8) | (35 << 16);
+                        udpe.extend_from_slice(&w0.to_be_bytes());
+                        udpe.extend_from_slice(&w1.to_be_bytes());
+                        udpe.extend_from_slice(&3u32.to_be_bytes());
+                        udpe.extend_from_slice(&0u32.to_be_bytes());
+                        s.write_all(&udpe).unwrap();
+                        s.flush().unwrap();
+
+                        let mut cbuf = [0u8; 24];
+                        while s.read_exact(&mut cbuf).is_ok() {
+                            let magic = u32::from_be_bytes(cbuf[0..4].try_into().unwrap());
+                            let seq = i32::from_be_bytes(cbuf[4..8].try_into().unwrap());
+                            let cmd = i32::from_be_bytes(cbuf[8..12].try_into().unwrap());
+                            assert_eq!(magic, CTRL_MAGIC);
+                            if cmd == CMD_PING {
+                                s.write_all(&REPLY_PONG.to_be_bytes()).unwrap();
+                                s.write_all(&seq.to_be_bytes()).unwrap();
+                                s.flush().unwrap();
+                            } else if cmd == CMD_SET_AUDIO_CONFIG {
+                                saw_audio_cfg = true;
+                            } else if cmd == CMD_STOP {
+                                saw_stop = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            let _ = srv_tx.send((pushed_bytes, saw_tcpip, saw_audio_cfg, saw_stop));
+        });
+
+        let devs = list_usb_devices_at(addr, false).unwrap();
+        assert_eq!(devs.len(), 2); // TCP 192.0.2.40:5555 filtered out
+        assert_eq!(devs[0].serial, "USB123456");
+        assert!(devs[0].is_ready());
+        assert_eq!(devs[0].model, "Pixel 3 XL");
+        assert_eq!(devs[1].serial, "USB999999");
+        assert!(!devs[1].is_ready());
+
+        let client = AdbHostClient::with_addr(addr, "USB123456", false);
+        let model = client
+            .exec_shell("getprop ro.product.model", Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(model.trim(), "Pixel 3 XL");
+
+        client
+            .push_file_sync(&test_payload, "/data/local/tmp/test.jar", 0o644)
+            .unwrap();
+        let files = client.list_dir_sync("/sdcard/Download").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "usb_ok.bin");
+        let pulled = client.pull_file_sync("/sdcard/Download/usb_ok.bin").unwrap();
+        assert_eq!(pulled, b"usb_pull_ok");
+
+        let tcpip_out = client.enable_tcpip_5555().unwrap();
+        assert!(tcpip_out.contains("5555"));
+
+        struct CL {
+            pong_tx: mpsc::Sender<i32>,
+            aud_tx: mpsc::Sender<AudioStatus>,
+        }
+        impl ControlListener for CL {
+            fn on_clipboard(&self, _text: String) {}
+            fn on_pong(&self, seq: i32) {
+                let _ = self.pong_tx.send(seq);
+            }
+            fn on_disconnected(&self) {}
+            fn on_audio_status(&self, status: AudioStatus) {
+                let _ = self.aud_tx.send(status);
+            }
+        }
+        let (pong_tx, pong_rx) = mpsc::channel();
+        let (aud_tx, aud_rx) = mpsc::channel();
+        let stream = client
+            .open_localabstract_with_retry("udpmirror_usb_test", Duration::from_secs(2))
+            .unwrap();
+        let cc = ControlClient::start(
+            stream,
+            Some(Arc::new(CL { pong_tx, aud_tx })),
+        );
+        let aud = aud_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(aud.media_mode, 1);
+        assert_eq!(aud.call_mode, 2);
+        assert!(aud.in_call);
+        assert_eq!(aud.mic_uplink_state, 2);
+        assert_eq!(aud.capture_backend, 2);
+        assert_eq!(aud.sync_delay_ms, 35);
+        assert_eq!(aud.source_rotation, 3);
+
+        let pseq = cc.send_ping();
+        assert_eq!(pong_rx.recv_timeout(Duration::from_secs(2)).unwrap(), pseq);
+        cc.send_audio_config(1, 2, 35, true, true, true, false);
+        std::thread::sleep(Duration::from_millis(50));
+        cc.send_stop_and_close();
+
+        let (pushed, saw_tcpip, saw_audio_cfg, saw_stop) =
+            srv_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(pushed, expected_push);
+        assert!(saw_tcpip && saw_audio_cfg && saw_stop);
+    }
+}

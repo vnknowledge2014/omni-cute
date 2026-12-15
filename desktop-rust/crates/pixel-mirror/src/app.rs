@@ -1,62 +1,185 @@
+use crate::audio::{AudioPlayer, MicCapture};
 use crate::decoder::{GpuPreference, H264Decoder};
 use crate::fonts::configure_vietnamese_fonts;
 use crate::gpu_video::{make_video_paint_callback, GpuAdapterSummary};
 use crate::EMBEDDED_SERVER_JAR;
 use eframe::egui;
-use pixel_core::adb::{AdbStream, AdbTcpClient, RemoteFile};
+use pixel_core::adb::AdbTcpClient;
+use pixel_core::adb::RemoteFile;
 use pixel_core::adb_crypto::AdbCrypto;
+use pixel_core::adb_usb::{
+    list_usb_devices, AdbByteStream, AdbHostClient, AdbSession, UsbAdbDevice,
+};
+use pixel_core::audio_proto::{
+    AudioHeader, AudioListener, StreamAudioReceiver, UdpAudioReceiver,
+};
 use pixel_core::continuity::{ContinuityEvent, ContinuityPeer, PeerInfo, CONTINUITY_DEFAULT_PORT};
 use pixel_core::control::{
-    ControlClient, ControlListener, CMD_DOWN, CMD_MOVE, CMD_PINCH_DOWN, CMD_PINCH_MOVE, CMD_PINCH_UP,
-    CMD_UP,
+    AudioStatus, ControlClient, ControlListener, CMD_DOWN, CMD_MOVE, CMD_PINCH_DOWN,
+    CMD_PINCH_MOVE, CMD_PINCH_UP, CMD_UP, MIC_STATE_BT_HFP_ACTIVE, MIC_STATE_NONROOT_USE_BT_HFP,
+    MIC_STATE_SW_INJ, ORIENT_FOLLOW_SOURCE, ORIENT_FORCE_LANDSCAPE, ORIENT_FORCE_PORTRAIT,
+    ORIENT_FORCE_REV_LANDSCAPE, ORIENT_FORCE_REV_PORTRAIT, ORIENT_INDEPENDENT_REMOTE,
 };
 use pixel_core::coord::{
-    compute_video_rect, map_touch_to_normalized, DEFAULT_VM_SNAP_TOLERANCE,
+    compute_video_rect_rotated, map_touch_rotated, rotate_scroll_delta, DEFAULT_VM_SNAP_TOLERANCE,
 };
 use pixel_core::discovery::{
     local_ipv4_for_target, probe_tcp_port, scan_local_subnet_5555, start_mdns_discovery,
     DeviceStore, MdnsHandle, SavedDevice, StreamPrefs,
 };
 use pixel_core::qr::{build_adb_qr_payload, generate_qr_matrix};
-use pixel_core::video::{UdpVideoReceiver, VideoListener, VideoTelemetry};
+use pixel_core::video::{
+    StreamVideoReceiver, UdpVideoReceiver, VideoListener, VideoTelemetry,
+};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectionMode {
+    Usb,
+    WifiSmooth,
+    WifiFull,
+}
+
+impl ConnectionMode {
+    fn from_pref(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "usb" => Self::Usb,
+            "tcp" | "tcp_reliable" | "scrcpy" | "full" => Self::WifiFull,
+            _ => Self::WifiSmooth,
+        }
+    }
+
+    fn as_pref(self) -> &'static str {
+        match self {
+            Self::Usb => "usb",
+            Self::WifiSmooth => "udp",
+            Self::WifiFull => "tcp",
+        }
+    }
+
+    fn label_vi(self) -> &'static str {
+        match self {
+            Self::Usb => "🔌 Có dây (USB)",
+            Self::WifiSmooth => "⚡ Wi-Fi Mượt",
+            Self::WifiFull => "🎬 Wi-Fi Đầy đủ",
+        }
+    }
+
+    fn desc_vi(self) -> &'static str {
+        match self {
+            Self::Usb => "USB pure-Rust (:5037) • Full độ phân giải gốc • 28 Mbps • PCM16 Audio không nén",
+            Self::WifiSmooth => "UDP LMAX + XOR FEC • IMA-ADPCM Audio siêu nhẹ • Phản xạ nhanh trên Wi-Fi",
+            Self::WifiFull => "Native TCP Reliable (12 Mbps) hoặc scrcpy 5.0.1 Pro • Không mất khung hình",
+        }
+    }
+}
+
+enum LaunchTarget {
+    Usb(UsbAdbDevice),
+    Wifi {
+        device: SavedDevice,
+        reliable_tcp: bool,
+    },
+}
+
+enum VideoRxHandle {
+    Udp(UdpVideoReceiver),
+    Stream(StreamVideoReceiver),
+}
+
+impl VideoRxHandle {
+    fn stop(&self) {
+        match self {
+            Self::Udp(r) => r.stop(),
+            Self::Stream(r) => r.stop(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum AudioRxHandle {
+    Udp(Arc<UdpAudioReceiver>),
+    Stream(Arc<StreamAudioReceiver>),
+}
+
+impl AudioRxHandle {
+    fn send_uplink(
+        &self,
+        seq: u32,
+        pts_ms: u32,
+        pcm_i16: &[i16],
+        sample_rate: u32,
+        channels: u8,
+        use_adpcm: bool,
+    ) {
+        match self {
+            Self::Udp(r) => {
+                let _ = r.send_uplink(seq, pts_ms, pcm_i16, sample_rate, channels, use_adpcm);
+            }
+            Self::Stream(r) => {
+                let _ = r.send_uplink(seq, pts_ms, pcm_i16, sample_rate, channels, use_adpcm);
+            }
+        }
+    }
+
+    fn stop(&self) {
+        match self {
+            Self::Udp(r) => r.stop(),
+            Self::Stream(r) => r.stop(),
+        }
+    }
+}
 
 enum UiEvent {
     Status(String),
     SessionConnected {
-        adb: Arc<AdbTcpClient>,
+        adb: AdbSession,
         ctrl: Arc<ControlClient>,
+        video_rx: Option<VideoRxHandle>,
+        audio_rx: Option<AudioRxHandle>,
+        shell_stream: AdbByteStream,
         model: String,
         release: String,
     },
     SessionError(String),
     Telemetry(VideoTelemetry),
+    AudioStatusUpdated(AudioStatus),
+    SourceRotationUpdated(u8),
     VmFiles { dir: String, files: Vec<RemoteFile> },
     VmApps(Vec<String>),
     RemoteClipboard(String),
     ContinuityPeers(Vec<PeerInfo>),
     ContinuityClipboard { from: String, text: String },
     ContinuityFileSaved { from: String, path: PathBuf, size: u64 },
-    DevicesRefreshed(Vec<SavedDevice>, String),
+    DevicesRefreshed(Vec<SavedDevice>, Vec<UsbAdbDevice>, String),
+    ScrcpyExited { label: String, err: Option<String> },
 }
 
 struct ActiveMirror {
     device: SavedDevice,
+    mode: ConnectionMode,
+    prefer_pcm: bool,
     status: String,
     connected: bool,
-    adb: Option<Arc<AdbTcpClient>>,
+    adb: Option<AdbSession>,
     ctrl: Option<Arc<ControlClient>>,
-    video_rx: Option<UdpVideoReceiver>,
-    shell_stream: Option<Arc<AdbStream>>,
+    video_rx: Option<VideoRxHandle>,
+    audio_rx: Option<AudioRxHandle>,
+    audio_player: Option<Arc<AudioPlayer>>,
+    mic_capture: Option<MicCapture>,
+    shell_stream: Option<AdbByteStream>,
     decoder: Arc<H264Decoder>,
     video_w: i32,
     video_h: i32,
+    source_rotation: u8,
     telemetry: VideoTelemetry,
+    audio_status: AudioStatus,
     pixel_screen_on: bool,
     sidebar_open: bool,
     current_dir: String,
@@ -72,12 +195,17 @@ struct ActiveMirror {
 
 impl Drop for ActiveMirror {
     fn drop(&mut self) {
+        self.mic_capture.take();
         if let Some(cc) = self.ctrl.take() {
             cc.send_stop_and_close();
         }
-        if let Some(rx) = self.video_rx.take() {
-            rx.stop();
+        if let Some(vr) = self.video_rx.take() {
+            vr.stop();
         }
+        if let Some(ar) = self.audio_rx.take() {
+            ar.stop();
+        }
+        self.audio_player.take();
         if let Some(sh) = self.shell_stream.take() {
             sh.close();
         }
@@ -91,7 +219,9 @@ pub struct PixelMirrorApp {
     store: DeviceStore,
     prefs: StreamPrefs,
     devices: Vec<SavedDevice>,
+    usb_devices: Vec<UsbAdbDevice>,
     local_ip: String,
+    scrcpy_path: Option<PathBuf>,
     continuity: Option<Arc<ContinuityPeer>>,
     continuity_peers: Vec<PeerInfo>,
     _mdns: Option<MdnsHandle>,
@@ -137,6 +267,7 @@ impl PixelMirrorApp {
         let store = DeviceStore::open_default();
         let prefs = store.load_prefs();
         let mut devices = store.load_devices();
+        let usb_devices = list_usb_devices().unwrap_or_default();
         let sample_ip = devices.first().map(|d| d.ip.as_str()).unwrap_or("");
         let local_ip = local_ipv4_for_target(sample_ip);
 
@@ -204,8 +335,12 @@ impl PixelMirrorApp {
             if port == 5555 || probe_tcp_port(&ip, 5555, 700) {
                 st.upsert_device(friendly, &ip, 5555, "");
                 let devs = st.load_devices();
+                let usbs = list_usb_devices().unwrap_or_default();
                 let lip = local_ipv4_for_target(&ip);
-                mdns_events.lock().unwrap().push_back(UiEvent::DevicesRefreshed(devs, lip));
+                mdns_events
+                    .lock()
+                    .unwrap()
+                    .push_back(UiEvent::DevicesRefreshed(devs, usbs, lip));
                 mdns_ctx.request_repaint();
             }
         }));
@@ -260,7 +395,9 @@ impl PixelMirrorApp {
             store,
             prefs,
             devices,
+            usb_devices,
             local_ip,
+            scrcpy_path: find_scrcpy_executable(),
             continuity,
             continuity_peers: Vec::new(),
             _mdns: mdns,
@@ -294,13 +431,6 @@ impl PixelMirrorApp {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
-    fn push_event(&self, ev: UiEvent) {
-        self.events.lock().unwrap().push_back(ev);
-        if let Some(ctx) = &self.ctx_ref {
-            ctx.request_repaint();
-        }
-    }
-
     fn trigger_device_probe(&self, scan_subnet: bool) {
         if scan_subnet && self.scanning.swap(true, Ordering::SeqCst) {
             return;
@@ -311,6 +441,7 @@ impl PixelMirrorApp {
         std::thread::spawn(move || {
             let store = DeviceStore::open_default();
             let mut devs = store.load_devices();
+            let usb_devs = list_usb_devices().unwrap_or_default();
             let sample = devs.first().map(|d| d.ip.clone()).unwrap_or_default();
             let lip = local_ipv4_for_target(&sample);
 
@@ -325,20 +456,243 @@ impl PixelMirrorApp {
                 d.online = probe_tcp_port(&d.ip, d.port, 1000);
             }
             scanning.store(false, Ordering::SeqCst);
-            events.lock().unwrap().push_back(UiEvent::DevicesRefreshed(devs, lip));
+            events
+                .lock()
+                .unwrap()
+                .push_back(UiEvent::DevicesRefreshed(devs, usb_devs, lip));
             if let Some(c) = ctx {
                 c.request_repaint();
             }
         });
     }
 
-    fn start_mirror_session(&mut self, dev: SavedDevice, ctx: &egui::Context) {
+    fn enable_wifi_from_usb(&mut self, usb: UsbAdbDevice) {
+        let serial = usb.serial.clone();
+        let model_hint = usb.display_name();
+        let events = Arc::clone(&self.events);
+        let ctx = self.ctx_ref.clone();
+        let cp = self.continuity.clone();
+        self.set_toast(format!("Đang bật Wi-Fi ADB :5555 cho {model_hint}..."));
+        std::thread::spawn(move || {
+            let push_msg = |msg: String| {
+                events.lock().unwrap().push_back(UiEvent::Status(msg));
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            };
+            let client = match AdbHostClient::connect(&serial) {
+                Ok(c) => c,
+                Err(e) => {
+                    push_msg(format!("Lỗi kết nối USB ADB: {e}"));
+                    return;
+                }
+            };
+            let wlan_ip = client
+                .exec_shell(
+                    "ip -f inet addr show wlan0 2>/dev/null | awk '/inet / {sub(/\\/.*/, \"\", $2); print $2; exit}'",
+                    Duration::from_secs(3),
+                )
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let model = client
+                .exec_shell("getprop ro.product.model", Duration::from_secs(2))
+                .unwrap_or(model_hint)
+                .trim()
+                .to_string();
+            let release = client
+                .exec_shell("getprop ro.build.version.release", Duration::from_secs(2))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if let Err(e) = client.enable_tcpip_5555() {
+                push_msg(format!("Lỗi bật tcpip:5555: {e}"));
+                return;
+            }
+            let store = DeviceStore::open_default();
+            if !wlan_ip.is_empty() {
+                store.upsert_device(&model, &wlan_ip, 5555, &release);
+                if let Some(c) = &cp {
+                    c.add_hint_ip(&wlan_ip);
+                }
+                push_msg(format!("✓ Đã bật Wi-Fi :5555 cho {model} ({wlan_ip}:5555)"));
+            } else {
+                push_msg("✓ Đã bật tcpip:5555 (chưa đọc được IP wlan0 — hãy bấm Quét Wi-Fi)".into());
+            }
+            std::thread::sleep(Duration::from_millis(600));
+            let mut devs = store.load_devices();
+            for d in &mut devs {
+                d.online = probe_tcp_port(&d.ip, d.port, 800);
+            }
+            let usbs = list_usb_devices().unwrap_or_default();
+            let lip = local_ipv4_for_target(&wlan_ip);
+            events
+                .lock()
+                .unwrap()
+                .push_back(UiEvent::DevicesRefreshed(devs, usbs, lip));
+            if let Some(c) = &ctx {
+                c.request_repaint();
+            }
+        });
+    }
+
+    fn launch_scrcpy_pro(&mut self, target: String, label: String, is_usb: bool) {
+        let Some(bin) = self.scrcpy_path.clone() else {
+            self.set_toast("Không tìm thấy binary `scrcpy` trên hệ thống — đang dùng engine Rust native.");
+            return;
+        };
+        let mut args: Vec<String> = vec![
+            "-s".into(),
+            target.clone(),
+            format!("--window-title={label} (scrcpy 5.0.1 Pro)"),
+            "--video-codec=h264".into(),
+            "--max-fps=60".into(),
+            "--audio-codec=opus".into(),
+            "--audio-buffer=20".into(),
+            "--no-mouse-hover".into(),
+            "--prefer-text".into(),
+            "--stay-awake".into(),
+            "--power-off-on-close".into(),
+        ];
+        if cfg!(target_os = "macos") {
+            args.push("--hwdec=videotoolbox".into());
+            args.push("--render-driver=metal".into());
+        } else if cfg!(target_os = "linux") {
+            args.push("--hwdec=vaapi".into());
+            args.push("--render-driver=opengl".into());
+        } else if cfg!(target_os = "windows") {
+            args.push("--hwdec=d3d11va".into());
+            args.push("--render-driver=direct3d".into());
+        }
+        if is_usb {
+            args.push("--video-bit-rate=28M".into());
+        } else {
+            args.push("--video-bit-rate=12M".into());
+            if self.prefs.max_size > 0 {
+                args.push(format!("--max-size={}", self.prefs.max_size));
+            }
+        }
+        if self.prefs.turn_screen_off {
+            args.push("--turn-screen-off".into());
+        }
+        match self.prefs.media_audio_mode {
+            1 => {
+                args.push("--audio-source=playback".into());
+                args.push("--audio-dup".into());
+            }
+            2 => {
+                args.push("--audio-source=output".into());
+            }
+            _ => {
+                args.push("--no-audio".into());
+            }
+        }
+        match self.prefs.orientation_mode as i32 {
+            ORIENT_INDEPENDENT_REMOTE => {
+                let deg = match self.prefs.remote_local_rot & 3 {
+                    1 => "90",
+                    2 => "180",
+                    3 => "270",
+                    _ => "0",
+                };
+                args.push(format!("--display-orientation={deg}"));
+            }
+            ORIENT_FORCE_PORTRAIT => args.push("--capture-orientation=@0".into()),
+            ORIENT_FORCE_LANDSCAPE => args.push("--capture-orientation=@90".into()),
+            ORIENT_FORCE_REV_PORTRAIT => args.push("--capture-orientation=@180".into()),
+            ORIENT_FORCE_REV_LANDSCAPE => args.push("--capture-orientation=@270".into()),
+            _ => {}
+        }
+
+        self.set_toast(format!("Đang chạy scrcpy 5.0.1 Pro -> {label} ({target})"));
+        let events = Arc::clone(&self.events);
+        let ctx = self.ctx_ref.clone();
+        std::thread::spawn(move || {
+            let mut cmd = Command::new(&bin);
+            cmd.args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            match cmd.output() {
+                Ok(out) => {
+                    let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let err = if out.status.success() || err_txt.is_empty() {
+                        None
+                    } else {
+                        Some(err_txt.lines().last().unwrap_or(&err_txt).to_string())
+                    };
+                    events
+                        .lock()
+                        .unwrap()
+                        .push_back(UiEvent::ScrcpyExited { label, err });
+                }
+                Err(e) => {
+                    events.lock().unwrap().push_back(UiEvent::ScrcpyExited {
+                        label,
+                        err: Some(e.to_string()),
+                    });
+                }
+            }
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+    }
+
+    fn start_mirror_session(&mut self, target: LaunchTarget, ctx: &egui::Context) {
+        let (mode, dev, usb_serial_opt) = match target {
+            LaunchTarget::Usb(u) => {
+                if self.prefs.use_scrcpy_fallback && self.scrcpy_path.is_some() {
+                    self.launch_scrcpy_pro(u.serial.clone(), u.display_name(), true);
+                    return;
+                }
+                let sd = SavedDevice {
+                    id: u.serial.clone(),
+                    name: u.display_name(),
+                    ip: String::new(),
+                    port: 0,
+                    serial: u.serial.clone(),
+                    android_version: String::new(),
+                    last_seen_ms: 0,
+                    online: u.is_ready(),
+                };
+                (ConnectionMode::Usb, sd, Some(u.serial))
+            }
+            LaunchTarget::Wifi {
+                device,
+                reliable_tcp,
+            } => {
+                if reliable_tcp && self.prefs.use_scrcpy_fallback && self.scrcpy_path.is_some() {
+                    self.launch_scrcpy_pro(
+                        format!("{}:{}", device.ip, device.port),
+                        device.name.clone(),
+                        false,
+                    );
+                    return;
+                }
+                let m = if reliable_tcp {
+                    ConnectionMode::WifiFull
+                } else {
+                    ConnectionMode::WifiSmooth
+                };
+                (m, device, None)
+            }
+        };
+
         let gpu_pref = GpuPreference::from_str_pref(&self.prefs.gpu_preference);
         let decoder = match H264Decoder::new(gpu_pref) {
             Ok(d) => Arc::new(d),
             Err(e) => {
                 self.set_toast(format!("Lỗi khởi tạo bộ giải mã H.264: {e}"));
                 return;
+            }
+        };
+
+        let audio_player = match AudioPlayer::new() {
+            Ok(p) => Some(Arc::new(p)),
+            Err(e) => {
+                self.set_toast(format!("Cảnh báo âm thanh (video vẫn chạy): {e}"));
+                None
             }
         };
 
@@ -366,6 +720,24 @@ impl PixelMirrorApp {
                 self.events.lock().unwrap().push_back(UiEvent::Telemetry(t));
                 self.ctx.request_repaint();
             }
+            fn on_source_rotation(&self, rot: u8) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push_back(UiEvent::SourceRotationUpdated(rot));
+                self.ctx.request_repaint();
+            }
+        }
+
+        struct AL {
+            player: Option<Arc<AudioPlayer>>,
+        }
+        impl AudioListener for AL {
+            fn on_audio_frame(&self, hdr: AudioHeader, pcm_i16: &[i16]) {
+                if let Some(p) = &self.player {
+                    p.push_frame(hdr, pcm_i16);
+                }
+            }
         }
 
         let vl = Arc::new(VL {
@@ -374,40 +746,69 @@ impl PixelMirrorApp {
             ctx: ctx_c.clone(),
             ctrl_slot: Mutex::new(None),
         });
+        let al = Arc::new(AL {
+            player: audio_player.clone(),
+        });
 
-        let mut video_rx = match UdpVideoReceiver::bind(vl.clone()) {
-            Ok(rx) => rx,
-            Err(e) => {
-                self.set_toast(format!("Không mở được UDP port: {e}"));
-                return;
-            }
+        let use_local_stream = mode != ConnectionMode::WifiSmooth;
+        let prefer_pcm = use_local_stream;
+
+        let (init_udp_vid, init_udp_aud, udp_vid_port, udp_aud_port) = if !use_local_stream {
+            let mut vr = match UdpVideoReceiver::bind(vl.clone()) {
+                Ok(rx) => rx,
+                Err(e) => {
+                    self.set_toast(format!("Không mở được UDP video port: {e}"));
+                    return;
+                }
+            };
+            let vp = vr.local_port;
+            vr.start();
+
+            let mut ar = match UdpAudioReceiver::bind(al.clone()) {
+                Ok(rx) => rx,
+                Err(e) => {
+                    self.set_toast(format!("Không mở được UDP audio port: {e}"));
+                    return;
+                }
+            };
+            let ap = ar.local_port;
+            ar.start();
+            (Some(VideoRxHandle::Udp(vr)), Some(AudioRxHandle::Udp(Arc::new(ar))), vp, ap)
+        } else {
+            (None, None, 0, 0)
         };
-        let udp_port = video_rx.local_port;
-        video_rx.start();
 
         let ip = dev.ip.clone();
         let port = dev.port;
-        let max_size = self.prefs.max_size;
-        let bitrate = self.prefs.bitrate_bps;
-        let turn_off = self.prefs.turn_screen_off;
-        let fit_vm = self.prefs.fit_vm_display;
+        let prefs = self.prefs.clone();
         let screen_rect = ctx.screen_rect();
         let init_w = ((screen_rect.width() * ctx.pixels_per_point()).round() as i32).clamp(480, 2560) & !1;
         let init_h = ((screen_rect.height() * ctx.pixels_per_point()).round() as i32).clamp(480, 2560) & !1;
 
         self.active = Some(ActiveMirror {
             device: dev.clone(),
-            status: format!("Đang kết nối ADB tới {}:{}...", dev.ip, dev.port),
+            mode,
+            prefer_pcm,
+            status: match mode {
+                ConnectionMode::Usb => format!("Đang kết nối USB tới {}...", dev.name),
+                ConnectionMode::WifiSmooth => format!("Đang kết nối Wi-Fi Mượt tới {}:{}...", dev.ip, dev.port),
+                ConnectionMode::WifiFull => format!("Đang kết nối Wi-Fi TCP Đầy đủ tới {}:{}...", dev.ip, dev.port),
+            },
             connected: false,
             adb: None,
             ctrl: None,
-            video_rx: Some(video_rx),
+            video_rx: init_udp_vid,
+            audio_rx: init_udp_aud,
+            audio_player,
+            mic_capture: None,
             shell_stream: None,
             decoder,
             video_w: 928,
             video_h: 1920,
+            source_rotation: 0,
             telemetry: VideoTelemetry::default(),
-            pixel_screen_on: !turn_off,
+            audio_status: AudioStatus::default(),
+            pixel_screen_on: !prefs.turn_screen_off,
             sidebar_open: false,
             current_dir: "/sdcard/Download".into(),
             remote_files: Vec::new(),
@@ -428,54 +829,126 @@ impl PixelMirrorApp {
                 ctx_c.request_repaint();
             };
 
-            let (crypto, _) = match AdbCrypto::load_default_or_create() {
-                Ok(v) => v,
-                Err(e) => {
-                    events.lock().unwrap().push_back(UiEvent::SessionError(e));
-                    ctx_c.request_repaint();
-                    return;
+            let adb: AdbSession = if let Some(serial) = usb_serial_opt {
+                emit_status(format!("Đang mở USB ADB ({serial})..."));
+                match AdbHostClient::connect(&serial) {
+                    Ok(c) => AdbSession::Usb(Arc::new(c)),
+                    Err(e) => {
+                        events.lock().unwrap().push_back(UiEvent::SessionError(e.to_string()));
+                        ctx_c.request_repaint();
+                        return;
+                    }
+                }
+            } else {
+                let (crypto, _) = match AdbCrypto::load_default_or_create() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        events.lock().unwrap().push_back(UiEvent::SessionError(e));
+                        ctx_c.request_repaint();
+                        return;
+                    }
+                };
+                emit_status(format!("Đang xác thực ADB tới {ip}:{port}..."));
+                match AdbTcpClient::connect(
+                    &ip,
+                    port,
+                    &crypto,
+                    Duration::from_secs(45),
+                    Some(&|| {
+                        emit_status(
+                            "Đang chờ xác nhận RSA trên điện thoại (bấm Luôn cho phép)...".into(),
+                        );
+                    }),
+                ) {
+                    Ok(c) => AdbSession::Tcp(Arc::new(c)),
+                    Err(e) => {
+                        events.lock().unwrap().push_back(UiEvent::SessionError(e));
+                        ctx_c.request_repaint();
+                        return;
+                    }
                 }
             };
 
-            emit_status(format!("Đang xác thực ADB tới {ip}:{port}..."));
-            let adb = match AdbTcpClient::connect(&ip, port, &crypto, Duration::from_secs(45), Some(&|| {
-                emit_status("Đang chờ xác nhận RSA trên điện thoại (bấm Luôn cho phép)...".into());
-            })) {
-                Ok(c) => Arc::new(c),
-                Err(e) => {
-                    events.lock().unwrap().push_back(UiEvent::SessionError(e));
-                    ctx_c.request_repaint();
-                    return;
-                }
-            };
+            let model = adb
+                .exec_shell("getprop ro.product.model", Duration::from_secs(2))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let release = adb
+                .exec_shell("getprop ro.build.version.release", Duration::from_secs(2))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if !ip.is_empty() && port > 0 {
+                DeviceStore::open_default().upsert_device(&model, &ip, port, &release);
+            }
 
-            let model = adb.exec_shell("getprop ro.product.model", Duration::from_secs(2)).unwrap_or_default().trim().to_string();
-            let release = adb.exec_shell("getprop ro.build.version.release", Duration::from_secs(2)).unwrap_or_default().trim().to_string();
-            DeviceStore::open_default().upsert_device(&model, &ip, port, &release);
-
-            emit_status("Đang nạp engine LMAX v3.9...".into());
+            emit_status("Đang nạp engine Omni-Cute v4.0...".into());
             let _ = adb.exec_shell("pkill -f local.mike.udpmirror.Server || true", Duration::from_secs(2));
-            if let Err(e) = adb.push_file_sync(EMBEDDED_SERVER_JAR, "/data/local/tmp/udp-mirror-server.jar", 0o644) {
-                events.lock().unwrap().push_back(UiEvent::SessionError(format!("Push server.jar lỗi: {e}")));
+            if let Err(e) = adb.push_file_sync(
+                EMBEDDED_SERVER_JAR,
+                "/data/local/tmp/udp-mirror-server.jar",
+                0o644,
+            ) {
+                events
+                    .lock()
+                    .unwrap()
+                    .push_back(UiEvent::SessionError(format!("Push server.jar lỗi: {e}")));
                 ctx_c.request_repaint();
                 return;
             }
             let _ = adb.exec_shell("input keyevent KEYCODE_WAKEUP", Duration::from_secs(2));
 
-            let local_ip = local_ipv4_for_target(&ip);
             let sock_name = format!("udpmirror_{}", std::process::id());
-            let mut cmd = format!(
-                "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server {local_ip} {udp_port} localabstract:{sock_name} {max_size} {bitrate} 60 {}",
-                if turn_off { "1" } else { "0" }
+            let turn_off_arg = if prefs.turn_screen_off { "1" } else { "0" };
+            let audio_flags: u32 = (if prefs.mic_uplink_enabled { 0x01 } else { 0 })
+                | (if prefer_pcm { 0x02 } else { 0 })
+                | 0x04
+                | (if prefs.prefer_bt_hfp { 0x08 } else { 0 });
+            let orient_arg = format!(
+                "orient={},{}",
+                prefs.orientation_mode,
+                if prefs.force_ignore_app_orient { 1 } else { 0 }
             );
-            if fit_vm {
+            let audio_mode_arg = format!(
+                "audio_mode={},{},{},{}",
+                prefs.media_audio_mode,
+                prefs.call_audio_mode,
+                prefs.audio_sync_delay_ms.clamp(0, 150),
+                audio_flags
+            );
+
+            let mut cmd = match mode {
+                ConnectionMode::Usb => format!(
+                    "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server local 0 localabstract:{sock_name} 0 28000000 60 {turn_off_arg}"
+                ),
+                ConnectionMode::WifiFull => format!(
+                    "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server local 0 localabstract:{sock_name} {} 12000000 60 {turn_off_arg}",
+                    prefs.max_size
+                ),
+                ConnectionMode::WifiSmooth => {
+                    let local_ip = local_ipv4_for_target(&ip);
+                    format!(
+                        "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server {local_ip} {udp_vid_port} localabstract:{sock_name} {} {} 60 {turn_off_arg} audio_port={udp_aud_port}",
+                        prefs.max_size, prefs.bitrate_bps
+                    )
+                }
+            };
+            if prefs.fit_vm_display {
                 cmd.push_str(&format!(" {init_w}x{init_h} 420"));
             }
+            cmd.push(' ');
+            cmd.push_str(&audio_mode_arg);
+            cmd.push(' ');
+            cmd.push_str(&orient_arg);
 
             let shell = match adb.open_stream(&cmd, Duration::from_secs(5)) {
                 Ok(s) => s,
                 Err(e) => {
-                    events.lock().unwrap().push_back(UiEvent::SessionError(format!("Mở server shell lỗi: {e}")));
+                    events
+                        .lock()
+                        .unwrap()
+                        .push_back(UiEvent::SessionError(format!("Mở server shell lỗi: {e}")));
                     ctx_c.request_repaint();
                     return;
                 }
@@ -484,10 +957,38 @@ impl PixelMirrorApp {
             let ctrl_stream = match adb.open_localabstract_with_retry(&sock_name, Duration::from_secs(6)) {
                 Ok(s) => s,
                 Err(e) => {
-                    events.lock().unwrap().push_back(UiEvent::SessionError(format!("Kết nối control localabstract lỗi: {e}")));
+                    events.lock().unwrap().push_back(UiEvent::SessionError(format!(
+                        "Kết nối control localabstract lỗi: {e}"
+                    )));
                     ctx_c.request_repaint();
                     return;
                 }
+            };
+
+            let (stream_vid_rx, stream_aud_rx) = if use_local_stream {
+                let vid_rx = match adb.open_localabstract_raw_with_retry(
+                    &format!("{sock_name}_vid"),
+                    Duration::from_secs(6),
+                ) {
+                    Ok(vs) => Some(VideoRxHandle::Stream(StreamVideoReceiver::start(vs, vl.clone()))),
+                    Err(e) => {
+                        events.lock().unwrap().push_back(UiEvent::SessionError(format!(
+                            "Kết nối video stream lỗi: {e}"
+                        )));
+                        ctx_c.request_repaint();
+                        return;
+                    }
+                };
+                let aud_rx = adb
+                    .open_localabstract_raw_with_retry(
+                        &format!("{sock_name}_aud"),
+                        Duration::from_secs(3),
+                    )
+                    .ok()
+                    .map(|as_| AudioRxHandle::Stream(Arc::new(StreamAudioReceiver::start(as_, al.clone()))));
+                (vid_rx, aud_rx)
+            } else {
+                (None, None)
             };
 
             struct CL {
@@ -496,15 +997,31 @@ impl PixelMirrorApp {
             }
             impl ControlListener for CL {
                 fn on_clipboard(&self, text: String) {
-                    self.events.lock().unwrap().push_back(UiEvent::RemoteClipboard(text));
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push_back(UiEvent::RemoteClipboard(text));
                     self.ctx.request_repaint();
                 }
                 fn on_pong(&self, seq: i32) {
-                    self.events.lock().unwrap().push_back(UiEvent::Status(format!("Ping OK (seq={seq})")));
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push_back(UiEvent::Status(format!("Ping OK (seq={seq})")));
                     self.ctx.request_repaint();
                 }
                 fn on_disconnected(&self) {
-                    self.events.lock().unwrap().push_back(UiEvent::SessionError("Kết nối điều khiển đã ngắt.".into()));
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push_back(UiEvent::SessionError("Kết nối điều khiển đã ngắt.".into()));
+                    self.ctx.request_repaint();
+                }
+                fn on_audio_status(&self, status: AudioStatus) {
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push_back(UiEvent::AudioStatusUpdated(status));
                     self.ctx.request_repaint();
                 }
             }
@@ -517,12 +1034,11 @@ impl PixelMirrorApp {
                 })),
             ));
             *vl.ctrl_slot.lock().unwrap() = Some(Arc::clone(&ctrl));
-            if turn_off {
+            if prefs.turn_screen_off {
                 ctrl.send_screen_power(false);
             }
             ctrl.send_request_idr();
 
-            // Preload initial directory
             if let Ok(files) = adb.list_dir_sync("/sdcard/Download") {
                 events.lock().unwrap().push_back(UiEvent::VmFiles {
                     dir: "/sdcard/Download".into(),
@@ -530,10 +1046,10 @@ impl PixelMirrorApp {
                 });
             }
 
-            // Hold shell stream in a watcher thread so closing works cleanly
+            let shell_watch = shell.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 1024];
-                while let Ok(n) = shell.read_bytes(&mut buf) {
+                while let Ok(n) = shell_watch.read_bytes(&mut buf) {
                     if n == 0 {
                         break;
                     }
@@ -543,11 +1059,61 @@ impl PixelMirrorApp {
             events.lock().unwrap().push_back(UiEvent::SessionConnected {
                 adb,
                 ctrl,
+                video_rx: stream_vid_rx,
+                audio_rx: stream_aud_rx,
+                shell_stream: shell,
                 model,
                 release,
             });
             ctx_c.request_repaint();
         });
+    }
+
+    fn sync_audio_config(&self) {
+        let Some(m) = &self.active else { return; };
+        if let Some(cc) = &m.ctrl {
+            cc.send_audio_config(
+                self.prefs.media_audio_mode as i32,
+                self.prefs.call_audio_mode as i32,
+                self.prefs.audio_sync_delay_ms,
+                self.prefs.mic_uplink_enabled,
+                m.prefer_pcm,
+                true,
+                self.prefs.prefer_bt_hfp,
+            );
+        }
+    }
+
+    fn sync_mic_capture(&mut self) {
+        let want_mic = self.prefs.mic_uplink_enabled;
+        let mut toast_msg: Option<String> = None;
+        if let Some(m) = &mut self.active {
+            if want_mic && m.connected && m.mic_capture.is_none() {
+                if let Some(arx) = m.audio_rx.clone() {
+                    let use_adpcm = !m.prefer_pcm;
+                    let seq = Arc::new(AtomicU32::new(1));
+                    let t0 = Instant::now();
+                    match MicCapture::start(move |pcm| {
+                        let s = seq.fetch_add(1, Ordering::Relaxed);
+                        let pts = t0.elapsed().as_millis() as u32;
+                        arx.send_uplink(s, pts, pcm, 16_000, 1, use_adpcm);
+                    }) {
+                        Ok(cap) => {
+                            toast_msg = Some(format!("🎤 Đang truyền mic: {}", cap.backend_label()));
+                            m.mic_capture = Some(cap);
+                        }
+                        Err(e) => {
+                            toast_msg = Some(format!("Không mở được micro desktop: {e}"));
+                        }
+                    }
+                }
+            } else if !want_mic && m.mic_capture.is_some() {
+                m.mic_capture.take();
+            }
+        }
+        if let Some(msg) = toast_msg {
+            self.set_toast(msg);
+        }
     }
 
     fn drain_events(&mut self, _ctx: &egui::Context) {
@@ -563,10 +1129,25 @@ impl PixelMirrorApp {
                     }
                     self.set_toast(msg);
                 }
-                UiEvent::SessionConnected { adb, ctrl, model, release } => {
+                UiEvent::SessionConnected {
+                    adb,
+                    ctrl,
+                    video_rx,
+                    audio_rx,
+                    shell_stream,
+                    model,
+                    release,
+                } => {
                     if let Some(m) = &mut self.active {
                         m.adb = Some(adb);
                         m.ctrl = Some(ctrl);
+                        if video_rx.is_some() {
+                            m.video_rx = video_rx;
+                        }
+                        if audio_rx.is_some() {
+                            m.audio_rx = audio_rx;
+                        }
+                        m.shell_stream = Some(shell_stream);
                         m.connected = true;
                         if !model.is_empty() {
                             m.device.name = model;
@@ -576,6 +1157,7 @@ impl PixelMirrorApp {
                         }
                         m.status = "Đang trình chiếu".into();
                     }
+                    self.sync_mic_capture();
                 }
                 UiEvent::SessionError(err) => {
                     if let Some(m) = &mut self.active {
@@ -591,6 +1173,17 @@ impl PixelMirrorApp {
                             m.video_h = t.video_height;
                         }
                         m.telemetry = t;
+                    }
+                }
+                UiEvent::AudioStatusUpdated(st) => {
+                    if let Some(m) = &mut self.active {
+                        m.source_rotation = st.source_rotation;
+                        m.audio_status = st;
+                    }
+                }
+                UiEvent::SourceRotationUpdated(rot) => {
+                    if let Some(m) = &mut self.active {
+                        m.source_rotation = rot & 3;
                     }
                 }
                 UiEvent::VmFiles { dir, files } => {
@@ -641,14 +1234,21 @@ impl PixelMirrorApp {
                         path.display()
                     ));
                 }
-                UiEvent::DevicesRefreshed(devs, lip) => {
+                UiEvent::DevicesRefreshed(devs, usb_devs, lip) => {
                     self.devices = devs;
+                    self.usb_devices = usb_devs;
                     self.local_ip = lip;
+                }
+                UiEvent::ScrcpyExited { label, err } => {
+                    if let Some(e) = err {
+                        self.set_toast(format!("scrcpy ({label}) thoát: {e}"));
+                    } else {
+                        self.set_toast(format!("Đã đóng scrcpy ({label})"));
+                    }
                 }
             }
         }
 
-        // Poll desktop clipboard every 400ms for 2-way Universal Clipboard
         if self.prefs.auto_sync_clipboard && self.last_clip_poll.elapsed() >= Duration::from_millis(400) {
             self.last_clip_poll = Instant::now();
             if let Some(cb) = &mut self.clipboard {
@@ -668,7 +1268,6 @@ impl PixelMirrorApp {
             }
         }
 
-        // Sync latest decoded video dimensions and send keepalive
         if let Some(m) = &mut self.active {
             let (dw, dh) = m.decoder.current_video_dims();
             if dw > 0 && dh > 0 {
@@ -684,13 +1283,16 @@ impl PixelMirrorApp {
         }
     }
 
-    fn fetch_dir_async(&self, adb: Arc<AdbTcpClient>, dir: String) {
+    fn fetch_dir_async(&self, adb: AdbSession, dir: String) {
         let events = Arc::clone(&self.events);
         let ctx = self.ctx_ref.clone();
         std::thread::spawn(move || {
             match adb.list_dir_sync(&dir) {
                 Ok(files) => events.lock().unwrap().push_back(UiEvent::VmFiles { dir, files }),
-                Err(e) => events.lock().unwrap().push_back(UiEvent::Status(format!("Lỗi đọc {dir}: {e}"))),
+                Err(e) => events
+                    .lock()
+                    .unwrap()
+                    .push_back(UiEvent::Status(format!("Lỗi đọc {dir}: {e}"))),
             }
             if let Some(c) = ctx {
                 c.request_repaint();
@@ -698,7 +1300,7 @@ impl PixelMirrorApp {
         });
     }
 
-    fn pull_file_async(&self, adb: Arc<AdbTcpClient>, remote_path: String, filename: String) {
+    fn pull_file_async(&self, adb: AdbSession, remote_path: String, filename: String) {
         let events = Arc::clone(&self.events);
         let ctx = self.ctx_ref.clone();
         std::thread::spawn(move || {
@@ -707,10 +1309,19 @@ impl PixelMirrorApp {
             let dst = dl_dir.join(pixel_core::continuity::sanitize_filename(&filename));
             match File::create(&dst) {
                 Ok(mut f) => match adb.pull_file_sync_to(&remote_path, &mut f) {
-                    Ok(()) => events.lock().unwrap().push_back(UiEvent::Status(format!("✓ Đã tải về {}", dst.display()))),
-                    Err(e) => events.lock().unwrap().push_back(UiEvent::Status(format!("Lỗi tải {filename}: {e}"))),
+                    Ok(()) => events
+                        .lock()
+                        .unwrap()
+                        .push_back(UiEvent::Status(format!("✓ Đã tải về {}", dst.display()))),
+                    Err(e) => events
+                        .lock()
+                        .unwrap()
+                        .push_back(UiEvent::Status(format!("Lỗi tải {filename}: {e}"))),
                 },
-                Err(e) => events.lock().unwrap().push_back(UiEvent::Status(format!("Lỗi tạo tệp: {e}"))),
+                Err(e) => events
+                    .lock()
+                    .unwrap()
+                    .push_back(UiEvent::Status(format!("Lỗi tạo tệp: {e}"))),
             }
             if let Some(c) = ctx {
                 c.request_repaint();
@@ -718,18 +1329,31 @@ impl PixelMirrorApp {
         });
     }
 
-    fn push_or_install_path_async(&self, adb: Arc<AdbTcpClient>, path: PathBuf, target_dir: String) {
+    fn push_or_install_path_async(&self, adb: AdbSession, path: PathBuf, target_dir: String) {
         let events = Arc::clone(&self.events);
         let ctx = self.ctx_ref.clone();
         std::thread::spawn(move || {
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("upload.bin").to_string();
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("upload.bin")
+                .to_string();
             match std::fs::read(&path) {
                 Ok(bytes) => {
                     if name.to_lowercase().ends_with(".apk") {
-                        events.lock().unwrap().push_back(UiEvent::Status(format!("Đang cài {name} lên VM...")));
+                        events
+                            .lock()
+                            .unwrap()
+                            .push_back(UiEvent::Status(format!("Đang cài {name} lên VM...")));
                         match adb.install_apk(&bytes) {
-                            Ok(out) => events.lock().unwrap().push_back(UiEvent::Status(format!("Cài APK {name}: {}", out.trim()))),
-                            Err(e) => events.lock().unwrap().push_back(UiEvent::Status(format!("Lỗi cài APK: {e}"))),
+                            Ok(out) => events.lock().unwrap().push_back(UiEvent::Status(format!(
+                                "Cài APK {name}: {}",
+                                out.trim()
+                            ))),
+                            Err(e) => events
+                                .lock()
+                                .unwrap()
+                                .push_back(UiEvent::Status(format!("Lỗi cài APK: {e}"))),
                         }
                     } else {
                         let safe = pixel_core::continuity::sanitize_filename(&name);
@@ -739,12 +1363,21 @@ impl PixelMirrorApp {
                             format!("{target_dir}/{safe}")
                         };
                         match adb.push_file_sync(&bytes, &remote, 0o644) {
-                            Ok(()) => events.lock().unwrap().push_back(UiEvent::Status(format!("✓ Đã đẩy {safe} -> {remote}"))),
-                            Err(e) => events.lock().unwrap().push_back(UiEvent::Status(format!("Lỗi đẩy {safe}: {e}"))),
+                            Ok(()) => events
+                                .lock()
+                                .unwrap()
+                                .push_back(UiEvent::Status(format!("✓ Đã đẩy {safe} -> {remote}"))),
+                            Err(e) => events
+                                .lock()
+                                .unwrap()
+                                .push_back(UiEvent::Status(format!("Lỗi đẩy {safe}: {e}"))),
                         }
                     }
                 }
-                Err(e) => events.lock().unwrap().push_back(UiEvent::Status(format!("Lỗi đọc file: {e}"))),
+                Err(e) => events
+                    .lock()
+                    .unwrap()
+                    .push_back(UiEvent::Status(format!("Lỗi đọc file: {e}"))),
             }
             if let Some(c) = ctx {
                 c.request_repaint();
@@ -752,7 +1385,7 @@ impl PixelMirrorApp {
         });
     }
 
-    fn capture_screenshot_async(&self, adb: Arc<AdbTcpClient>) {
+    fn capture_screenshot_async(&self, adb: AdbSession) {
         let events = Arc::clone(&self.events);
         let ctx = self.ctx_ref.clone();
         std::thread::spawn(move || {
@@ -771,11 +1404,17 @@ impl PixelMirrorApp {
                             .unwrap_or(0)
                     ));
                     if std::fs::write(&out, &png).is_ok() {
-                        events.lock().unwrap().push_back(UiEvent::Status(format!("📸 Đã lưu ảnh VM: {}", out.display())));
+                        events.lock().unwrap().push_back(UiEvent::Status(format!(
+                            "📸 Đã lưu ảnh VM: {}",
+                            out.display()
+                        )));
                     }
                 }
                 Err(e) => {
-                    events.lock().unwrap().push_back(UiEvent::Status(format!("Lỗi chụp ảnh: {e}")));
+                    events
+                        .lock()
+                        .unwrap()
+                        .push_back(UiEvent::Status(format!("Lỗi chụp ảnh: {e}")));
                 }
             }
             if let Some(c) = ctx {
@@ -784,7 +1423,7 @@ impl PixelMirrorApp {
         });
     }
 
-    fn load_apps_async(&self, adb: Arc<AdbTcpClient>) {
+    fn load_apps_async(&self, adb: AdbSession) {
         let events = Arc::clone(&self.events);
         let ctx = self.ctx_ref.clone();
         std::thread::spawn(move || {
@@ -815,17 +1454,20 @@ impl PixelMirrorApp {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new("Pixel Mirror + Continuity")
-                                .size(21.0)
+                            egui::RichText::new("Pixel Mirror + Continuity v0.3.0")
+                                .size(20.0)
                                 .strong()
                                 .color(egui::Color32::from_rgb(248, 250, 252)),
                         );
                         let online_n = self.devices.iter().filter(|d| d.online).count();
-                        let off_n = self.devices.len().saturating_sub(online_n);
+                        let usb_n = self.usb_devices.iter().filter(|u| u.is_ready()).count();
                         ui.label(
-                            egui::RichText::new(format!("{online_n} Online • {off_n} Offline • LAN: {}", self.local_ip))
-                                .size(12.5)
-                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                            egui::RichText::new(format!(
+                                "{usb_n} USB • {online_n} Wi-Fi Online • LAN: {}",
+                                self.local_ip
+                            ))
+                            .size(12.5)
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -833,7 +1475,7 @@ impl PixelMirrorApp {
                         if ui
                             .add_enabled(
                                 !scanning,
-                                egui::Button::new(if scanning { "Đang quét..." } else { "↻ Quét Wi-Fi" }),
+                                egui::Button::new(if scanning { "Đang quét..." } else { "↻ Quét" }),
                             )
                             .clicked()
                         {
@@ -853,31 +1495,118 @@ impl PixelMirrorApp {
                 });
 
                 ui.add_space(8.0);
+                // 3-Mode Selector Card
+                let mut selected_mode = ConnectionMode::from_pref(&self.prefs.connection_mode);
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgba_unmultiplied(59, 130, 246, 30))
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(59, 130, 246, 80)))
-                    .rounding(8.0)
-                    .inner_margin(8.0)
+                    .fill(egui::Color32::from_rgb(22, 27, 38))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 189, 248).linear_multiply(0.35)))
+                    .rounding(10.0)
+                    .inner_margin(10.0)
                     .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for m in [
+                                ConnectionMode::Usb,
+                                ConnectionMode::WifiSmooth,
+                                ConnectionMode::WifiFull,
+                            ] {
+                                if ui.selectable_label(selected_mode == m, m.label_vi()).clicked() {
+                                    selected_mode = m;
+                                    self.prefs.connection_mode = m.as_pref().to_string();
+                                    self.store.save_prefs(&self.prefs);
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(selected_mode.desc_vi())
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                        );
                         ui.label(
                             egui::RichText::new(format!(
-                                "⚡ Rust HW Multi-GPU ({}) — Zero ADB/scrcpy • macOS • Linux • Windows",
+                                "⚡ {} • Audio + Xoay độc lập v4.0",
                                 self.active_gpu_label
                             ))
-                            .size(12.0)
-                            .color(egui::Color32::from_rgb(191, 219, 254)),
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(125, 211, 252)),
                         );
                     });
 
                 ui.add_space(10.0);
 
-                // Device list
-                let mut launch_dev: Option<SavedDevice> = None;
+                // Live USB Device Cards
+                let mut launch_target: Option<LaunchTarget> = None;
+                let mut enable_wifi_usb: Option<UsbAdbDevice> = None;
+                if !self.usb_devices.is_empty() || selected_mode == ConnectionMode::Usb {
+                    ui.label(egui::RichText::new("Thiết bị USB trực tiếp (:5037)").strong().size(13.5));
+                    ui.add_space(4.0);
+                    if self.usb_devices.is_empty() {
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(24, 28, 38))
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(20)))
+                            .rounding(10.0)
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("Chưa thấy thiết bị USB. Cắm cáp và bật USB Debugging trên Android.")
+                                        .size(12.0)
+                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                );
+                            });
+                        ui.add_space(8.0);
+                    } else {
+                        for u in &self.usb_devices {
+                            egui::Frame::none()
+                                .fill(egui::Color32::from_rgb(24, 34, 32))
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    if u.is_ready() {
+                                        egui::Color32::from_rgba_unmultiplied(34, 197, 94, 110)
+                                    } else {
+                                        egui::Color32::from_rgba_unmultiplied(245, 158, 11, 110)
+                                    },
+                                ))
+                                .rounding(12.0)
+                                .inner_margin(12.0)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new(u.display_name()).size(15.5).strong());
+                                                if u.is_ready() {
+                                                    ui.label(egui::RichText::new("● USB Sẵn sàng").size(12.0).color(egui::Color32::from_rgb(34, 197, 94)));
+                                                } else {
+                                                    ui.label(egui::RichText::new(format!("⚠ {}", u.state)).size(12.0).color(egui::Color32::from_rgb(251, 191, 36)));
+                                                }
+                                            });
+                                            let meta = if u.usb_path.is_empty() {
+                                                format!("Serial: {}", u.serial)
+                                            } else {
+                                                format!("Serial: {} • {}", u.serial, u.usb_path)
+                                            };
+                                            ui.label(egui::RichText::new(meta).size(12.0).color(egui::Color32::from_rgb(148, 163, 184)));
+                                        });
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.add_enabled(u.is_ready(), egui::Button::new("🔌 Mở USB")).clicked() {
+                                                launch_target = Some(LaunchTarget::Usb(u.clone()));
+                                            }
+                                            if ui.add_enabled(u.is_ready(), egui::Button::new("📶 Bật Wi-Fi (:5555)")).clicked() {
+                                                enable_wifi_usb = Some(u.clone());
+                                            }
+                                        });
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                    }
+                }
+
+                // Wi-Fi Device List
                 let mut delete_id: Option<String> = None;
                 for d in &self.devices {
                     egui::Frame::none()
                         .fill(egui::Color32::from_rgb(26, 30, 41))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(28)))
                         .rounding(12.0)
                         .inner_margin(12.0)
                         .show(ui, |ui| {
@@ -904,8 +1633,15 @@ impl PixelMirrorApp {
                                     if ui.button("🗑").on_hover_text("Xóa khỏi danh sách").clicked() {
                                         delete_id = Some(d.id.clone());
                                     }
-                                    if ui.button("Mở máy ảo").clicked() {
-                                        launch_dev = Some(d.clone());
+                                    let btn_label = match selected_mode {
+                                        ConnectionMode::WifiFull => "🎬 Mở TCP Đầy đủ",
+                                        _ => "⚡ Mở Wi-Fi",
+                                    };
+                                    if ui.button(btn_label).clicked() {
+                                        launch_target = Some(LaunchTarget::Wifi {
+                                            device: d.clone(),
+                                            reliable_tcp: selected_mode == ConnectionMode::WifiFull,
+                                        });
                                     }
                                     if ui.button("Reset màn").clicked() {
                                         let ip = d.ip.clone();
@@ -926,18 +1662,21 @@ impl PixelMirrorApp {
                     ui.add_space(8.0);
                 }
 
+                if let Some(u) = enable_wifi_usb {
+                    self.enable_wifi_from_usb(u);
+                }
                 if let Some(id) = delete_id {
                     self.store.remove_device(&id);
                     self.devices = self.store.load_devices();
                 }
-                if let Some(d) = launch_dev {
-                    self.start_mirror_session(d, ctx);
+                if let Some(t) = launch_target {
+                    self.start_mirror_session(t, ctx);
                 }
 
                 // Continuity peers card
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(20, 24, 34))
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(26)))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(26)))
                     .rounding(12.0)
                     .inner_margin(12.0)
                     .show(ui, |ui| {
@@ -963,7 +1702,7 @@ impl PixelMirrorApp {
                         ui.add_space(6.0);
                         if self.continuity_peers.is_empty() {
                             ui.label(
-                                egui::RichText::new("Chưa phát hiện máy khác. Mở Pixel Mirror v3.0 trên Pixel Fold hoặc máy Linux/Windows/Mac cùng Wi-Fi.")
+                                egui::RichText::new("Chưa phát hiện máy khác. Mở Pixel Mirror v4.0 trên Pixel hoặc máy Linux/Windows/Mac cùng Wi-Fi.")
                                     .size(12.0)
                                     .color(egui::Color32::from_rgb(148, 163, 184)),
                             );
@@ -1024,19 +1763,40 @@ impl PixelMirrorApp {
                 // Preferences card
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(20, 24, 34))
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(26)))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(26)))
                     .rounding(12.0)
                     .inner_margin(12.0)
                     .show(ui, |ui| {
                         let mut changed = false;
-                        changed |= ui.checkbox(&mut self.prefs.turn_screen_off, "Tắt màn hình vật lý Pixel 3 XL khi mở").changed();
+                        changed |= ui.checkbox(&mut self.prefs.turn_screen_off, "Tắt màn hình vật lý Android khi mở").changed();
                         changed |= ui.checkbox(&mut self.prefs.auto_sync_clipboard, "Đồng bộ Clipboard tự động 2 chiều (Universal Clipboard)").changed();
                         changed |= ui.checkbox(&mut self.prefs.fit_vm_display, "Khớp độ phân giải máy ảo theo cửa sổ desktop").changed();
+
+                        let scrcpy_avail = self.scrcpy_path.is_some();
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add_enabled(
+                                    scrcpy_avail,
+                                    egui::Checkbox::new(
+                                        &mut self.prefs.use_scrcpy_fallback,
+                                        "Dùng scrcpy 5.0.1 Pro cho USB / Wi-Fi Đầy đủ (Opus 20ms + HWDec)",
+                                    ),
+                                )
+                                .changed();
+                            if !scrcpy_avail {
+                                ui.label(
+                                    egui::RichText::new("(chưa cài scrcpy)")
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(100, 116, 139)),
+                                );
+                            }
+                        });
+
                         ui.add_space(4.0);
                         let q_label = if self.prefs.max_size >= 1920 {
-                            "Chất lượng: 1920p • 5 Mbps (Chạm đổi 1440p)"
+                            "Chất lượng Wi-Fi: 1920p • 5 Mbps (Chạm đổi 1440p)"
                         } else {
-                            "Chất lượng: 1440p • 4 Mbps (Chạm đổi 1920p)"
+                            "Chất lượng Wi-Fi: 1440p • 4 Mbps (Chạm đổi 1920p)"
                         };
                         if ui.button(q_label).clicked() {
                             if self.prefs.max_size >= 1920 {
@@ -1061,7 +1821,10 @@ impl PixelMirrorApp {
                                 if ui.selectable_label(cur_pref == pref, pref.label_vi()).clicked() {
                                     self.prefs.gpu_preference = pref.as_str().to_string();
                                     changed = true;
-                                    self.set_toast(format!("Đã chọn GPU: {} (khởi động lại app để đổi adapter wgpu)", pref.label_vi()));
+                                    self.set_toast(format!(
+                                        "Đã chọn GPU: {} (khởi động lại app để đổi adapter wgpu)",
+                                        pref.label_vi()
+                                    ));
                                 }
                             }
                         });
@@ -1096,12 +1859,24 @@ impl PixelMirrorApp {
 
     fn render_mirror(&mut self, ctx: &egui::Context) {
         let mut exit_mirror = false;
-        let Some(m) = self.active.as_mut() else { return; };
+        let mut audio_cfg_dirty = false;
+        let mut sync_delay_dirty = false;
+        let mut mic_toggle_dirty = false;
+        let mut orient_dirty = false;
+        let mut prefs_dirty = false;
+
+        let rot_quarter = if self.prefs.orientation_mode as i32 == ORIENT_INDEPENDENT_REMOTE {
+            self.prefs.remote_local_rot & 3
+        } else {
+            0
+        };
+
+        let Some(m) = self.active.as_mut() else {
+            return;
+        };
         let adb_opt = m.adb.clone();
-        let ctrl_opt = m.ctrl.clone();
         let current_dir = m.current_dir.clone();
 
-        // Handle dropped files from host OS (AirDrop / Drag-and-Drop!)
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
@@ -1119,14 +1894,18 @@ impl PixelMirrorApp {
                 if ui.button("◀ Dashboard").clicked() {
                     exit_mirror = true;
                 }
+                let mode_tag = match m.mode {
+                    ConnectionMode::Usb => "USB",
+                    ConnectionMode::WifiSmooth => "UDP",
+                    ConnectionMode::WifiFull => "TCP",
+                };
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} • {} • ⚡ {} fps • {:.1} Mbps • FEC +{} • {}×{}",
+                        "{} • {mode_tag} • {} • ⚡ {} fps • {:.1} Mbps • {}×{}",
                         m.device.name,
                         if m.decoder.is_hardware_accelerated() { "HW" } else { "CPU" },
                         m.telemetry.fps,
                         m.telemetry.mbps,
-                        m.telemetry.fec_recovered,
                         m.video_w,
                         m.video_h
                     ))
@@ -1134,12 +1913,23 @@ impl PixelMirrorApp {
                     .color(egui::Color32::from_rgb(148, 163, 184)),
                 )
                 .on_hover_text(format!("{} | {}", m.decoder.backend_label(), self.active_gpu_label));
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(if m.sidebar_open { "Đóng VM ▸" } else { "🔧 Quản lý VM" }).clicked() {
+                    if ui
+                        .button(if m.sidebar_open {
+                            "Đóng VM ▸"
+                        } else {
+                            "🔧 Quản lý VM"
+                        })
+                        .clicked()
+                    {
                         m.sidebar_open = !m.sidebar_open;
-                        let delta = if m.sidebar_open { 310.0 } else { -310.0 };
+                        let delta = if m.sidebar_open { 320.0 } else { -320.0 };
                         let cur = ctx.screen_rect().size();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2((cur.x + delta).max(460.0), cur.y)));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                            (cur.x + delta).max(460.0),
+                            cur.y,
+                        )));
                     }
                     if ui.button("📁 Gửi/Cài").clicked() {
                         action_push_pick = true;
@@ -1147,13 +1937,45 @@ impl PixelMirrorApp {
                     if ui.button("📸 Chụp").clicked() {
                         action_screenshot = true;
                     }
-                    if ui.button(if m.pixel_screen_on { "🔆" } else { "🌙" }).on_hover_text("Tắt/Bật màn hình Pixel").clicked() {
+                    if let Some(ap) = &m.audio_player {
+                        let muted = ap.is_muted();
+                        let icon = if muted {
+                            "🔇"
+                        } else if m.audio_status.in_call {
+                            "📞"
+                        } else if self.prefs.media_audio_mode > 0 || self.prefs.call_audio_mode > 0 {
+                            "🔊"
+                        } else {
+                            "🔈"
+                        };
+                        if ui
+                            .button(icon)
+                            .on_hover_text("Tắt/Bật tiếng loa desktop")
+                            .clicked()
+                        {
+                            ap.set_muted(!muted);
+                        }
+                    }
+                    if ui
+                        .button(if m.pixel_screen_on { "🔆" } else { "🌙" })
+                        .on_hover_text("Tắt/Bật màn hình Android")
+                        .clicked()
+                    {
                         m.pixel_screen_on = !m.pixel_screen_on;
                         if let Some(cc) = &m.ctrl {
                             cc.send_screen_power(m.pixel_screen_on);
                         }
                     }
-                    if ui.button("⟳").on_hover_text("Xoay màn hình").clicked() {
+                    if self.prefs.orientation_mode as i32 == ORIENT_INDEPENDENT_REMOTE {
+                        if ui.button("↻").on_hover_text("Xoay cửa sổ +90° CW").clicked() {
+                            self.prefs.remote_local_rot = (self.prefs.remote_local_rot + 1) & 3;
+                            prefs_dirty = true;
+                        }
+                        if ui.button("↺").on_hover_text("Xoay cửa sổ -90° CCW").clicked() {
+                            self.prefs.remote_local_rot = (self.prefs.remote_local_rot + 3) & 3;
+                            prefs_dirty = true;
+                        }
+                    } else if ui.button("⟳").on_hover_text("Xoay màn hình Android").clicked() {
                         if let Some(cc) = &m.ctrl {
                             cc.send_rotate();
                         }
@@ -1178,123 +2000,358 @@ impl PixelMirrorApp {
         });
 
         if m.sidebar_open {
-            egui::SidePanel::right("vm_sidebar").exact_width(300.0).show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Trình quản lý VM");
-                    ui.separator();
+            egui::SidePanel::right("vm_sidebar")
+                .exact_width(310.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.heading("Trình quản lý VM");
+                        ui.separator();
 
-                    ui.horizontal(|ui| {
-                        if ui.button("🏓 Ping").clicked() {
-                            if let Some(cc) = &m.ctrl {
-                                cc.send_ping();
-                            }
-                        }
-                        if ui.button("📋 Dán Clip").clicked() {
-                            if let (Some(cc), Some(cb)) = (&m.ctrl, &mut self.clipboard) {
-                                if let Ok(txt) = cb.get_text() {
-                                    cc.send_paste_text(&txt);
+                        // 1. Media Audio
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(20, 24, 34))
+                            .rounding(8.0)
+                            .inner_margin(8.0)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new("🔊 Media Audio").strong());
+                                ui.horizontal_wrapped(|ui| {
+                                    for (idx, lbl) in [
+                                        (0u8, "Máy gốc"),
+                                        (1u8, "Đồng bộ 2 máy"),
+                                        (2u8, "Chỉ Remote"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(self.prefs.media_audio_mode == idx, lbl)
+                                            .clicked()
+                                        {
+                                            self.prefs.media_audio_mode = idx;
+                                            audio_cfg_dirty = true;
+                                            prefs_dirty = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Sync Delay:");
+                                    let resp = ui.add(
+                                        egui::Slider::new(&mut self.prefs.audio_sync_delay_ms, 0..=120)
+                                            .suffix(" ms"),
+                                    );
+                                    if resp.changed() {
+                                        sync_delay_dirty = true;
+                                    }
+                                    if resp.drag_stopped() {
+                                        prefs_dirty = true;
+                                    }
+                                });
+                            });
+
+                        ui.add_space(6.0);
+
+                        // 2. Call Audio + Mic Uplink + Live AudioStatus
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(20, 24, 34))
+                            .rounding(8.0)
+                            .inner_margin(8.0)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("📞 Đàm thoại Audio").strong());
+                                    if m.audio_status.in_call {
+                                        ui.label(
+                                            egui::RichText::new("● Đang gọi")
+                                                .size(11.5)
+                                                .color(egui::Color32::from_rgb(34, 197, 94)),
+                                        );
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    for (idx, lbl) in [
+                                        (0u8, "Máy gốc"),
+                                        (1u8, "Đồng bộ 2 máy"),
+                                        (2u8, "Chỉ Remote"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(self.prefs.call_audio_mode == idx, lbl)
+                                            .clicked()
+                                        {
+                                            self.prefs.call_audio_mode = idx;
+                                            audio_cfg_dirty = true;
+                                            prefs_dirty = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(&mut self.prefs.mic_uplink_enabled, "🎤 Mic Uplink")
+                                        .changed()
+                                    {
+                                        audio_cfg_dirty = true;
+                                        mic_toggle_dirty = true;
+                                        prefs_dirty = true;
+                                    }
+                                    if ui
+                                        .checkbox(&mut self.prefs.prefer_bt_hfp, "BT HFP")
+                                        .changed()
+                                    {
+                                        audio_cfg_dirty = true;
+                                        prefs_dirty = true;
+                                    }
+                                });
+
+                                // Live REPLY_AUDIO_STATUS indicator
+                                let player_info = m
+                                    .audio_player
+                                    .as_ref()
+                                    .map(|p| {
+                                        let st = p.stats();
+                                        format!(" • Buf {}ms ({} pkt)", st.buffered_ms, st.packets_rx)
+                                    })
+                                    .unwrap_or_default();
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Backend: {}{player_info}",
+                                        m.audio_status.backend_label()
+                                    ))
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                                );
+
+                                match m.audio_status.mic_uplink_state {
+                                    MIC_STATE_SW_INJ => {
+                                        ui.label(
+                                            egui::RichText::new("✓ Mic Software Injector đang truyền")
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(134, 239, 172)),
+                                        );
+                                    }
+                                    MIC_STATE_BT_HFP_ACTIVE => {
+                                        ui.label(
+                                            egui::RichText::new("✓ Bluetooth HFP đang hoạt động")
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(134, 239, 172)),
+                                        );
+                                    }
+                                    MIC_STATE_NONROOT_USE_BT_HFP => {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "ℹ Android 12 non-root: cần ghép tai nghe/máy tính qua Bluetooth HFP (Hands-Free) để truyền mic khi gọi.",
+                                            )
+                                            .size(11.0)
+                                            .color(egui::Color32::from_rgb(251, 191, 36)),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+
+                                if m.audio_status.feedback_tripped {
+                                    egui::Frame::none()
+                                        .fill(egui::Color32::from_rgba_unmultiplied(220, 38, 38, 45))
+                                        .rounding(6.0)
+                                        .inner_margin(6.0)
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "⚠ Feedback Guard: Đã tự ngắt loa máy gốc để chống hú vòng lặp!",
+                                                )
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(252, 165, 165)),
+                                            );
+                                        });
+                                }
+                            });
+
+                        ui.add_space(6.0);
+
+                        // 3. Orientation Control
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(20, 24, 34))
+                            .rounding(8.0)
+                            .inner_margin(8.0)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new("⟳ Xoay màn hình").strong());
+                                ui.horizontal_wrapped(|ui| {
+                                    for (mode_id, lbl) in [
+                                        (ORIENT_FOLLOW_SOURCE as u8, "Theo máy gốc"),
+                                        (ORIENT_INDEPENDENT_REMOTE as u8, "Xoay độc lập ↺↻"),
+                                        (ORIENT_FORCE_PORTRAIT as u8, "Force Dọc"),
+                                        (ORIENT_FORCE_LANDSCAPE as u8, "Force Ngang"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(self.prefs.orientation_mode == mode_id, lbl)
+                                            .clicked()
+                                        {
+                                            self.prefs.orientation_mode = mode_id;
+                                            orient_dirty = true;
+                                            prefs_dirty = true;
+                                        }
+                                    }
+                                });
+                                if self.prefs.orientation_mode as i32 == ORIENT_INDEPENDENT_REMOTE {
+                                    ui.horizontal(|ui| {
+                                        if ui.button("↺ -90°").clicked() {
+                                            self.prefs.remote_local_rot = (self.prefs.remote_local_rot + 3) & 3;
+                                            prefs_dirty = true;
+                                        }
+                                        let deg = (self.prefs.remote_local_rot & 3) as u16 * 90;
+                                        ui.label(egui::RichText::new(format!("Góc cửa sổ: {deg}°")).size(11.5));
+                                        if ui.button("↻ +90°").clicked() {
+                                            self.prefs.remote_local_rot = (self.prefs.remote_local_rot + 1) & 3;
+                                            prefs_dirty = true;
+                                        }
+                                    });
+                                }
+                                if ui
+                                    .checkbox(&mut self.prefs.force_ignore_app_orient, "Ép app cứng đầu")
+                                    .changed()
+                                {
+                                    orient_dirty = true;
+                                    prefs_dirty = true;
+                                }
+                            });
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("🏓 Ping").clicked() {
+                                if let Some(cc) = &m.ctrl {
+                                    cc.send_ping();
                                 }
                             }
-                        }
-                        if ui.button("📋 Chép VM").clicked() {
-                            if let Some(cc) = &m.ctrl {
-                                cc.send_copy_sync();
+                            if ui.button("📋 Dán Clip").clicked() {
+                                if let (Some(cc), Some(cb)) = (&m.ctrl, &mut self.clipboard) {
+                                    if let Ok(txt) = cb.get_text() {
+                                        cc.send_paste_text(&txt);
+                                    }
+                                }
                             }
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("Tệp 2 chiều (Kéo thả vào cửa sổ để gửi/cài)").strong());
-                    ui.horizontal_wrapped(|ui| {
-                        for dir in ["/sdcard/Download", "/sdcard/DCIM/Camera", "/sdcard/Pictures", "/sdcard/Documents"] {
-                            if ui.selectable_label(m.current_dir == dir, dir.rsplit('/').next().unwrap_or(dir)).clicked() {
-                                action_reload_dir = Some(dir.to_string());
+                            if ui.button("📋 Chép VM").clicked() {
+                                if let Some(cc) = &m.ctrl {
+                                    cc.send_copy_sync();
+                                }
                             }
-                        }
-                        if ui.button("↻").clicked() {
-                            action_reload_dir = Some(m.current_dir.clone());
-                        }
-                    });
+                        });
 
-                    egui::Frame::none()
-                        .fill(egui::Color32::from_rgb(20, 24, 34))
-                        .rounding(8.0)
-                        .inner_margin(6.0)
-                        .show(ui, |ui| {
-                            if m.remote_files.is_empty() {
-                                ui.label("Thư mục trống hoặc bấm ↻ để tải");
-                            } else {
-                                for f in &m.remote_files {
-                                    ui.horizontal(|ui| {
-                                        if f.is_dir {
-                                            if ui.button(format!("📁 {}", f.name)).clicked() {
-                                                let next = if m.current_dir.ends_with('/') {
-                                                    format!("{}{}", m.current_dir, f.name)
-                                                } else {
-                                                    format!("{}/{}", m.current_dir, f.name)
-                                                };
-                                                action_reload_dir = Some(next);
-                                            }
-                                        } else {
-                                            ui.label(egui::RichText::new(format!("📄 {}", f.name)).size(11.5));
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                if ui.small_button("⬇").on_hover_text("Tải về Downloads/PixelDrop").clicked() {
-                                                    let full = if m.current_dir.ends_with('/') {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Tệp 2 chiều (Kéo thả vào cửa sổ để gửi/cài)").strong());
+                        ui.horizontal_wrapped(|ui| {
+                            for dir in [
+                                "/sdcard/Download",
+                                "/sdcard/DCIM/Camera",
+                                "/sdcard/Pictures",
+                                "/sdcard/Documents",
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        m.current_dir == dir,
+                                        dir.rsplit('/').next().unwrap_or(dir),
+                                    )
+                                    .clicked()
+                                {
+                                    action_reload_dir = Some(dir.to_string());
+                                }
+                            }
+                            if ui.button("↻").clicked() {
+                                action_reload_dir = Some(m.current_dir.clone());
+                            }
+                        });
+
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(20, 24, 34))
+                            .rounding(8.0)
+                            .inner_margin(6.0)
+                            .show(ui, |ui| {
+                                if m.remote_files.is_empty() {
+                                    ui.label("Thư mục trống hoặc bấm ↻ để tải");
+                                } else {
+                                    for f in &m.remote_files {
+                                        ui.horizontal(|ui| {
+                                            if f.is_dir {
+                                                if ui.button(format!("📁 {}", f.name)).clicked() {
+                                                    let next = if m.current_dir.ends_with('/') {
                                                         format!("{}{}", m.current_dir, f.name)
                                                     } else {
                                                         format!("{}/{}", m.current_dir, f.name)
                                                     };
-                                                    action_pull_file = Some((full, f.name.clone()));
+                                                    action_reload_dir = Some(next);
                                                 }
-                                            });
-                                        }
-                                    });
-                                }
-                            }
-                        });
-
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Ứng dụng VM").strong());
-                        if ui.button("↻ Tải App").clicked() {
-                            action_load_apps = true;
-                        }
-                    });
-                    for pkg in &m.vm_apps {
-                        ui.horizontal(|ui| {
-                            let short = pkg.rsplit('.').next().unwrap_or(pkg);
-                            ui.label(egui::RichText::new(short).size(11.5)).on_hover_text(pkg);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("🗑").clicked() {
-                                    action_uninstall_pkg = Some(pkg.clone());
-                                }
-                                if ui.small_button("⏹").clicked() {
-                                    action_stop_pkg = Some(pkg.clone());
-                                }
-                                if ui.small_button("▶").clicked() {
-                                    action_launch_pkg = Some(pkg.clone());
+                                            } else {
+                                                ui.label(egui::RichText::new(format!("📄 {}", f.name)).size(11.5));
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .small_button("⬇")
+                                                            .on_hover_text("Tải về Downloads/PixelDrop")
+                                                            .clicked()
+                                                        {
+                                                            let full = if m.current_dir.ends_with('/') {
+                                                                format!("{}{}", m.current_dir, f.name)
+                                                            } else {
+                                                                format!("{}/{}", m.current_dir, f.name)
+                                                            };
+                                                            action_pull_file = Some((full, f.name.clone()));
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                        });
+                                    }
                                 }
                             });
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Ứng dụng VM").strong());
+                            if ui.button("↻ Tải App").clicked() {
+                                action_load_apps = true;
+                            }
                         });
-                    }
+                        for pkg in &m.vm_apps {
+                            ui.horizontal(|ui| {
+                                let short = pkg.rsplit('.').next().unwrap_or(pkg);
+                                ui.label(egui::RichText::new(short).size(11.5))
+                                    .on_hover_text(pkg);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("🗑").clicked() {
+                                        action_uninstall_pkg = Some(pkg.clone());
+                                    }
+                                    if ui.small_button("⏹").clicked() {
+                                        action_stop_pkg = Some(pkg.clone());
+                                    }
+                                    if ui.small_button("▶").clicked() {
+                                        action_launch_pkg = Some(pkg.clone());
+                                    }
+                                });
+                            });
+                        }
+                    });
                 });
-            });
         }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(egui::Color32::BLACK))
             .show(ctx, |ui| {
                 let avail = ui.available_rect_before_wrap();
-                let aspect = (m.video_w.max(1) as f32) / (m.video_h.max(1) as f32);
-                let tol = if self.prefs.fit_vm_display { DEFAULT_VM_SNAP_TOLERANCE } else { 0.0 };
-                let vr = compute_video_rect(avail.width(), avail.height(), aspect, tol);
+                let src_aspect = (m.video_w.max(1) as f32) / (m.video_h.max(1) as f32);
+                let tol = if self.prefs.fit_vm_display {
+                    DEFAULT_VM_SNAP_TOLERANCE
+                } else {
+                    0.0
+                };
+                let vr = compute_video_rect_rotated(
+                    avail.width(),
+                    avail.height(),
+                    src_aspect,
+                    tol,
+                    rot_quarter,
+                );
                 let target_rect = egui::Rect::from_min_size(
                     egui::pos2(avail.min.x + vr.x, avail.min.y + vr.y),
                     egui::vec2(vr.width, vr.height),
                 );
 
-                // Dynamic window-resize VM resolution sync if enabled
-                if self.prefs.fit_vm_display && m.connected && m.last_resize_check.elapsed() >= Duration::from_millis(450) {
+                if self.prefs.fit_vm_display
+                    && m.connected
+                    && m.last_resize_check.elapsed() >= Duration::from_millis(450)
+                {
                     m.last_resize_check = Instant::now();
                     let ppp = ctx.pixels_per_point();
                     let vw = ((avail.width() * ppp).round() as i32).clamp(480, 2560) & !1;
@@ -1312,6 +2369,7 @@ impl PixelMirrorApp {
                         target_rect,
                         Arc::clone(&m.decoder),
                         self.wgpu_target_format,
+                        rot_quarter,
                     ));
                 } else {
                     ui.painter().text(
@@ -1338,13 +2396,19 @@ impl PixelMirrorApp {
                     );
                 }
 
-                // Touch + Scroll + Pinch + Keyboard injection
+                // Touch + Scroll + Pinch + Keyboard injection (with inverse rotation)
                 let resp = ui.interact(avail, ui.id().with("video_touch"), egui::Sense::click_and_drag());
                 if let Some(cc) = &m.ctrl {
                     if let Some(pos) = resp.interact_pointer_pos() {
-                        let rel_x = pos.x - target_rect.min.x;
-                        let rel_y = pos.y - target_rect.min.y;
-                        let pt = map_touch_to_normalized(rel_x, rel_y, target_rect.width(), target_rect.height(), aspect, tol);
+                        let pt = map_touch_rotated(
+                            pos.x - avail.min.x,
+                            pos.y - avail.min.y,
+                            avail.width(),
+                            avail.height(),
+                            src_aspect,
+                            tol,
+                            rot_quarter,
+                        );
                         if resp.drag_started_by(egui::PointerButton::Primary) {
                             m.pointer_down = true;
                             cc.send_touch(CMD_DOWN, pt.nx, pt.ny);
@@ -1368,10 +2432,10 @@ impl PixelMirrorApp {
                     }
 
                     if resp.secondary_clicked() {
-                        cc.send_key_tap(4); // BACK
+                        cc.send_key_tap(4);
                     }
                     if resp.middle_clicked() {
-                        cc.send_key_tap(3); // HOME
+                        cc.send_key_tap(3);
                     }
 
                     let (scroll, zoom, ctrl_held, events) = ctx.input(|i| {
@@ -1384,32 +2448,74 @@ impl PixelMirrorApp {
                     });
 
                     if let Some(hover) = resp.hover_pos() {
-                        let pt = map_touch_to_normalized(
-                            hover.x - target_rect.min.x,
-                            hover.y - target_rect.min.y,
-                            target_rect.width(),
-                            target_rect.height(),
-                            aspect,
+                        let hx = hover.x - avail.min.x;
+                        let hy = hover.y - avail.min.y;
+                        let pt = map_touch_rotated(
+                            hx,
+                            hy,
+                            avail.width(),
+                            avail.height(),
+                            src_aspect,
                             tol,
+                            rot_quarter,
                         );
                         if (zoom - 1.0).abs() > 0.002 {
                             m.last_pinch_dist = (m.last_pinch_dist * zoom).clamp(2000.0, 28000.0);
-                            let d = m.last_pinch_dist as i32;
+                            let px_d = (m.last_pinch_dist / 65535.0)
+                                * target_rect.height().min(target_rect.width());
+                            let p0 = map_touch_rotated(
+                                hx,
+                                hy - px_d,
+                                avail.width(),
+                                avail.height(),
+                                src_aspect,
+                                tol,
+                                rot_quarter,
+                            );
+                            let p1 = map_touch_rotated(
+                                hx,
+                                hy + px_d,
+                                avail.width(),
+                                avail.height(),
+                                src_aspect,
+                                tol,
+                                rot_quarter,
+                            );
                             if !m.pinch_active {
                                 m.pinch_active = true;
-                                cc.send_pinch(CMD_PINCH_DOWN, pt.nx, (pt.ny - d).max(0), pt.nx, (pt.ny + d).min(65535));
+                                cc.send_pinch(CMD_PINCH_DOWN, p0.nx, p0.ny, p1.nx, p1.ny);
                             } else {
-                                cc.send_pinch(CMD_PINCH_MOVE, pt.nx, (pt.ny - d).max(0), pt.nx, (pt.ny + d).min(65535));
+                                cc.send_pinch(CMD_PINCH_MOVE, p0.nx, p0.ny, p1.nx, p1.ny);
                             }
                         } else if m.pinch_active {
-                            let d = m.last_pinch_dist as i32;
-                            cc.send_pinch(CMD_PINCH_UP, pt.nx, (pt.ny - d).max(0), pt.nx, (pt.ny + d).min(65535));
+                            let px_d = (m.last_pinch_dist / 65535.0)
+                                * target_rect.height().min(target_rect.width());
+                            let p0 = map_touch_rotated(
+                                hx,
+                                hy - px_d,
+                                avail.width(),
+                                avail.height(),
+                                src_aspect,
+                                tol,
+                                rot_quarter,
+                            );
+                            let p1 = map_touch_rotated(
+                                hx,
+                                hy + px_d,
+                                avail.width(),
+                                avail.height(),
+                                src_aspect,
+                                tol,
+                                rot_quarter,
+                            );
+                            cc.send_pinch(CMD_PINCH_UP, p0.nx, p0.ny, p1.nx, p1.ny);
                             m.pinch_active = false;
                             m.last_pinch_dist = 8000.0;
                         } else if !ctrl_held && (scroll.x.abs() > 0.5 || scroll.y.abs() > 0.5) {
                             let vm = (scroll.y * 40.0).round() as i32;
                             let hm = (-scroll.x * 40.0).round() as i32;
-                            cc.send_scroll(pt.nx, pt.ny, vm, hm);
+                            let (hm_rot, vm_rot) = rotate_scroll_delta(hm, vm, rot_quarter);
+                            cc.send_scroll(pt.nx, pt.ny, vm_rot, hm_rot);
                         }
                     }
 
@@ -1425,7 +2531,11 @@ impl PixelMirrorApp {
                             egui::Event::Text(text) if !ctrl_held && !text.is_empty() => {
                                 cc.send_paste_text(&text);
                             }
-                            egui::Event::Key { key, pressed: true, .. } => {
+                            egui::Event::Key {
+                                key,
+                                pressed: true,
+                                ..
+                            } => {
                                 let code = match key {
                                     egui::Key::Enter => Some(66),
                                     egui::Key::Backspace => Some(67),
@@ -1448,7 +2558,33 @@ impl PixelMirrorApp {
                 }
             });
 
-        // Handle post-UI async dispatches outside borrow of m
+        if prefs_dirty {
+            self.store.save_prefs(&self.prefs);
+        }
+        if audio_cfg_dirty {
+            self.sync_audio_config();
+        } else if sync_delay_dirty {
+            if let Some(m) = &self.active {
+                if let Some(cc) = &m.ctrl {
+                    cc.send_audio_sync_offset(self.prefs.audio_sync_delay_ms);
+                }
+            }
+        }
+        if mic_toggle_dirty {
+            self.sync_mic_capture();
+        }
+        if orient_dirty {
+            if let Some(m) = &self.active {
+                if let Some(cc) = &m.ctrl {
+                    cc.send_orientation(
+                        self.prefs.orientation_mode as i32,
+                        self.prefs.force_ignore_app_orient,
+                    );
+                }
+            }
+        }
+
+        // Post-UI async dispatches outside borrow of m
         if !dropped.is_empty() {
             if let Some(adb) = adb_opt.clone() {
                 for df in dropped {
@@ -1486,7 +2622,10 @@ impl PixelMirrorApp {
         if let Some(pkg) = action_launch_pkg {
             if let Some(adb) = adb_opt.clone() {
                 std::thread::spawn(move || {
-                    let _ = adb.exec_shell(&format!("monkey -p '{pkg}' -c android.intent.category.LAUNCHER 1"), Duration::from_secs(4));
+                    let _ = adb.exec_shell(
+                        &format!("monkey -p '{pkg}' -c android.intent.category.LAUNCHER 1"),
+                        Duration::from_secs(4),
+                    );
                 });
             }
         }
@@ -1502,16 +2641,17 @@ impl PixelMirrorApp {
                 let ev = Arc::clone(&self.events);
                 std::thread::spawn(move || {
                     if let Ok(out) = adb.exec_shell(&format!("pm uninstall '{pkg}'"), Duration::from_secs(15)) {
-                        ev.lock().unwrap().push_back(UiEvent::Status(format!("Gỡ {pkg}: {}", out.trim())));
+                        ev.lock()
+                            .unwrap()
+                            .push_back(UiEvent::Status(format!("Gỡ {pkg}: {}", out.trim())));
                     }
                 });
             }
         }
-        let _ = ctrl_opt;
 
         if exit_mirror {
             self.active = None;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(580.0, 760.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(580.0, 780.0)));
             self.trigger_device_probe(false);
         }
     }
@@ -1574,8 +2714,15 @@ impl PixelMirrorApp {
                         for (r, row) in self.qr_matrix.iter().enumerate() {
                             for (c, &dark) in row.iter().enumerate() {
                                 if dark {
-                                    let min = egui::pos2(rect.min.x + pad + c as f32 * cell, rect.min.y + pad + r as f32 * cell);
-                                    painter.rect_filled(egui::Rect::from_min_size(min, egui::vec2(cell + 0.3, cell + 0.3)), 0.0, egui::Color32::BLACK);
+                                    let min = egui::pos2(
+                                        rect.min.x + pad + c as f32 * cell,
+                                        rect.min.y + pad + r as f32 * cell,
+                                    );
+                                    painter.rect_filled(
+                                        egui::Rect::from_min_size(min, egui::vec2(cell + 0.3, cell + 0.3)),
+                                        0.0,
+                                        egui::Color32::BLACK,
+                                    );
                                 }
                             }
                         }
@@ -1600,7 +2747,13 @@ impl PixelMirrorApp {
                             if !ip.is_empty() {
                                 if let Some(cp) = &self.continuity {
                                     cp.add_hint_ip(&ip);
-                                    cp.add_manual_peer(format!("manual_{ip}"), ip.clone(), "lan".into(), ip.clone(), CONTINUITY_DEFAULT_PORT);
+                                    cp.add_manual_peer(
+                                        format!("manual_{ip}"),
+                                        ip.clone(),
+                                        "lan".into(),
+                                        ip.clone(),
+                                        CONTINUITY_DEFAULT_PORT,
+                                    );
                                     cp.announce_now();
                                 }
                                 self.show_peer_ip_modal = false;
@@ -1620,7 +2773,7 @@ impl PixelMirrorApp {
                     .show(ctx, |ui| {
                         egui::Frame::none()
                             .fill(egui::Color32::from_rgba_unmultiplied(15, 23, 42, 230))
-                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 189, 248)))
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 189, 248)))
                             .rounding(10.0)
                             .inner_margin(egui::Margin::symmetric(14.0, 8.0))
                             .show(ui, |ui| {
@@ -1645,4 +2798,27 @@ impl eframe::App for PixelMirrorApp {
         self.render_modals_and_toast(ctx);
         ctx.request_repaint_after(Duration::from_millis(250));
     }
+}
+
+fn find_scrcpy_executable() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) { "scrcpy.exe" } else { "scrcpy" };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join(bin_name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        candidates.push(PathBuf::from(home).join(".local/bin").join(bin_name));
+    }
+    #[cfg(not(windows))]
+    {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/scrcpy"));
+        candidates.push(PathBuf::from("/usr/local/bin/scrcpy"));
+        candidates.push(PathBuf::from("/usr/bin/scrcpy"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }

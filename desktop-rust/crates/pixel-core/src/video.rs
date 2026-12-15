@@ -1,10 +1,13 @@
+use crate::adb_usb::AdbByteStream;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const MAGIC_VIDEO: u32 = 0x5544504D; // "UDPM"
+pub const MAGIC_VIDEO_STREAM: u32 = 0x55445056; // "UDPV"
 pub const HEADER_SIZE: usize = 20;
+pub const STREAM_HEADER_SIZE: usize = 18;
 pub const MAX_CHUNK_SIZE: usize = 1340;
 pub const MAX_FEC_GROUPS: usize = 4;
 
@@ -33,6 +36,7 @@ pub trait VideoListener: Send + Sync {
     fn on_annexb_frame(&self, data: &[u8], vid_w: i32, vid_h: i32, is_config: bool, is_key: bool);
     fn on_request_idr(&self);
     fn on_telemetry(&self, telemetry: VideoTelemetry);
+    fn on_source_rotation(&self, _rot: u8) {}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -622,6 +626,109 @@ impl Drop for UdpVideoReceiver {
     }
 }
 
+pub struct StreamVideoReceiver {
+    stream: AdbByteStream,
+    running: Arc<AtomicBool>,
+}
+
+impl StreamVideoReceiver {
+    pub fn start(stream: AdbByteStream, listener: Arc<dyn VideoListener>) -> Self {
+        let running = Arc::new(AtomicBool::new(true));
+        let r_run = Arc::clone(&running);
+        let r_stream = stream.clone();
+        std::thread::Builder::new()
+            .name("stream-video-rx".into())
+            .spawn(move || {
+                let mut hdr = [0u8; STREAM_HEADER_SIZE];
+                let mut payload = Vec::with_capacity(256 * 1024);
+                let mut frames_in_window = 0i32;
+                let mut bytes_in_window = 0u64;
+                let mut delivered_total = 0u64;
+                let mut last_stats = Instant::now();
+                let mut last_w = 0i32;
+                let mut last_h = 0i32;
+                let mut last_rot = 255u8;
+
+                while r_run.load(Ordering::Relaxed) {
+                    if r_stream.read_exact(&mut hdr).is_err() {
+                        break;
+                    }
+                    let magic = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+                    if magic != MAGIC_VIDEO_STREAM {
+                        break;
+                    }
+                    let _frame_seq = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+                    let flags = hdr[8];
+                    let rot = hdr[9] & 0x03;
+                    let vid_w = u16::from_be_bytes(hdr[10..12].try_into().unwrap()) as i32;
+                    let vid_h = u16::from_be_bytes(hdr[12..14].try_into().unwrap()) as i32;
+                    let payload_len = u32::from_be_bytes(hdr[14..18].try_into().unwrap()) as usize;
+                    if payload_len > 16 * 1024 * 1024 {
+                        break;
+                    }
+                    payload.resize(payload_len, 0);
+                    if payload_len > 0 && r_stream.read_exact(&mut payload[..payload_len]).is_err() {
+                        break;
+                    }
+
+                    if rot != last_rot {
+                        last_rot = rot;
+                        listener.on_source_rotation(rot);
+                    }
+                    let is_config = (flags & FLAG_CONFIG) != 0;
+                    let is_key = (flags & FLAG_KEYFRAME) != 0;
+                    if vid_w > 0 && vid_h > 0 {
+                        last_w = vid_w;
+                        last_h = vid_h;
+                    }
+                    if payload_len > 0 {
+                        if !is_config {
+                            frames_in_window += 1;
+                            delivered_total += 1;
+                        }
+                        bytes_in_window += (STREAM_HEADER_SIZE + payload_len) as u64;
+                        listener.on_annexb_frame(&payload[..payload_len], vid_w, vid_h, is_config, is_key);
+                    }
+
+                    let elapsed = last_stats.elapsed();
+                    if elapsed >= Duration::from_secs(1) {
+                        let secs = elapsed.as_secs_f64();
+                        let fps = ((frames_in_window as f64) / secs).round() as i32;
+                        let mbps = ((bytes_in_window as f64) * 8.0) / (secs * 1_000_000.0);
+                        frames_in_window = 0;
+                        bytes_in_window = 0;
+                        last_stats = Instant::now();
+                        listener.on_telemetry(VideoTelemetry {
+                            fps,
+                            mbps,
+                            fec_recovered: 0,
+                            dropped_frames: 0,
+                            corrupt_gaps: 0,
+                            delivered_frames: delivered_total,
+                            video_width: last_w,
+                            video_height: last_h,
+                        });
+                    }
+                }
+            })
+            .ok();
+
+        Self { stream, running }
+    }
+
+    pub fn stop(&self) {
+        if self.running.swap(false, Ordering::SeqCst) {
+            self.stream.close();
+        }
+    }
+}
+
+impl Drop for StreamVideoReceiver {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,5 +828,81 @@ mod tests {
         t += 110_000_000;
         rx.feed_raw_for_test(&[], t);
         assert!(tl.idr_reqs.load(Ordering::SeqCst) >= 1 && rx.corrupt_gaps_prevented() >= 1);
+    }
+
+    #[test]
+    fn stream_video_receiver_parses_18b_udpv_frames() {
+        use crate::adb_usb::AdbHostClient;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let sps_pps = vec![0u8, 0, 0, 1, 0x67, 0x42, 0x80, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80];
+        let idr = vec![0u8, 0, 0, 1, 0x65, 0x88, 0x84, 0x21];
+        let p_frame = vec![0u8, 0, 0, 1, 0x41, 0x9A, 0x11];
+        let exp_sps = sps_pps.clone();
+        let exp_idr = idr.clone();
+        let exp_p = p_frame.clone();
+
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut lbuf = [0u8; 4];
+            for _ in 0..2 {
+                s.read_exact(&mut lbuf).unwrap();
+                let n = usize::from_str_radix(std::str::from_utf8(&lbuf).unwrap(), 16).unwrap();
+                let mut cmd = vec![0u8; n];
+                s.read_exact(&mut cmd).unwrap();
+                s.write_all(b"OKAY").unwrap();
+            }
+            let write_udpv = |sock: &mut std::net::TcpStream, seq: u32, flags: u8, rot: u8, w: u16, h: u16, body: &[u8]| {
+                let mut pkt = Vec::with_capacity(STREAM_HEADER_SIZE + body.len());
+                pkt.extend_from_slice(&MAGIC_VIDEO_STREAM.to_be_bytes());
+                pkt.extend_from_slice(&seq.to_be_bytes());
+                pkt.push(flags);
+                pkt.push(rot);
+                pkt.extend_from_slice(&w.to_be_bytes());
+                pkt.extend_from_slice(&h.to_be_bytes());
+                pkt.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                pkt.extend_from_slice(body);
+                sock.write_all(&pkt).unwrap();
+            };
+            write_udpv(&mut s, 1, FLAG_CONFIG, 1, 1440, 2960, &sps_pps);
+            write_udpv(&mut s, 2, FLAG_KEYFRAME, 1, 1440, 2960, &idr);
+            write_udpv(&mut s, 3, 0, 1, 1440, 2960, &p_frame);
+            s.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+        });
+
+        struct SL {
+            tx: mpsc::Sender<(Vec<u8>, i32, i32, bool, bool)>,
+            rot_tx: mpsc::Sender<u8>,
+        }
+        impl VideoListener for SL {
+            fn on_annexb_frame(&self, data: &[u8], vid_w: i32, vid_h: i32, is_config: bool, is_key: bool) {
+                let _ = self.tx.send((data.to_vec(), vid_w, vid_h, is_config, is_key));
+            }
+            fn on_request_idr(&self) {}
+            fn on_telemetry(&self, _t: VideoTelemetry) {}
+            fn on_source_rotation(&self, rot: u8) {
+                let _ = self.rot_tx.send(rot);
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let (rot_tx, rot_rx) = mpsc::channel();
+        let client = AdbHostClient::with_addr(addr, "USB1", false);
+        let stream = client.open_localabstract_raw_with_retry("udpmirror_vid", Duration::from_secs(2)).unwrap();
+        let receiver = StreamVideoReceiver::start(AdbByteStream::Host(stream), Arc::new(SL { tx, rot_tx }));
+
+        let f1 = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(f1, (exp_sps, 1440, 2960, true, false));
+        let f2 = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(f2, (exp_idr, 1440, 2960, false, true));
+        let f3 = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(f3, (exp_p, 1440, 2960, false, false));
+        assert_eq!(rot_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        receiver.stop();
     }
 }

@@ -311,7 +311,7 @@ public final class MainActivity extends Activity {
 
         // Mac-parity mode info strip
         TextView modeStrip = new TextView(this);
-        modeStrip.setText("⚡ LMAX v3.9 • Máy ảo tràn viền 100% + Continuity AirDrop/Clipboard");
+        modeStrip.setText("⚡ LMAX v4.0 • Âm thanh 3 chế độ + Xoay độc lập + Continuity AirDrop");
         modeStrip.setTextColor(0xFFBFDBFE);
         modeStrip.setTextSize(12);
         modeStrip.setPadding(dp(12), dp(8), dp(12), dp(8));

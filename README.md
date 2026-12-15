@@ -4,22 +4,29 @@ Hệ sinh thái điều khiển & truyền dữ liệu siêu mượt (Wi-Fi / US
 
 ---
 
-## Kiến trúc & Điểm nổi bật
+## Kiến trúc & Điểm nổi bật (v4.0)
 
-- **LMAX Ring + 4-Group XOR FEC qua UDP** (`android-server/`):
-  - Không nghẽn TCP head-of-line blocking khi Wi-Fi rớt gói; tái tạo gói mất tại chỗ bằng 4 nhóm XOR FEC + ngưỡng IDR sạch (chống rác khung hình).
-  - Bộ đệm vòng LMAX hợp nhất sự kiện chạm/cuộn/pinch (256 slot) + đồng bộ độ phân giải VM động (`CMD_SET_VM_DISPLAY`).
-  - Tự đẩy clipboard mỗi `400ms` chiều VM → Host (`REPLY_CLIPBOARD`) có chống dội vòng (`anti-echo`).
-- **Tăng tốc phần cứng Multi-GPU & GPU YUV Shader (`desktop-rust/`)**:
-  - Render gốc qua **`wgpu`** (**Metal** trên macOS, **Vulkan/GLES** trên Linux, **DX12/Vulkan** trên Windows) kèm shader WGSL **BT.709 NV12/I420 → RGB** trực tiếp trên GPU.
+- **LMAX Ring + 4-Group XOR FEC (Wi-Fi Mượt) & Native Zero-Loss `UDPV` Stream (USB 28 Mbps & Wi-Fi TCP 12 Mbps)** (`android-server/` v4.0):
+  - **🔌 Có dây (USB) & 🎬 Wi-Fi Đầy đủ Native LMAX**: Truyền H.264 không mất gói qua `localabstract:` (lên tới **28 Mbps full 1440×2960 @ 60 fps** trên USB) với đầy đủ Audio 3 chế độ, Xoay 4 chế độ, Duyệt file VM 2 chiều, kéo thả APK, Universal Clipboard & Continuity. Vẫn giữ **scrcpy Pro** làm lựa chọn phụ.
+  - **⚡ Wi-Fi Mượt**: Không nghẽn TCP head-of-line blocking khi Wi-Fi rớt gói; tái tạo gói mất tại chỗ bằng 4 nhóm XOR FEC + ngưỡng IDR sạch.
+  - Bộ đệm vòng LMAX hợp nhất sự kiện chạm/cuộn/pinch (256 slot), đồng bộ độ phân giải VM động (`CMD_SET_VM_DISPLAY`), và tự đẩy clipboard mỗi `400ms` chiều VM → Host (`REPLY_CLIPBOARD`) có chống dội vòng (`anti-echo`).
+- **Offload & Đồng bộ Âm thanh 3 Chế độ (`AUDS`/`AUDU`, Media & Đàm thoại)**:
+  - **3 chế độ độc lập cho cả Media và Đàm thoại**: `(0) Chỉ máy gốc phát` • `(1) Đồng bộ cả hai máy` (có thanh bù trễ `0–150 ms` + mạch chống hú Feedback Safety Guard trên Android 12) • `(2) Chỉ thiết bị remote nghe` (offload/tắt loa máy gốc hoàn toàn).
+  - **Độ trễ siêu thấp**: PCM16 lossless qua USB; IMA-ADPCM 4:1 (~507 B/10 ms) qua Wi-Fi UDP.
+  - **Chiều nói ngược (`AUDU` Mic Uplink)**: Hỗ trợ sẵn kênh injector nếu máy root/Android 13+, và hỗ trợ cầu **Bluetooth HFP Bridge** cho máy Android 12 stock non-root.
+  - Backend native không phụ thuộc thư viện C ngoài: `AudioToolbox` (macOS Rust & Swift), `dlopen` PulseAudio/PipeWire → ALSA fallback (Linux), WASAPI (Windows), và `AudioTrack` `PERFORMANCE_MODE_LOW_LATENCY` (Android Controller).
+- **Điều khiển Xoay Độc lập, Theo Máy Gốc & Force Orientation**:
+  - Hỗ trợ 4 chế độ (`CMD_SET_ORIENTATION`): **Theo thiết bị gốc** • **Xoay độc lập 0°/90°/180°/270°** (xoay trực tiếp trên GPU shader `wgpu`/`CALayer`/`TextureView` kèm ma trận nghịch đảo tọa độ chạm/cuộn/pinch chuẩn từng pixel) • **Force Dọc** • **Force Ngang** (+ tùy chọn ép app khóa dọc & tự khôi phục xoay ban đầu khi đóng phiên).
+- **Tăng tốc phần cứng Multi-GPU & GPU YUV Shader (`desktop-rust/` v0.3.0)**:
+  - Render gốc qua **`wgpu`** (**Metal** trên macOS, **Vulkan/GLES** trên Linux, **DX12/Vulkan** trên Windows) kèm shader WGSL **BT.709 NV12/I420 → RGB** + xoay GPU trực tiếp trên card màn hình.
   - Chọn độc lập **Card rời (dGPU)**, **Card onboard (iGPU)**, `Auto`, hoặc `CPU OpenH264` fallback:
     - **macOS**: Native `VideoToolbox` HW + `Metal` (`NV12`).
     - **Linux**: Runtime `dlopen` GStreamer 1.0 (`vah264dec`, `nvh264dec`, `vaapih264dec`, `vulkanh264dec`, `v4l2h264dec` -> `NV12`) + quét `/sys/class/drm/renderD*`.
     - **Windows**: `DXGI` multi-GPU + `D3D11` + Media Foundation `CMSH264DecoderMFT` (`MF_LOW_LATENCY` -> `NV12`).
-  - **Không cần cài `adb` hay `scrcpy`**: tích hợp sẵn Pure-Rust ADB TCP (RSA auth + sync `SEND`/`RECV`/`LIST`), mDNS + quét `:5555`, ghép nối QR, trình duyệt tệp 2 chiều và quản lý App VM.
-- **Song song 2 bản macOS đồng bộ tính năng**:
-  - **Rust (`desktop-rust/`)**: Đa nền tảng macOS / Linux / Windows, 1 file nhị phân tự chứa, đa GPU.
-  - **Swift Native (`desktop-macos-swift/`)**: Siêu nhẹ (~1.5 MB), giải mã `AVSampleBufferDisplayLayer` (VideoToolbox HW + CoreAnimation/Metal zero-copy), hỗ trợ thêm **USB có dây** & **Wi-Fi Đầy đủ (scrcpy + audio)**, đã tích hợp **Continuity `:5567`** & **Duyệt tệp VM 2 chiều**.
+  - **Pure-Rust ADB TCP & USB (`127.0.0.1:5037`)**: Tự nhận máy cắm USB (`adb_usb.rs`, nút bật `:5555` 1 chạm), mDNS + quét `:5555`, ghép nối QR, trình duyệt tệp 2 chiều và quản lý App VM.
+- **Song song 2 bản macOS đồng bộ 100% tính năng**:
+  - **Rust (`desktop-rust/`)**: Đa nền tảng macOS / Linux / Windows, đa GPU.
+  - **Swift Native (`desktop-macos-swift/` v4.0)**: Siêu nhẹ, `AVSampleBufferDisplayLayer` (VideoToolbox HW + CoreAnimation/Metal zero-copy), Native USB LMAX + Wi-Fi TCP + Wi-Fi Mượt + `scrcpy Pro`, `AudioToolbox`, Xoay 4 chế độ, Continuity `:5567` & Duyệt tệp VM 2 chiều.
 - **Continuity LAN `"PXDR"` (AirDrop + Universal Clipboard cổng `5567`)**:
   - Hoạt động xuyên suốt giữa **macOS (Swift & Rust) ↔ Android (`android-controller`) ↔ Linux ↔ Windows**.
   - Bản Android dùng `NetworkSocketBinder` ép socket đi qua `TRANSPORT_WIFI + NOT_VPN` (vẫn tìm thấy peer dù máy đang bật VPN) và `Foreground Service` giữ phiên VM bền vững khi ra đa nhiệm / gập-mở màn hình.
@@ -30,10 +37,10 @@ Hệ sinh thái điều khiển & truyền dữ liệu siêu mượt (Wi-Fi / US
 
 | Thư mục | Mô tả |
 | :--- | :--- |
-| `desktop-rust/` | Ứng dụng Rust cross-platform (`pixel-core` + `pixel-mirror` v0.2.0), Nix Flake, packaging macOS / `.deb` / Arch `PKGBUILD` / Windows |
-| `desktop-macos-swift/` | Ứng dụng macOS Swift native (`Pixel 3 XL.app` v3.8) dùng `VideoToolbox` + `Metal` + `ContinuityPeer` + `VMFileExplorer` |
-| `android-server/` | Server nhúng chạy trên Android target (`udp-mirror-server.jar` v3.9) dùng `MediaCodec` + `SurfaceControlCompat` + LMAX/FEC |
-| `android-controller/` | Ứng dụng điều khiển Android-to-Android v3.0 (`Foreground Service`, Continuity Share target, duyệt file VM 2 chiều, QR/mDNS) |
+| `desktop-rust/` | Ứng dụng Rust cross-platform (`pixel-core` + `pixel-mirror` v0.3.0), Pure-Rust ADB TCP/USB, Audio 3 chế độ, GPU Xoay 4 góc, Nix Flake, packaging `.deb`/Arch/Windows |
+| `desktop-macos-swift/` | Ứng dụng macOS Swift native (`Pixel 3 XL.app` v4.0) dùng `VideoToolbox` + `Metal` + `AudioToolbox` + USB LMAX + `scrcpy Pro` + `ContinuityPeer` |
+| `android-server/` | Server nhúng chạy trên Android target (`udp-mirror-server.jar` v4.0) dùng `MediaCodec` + `AudioEngine` + `SurfaceControlCompat` + LMAX/FEC |
+| `android-controller/` | Ứng dụng điều khiển Android-to-Android v4.0 (`Foreground Service`, Audio 3 chế độ, Xoay Độc lập/Force, Continuity, duyệt file VM 2 chiều) |
 | `android-auto-wireless-adb/` | Boot service tự bật `adb tcpip 5555` khi khởi động trên thiết bị Android rootless/Magisk |
 
 ---

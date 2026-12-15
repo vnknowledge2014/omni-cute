@@ -384,18 +384,8 @@ impl AdbTcpClient {
     }
 
     pub fn exec_shell(&self, command: &str, timeout: Duration) -> io::Result<String> {
-        let stream = self.open_stream(&format!("shell:{command}"), timeout)?;
-        let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = stream.read_bytes(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..n]);
-        }
-        stream.close();
-        Ok(String::from_utf8_lossy(&out).to_string())
+        let stream = crate::adb_usb::AdbByteStream::Tcp(self.open_stream(&format!("shell:{command}"), timeout)?);
+        stream_exec_shell(&stream)
     }
 
     pub fn open_localabstract_with_retry(&self, socket_name: &str, timeout: Duration) -> io::Result<Arc<AdbStream>> {
@@ -416,61 +406,24 @@ impl AdbTcpClient {
         ))
     }
 
-    pub fn push_file_sync(&self, data: &[u8], remote_path: &str, unix_mode: u32) -> io::Result<()> {
-        let stream = self.open_stream("sync:", Duration::from_secs(6))?;
-        let spec = format!("{remote_path},{unix_mode}");
-        let mut send_hdr = Vec::with_capacity(8 + spec.len());
-        send_hdr.extend_from_slice(b"SEND");
-        send_hdr.extend_from_slice(&(spec.len() as u32).to_le_bytes());
-        send_hdr.extend_from_slice(spec.as_bytes());
-        stream.write_all(&send_hdr)?;
-
-        let mut pos = 0usize;
-        let mut pkt = Vec::with_capacity(8 + SYNC_CHUNK_MAX);
-        while pos < data.len() {
-            let chunk = SYNC_CHUNK_MAX.min(data.len() - pos);
-            pkt.clear();
-            pkt.extend_from_slice(b"DATA");
-            pkt.extend_from_slice(&(chunk as u32).to_le_bytes());
-            pkt.extend_from_slice(&data[pos..pos + chunk]);
-            stream.write_all(&pkt)?;
-            pos += chunk;
-        }
-
-        let mtime = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as u32)
-            .unwrap_or(0);
-        let mut done_pkt = [0u8; 8];
-        done_pkt[0..4].copy_from_slice(b"DONE");
-        done_pkt[4..8].copy_from_slice(&mtime.to_le_bytes());
-        stream.write_all(&done_pkt)?;
-
-        let mut resp = [0u8; 8];
-        stream.read_exact(&mut resp)?;
-        let tag = &resp[0..4];
-        if tag == b"FAIL" {
-            let msg_len = u32::from_le_bytes(resp[4..8].try_into().unwrap()).min(1024) as usize;
-            let mut msg = vec![0u8; msg_len];
-            if msg_len > 0 {
-                stream.read_exact(&mut msg)?;
+    pub fn open_localabstract_raw_with_retry(&self, socket_name: &str, timeout: Duration) -> io::Result<Arc<AdbStream>> {
+        let deadline = Instant::now() + timeout;
+        let dest = format!("localabstract:{socket_name}");
+        while Instant::now() < deadline && !self.closed.load(Ordering::SeqCst) {
+            if let Ok(stream) = self.open_stream(&dest, Duration::from_millis(1200)) {
+                return Ok(stream);
             }
-            stream.close();
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("ADB sync FAIL: {}", String::from_utf8_lossy(&msg)),
-            ));
+            std::thread::sleep(Duration::from_millis(70));
         }
-        if tag != b"OKAY" {
-            stream.close();
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("ADB sync unexpected tag: {:?}", String::from_utf8_lossy(tag)),
-            ));
-        }
-        let _ = stream.write_all(b"QUIT\0\0\0\0");
-        stream.close();
-        Ok(())
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("Timeout waiting for {dest}"),
+        ))
+    }
+
+    pub fn push_file_sync(&self, data: &[u8], remote_path: &str, unix_mode: u32) -> io::Result<()> {
+        let stream = crate::adb_usb::AdbByteStream::Tcp(self.open_stream("sync:", Duration::from_secs(6))?);
+        stream_sync_push(&stream, data, remote_path, unix_mode)
     }
 
     pub fn pull_file_sync(&self, remote_path: &str) -> io::Result<Vec<u8>> {
@@ -480,134 +433,13 @@ impl AdbTcpClient {
     }
 
     pub fn pull_file_sync_to(&self, remote_path: &str, dst: &mut dyn Write) -> io::Result<()> {
-        let stream = self.open_stream("sync:", Duration::from_secs(6))?;
-        let path_bytes = remote_path.as_bytes();
-        let mut req = Vec::with_capacity(8 + path_bytes.len());
-        req.extend_from_slice(b"RECV");
-        req.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
-        req.extend_from_slice(path_bytes);
-        stream.write_all(&req)?;
-
-        let mut hdr = [0u8; 8];
-        let mut buf = [0u8; 16384];
-        loop {
-            stream.read_exact(&mut hdr)?;
-            let tag = &hdr[0..4];
-            let val = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-            if tag == b"DATA" {
-                if val > 4 * 1024 * 1024 {
-                    stream.close();
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("ADB pull bad chunk {val}")));
-                }
-                let mut rem = val;
-                while rem > 0 {
-                    let take = buf.len().min(rem);
-                    let n = stream.read_bytes(&mut buf[..take])?;
-                    if n == 0 {
-                        stream.close();
-                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "ADB pull EOF during DATA"));
-                    }
-                    dst.write_all(&buf[..n])?;
-                    rem -= n;
-                }
-            } else if tag == b"DONE" {
-                dst.flush()?;
-                break;
-            } else if tag == b"FAIL" {
-                let msg_len = val.min(1024);
-                let mut msg = vec![0u8; msg_len];
-                if msg_len > 0 {
-                    stream.read_exact(&mut msg)?;
-                }
-                stream.close();
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("ADB pull FAIL: {}", String::from_utf8_lossy(&msg)),
-                ));
-            } else {
-                stream.close();
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("ADB pull unexpected tag: {:?}", String::from_utf8_lossy(tag)),
-                ));
-            }
-        }
-        let _ = stream.write_all(b"QUIT\0\0\0\0");
-        stream.close();
-        Ok(())
+        let stream = crate::adb_usb::AdbByteStream::Tcp(self.open_stream("sync:", Duration::from_secs(6))?);
+        stream_sync_pull_to(&stream, remote_path, dst)
     }
 
     pub fn list_dir_sync(&self, remote_dir: &str) -> io::Result<Vec<RemoteFile>> {
-        let stream = self.open_stream("sync:", Duration::from_secs(6))?;
-        let dir_bytes = remote_dir.as_bytes();
-        let mut req = Vec::with_capacity(8 + dir_bytes.len());
-        req.extend_from_slice(b"LIST");
-        req.extend_from_slice(&(dir_bytes.len() as u32).to_le_bytes());
-        req.extend_from_slice(dir_bytes);
-        stream.write_all(&req)?;
-
-        let mut files = Vec::new();
-        let mut tag = [0u8; 4];
-        let mut dent = [0u8; 16];
-        loop {
-            stream.read_exact(&mut tag)?;
-            if &tag == b"DENT" {
-                stream.read_exact(&mut dent)?;
-                let mode = u32::from_le_bytes(dent[0..4].try_into().unwrap());
-                let size = u32::from_le_bytes(dent[4..8].try_into().unwrap());
-                let mtime = u32::from_le_bytes(dent[8..12].try_into().unwrap());
-                let name_len = u32::from_le_bytes(dent[12..16].try_into().unwrap()) as usize;
-                if name_len > 4096 {
-                    stream.close();
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Bad DENT name len {name_len}")));
-                }
-                let mut nb = vec![0u8; name_len];
-                if name_len > 0 {
-                    stream.read_exact(&mut nb)?;
-                }
-                let name = String::from_utf8_lossy(&nb).to_string();
-                if !name.is_empty() && name != "." && name != ".." {
-                    files.push(RemoteFile {
-                        name,
-                        mode,
-                        size,
-                        mtime,
-                        is_dir: (mode & 0xF000) == 0x4000,
-                    });
-                }
-            } else if &tag == b"DONE" {
-                break;
-            } else if &tag == b"FAIL" {
-                let mut lb = [0u8; 4];
-                stream.read_exact(&mut lb)?;
-                let mlen = u32::from_le_bytes(lb).min(1024) as usize;
-                let mut msg = vec![0u8; mlen];
-                if mlen > 0 {
-                    stream.read_exact(&mut msg)?;
-                }
-                stream.close();
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("ADB LIST FAIL: {}", String::from_utf8_lossy(&msg)),
-                ));
-            } else {
-                stream.close();
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("ADB LIST unexpected tag: {:?}", String::from_utf8_lossy(&tag)),
-                ));
-            }
-        }
-        let _ = stream.write_all(b"QUIT\0\0\0\0");
-        stream.close();
-
-        files.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| b.mtime.cmp(&a.mtime))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
-        Ok(files)
+        let stream = crate::adb_usb::AdbByteStream::Tcp(self.open_stream("sync:", Duration::from_secs(6))?);
+        stream_sync_list_dir(&stream, remote_dir)
     }
 
     pub fn install_apk(&self, apk_bytes: &[u8]) -> io::Result<String> {
@@ -647,6 +479,217 @@ impl Drop for AdbTcpClient {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+pub(crate) fn stream_exec_shell(stream: &crate::adb_usb::AdbByteStream) -> io::Result<String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = stream.read_bytes(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    stream.close();
+    Ok(String::from_utf8_lossy(&out).to_string())
+}
+
+pub(crate) fn stream_sync_push(
+    stream: &crate::adb_usb::AdbByteStream,
+    data: &[u8],
+    remote_path: &str,
+    unix_mode: u32,
+) -> io::Result<()> {
+    let spec = format!("{remote_path},{unix_mode}");
+    let mut send_hdr = Vec::with_capacity(8 + spec.len());
+    send_hdr.extend_from_slice(b"SEND");
+    send_hdr.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+    send_hdr.extend_from_slice(spec.as_bytes());
+    stream.write_all(&send_hdr)?;
+
+    let mut pos = 0usize;
+    let mut pkt = Vec::with_capacity(8 + SYNC_CHUNK_MAX);
+    while pos < data.len() {
+        let chunk = SYNC_CHUNK_MAX.min(data.len() - pos);
+        pkt.clear();
+        pkt.extend_from_slice(b"DATA");
+        pkt.extend_from_slice(&(chunk as u32).to_le_bytes());
+        pkt.extend_from_slice(&data[pos..pos + chunk]);
+        stream.write_all(&pkt)?;
+        pos += chunk;
+    }
+
+    let mtime = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+    let mut done_pkt = [0u8; 8];
+    done_pkt[0..4].copy_from_slice(b"DONE");
+    done_pkt[4..8].copy_from_slice(&mtime.to_le_bytes());
+    stream.write_all(&done_pkt)?;
+
+    let mut resp = [0u8; 8];
+    stream.read_exact(&mut resp)?;
+    let tag = &resp[0..4];
+    if tag == b"FAIL" {
+        let msg_len = u32::from_le_bytes(resp[4..8].try_into().unwrap()).min(1024) as usize;
+        let mut msg = vec![0u8; msg_len];
+        if msg_len > 0 {
+            stream.read_exact(&mut msg)?;
+        }
+        stream.close();
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("ADB sync FAIL: {}", String::from_utf8_lossy(&msg)),
+        ));
+    }
+    if tag != b"OKAY" {
+        stream.close();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("ADB sync unexpected tag: {:?}", String::from_utf8_lossy(tag)),
+        ));
+    }
+    let _ = stream.write_all(b"QUIT\0\0\0\0");
+    stream.close();
+    Ok(())
+}
+
+pub(crate) fn stream_sync_pull_to(
+    stream: &crate::adb_usb::AdbByteStream,
+    remote_path: &str,
+    dst: &mut dyn Write,
+) -> io::Result<()> {
+    let path_bytes = remote_path.as_bytes();
+    let mut req = Vec::with_capacity(8 + path_bytes.len());
+    req.extend_from_slice(b"RECV");
+    req.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+    req.extend_from_slice(path_bytes);
+    stream.write_all(&req)?;
+
+    let mut hdr = [0u8; 8];
+    let mut buf = [0u8; 16384];
+    loop {
+        stream.read_exact(&mut hdr)?;
+        let tag = &hdr[0..4];
+        let val = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        if tag == b"DATA" {
+            if val > 4 * 1024 * 1024 {
+                stream.close();
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("ADB pull bad chunk {val}")));
+            }
+            let mut rem = val;
+            while rem > 0 {
+                let take = buf.len().min(rem);
+                let n = stream.read_bytes(&mut buf[..take])?;
+                if n == 0 {
+                    stream.close();
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "ADB pull EOF during DATA"));
+                }
+                dst.write_all(&buf[..n])?;
+                rem -= n;
+            }
+        } else if tag == b"DONE" {
+            dst.flush()?;
+            break;
+        } else if tag == b"FAIL" {
+            let msg_len = val.min(1024);
+            let mut msg = vec![0u8; msg_len];
+            if msg_len > 0 {
+                stream.read_exact(&mut msg)?;
+            }
+            stream.close();
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("ADB pull FAIL: {}", String::from_utf8_lossy(&msg)),
+            ));
+        } else {
+            stream.close();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ADB pull unexpected tag: {:?}", String::from_utf8_lossy(tag)),
+            ));
+        }
+    }
+    let _ = stream.write_all(b"QUIT\0\0\0\0");
+    stream.close();
+    Ok(())
+}
+
+pub(crate) fn stream_sync_list_dir(
+    stream: &crate::adb_usb::AdbByteStream,
+    remote_dir: &str,
+) -> io::Result<Vec<RemoteFile>> {
+    let dir_bytes = remote_dir.as_bytes();
+    let mut req = Vec::with_capacity(8 + dir_bytes.len());
+    req.extend_from_slice(b"LIST");
+    req.extend_from_slice(&(dir_bytes.len() as u32).to_le_bytes());
+    req.extend_from_slice(dir_bytes);
+    stream.write_all(&req)?;
+
+    let mut files = Vec::new();
+    let mut tag = [0u8; 4];
+    let mut dent = [0u8; 16];
+    loop {
+        stream.read_exact(&mut tag)?;
+        if &tag == b"DENT" {
+            stream.read_exact(&mut dent)?;
+            let mode = u32::from_le_bytes(dent[0..4].try_into().unwrap());
+            let size = u32::from_le_bytes(dent[4..8].try_into().unwrap());
+            let mtime = u32::from_le_bytes(dent[8..12].try_into().unwrap());
+            let name_len = u32::from_le_bytes(dent[12..16].try_into().unwrap()) as usize;
+            if name_len > 4096 {
+                stream.close();
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Bad DENT name len {name_len}")));
+            }
+            let mut nb = vec![0u8; name_len];
+            if name_len > 0 {
+                stream.read_exact(&mut nb)?;
+            }
+            let name = String::from_utf8_lossy(&nb).to_string();
+            if !name.is_empty() && name != "." && name != ".." {
+                files.push(RemoteFile {
+                    name,
+                    mode,
+                    size,
+                    mtime,
+                    is_dir: (mode & 0xF000) == 0x4000,
+                });
+            }
+        } else if &tag == b"DONE" {
+            break;
+        } else if &tag == b"FAIL" {
+            let mut lb = [0u8; 4];
+            stream.read_exact(&mut lb)?;
+            let mlen = u32::from_le_bytes(lb).min(1024) as usize;
+            let mut msg = vec![0u8; mlen];
+            if mlen > 0 {
+                stream.read_exact(&mut msg)?;
+            }
+            stream.close();
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("ADB LIST FAIL: {}", String::from_utf8_lossy(&msg)),
+            ));
+        } else {
+            stream.close();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ADB LIST unexpected tag: {:?}", String::from_utf8_lossy(&tag)),
+            ));
+        }
+    }
+    let _ = stream.write_all(b"QUIT\0\0\0\0");
+    stream.close();
+
+    files.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| b.mtime.cmp(&a.mtime))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(files)
 }
 
 fn send_packet_locked(

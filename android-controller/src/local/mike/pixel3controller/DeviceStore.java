@@ -47,6 +47,15 @@ public final class DeviceStore {
         public boolean autoSyncClipboard = true;
         public int maxSize = 1920;
         public int bitrateBps = 5_000_000;
+        public int mediaAudioMode = 0;
+        public int callAudioMode = 0;
+        public int audioSyncDelayMs = 25;
+        public boolean micUplinkEnabled = false;
+        public boolean preferBtHfp = false;
+        public int orientationMode = 0;
+        public boolean forceIgnoreAppOrient = false;
+        public int remoteLocalRot = 0;
+        public int lockFoldRotation = 0; // 0=UNSPECIFIED, 1=LOCKED, 2=PORTRAIT, 3=LANDSCAPE
     }
 
     private final SharedPreferences prefs;
@@ -177,6 +186,20 @@ public final class DeviceStore {
             p.autoSyncClipboard = o.optBoolean("autoSyncClipboard", true);
             p.maxSize = o.optInt("maxSize", 1920);
             p.bitrateBps = o.optInt("bitrateBps", 5_000_000);
+            p.mediaAudioMode = clampRange(o.optInt("mediaAudioMode", 0), 0, 2);
+            p.callAudioMode = clampRange(o.optInt("callAudioMode", 0), 0, 2);
+            p.audioSyncDelayMs = clampRange(o.optInt("audioSyncDelayMs", 25), 0, 150);
+            p.micUplinkEnabled = o.optBoolean("micUplinkEnabled", false);
+            p.preferBtHfp = o.optBoolean("preferBtHfp", false);
+            p.orientationMode = clampRange(o.optInt("orientationMode", 0), 0, 5);
+            p.forceIgnoreAppOrient = o.optBoolean("forceIgnoreAppOrient", false);
+            p.remoteLocalRot = ((o.optInt("remoteLocalRot", 0) % 4) + 4) % 4;
+            Object lockRaw = o.opt("lockFoldRotation");
+            if (lockRaw instanceof Boolean) {
+                p.lockFoldRotation = ((Boolean) lockRaw) ? 1 : 0;
+            } else {
+                p.lockFoldRotation = clampRange(o.optInt("lockFoldRotation", 0), 0, 3);
+            }
         } catch (Throwable ignored) {}
         return p;
     }
@@ -189,7 +212,20 @@ public final class DeviceStore {
             o.put("autoSyncClipboard", p.autoSyncClipboard);
             o.put("maxSize", p.maxSize);
             o.put("bitrateBps", p.bitrateBps);
+            o.put("mediaAudioMode", clampRange(p.mediaAudioMode, 0, 2));
+            o.put("callAudioMode", clampRange(p.callAudioMode, 0, 2));
+            o.put("audioSyncDelayMs", clampRange(p.audioSyncDelayMs, 0, 150));
+            o.put("micUplinkEnabled", p.micUplinkEnabled);
+            o.put("preferBtHfp", p.preferBtHfp);
+            o.put("orientationMode", clampRange(p.orientationMode, 0, 5));
+            o.put("forceIgnoreAppOrient", p.forceIgnoreAppOrient);
+            o.put("remoteLocalRot", ((p.remoteLocalRot % 4) + 4) % 4);
+            o.put("lockFoldRotation", clampRange(p.lockFoldRotation, 0, 3));
             prefs.edit().putString(KEY_SETTINGS, o.toString()).apply();
         } catch (Throwable ignored) {}
+    }
+
+    private static int clampRange(int v, int min, int max) {
+        return Math.max(min, Math.min(max, v));
     }
 }

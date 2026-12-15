@@ -1,5 +1,6 @@
 import local.mike.pixel3controller.core.AdbCrypto;
 import local.mike.pixel3controller.core.AdbTcpClient;
+import local.mike.pixel3controller.core.AudioStreamClient;
 import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.ControlEventRing;
@@ -16,11 +17,15 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.math.BigInteger;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.interfaces.RSAPublicKey;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -35,9 +40,11 @@ public final class ControllerSelfTest {
         testControlEventRing();
         testXorFecAndSequenceGate();
         testCoordinateMapper();
+        testCoordinateMapperRotations();
+        testAudioStreamClientAndImaAdpcm();
         testAdbMockServerSyncAndControl();
         testContinuityPeerLoopback();
-        System.out.println("OK: Pixel3XL-Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Send/Recv/List+Ctrl, ContinuityPeer, LMAX ControlEventRing, 16-slot XOR FEC, Sequence-Gap Gate, CoordinateMapper)");
+        System.out.println("OK: Pixel3XL-Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Send/Recv/List+Ctrl v4.0, AudioStreamClient+IMA-ADPCM+Jitter, ContinuityPeer, LMAX ControlEventRing, 16-slot XOR FEC, Sequence-Gap Gate, CoordinateMapper+4Rot)");
     }
 
     private static void assertTrue(boolean cond, String msg) {
@@ -152,6 +159,24 @@ public final class ControllerSelfTest {
         assertTrue(((readIntBE(txBufRef[0], 43 + 12) >>> 16) & 0xFFFF) == 1840, "VM height unpack mismatch");
         assertTrue(readIntBE(txBufRef[0], 43 + 16) == 420, "VM dpi mismatch");
         assertTrue(readIntBE(txBufRef[0], 43 + 20) == 1, "VM enable flag mismatch");
+
+        // 4. Audio & Orientation v4.0 commands + sync offset coalescing
+        drained.clear();
+        r1.push(304, ControlEventRing.CMD_SET_AUDIO_CONFIG, 1, 2, (45 & 0xFFFF) | (0x0D << 16), null);
+        r1.push(305, ControlEventRing.CMD_SET_AUDIO_SYNC_OFFSET, 30, 0, 0, null);
+        r1.push(306, ControlEventRing.CMD_SET_AUDIO_SYNC_OFFSET, 85, 0, 0, null);
+        r1.push(307, ControlEventRing.CMD_SET_ORIENTATION, 3, 1, 0, null);
+        r1.drain(drained);
+        ControlEventRing.coalesce(drained, coalesced);
+        assertTrue(coalesced.size() == 3, "Expected sync offset coalescing -> 3 events");
+        int v4Len = ControlEventRing.serialize(coalesced, txBufRef);
+        assertTrue(v4Len == 72, "Expected 3 * 24B = 72B, got " + v4Len);
+        assertTrue(readIntBE(txBufRef[0], 8) == ControlEventRing.CMD_SET_AUDIO_CONFIG, "cmd 20 mismatch");
+        assertTrue(readIntBE(txBufRef[0], 24 + 8) == ControlEventRing.CMD_SET_AUDIO_SYNC_OFFSET
+                && readIntBE(txBufRef[0], 24 + 12) == 85, "coalesced cmd 21 mismatch");
+        assertTrue(readIntBE(txBufRef[0], 48 + 8) == ControlEventRing.CMD_SET_ORIENTATION
+                && readIntBE(txBufRef[0], 48 + 12) == 3
+                && readIntBE(txBufRef[0], 48 + 16) == 1, "cmd 22 mismatch");
     }
 
     private static void testXorFecAndSequenceGate() throws Exception {
@@ -340,17 +365,250 @@ public final class ControllerSelfTest {
                 "Native 1440x2960 stretched unexpectedly on unfolded screen: w=" + nativeOnUnfolded.width + " x=" + nativeOnUnfolded.x);
     }
 
+    private static void testCoordinateMapperRotations() {
+        float portraitAspect = 1440f / 2960f;
+        assertTrue(Math.abs(CoordinateMapper.effectiveAspect(portraitAspect, 0) - portraitAspect) < 1e-5f, "rot0 aspect");
+        assertTrue(Math.abs(CoordinateMapper.effectiveAspect(portraitAspect, 1) - (2960f / 1440f)) < 1e-5f, "rot1 aspect swap");
+        assertTrue(Math.abs(CoordinateMapper.effectiveAspect(portraitAspect, 2) - portraitAspect) < 1e-5f, "rot2 aspect");
+        assertTrue(Math.abs(CoordinateMapper.effectiveAspect(portraitAspect, 3) - (2960f / 1440f)) < 1e-5f, "rot3 aspect swap");
+
+        // When rotated 90deg on landscape 2208x1840, displayed rect must be wider than tall
+        CoordinateMapper.VideoRect r90 = CoordinateMapper.computeVideoRect(2208, 1840, portraitAspect, 0f, 1);
+        assertTrue(r90.width > r90.height && Math.abs(r90.width - 2208f) < 1f, "rot1 rect should fill width on landscape");
+
+        for (int rot = 0; rot < 4; rot++) {
+            CoordinateMapper.VideoRect rect = CoordinateMapper.computeVideoRect(2208, 1840, portraitAspect, 0f, rot);
+            CoordinateMapper.NormPoint center = CoordinateMapper.mapTouchToNormalized(
+                    rect.x + rect.width * 0.5f, rect.y + rect.height * 0.5f, 2208, 1840, portraitAspect, 0f, rot);
+            assertTrue(center.inside && Math.abs(center.nx - 32768) <= 1 && Math.abs(center.ny - 32768) <= 1,
+                    "center mismatch at rot=" + rot);
+
+            CoordinateMapper.NormPoint tl = CoordinateMapper.mapTouchToNormalized(rect.x, rect.y, 2208, 1840, portraitAspect, 0f, rot);
+            CoordinateMapper.NormPoint tr = CoordinateMapper.mapTouchToNormalized(rect.x + rect.width, rect.y, 2208, 1840, portraitAspect, 0f, rot);
+            CoordinateMapper.NormPoint bl = CoordinateMapper.mapTouchToNormalized(rect.x, rect.y + rect.height, 2208, 1840, portraitAspect, 0f, rot);
+            CoordinateMapper.NormPoint br = CoordinateMapper.mapTouchToNormalized(rect.x + rect.width, rect.y + rect.height, 2208, 1840, portraitAspect, 0f, rot);
+            assertTrue(tl.inside && tr.inside && bl.inside && br.inside, "corners must be inside at rot=" + rot);
+
+            if (rot == 0) {
+                assertTrue(tl.nx == 0 && tl.ny == 0 && tr.nx == 65535 && tr.ny == 0
+                        && bl.nx == 0 && bl.ny == 65535 && br.nx == 65535 && br.ny == 65535, "rot0 corners mismatch");
+            } else if (rot == 1) {
+                assertTrue(tl.nx == 0 && tl.ny == 65535 && tr.nx == 0 && tr.ny == 0
+                        && bl.nx == 65535 && bl.ny == 65535 && br.nx == 65535 && br.ny == 0, "rot1 corners mismatch");
+            } else if (rot == 2) {
+                assertTrue(tl.nx == 65535 && tl.ny == 65535 && tr.nx == 0 && tr.ny == 65535
+                        && bl.nx == 65535 && bl.ny == 0 && br.nx == 0 && br.ny == 0, "rot2 corners mismatch");
+            } else {
+                assertTrue(tl.nx == 65535 && tl.ny == 0 && tr.nx == 65535 && tr.ny == 65535
+                        && bl.nx == 0 && bl.ny == 0 && br.nx == 0 && br.ny == 65535, "rot3 corners mismatch");
+            }
+        }
+
+        // Outside letterbox check for rotated portrait (top/bottom bars on 1080x2092)
+        CoordinateMapper.NormPoint outLetterbox = CoordinateMapper.mapTouchToNormalized(540f, 10f, 1080, 2092, portraitAspect, 0f, 1);
+        assertTrue(!outLetterbox.inside, "top letterbox bar at rot=1 should have inside=false");
+
+        // Scroll delta rotation (Android +H=right, +V=up -> source frame)
+        CoordinateMapper.ScrollDelta s0 = CoordinateMapper.rotateScrollDelta(100, -250, 0);
+        CoordinateMapper.ScrollDelta s1 = CoordinateMapper.rotateScrollDelta(100, -250, 1);
+        CoordinateMapper.ScrollDelta s2 = CoordinateMapper.rotateScrollDelta(100, -250, 2);
+        CoordinateMapper.ScrollDelta s3 = CoordinateMapper.rotateScrollDelta(100, -250, 3);
+        assertTrue(s0.hDelta == 100 && s0.vDelta == -250, "scroll rot0");
+        assertTrue(s1.hDelta == 250 && s1.vDelta == 100, "scroll rot1");
+        assertTrue(s2.hDelta == -100 && s2.vDelta == 250, "scroll rot2");
+        assertTrue(s3.hDelta == -250 && s3.vDelta == -100, "scroll rot3");
+    }
+
+    private static void testAudioStreamClientAndImaAdpcm() throws Exception {
+        // 1. Stereo 48kHz 10ms (480 frames) IMA-ADPCM round-trip SNR > 28dB
+        int stereoFrames = 480;
+        short[] srcStereo = new short[stereoFrames * 2];
+        for (int f = 0; f < stereoFrames; f++) {
+            srcStereo[f * 2] = (short) Math.round(14000.0 * Math.sin(2.0 * Math.PI * 440.0 * f / 48000.0));
+            srcStereo[f * 2 + 1] = (short) Math.round(12000.0 * Math.sin(2.0 * Math.PI * 880.0 * f / 48000.0));
+        }
+        byte[] encStereo = new byte[AudioStreamClient.ImaAdpcmDecoder.maxEncodedBytes(stereoFrames, 2)];
+        int encLen = AudioStreamClient.ImaAdpcmDecoder.encodeBlock(srcStereo, stereoFrames, 2, encStereo, 0);
+        assertTrue(encLen == 8 + 479, "stereo ADPCM encoded size mismatch: " + encLen);
+        assertTrue(encStereo[3] == 0 && encStereo[7] == 0, "stereo ADPCM header pad bytes must be 0");
+
+        short[] decStereo = new short[stereoFrames * 2];
+        int decFrames = AudioStreamClient.ImaAdpcmDecoder.decodeBlock(encStereo, 0, encLen, 2, decStereo);
+        assertTrue(decFrames == stereoFrames, "stereo decoded frames mismatch: " + decFrames);
+        double snrStereo = computeSnrDb(srcStereo, decStereo, stereoFrames * 2);
+        assertTrue(snrStereo > 28.0, "stereo ADPCM SNR too low: " + snrStereo);
+
+        // 2. Mono 16kHz 10ms (160 frames) IMA-ADPCM round-trip SNR > 28dB
+        int monoFrames = 160;
+        short[] srcMono = new short[monoFrames];
+        for (int f = 0; f < monoFrames; f++) {
+            srcMono[f] = (short) Math.round(13000.0 * Math.sin(2.0 * Math.PI * 520.0 * f / 16000.0));
+        }
+        byte[] encMono = new byte[AudioStreamClient.ImaAdpcmDecoder.maxEncodedBytes(monoFrames, 1)];
+        int encMonoLen = AudioStreamClient.ImaAdpcmDecoder.encodeBlock(srcMono, monoFrames, 1, encMono, 0);
+        assertTrue(encMonoLen == 4 + 80, "mono ADPCM encoded size mismatch: " + encMonoLen);
+        short[] decMono = new short[monoFrames];
+        int decMonoFrames = AudioStreamClient.ImaAdpcmDecoder.decodeBlock(encMono, 0, encMonoLen, 1, decMono);
+        assertTrue(decMonoFrames == monoFrames, "mono decoded frames mismatch: " + decMonoFrames);
+        double snrMono = computeSnrDb(srcMono, decMono, monoFrames);
+        assertTrue(snrMono > 28.0, "mono ADPCM SNR too low: " + snrMono);
+
+        // 3. Audio packet header (AUDS / AUDU 20B BE) parse & round-trip
+        byte[] pkt = new byte[AudioStreamClient.HEADER_SIZE + encLen];
+        AudioStreamClient.writeHeader(
+                pkt, 0,
+                AudioStreamClient.MAGIC_AUDS,
+                42,
+                12345,
+                AudioStreamClient.CODEC_IMA_ADPCM,
+                2,
+                480,
+                encLen,
+                AudioStreamClient.STREAM_CALL,
+                AudioStreamClient.FLAG_SOURCE_MUTED
+        );
+        System.arraycopy(encStereo, 0, pkt, AudioStreamClient.HEADER_SIZE, encLen);
+        AudioStreamClient.AudioHeader hdr = AudioStreamClient.parseHeader(pkt, 0, pkt.length);
+        assertTrue(hdr != null
+                && hdr.magic == AudioStreamClient.MAGIC_AUDS
+                && hdr.seq == 42L
+                && hdr.ptsMs == 12345L
+                && hdr.codec == AudioStreamClient.CODEC_IMA_ADPCM
+                && hdr.channels == 2
+                && hdr.sampleRateDiv100 == 480
+                && hdr.sampleRateHz == 48000
+                && hdr.payloadLen == encLen
+                && hdr.streamKind == AudioStreamClient.STREAM_CALL
+                && hdr.flags == AudioStreamClient.FLAG_SOURCE_MUTED,
+                "AudioHeader AUDS round-trip mismatch");
+
+        // 4. Jitter buffer >60ms drift clamping via feedRawPacketForTest
+        AudioStreamClient jitterClient = new AudioStreamClient(false, null, null);
+        for (int seq = 1; seq <= 10; seq++) {
+            byte[] burst = new byte[AudioStreamClient.HEADER_SIZE + encLen];
+            AudioStreamClient.writeHeader(
+                    burst, 0,
+                    AudioStreamClient.MAGIC_AUDS,
+                    seq,
+                    seq * 10,
+                    AudioStreamClient.CODEC_IMA_ADPCM,
+                    2,
+                    480,
+                    encLen,
+                    AudioStreamClient.STREAM_MEDIA,
+                    0
+            );
+            System.arraycopy(encStereo, 0, burst, AudioStreamClient.HEADER_SIZE, encLen);
+            jitterClient.feedRawPacketForTest(burst, burst.length);
+        }
+        assertTrue(jitterClient.getJitterBuffer().getQueuedMs() <= AudioStreamClient.JITTER_MAX_MS,
+                "Jitter buffer exceeded 60ms cap: " + jitterClient.getJitterBuffer().getQueuedMs());
+        assertTrue(jitterClient.getJitterBuffer().getDroppedDriftFrames() > 0,
+                "Expected drift drop count > 0 on 100ms burst");
+        jitterClient.stop();
+
+        // 5. Real UDP loopback AudioStreamClient: streamKind MEDIA -> CALL dynamic sink switch + AUDU uplink
+        List<Integer> observedKinds = new ArrayList<>();
+        CountDownLatch callSinkLatch = new CountDownLatch(1);
+        AtomicInteger playedSamplesTotal = new AtomicInteger(0);
+        AudioStreamClient udpClient = new AudioStreamClient(true, new AudioStreamClient.AudioOutputSink() {
+            @Override
+            public void onFormatChanged(int sampleRateHz, int channels, int streamKind) {
+                synchronized (observedKinds) {
+                    observedKinds.add(streamKind);
+                }
+                if (streamKind == AudioStreamClient.STREAM_CALL) {
+                    callSinkLatch.countDown();
+                }
+            }
+
+            @Override
+            public void writePcm16(short[] pcm, int sampleCount, int sampleRateHz, int channels, int streamKind) {
+                playedSamplesTotal.addAndGet(sampleCount);
+            }
+
+            @Override
+            public void onIdle() {}
+
+            @Override
+            public void close() {}
+        }, null);
+        udpClient.start();
+
+        try (DatagramSocket peerSock = new DatagramSocket(0)) {
+            peerSock.setSoTimeout(2000);
+            InetAddress lo = InetAddress.getByName("127.0.0.1");
+
+            // Send 3 MEDIA packets (30ms >= 20ms prime threshold), then 3 CALL packets
+            for (int s = 1; s <= 6; s++) {
+                int kind = (s <= 3) ? AudioStreamClient.STREAM_MEDIA : AudioStreamClient.STREAM_CALL;
+                byte[] udpPkt = new byte[AudioStreamClient.HEADER_SIZE + encLen];
+                AudioStreamClient.writeHeader(
+                        udpPkt, 0,
+                        AudioStreamClient.MAGIC_AUDS,
+                        s,
+                        s * 10,
+                        AudioStreamClient.CODEC_IMA_ADPCM,
+                        2,
+                        480,
+                        encLen,
+                        kind,
+                        0
+                );
+                System.arraycopy(encStereo, 0, udpPkt, AudioStreamClient.HEADER_SIZE, encLen);
+                peerSock.send(new DatagramPacket(udpPkt, udpPkt.length, lo, udpClient.localPort));
+                Thread.sleep(6L);
+            }
+            assertTrue(callSinkLatch.await(3, TimeUnit.SECONDS), "AudioOutputSink never switched to STREAM_CALL");
+            synchronized (observedKinds) {
+                assertTrue(observedKinds.size() >= 2
+                        && observedKinds.get(0) == AudioStreamClient.STREAM_MEDIA
+                        && observedKinds.get(observedKinds.size() - 1) == AudioStreamClient.STREAM_CALL,
+                        "Expected MEDIA -> CALL sink switch, got " + observedKinds);
+            }
+            assertTrue(playedSamplesTotal.get() >= stereoFrames * 2, "Played PCM sample count too small");
+
+            // Symmetric AUDU uplink back to peerSock
+            assertTrue(udpClient.sendUplinkPcm16(srcMono, monoFrames, 1, 16000, true), "sendUplinkPcm16 failed");
+            byte[] rxUplink = new byte[512];
+            DatagramPacket upDp = new DatagramPacket(rxUplink, rxUplink.length);
+            peerSock.receive(upDp);
+            AudioStreamClient.AudioHeader upHdr = AudioStreamClient.parseHeader(rxUplink, 0, upDp.getLength());
+            assertTrue(upHdr != null && upHdr.magic == AudioStreamClient.MAGIC_AUDU
+                    && upHdr.channels == 1 && upHdr.sampleRateHz == 16000 && upHdr.streamKind == AudioStreamClient.STREAM_CALL,
+                    "AUDU uplink header mismatch");
+        } finally {
+            udpClient.stop();
+        }
+    }
+
+    private static double computeSnrDb(short[] orig, short[] dec, int len) {
+        double sig = 0.0;
+        double err = 0.0;
+        for (int i = 0; i < len; i++) {
+            double s = orig[i];
+            double d = orig[i] - dec[i];
+            sig += s * s;
+            err += d * d;
+        }
+        return err <= 0.0 ? 99.0 : (10.0 * Math.log10(sig / err));
+    }
+
     private static void testAdbMockServerSyncAndControl() throws Exception {
         byte[] testJar = new byte[18432];
         for (int i = 0; i < testJar.length; i++) testJar[i] = (byte) ((i * 13 + 5) & 0xFF);
         AtomicReference<byte[]> receivedJar = new AtomicReference<>();
         AtomicBoolean sawAuthPubKey = new AtomicBoolean(false);
         AtomicBoolean sawStopCmd = new AtomicBoolean(false);
+        AtomicReference<int[]> gotAudioCfg = new AtomicReference<>();
+        AtomicInteger gotSyncOffset = new AtomicInteger(-1);
+        AtomicReference<int[]> gotOrient = new AtomicReference<>();
         CountDownLatch waitingAuthLatch = new CountDownLatch(1);
 
         try (ServerSocket ss = new ServerSocket(0)) {
             int port = ss.getLocalPort();
-            Thread serverThread = new Thread(() -> runMockAdbd(ss, receivedJar, sawAuthPubKey, sawStopCmd));
+            Thread serverThread = new Thread(() -> runMockAdbd(
+                    ss, receivedJar, sawAuthPubKey, sawStopCmd, gotAudioCfg, gotSyncOffset, gotOrient));
             serverThread.setDaemon(true);
             serverThread.start();
 
@@ -373,8 +631,10 @@ public final class ControllerSelfTest {
             AdbTcpClient.AdbStream ctrlStream = client.openLocalAbstractWithRetry("udpmirror_mock", 3000);
             CountDownLatch pongLatch = new CountDownLatch(1);
             CountDownLatch clipLatch = new CountDownLatch(1);
+            CountDownLatch audioStatusLatch = new CountDownLatch(1);
             AtomicInteger gotPong = new AtomicInteger(-1);
             AtomicReference<String> gotClip = new AtomicReference<>();
+            AtomicReference<ControlClient.AudioStatus> gotAudioStatus = new AtomicReference<>();
 
             ControlClient cc = new ControlClient(ctrlStream, new ControlClient.Listener() {
                 @Override
@@ -390,18 +650,47 @@ public final class ControllerSelfTest {
                 }
 
                 @Override
+                public void onAudioStatusReceived(ControlClient.AudioStatus status) {
+                    gotAudioStatus.set(status);
+                    audioStatusLatch.countDown();
+                }
+
+                @Override
                 public void onDisconnected() {}
             });
 
             int pSeq = cc.sendPing();
             cc.sendGetClipboard();
+            int flags = ControlClient.buildAudioFlags(true, true, true);
+            cc.sendAudioConfig(1, 2, 45, flags);
+            cc.sendAudioSyncOffset(80);
+            cc.sendOrientation(ControlClient.ORIENT_FORCE_LANDSCAPE, true);
             assertTrue(pongLatch.await(3, TimeUnit.SECONDS) && gotPong.get() == pSeq, "Ping pong failed over ADB stream");
             assertTrue(clipLatch.await(3, TimeUnit.SECONDS) && "clip_from_mock".equals(gotClip.get()), "Clipboard reply mismatch");
+            assertTrue(audioStatusLatch.await(3, TimeUnit.SECONDS) && gotAudioStatus.get() != null, "REPLY_AUDIO_STATUS timeout");
+
+            ControlClient.AudioStatus st = gotAudioStatus.get();
+            assertTrue(st.mediaMode == 1 && st.callMode == 2 && st.inCall
+                    && st.micState == ControlClient.MIC_NONROOT_USE_BT_HFP
+                    && st.feedbackTripped && st.backend == ControlClient.BACKEND_AUDIO_POLICY_DUP
+                    && st.syncDelayMs == 45 && st.sourceRotation == 3,
+                    "REPLY_AUDIO_STATUS fields mismatch");
 
             cc.sendStopAndClose();
             client.close();
             serverThread.join(2000);
             assertTrue(sawStopCmd.get(), "CMD_STOP did not reach server before teardown");
+            assertTrue(gotAudioCfg.get() != null
+                    && gotAudioCfg.get()[0] == 1
+                    && gotAudioCfg.get()[1] == 2
+                    && (gotAudioCfg.get()[2] & 0xFFFF) == 45
+                    && ((gotAudioCfg.get()[2] >>> 16) & 0xFFFF) == 0x0D,
+                    "CMD_SET_AUDIO_CONFIG mismatch on mock server");
+            assertTrue(gotSyncOffset.get() == 80, "CMD_SET_AUDIO_SYNC_OFFSET mismatch on mock server");
+            assertTrue(gotOrient.get() != null
+                    && gotOrient.get()[0] == ControlClient.ORIENT_FORCE_LANDSCAPE
+                    && gotOrient.get()[1] == 1,
+                    "CMD_SET_ORIENTATION mismatch on mock server");
         }
     }
 
@@ -409,7 +698,10 @@ public final class ControllerSelfTest {
             ServerSocket ss,
             AtomicReference<byte[]> receivedJar,
             AtomicBoolean sawAuthPubKey,
-            AtomicBoolean sawStopCmd
+            AtomicBoolean sawStopCmd,
+            AtomicReference<int[]> gotAudioCfg,
+            AtomicInteger gotSyncOffset,
+            AtomicReference<int[]> gotOrient
     ) {
         try (Socket s = ss.accept()) {
             InputStream in = s.getInputStream();
@@ -531,6 +823,9 @@ public final class ControllerSelfTest {
                         int m = readIntBE(ca, off);
                         int seq = readIntBE(ca, off + 4);
                         int c = readIntBE(ca, off + 8);
+                        int p1 = readIntBE(ca, off + 12);
+                        int p2 = readIntBE(ca, off + 16);
+                        int p3 = readIntBE(ca, off + 20);
                         if (m != ControlEventRing.CTRL_MAGIC) break;
                         if (c == ControlEventRing.CMD_PING) {
                             byte[] pong = new byte[8];
@@ -544,6 +839,22 @@ public final class ControllerSelfTest {
                             putIntBE(rep, 4, clipBytes.length);
                             System.arraycopy(clipBytes, 0, rep, 8, clipBytes.length);
                             writeAdbPkt(out, AdbTcpClient.A_WRTE, ctrlRemote, ctrlClientId, rep);
+                        } else if (c == ControlEventRing.CMD_SET_AUDIO_CONFIG) {
+                            gotAudioCfg.set(new int[]{p1, p2, p3});
+                            byte[] audRep = new byte[20];
+                            int w0 = 1 | (2 << 8) | (1 << 16) | (ControlClient.MIC_NONROOT_USE_BT_HFP << 24);
+                            int w1 = 1 | (ControlClient.BACKEND_AUDIO_POLICY_DUP << 8) | ((p3 & 0xFFFF) << 16);
+                            int w2 = 3;
+                            putIntBE(audRep, 0, ControlClient.REPLY_AUDIO_STATUS);
+                            putIntBE(audRep, 4, w0);
+                            putIntBE(audRep, 8, w1);
+                            putIntBE(audRep, 12, w2);
+                            putIntBE(audRep, 16, 0);
+                            writeAdbPkt(out, AdbTcpClient.A_WRTE, ctrlRemote, ctrlClientId, audRep);
+                        } else if (c == ControlEventRing.CMD_SET_AUDIO_SYNC_OFFSET) {
+                            gotSyncOffset.set(p1);
+                        } else if (c == ControlEventRing.CMD_SET_ORIENTATION) {
+                            gotOrient.set(new int[]{p1, p2, p3});
                         } else if (c == ControlEventRing.CMD_STOP) {
                             sawStopCmd.set(true);
                         }

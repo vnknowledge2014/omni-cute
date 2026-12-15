@@ -48,6 +48,96 @@ enum ConnectionMode: String, Codable, Equatable, Sendable {
     }
 }
 
+enum MirrorTransportMode: Sendable, Equatable {
+    case udpWifi
+    case usbLocalStream
+    case tcpWifiLocalStream
+
+    var connectionMode: ConnectionMode {
+        switch self {
+        case .usbLocalStream: return .usb
+        case .udpWifi: return .udp
+        case .tcpWifiLocalStream: return .scrcpy
+        }
+    }
+
+    var isLocalStream: Bool {
+        self != .udpWifi
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .usbLocalStream: return "🔌 USB"
+        case .udpWifi: return "⚡ UDP"
+        case .tcpWifiLocalStream: return "🎬 TCP"
+        }
+    }
+}
+
+enum AudioRoutingMode: Int, Codable, CaseIterable, Sendable {
+    case sourceOnly = 0
+    case syncBoth = 1
+    case remoteOnly = 2
+
+    var shortLabel: String {
+        switch self {
+        case .sourceOnly: return "Máy gốc"
+        case .syncBoth: return "Đồng bộ 2 máy"
+        case .remoteOnly: return "Chỉ Mac"
+        }
+    }
+}
+
+enum OrientationMode: Int, Codable, CaseIterable, Sendable {
+    case followSource = 0
+    case independentRemote = 1
+    case forcePortrait = 2
+    case forceLandscape = 3
+    case forceReversePortrait = 4
+    case forceReverseLandscape = 5
+
+    var shortLabel: String {
+        switch self {
+        case .followSource: return "Theo gốc"
+        case .independentRemote: return "Xoay độc lập"
+        case .forcePortrait: return "Force Dọc"
+        case .forceLandscape: return "Force Ngang"
+        case .forceReversePortrait: return "Dọc ngược"
+        case .forceReverseLandscape: return "Ngang ngược"
+        }
+    }
+}
+
+struct RemoteAudioStatus: Equatable, Sendable {
+    var mediaMode: Int = 0
+    var callMode: Int = 0
+    var inCallDetected: Bool = false
+    var micUplinkState: Int = 0
+    var feedbackTripped: Bool = false
+    var captureBackend: Int = 0
+    var syncDelayMs: Int = 25
+    var sourceRotation: Int = 0
+
+    var backendLabel: String {
+        switch captureBackend {
+        case 1: return "Remote Submix"
+        case 2: return "AudioPolicy Dup (A13+)"
+        case 3: return "Voice Downlink"
+        case 4: return "Voice Call"
+        default: return "Chưa thu"
+        }
+    }
+
+    var micStateLabel: String {
+        switch micUplinkState {
+        case 1: return "Mic uplink: 🟢 Software Injector"
+        case 2: return "Mic uplink: 🟢 Bluetooth HFP"
+        case 3: return "⚠️ Android non-root: cần Bluetooth HFP cho mic cuộc gọi"
+        default: return "Mic uplink: Tắt"
+        }
+    }
+}
+
 struct SavedDevice: Codable, Equatable, Sendable {
     var serial: String
     var model: String
@@ -68,13 +158,35 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
     var enableAudio: Bool
     var autoSyncClipboard: Bool
 
+    // v4.0 Audio & Orientation & Transport preferences
+    var mediaAudioMode: Int
+    var callAudioMode: Int
+    var audioSyncDelayMs: Int
+    var micUplinkEnabled: Bool
+    var preferBtHfp: Bool
+    var orientationMode: Int
+    var forceIgnoreAppOrient: Bool
+    var remoteLocalRot: Int
+    var usbUseScrcpyFallback: Bool
+    var wifiFullUseScrcpy: Bool
+
     static let `default` = MirrorPreferences(
         engine: "udp",
         turnScreenOff: true,
         smoothMode: false,
         alwaysOnTop: true,
         enableAudio: true,
-        autoSyncClipboard: true
+        autoSyncClipboard: true,
+        mediaAudioMode: AudioRoutingMode.remoteOnly.rawValue,
+        callAudioMode: AudioRoutingMode.sourceOnly.rawValue,
+        audioSyncDelayMs: 25,
+        micUplinkEnabled: false,
+        preferBtHfp: false,
+        orientationMode: OrientationMode.followSource.rawValue,
+        forceIgnoreAppOrient: false,
+        remoteLocalRot: 0,
+        usbUseScrcpyFallback: false,
+        wifiFullUseScrcpy: false
     )
 
     init(
@@ -83,7 +195,17 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         smoothMode: Bool,
         alwaysOnTop: Bool,
         enableAudio: Bool,
-        autoSyncClipboard: Bool = true
+        autoSyncClipboard: Bool = true,
+        mediaAudioMode: Int = AudioRoutingMode.remoteOnly.rawValue,
+        callAudioMode: Int = AudioRoutingMode.sourceOnly.rawValue,
+        audioSyncDelayMs: Int = 25,
+        micUplinkEnabled: Bool = false,
+        preferBtHfp: Bool = false,
+        orientationMode: Int = OrientationMode.followSource.rawValue,
+        forceIgnoreAppOrient: Bool = false,
+        remoteLocalRot: Int = 0,
+        usbUseScrcpyFallback: Bool = false,
+        wifiFullUseScrcpy: Bool = false
     ) {
         self.engine = engine
         self.turnScreenOff = turnScreenOff
@@ -91,6 +213,16 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.alwaysOnTop = alwaysOnTop
         self.enableAudio = enableAudio
         self.autoSyncClipboard = autoSyncClipboard
+        self.mediaAudioMode = max(0, min(2, mediaAudioMode))
+        self.callAudioMode = max(0, min(2, callAudioMode))
+        self.audioSyncDelayMs = max(0, min(150, audioSyncDelayMs))
+        self.micUplinkEnabled = micUplinkEnabled
+        self.preferBtHfp = preferBtHfp
+        self.orientationMode = max(0, min(5, orientationMode))
+        self.forceIgnoreAppOrient = forceIgnoreAppOrient
+        self.remoteLocalRot = remoteLocalRot & 3
+        self.usbUseScrcpyFallback = usbUseScrcpyFallback
+        self.wifiFullUseScrcpy = wifiFullUseScrcpy
     }
 
     init(from decoder: Decoder) throws {
@@ -99,12 +231,47 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.turnScreenOff = try c.decodeIfPresent(Bool.self, forKey: .turnScreenOff) ?? true
         self.smoothMode = try c.decodeIfPresent(Bool.self, forKey: .smoothMode) ?? false
         self.alwaysOnTop = try c.decodeIfPresent(Bool.self, forKey: .alwaysOnTop) ?? true
-        self.enableAudio = try c.decodeIfPresent(Bool.self, forKey: .enableAudio) ?? true
+        let decodedAudio = try c.decodeIfPresent(Bool.self, forKey: .enableAudio) ?? true
+        self.enableAudio = decodedAudio
         self.autoSyncClipboard = try c.decodeIfPresent(Bool.self, forKey: .autoSyncClipboard) ?? true
+
+        let defaultMedia = decodedAudio ? AudioRoutingMode.remoteOnly.rawValue : AudioRoutingMode.sourceOnly.rawValue
+        let rawMedia = try c.decodeIfPresent(Int.self, forKey: .mediaAudioMode) ?? defaultMedia
+        let rawCall = try c.decodeIfPresent(Int.self, forKey: .callAudioMode) ?? AudioRoutingMode.sourceOnly.rawValue
+        let rawDelay = try c.decodeIfPresent(Int.self, forKey: .audioSyncDelayMs) ?? 25
+        let rawOrient = try c.decodeIfPresent(Int.self, forKey: .orientationMode) ?? OrientationMode.followSource.rawValue
+        let rawLocalRot = try c.decodeIfPresent(Int.self, forKey: .remoteLocalRot) ?? 0
+
+        self.mediaAudioMode = max(0, min(2, rawMedia))
+        self.callAudioMode = max(0, min(2, rawCall))
+        self.audioSyncDelayMs = max(0, min(150, rawDelay))
+        self.micUplinkEnabled = try c.decodeIfPresent(Bool.self, forKey: .micUplinkEnabled) ?? false
+        self.preferBtHfp = try c.decodeIfPresent(Bool.self, forKey: .preferBtHfp) ?? false
+        self.orientationMode = max(0, min(5, rawOrient))
+        self.forceIgnoreAppOrient = try c.decodeIfPresent(Bool.self, forKey: .forceIgnoreAppOrient) ?? false
+        self.remoteLocalRot = rawLocalRot & 3
+        self.usbUseScrcpyFallback = try c.decodeIfPresent(Bool.self, forKey: .usbUseScrcpyFallback) ?? false
+        self.wifiFullUseScrcpy = try c.decodeIfPresent(Bool.self, forKey: .wifiFullUseScrcpy) ?? false
     }
 
     var resolvedMode: ConnectionMode {
         ConnectionMode(rawValue: engine) ?? .udp
+    }
+
+    var resolvedOrientationMode: OrientationMode {
+        OrientationMode(rawValue: orientationMode) ?? .followSource
+    }
+
+    var effectiveLocalRot: Int {
+        resolvedOrientationMode == .independentRemote ? (remoteLocalRot & 3) : 0
+    }
+
+    func audioModeFlags(preferPcm: Bool) -> Int {
+        var f = 0x04 // bit2: autoCallDetect always enabled
+        if micUplinkEnabled { f |= 0x01 }
+        if preferPcm { f |= 0x02 }
+        if preferBtHfp { f |= 0x08 }
+        return f
     }
 }
 

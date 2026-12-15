@@ -1,4 +1,11 @@
 mod app;
+mod audio;
+#[cfg(target_os = "linux")]
+mod audio_linux;
+#[cfg(target_os = "macos")]
+mod audio_macos;
+#[cfg(target_os = "windows")]
+mod audio_win;
 mod cli;
 mod decoder;
 #[cfg(target_os = "linux")]

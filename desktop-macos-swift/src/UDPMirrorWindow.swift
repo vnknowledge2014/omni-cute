@@ -8,12 +8,15 @@ import QuartzCore
 // MARK: - Protocol Constants
 
 private let udpMagicVideo: UInt32 = 0x5544504D // "UDPM"
+private let udpStreamMagicVideo: UInt32 = 0x55445056 // "UDPV"
 private let udpMagicCtrl: UInt32 = 0x55445043  // "UDPC"
 private let replyMagicHello: UInt32 = 0x55445041     // "UDPA"
 private let replyMagicClipboard: UInt32 = 0x55445052 // "UDPR"
 private let replyMagicPong: UInt32 = 0x55445050      // "UDPP"
+private let replyMagicAudioStatus: UInt32 = 0x55445045 // "UDPE"
 
 private let headerSize = 20
+private let streamVideoHeaderSize = 18
 private let maxChunkSize = 1340
 private let flagConfig: UInt8 = 0x01
 private let flagKeyFrame: UInt8 = 0x02
@@ -37,8 +40,16 @@ private let cmdCopySync: UInt32 = 15
 private let cmdGetClipboard: UInt32 = 16
 private let cmdPing: UInt32 = 17
 private let cmdSetClipboard: UInt32 = 18
+private let cmdSetAudioConfig: UInt32 = 20
+private let cmdSetAudioSyncOffset: UInt32 = 21
+private let cmdSetOrientation: UInt32 = 22
 
-// MARK: - Video-Rect Coordinate Mapping + Check
+// MARK: - Video-Rect Coordinate Mapping + Rotation + Check
+
+func displayedVideoAspect(rawAspect: CGFloat, rotQuarter: Int) -> CGFloat {
+    let safe = max(0.2, rawAspect)
+    return ((rotQuarter & 1) == 1) ? (1.0 / safe) : safe
+}
 
 func computeVideoRect(in bounds: CGRect, videoAspect: CGFloat) -> CGRect {
     let w = bounds.width
@@ -56,7 +67,12 @@ func computeVideoRect(in bounds: CGRect, videoAspect: CGFloat) -> CGRect {
     }
 }
 
-func mapViewPointToNormalized(_ pt: CGPoint, in bounds: CGRect, videoAspect: CGFloat) -> (nx: Int, ny: Int, inside: Bool) {
+func mapViewPointToNormalized(
+    _ pt: CGPoint,
+    in bounds: CGRect,
+    videoAspect: CGFloat,
+    rotQuarter: Int = 0
+) -> (nx: Int, ny: Int, inside: Bool) {
     let vRect = computeVideoRect(in: bounds, videoAspect: videoAspect)
     let inside = vRect.width > 0
         && vRect.height > 0
@@ -66,11 +82,51 @@ func mapViewPointToNormalized(_ pt: CGPoint, in bounds: CGRect, videoAspect: CGF
         && pt.y <= vRect.maxY
     let vw = max(1.0, vRect.width)
     let vh = max(1.0, vRect.height)
-    let relX = min(max((pt.x - vRect.minX) / vw, 0.0), 1.0)
-    let relY = min(max((vRect.maxY - pt.y) / vh, 0.0), 1.0)
-    let nx = Int((relX * 65535.0).rounded())
-    let ny = Int((relY * 65535.0).rounded())
+    let u = min(max((pt.x - vRect.minX) / vw, 0.0), 1.0)
+    let v = min(max((vRect.maxY - pt.y) / vh, 0.0), 1.0)
+
+    let tx: CGFloat
+    let ty: CGFloat
+    switch rotQuarter & 3 {
+    case 1: // 90° CW: inverse is (v, 1 - u)
+        tx = v
+        ty = 1.0 - u
+    case 2: // 180°: inverse is (1 - u, 1 - v)
+        tx = 1.0 - u
+        ty = 1.0 - v
+    case 3: // 270° CW: inverse is (1 - v, u)
+        tx = 1.0 - v
+        ty = u
+    default: // 0°
+        tx = u
+        ty = v
+    }
+
+    let nx = Int((tx * 65535.0).rounded())
+    let ny = Int((ty * 65535.0).rounded())
     return (nx, ny, inside)
+}
+
+func forwardRotateNormalized(nx: Int, ny: Int, rotQuarter: Int) -> (u: CGFloat, v: CGFloat) {
+    let tx = min(max(CGFloat(nx) / 65535.0, 0.0), 1.0)
+    let ty = min(max(CGFloat(ny) / 65535.0, 0.0), 1.0)
+    switch rotQuarter & 3 {
+    case 1: return (1.0 - ty, tx)
+    case 2: return (1.0 - tx, 1.0 - ty)
+    case 3: return (ty, 1.0 - tx)
+    default: return (tx, ty)
+    }
+}
+
+func rotateScrollDelta(hMilli: Int32, vMilli: Int32, rotQuarter: Int) -> (hMilli: Int32, vMilli: Int32) {
+    @inline(__always)
+    func neg(_ x: Int32) -> Int32 { x == Int32.min ? Int32.max : -x }
+    switch rotQuarter & 3 {
+    case 1: return (neg(vMilli), hMilli)
+    case 2: return (neg(hMilli), neg(vMilli))
+    case 3: return (vMilli, neg(hMilli))
+    default: return (hMilli, vMilli)
+    }
 }
 
 func runCoordinateMappingCheck() -> Bool {
@@ -97,6 +153,47 @@ func runCoordinateMappingCheck() -> Bool {
 
     let topBar = mapViewPointToNormalized(CGPoint(x: 500, y: 750), in: landscapeBounds, videoAspect: landscapeAspect)
     guard !topBar.inside else { return false }
+
+    // Verify all 4 independent rotation angles (0=0°, 1=90°CW, 2=180°, 3=270°CW)
+    let sqBounds = CGRect(x: 0, y: 0, width: 1200, height: 1200)
+    let expectedTopLeft: [(Int, Int)] = [(0, 0), (0, 65535), (65535, 65535), (65535, 0)]
+    let expectedTopRight: [(Int, Int)] = [(65535, 0), (0, 0), (0, 65535), (65535, 65535)]
+    let expectedBottomLeft: [(Int, Int)] = [(0, 65535), (65535, 65535), (65535, 0), (0, 0)]
+    let expectedBottomRight: [(Int, Int)] = [(65535, 65535), (65535, 0), (0, 0), (0, 65535)]
+
+    for rot in 0..<4 {
+        let dispAsp = displayedVideoAspect(rawAspect: portraitAspect, rotQuarter: rot)
+        if (rot & 1) == 1 {
+            guard abs(dispAsp - landscapeAspect) < 0.001 else { return false }
+        } else {
+            guard abs(dispAsp - portraitAspect) < 0.001 else { return false }
+        }
+        let vr = computeVideoRect(in: sqBounds, videoAspect: dispAsp)
+        let c = mapViewPointToNormalized(CGPoint(x: 600, y: 600), in: sqBounds, videoAspect: dispAsp, rotQuarter: rot)
+        guard c.inside, abs(c.nx - 32768) <= 1, abs(c.ny - 32768) <= 1 else { return false }
+
+        let tl = mapViewPointToNormalized(CGPoint(x: vr.minX, y: vr.maxY), in: sqBounds, videoAspect: dispAsp, rotQuarter: rot)
+        let tr = mapViewPointToNormalized(CGPoint(x: vr.maxX, y: vr.maxY), in: sqBounds, videoAspect: dispAsp, rotQuarter: rot)
+        let bl = mapViewPointToNormalized(CGPoint(x: vr.minX, y: vr.minY), in: sqBounds, videoAspect: dispAsp, rotQuarter: rot)
+        let br = mapViewPointToNormalized(CGPoint(x: vr.maxX, y: vr.minY), in: sqBounds, videoAspect: dispAsp, rotQuarter: rot)
+
+        guard tl.inside, tl.nx == expectedTopLeft[rot].0, tl.ny == expectedTopLeft[rot].1 else { return false }
+        guard tr.inside, tr.nx == expectedTopRight[rot].0, tr.ny == expectedTopRight[rot].1 else { return false }
+        guard bl.inside, bl.nx == expectedBottomLeft[rot].0, bl.ny == expectedBottomLeft[rot].1 else { return false }
+        guard br.inside, br.nx == expectedBottomRight[rot].0, br.ny == expectedBottomRight[rot].1 else { return false }
+
+        // Forward-inverse roundtrip at arbitrary interior point
+        let probe = mapViewPointToNormalized(CGPoint(x: vr.minX + vr.width * 0.25, y: vr.maxY - vr.height * 0.70), in: sqBounds, videoAspect: dispAsp, rotQuarter: rot)
+        let fwd = forwardRotateNormalized(nx: probe.nx, ny: probe.ny, rotQuarter: rot)
+        guard abs(fwd.u - 0.25) < 0.002, abs(fwd.v - 0.70) < 0.002 else { return false }
+    }
+
+    // Verify scroll delta rotation across all 4 angles
+    let s0 = rotateScrollDelta(hMilli: 120, vMilli: 340, rotQuarter: 0)
+    let s1 = rotateScrollDelta(hMilli: 120, vMilli: 340, rotQuarter: 1)
+    let s2 = rotateScrollDelta(hMilli: 120, vMilli: 340, rotQuarter: 2)
+    let s3 = rotateScrollDelta(hMilli: 120, vMilli: 340, rotQuarter: 3)
+    guard s0 == (120, 340), s1 == (-340, 120), s2 == (-120, -340), s3 == (340, -120) else { return false }
 
     return true
 }
@@ -597,7 +694,7 @@ private func copyByteRange(_ buf: [UInt8], start: Int, len: Int, into dst: inout
     }
 }
 
-// MARK: - UDP Video Receiver
+// MARK: - Video Receivers (Shared H.264 Annex-B -> AVCC + UDP/Stream)
 
 struct UDPTelemetry: Sendable {
     let fps: Int
@@ -610,23 +707,23 @@ struct UDPTelemetry: Sendable {
     let videoHeight: Int
 }
 
-final class UDPVideoReceiver: @unchecked Sendable {
-    private static let ringSize = 16
-    private static let ringMask: UInt32 = 15
+protocol VideoReceiverProtocol: AnyObject {
+    var onSampleBuffer: ((CMSampleBuffer, Int, Int) -> Void)? { get set }
+    var onRequestIDR: (() -> Void)? { get set }
+    var onTelemetry: ((UDPTelemetry) -> Void)? { get set }
+    func start()
+    func stop()
+    func invalidateSync()
+}
 
-    let localPort: UInt16
-    private let sockFD: Int32
-    private var running = true
-
+final class H264SampleAssembler {
     private var cachedSPS: [UInt8] = []
     private var cachedPPS: [UInt8] = []
     private var formatDesc: CMVideoFormatDescription?
-    private var hasSyncedFirstIDR = false
+    var hasSyncedFirstIDR = false
     private var lastPTS: CMTime = .invalid
+    private var lastPLIRequestNs: UInt64 = 0
 
-    // Pre-allocated 16-slot ring buffer + zero-alloc scratch buffers
-    private let slots: [VideoReassemblySlot] = (0..<ringSize).map { _ in VideoReassemblySlot() }
-    private var frameScratch = [UInt8](repeating: 0, count: 256 * 1024)
     private var avccScratch = [UInt8](repeating: 0, count: 256 * 1024)
     private var naluRanges: [(start: Int, length: Int)] = {
         var r: [(start: Int, length: Int)] = []
@@ -639,8 +736,192 @@ final class UDPVideoReceiver: @unchecked Sendable {
         return r
     }()
 
+    var onSampleBuffer: ((CMSampleBuffer, Int, Int) -> Void)?
+    var onRequestIDR: (() -> Void)?
+
+    func invalidateSync() {
+        hasSyncedFirstIDR = false
+    }
+
+    func requestIDRLimited(nowNs: UInt64) {
+        if nowNs &- lastPLIRequestNs > 250_000_000 { // max once per 250ms to avoid IDR storms on slow links
+            lastPLIRequestNs = nowNs
+            onRequestIDR?()
+        }
+    }
+
+    @discardableResult
+    func processAnnexBFrame(_ frameBuf: [UInt8], length: Int, vidW: Int, vidH: Int, isKeyHint: Bool) -> Bool {
+        parseAnnexBNALURanges(frameBuf, count: length, into: &naluRanges)
+        guard !naluRanges.isEmpty else { return false }
+
+        var newParamSets = false
+        sliceNaluRanges.removeAll(keepingCapacity: true)
+        var containsIDR = isKeyHint
+
+        for range in naluRanges where range.length > 0 {
+            let naluType = frameBuf[range.start] & 0x1F
+            if naluType == 7 { // SPS
+                if !byteRangeEqualsArray(frameBuf, start: range.start, len: range.length, to: cachedSPS) {
+                    copyByteRange(frameBuf, start: range.start, len: range.length, into: &cachedSPS)
+                    newParamSets = true
+                }
+            } else if naluType == 8 { // PPS
+                if !byteRangeEqualsArray(frameBuf, start: range.start, len: range.length, to: cachedPPS) {
+                    copyByteRange(frameBuf, start: range.start, len: range.length, into: &cachedPPS)
+                    newParamSets = true
+                }
+            } else {
+                if naluType == 5 { containsIDR = true }
+                sliceNaluRanges.append(range)
+            }
+        }
+
+        if (newParamSets || formatDesc == nil), !cachedSPS.isEmpty, !cachedPPS.isEmpty {
+            var newDesc: CMVideoFormatDescription?
+            let spsCount = cachedSPS.count
+            let ppsCount = cachedPPS.count
+            let st = cachedSPS.withUnsafeBufferPointer { spsRaw in
+                cachedPPS.withUnsafeBufferPointer { ppsRaw -> OSStatus in
+                    guard let spsPtr = spsRaw.baseAddress, let ppsPtr = ppsRaw.baseAddress else {
+                        return kCMFormatDescriptionError_InvalidParameter
+                    }
+                    var ptrs: [UnsafePointer<UInt8>] = [spsPtr, ppsPtr]
+                    var sizes: [Int] = [spsCount, ppsCount]
+                    return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                        allocator: kCFAllocatorDefault,
+                        parameterSetCount: 2,
+                        parameterSetPointers: &ptrs,
+                        parameterSetSizes: &sizes,
+                        nalUnitHeaderLength: 4,
+                        formatDescriptionOut: &newDesc
+                    )
+                }
+            }
+            if st == noErr, let desc = newDesc {
+                formatDesc = desc
+                if newParamSets {
+                    hasSyncedFirstIDR = false
+                }
+            }
+        }
+
+        guard !sliceNaluRanges.isEmpty, let desc = formatDesc else { return false }
+
+        if !hasSyncedFirstIDR {
+            if !containsIDR {
+                requestIDRLimited(nowNs: DispatchTime.now().uptimeNanoseconds)
+                return false
+            }
+            hasSyncedFirstIDR = true
+        }
+
+        var totalBytes = 0
+        for r in sliceNaluRanges {
+            totalBytes += 4 + r.length
+        }
+        if avccScratch.count < totalBytes {
+            avccScratch = [UInt8](repeating: 0, count: max(totalBytes, avccScratch.count * 2))
+        }
+
+        var writePos = 0
+        avccScratch.withUnsafeMutableBufferPointer { dstRaw in
+            frameBuf.withUnsafeBufferPointer { srcRaw in
+                guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
+                for r in sliceNaluRanges {
+                    let uLen = UInt32(r.length)
+                    dstBase[writePos] = UInt8((uLen >> 24) & 0xFF)
+                    dstBase[writePos + 1] = UInt8((uLen >> 16) & 0xFF)
+                    dstBase[writePos + 2] = UInt8((uLen >> 8) & 0xFF)
+                    dstBase[writePos + 3] = UInt8(uLen & 0xFF)
+                    writePos += 4
+                    memcpy(dstBase + writePos, srcBase + r.start, r.length)
+                    writePos += r.length
+                }
+            }
+        }
+
+        var blockBuf: CMBlockBuffer?
+        let bStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: totalBytes,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: totalBytes,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &blockBuf
+        )
+        guard bStatus == kCMBlockBufferNoErr, let blockBuf else { return false }
+
+        let copyStatus = avccScratch.withUnsafeBufferPointer { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: blockBuf, offsetIntoDestination: 0, dataLength: totalBytes)
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return false }
+
+        var pts = CMClockGetTime(CMClockGetHostTimeClock())
+        if lastPTS.isValid && CMTimeCompare(pts, lastPTS) <= 0 {
+            pts = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 1_000_000))
+        }
+        lastPTS = pts
+        var timing = CMSampleTimingInfo(
+            duration: .invalid,
+            presentationTimeStamp: pts,
+            decodeTimeStamp: .invalid
+        )
+
+        var sampleBuf: CMSampleBuffer?
+        var sampleSize = totalBytes
+        let sStatus = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuf,
+            formatDescription: desc,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuf
+        )
+        guard sStatus == noErr, let sampleBuf else { return false }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuf, createIfNecessary: true) {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+            if !containsIDR {
+                CFDictionarySetValue(
+                    dict,
+                    Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
+                    Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                )
+            }
+        }
+
+        onSampleBuffer?(sampleBuf, vidW, vidH)
+        return true
+    }
+}
+
+final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
+    private static let ringSize = 16
+    private static let ringMask: UInt32 = 15
+
+    let localPort: UInt16
+    private let sockFD: Int32
+    private var running = true
+    private let assembler = H264SampleAssembler()
+
+    // Pre-allocated 16-slot ring buffer + zero-alloc scratch buffers
+    private let slots: [VideoReassemblySlot] = (0..<ringSize).map { _ in VideoReassemblySlot() }
+    private var frameScratch = [UInt8](repeating: 0, count: 256 * 1024)
+
     private var lastDeliveredSeq: UInt32 = 0
-    private var lastPLIRequestNs: UInt64 = 0
 
     // Telemetry
     private var framesInWindow = 0
@@ -653,8 +934,12 @@ final class UDPVideoReceiver: @unchecked Sendable {
     private var lastVidW = 0
     private var lastVidH = 0
 
-    var onSampleBuffer: ((CMSampleBuffer, Int, Int) -> Void)?
-    var onRequestIDR: (() -> Void)?
+    var onSampleBuffer: ((CMSampleBuffer, Int, Int) -> Void)? {
+        didSet { assembler.onSampleBuffer = onSampleBuffer }
+    }
+    var onRequestIDR: (() -> Void)? {
+        didSet { assembler.onRequestIDR = onRequestIDR }
+    }
     var onTelemetry: ((UDPTelemetry) -> Void)?
 
     init?(bindSocket: Bool = true) {
@@ -719,7 +1004,7 @@ final class UDPVideoReceiver: @unchecked Sendable {
     }
 
     func invalidateSync() {
-        hasSyncedFirstIDR = false
+        assembler.invalidateSync()
     }
 
     func feedRawPacketForTest(_ packet: [UInt8], nowNs: UInt64) {
@@ -814,8 +1099,8 @@ final class UDPVideoReceiver: @unchecked Sendable {
         if slot.state == .readyWaitingOrder && slot.frameSeq == frameSeq {
             return
         }
-        if !hasSyncedFirstIDR && (flags & flagKeyFrame) == 0 && (flags & flagConfig) == 0 {
-            requestIDRLimited(nowNs: nowNs)
+        if !assembler.hasSyncedFirstIDR && (flags & flagKeyFrame) == 0 && (flags & flagConfig) == 0 {
+            assembler.requestIDRLimited(nowNs: nowNs)
             return
         }
         guard dataCount > 0, dataCount <= 1024 else { return }
@@ -907,9 +1192,9 @@ final class UDPVideoReceiver: @unchecked Sendable {
                 drainConsecutiveReadyFrames()
             } else {
                 // Out-of-order P-frame: NEVER skip across a missing reference frame!
-                if !hasSyncedFirstIDR {
+                if !assembler.hasSyncedFirstIDR {
                     slot.reset()
-                    requestIDRLimited(nowNs: nowNs)
+                    assembler.requestIDRLimited(nowNs: nowNs)
                 } else {
                     slot.state = .readyWaitingOrder
                     slot.createdAt = nowNs
@@ -924,7 +1209,10 @@ final class UDPVideoReceiver: @unchecked Sendable {
             lastVidW = vidW
             lastVidH = vidH
         }
-        processAnnexBFrame(length: totalLen, vidW: vidW, vidH: vidH, isKeyHint: isKeyHint)
+        if assembler.processAnnexBFrame(frameScratch, length: totalLen, vidW: vidW, vidH: vidH, isKeyHint: isKeyHint) {
+            framesInWindow += 1
+            deliveredTotal += 1
+        }
     }
 
     private func drainConsecutiveReadyFrames() {
@@ -956,8 +1244,8 @@ final class UDPVideoReceiver: @unchecked Sendable {
         }
         droppedTotal += UInt64(max(1, clearedCount))
         corruptGapsPrevented += 1
-        hasSyncedFirstIDR = false
-        requestIDRLimited(nowNs: nowNs)
+        assembler.hasSyncedFirstIDR = false
+        assembler.requestIDRLimited(nowNs: nowNs)
     }
 
     private func pruneStaleBuckets(nowNs: UInt64) {
@@ -974,13 +1262,6 @@ final class UDPVideoReceiver: @unchecked Sendable {
         }
         guard hasStale || readyCount > 8 else { return }
         triggerGapRecovery(nowNs: nowNs, preserveFreshIDRs: true)
-    }
-
-    private func requestIDRLimited(nowNs: UInt64) {
-        if nowNs &- lastPLIRequestNs > 250_000_000 { // max once per 250ms to avoid IDR storms on slow links
-            lastPLIRequestNs = nowNs
-            onRequestIDR?()
-        }
     }
 
     private func emitTelemetryIfDue(nowNs: UInt64) {
@@ -1005,162 +1286,257 @@ final class UDPVideoReceiver: @unchecked Sendable {
         )
         onTelemetry?(telem)
     }
+}
 
-    private func processAnnexBFrame(length: Int, vidW: Int, vidH: Int, isKeyHint: Bool) {
-        parseAnnexBNALURanges(frameScratch, count: length, into: &naluRanges)
-        guard !naluRanges.isEmpty else { return }
+// MARK: - Local Stream Video Receiver (UDPV 18B BE over Forwarded TCP _vid)
 
-        var newParamSets = false
-        sliceNaluRanges.removeAll(keepingCapacity: true)
-        var containsIDR = isKeyHint
+struct StreamVideoFrameHeader: Equatable {
+    let frameSeq: UInt32
+    let flags: UInt8
+    let rot: Int
+    let vidW: Int
+    let vidH: Int
+    let payloadLen: Int
 
-        for range in naluRanges where range.length > 0 {
-            let naluType = frameScratch[range.start] & 0x1F
-            if naluType == 7 { // SPS
-                if !byteRangeEqualsArray(frameScratch, start: range.start, len: range.length, to: cachedSPS) {
-                    copyByteRange(frameScratch, start: range.start, len: range.length, into: &cachedSPS)
-                    newParamSets = true
-                }
-            } else if naluType == 8 { // PPS
-                if !byteRangeEqualsArray(frameScratch, start: range.start, len: range.length, to: cachedPPS) {
-                    copyByteRange(frameScratch, start: range.start, len: range.length, into: &cachedPPS)
-                    newParamSets = true
-                }
+    static func parse(from hdr: [UInt8]) -> StreamVideoFrameHeader? {
+        guard hdr.count >= streamVideoHeaderSize else { return nil }
+        guard readUInt32BE(hdr, 0) == udpStreamMagicVideo else { return nil }
+        let frameSeq = readUInt32BE(hdr, 4)
+        let flags = hdr[8]
+        let rot = Int(hdr[9] & 0x03)
+        let vidW = Int(readUInt16BE(hdr, 10))
+        let vidH = Int(readUInt16BE(hdr, 12))
+        let payloadLen = Int(readUInt32BE(hdr, 14))
+        return StreamVideoFrameHeader(
+            frameSeq: frameSeq,
+            flags: flags,
+            rot: rot,
+            vidW: vidW,
+            vidH: vidH,
+            payloadLen: payloadLen
+        )
+    }
+}
+
+func parseUDPEAudioStatus(payload16 payload: [UInt8]) -> RemoteAudioStatus? {
+    guard payload.count >= 16 else { return nil }
+    let w0 = readUInt32BE(payload, 0)
+    let w1 = readUInt32BE(payload, 4)
+    let w2 = readUInt32BE(payload, 8)
+    return RemoteAudioStatus(
+        mediaMode: Int(w0 & 0xFF),
+        callMode: Int((w0 >> 8) & 0xFF),
+        inCallDetected: ((w0 >> 16) & 0xFF) != 0,
+        micUplinkState: Int((w0 >> 24) & 0xFF),
+        feedbackTripped: (w1 & 0x01) != 0,
+        captureBackend: Int((w1 >> 8) & 0xFF),
+        syncDelayMs: Int((w1 >> 16) & 0xFFFF),
+        sourceRotation: Int(w2 & 0x03)
+    )
+}
+
+final class StreamVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
+    private let port: UInt16
+    private let assembler = H264SampleAssembler()
+    private let stateLock = NSLock()
+    private var sockFD: Int32 = -1
+    private var running = true
+    private let loopDoneSem = DispatchSemaphore(value: 0)
+
+    private var frameScratch = [UInt8](repeating: 0, count: 512 * 1024)
+    private var framesInWindow = 0
+    private var bytesInWindow = 0
+    private var deliveredTotal: UInt64 = 0
+    private var lastStatsNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    private var lastVidW = 0
+    private var lastVidH = 0
+
+    var onSampleBuffer: ((CMSampleBuffer, Int, Int) -> Void)? {
+        didSet { assembler.onSampleBuffer = onSampleBuffer }
+    }
+    var onRequestIDR: (() -> Void)? {
+        didSet { assembler.onRequestIDR = onRequestIDR }
+    }
+    var onTelemetry: ((UDPTelemetry) -> Void)?
+
+    init(port: UInt16) {
+        self.port = port
+    }
+
+    func start() {
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            self?.connectAndReceiveLoop()
+        }
+    }
+
+    func stop() {
+        stateLock.lock()
+        if !running {
+            stateLock.unlock()
+            return
+        }
+        running = false
+        let fd = sockFD
+        stateLock.unlock()
+
+        if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+        }
+        _ = loopDoneSem.wait(timeout: .now() + .milliseconds(250))
+
+        stateLock.lock()
+        let finalFD = sockFD
+        sockFD = -1
+        stateLock.unlock()
+        if finalFD >= 0 {
+            Darwin.close(finalFD)
+        }
+    }
+
+    func invalidateSync() {
+        assembler.invalidateSync()
+    }
+
+    private func isRunning() -> Bool {
+        stateLock.lock()
+        let r = running
+        stateLock.unlock()
+        return r
+    }
+
+    private func connectOnce() -> Int32? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var rcvBuf: Int32 = 4 * 1024 * 1024
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+
+        var tv = timeval(tv_sec: 0, tv_usec: 300_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        _ = "127.0.0.1".withCString { inet_pton(AF_INET, $0, &addr.sin_addr) }
+
+        let res = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard res == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    private func readExact(fd: Int32, into buf: inout [UInt8], count: Int) -> Bool {
+        if buf.count < count {
+            buf = [UInt8](repeating: 0, count: max(count, buf.count * 2))
+        }
+        var got = 0
+        while got < count {
+            if !isRunning() { return false }
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.recv(fd, base + got, count - got, 0)
+            }
+            if n > 0 {
+                got += n
+            } else if n == 0 {
+                return false
             } else {
-                if naluType == 5 { containsIDR = true }
-                sliceNaluRanges.append(range)
+                let err = errno
+                if err == EAGAIN || err == EWOULDBLOCK || err == EINTR {
+                    continue
+                }
+                return false
             }
         }
+        return true
+    }
 
-        if (newParamSets || formatDesc == nil), !cachedSPS.isEmpty, !cachedPPS.isEmpty {
-            var newDesc: CMVideoFormatDescription?
-            let spsCount = cachedSPS.count
-            let ppsCount = cachedPPS.count
-            let st = cachedSPS.withUnsafeBufferPointer { spsRaw in
-                cachedPPS.withUnsafeBufferPointer { ppsRaw -> OSStatus in
-                    guard let spsPtr = spsRaw.baseAddress, let ppsPtr = ppsRaw.baseAddress else {
-                        return kCMFormatDescriptionError_InvalidParameter
-                    }
-                    var ptrs: [UnsafePointer<UInt8>] = [spsPtr, ppsPtr]
-                    var sizes: [Int] = [spsCount, ppsCount]
-                    return CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                        allocator: kCFAllocatorDefault,
-                        parameterSetCount: 2,
-                        parameterSetPointers: &ptrs,
-                        parameterSetSizes: &sizes,
-                        nalUnitHeaderLength: 4,
-                        formatDescriptionOut: &newDesc
-                    )
-                }
+    private func connectAndReceiveLoop() {
+        defer { loopDoneSem.signal() }
+        let deadline = Date().addingTimeInterval(5.0)
+        var hdr = [UInt8](repeating: 0, count: streamVideoHeaderSize)
+
+        while isRunning() && Date() < deadline {
+            guard let fd = connectOnce() else {
+                Thread.sleep(forTimeInterval: 0.08)
+                continue
             }
-            if st == noErr, let desc = newDesc {
-                formatDesc = desc
-                if newParamSets {
-                    hasSyncedFirstIDR = false
-                }
-            }
-        }
 
-        guard !sliceNaluRanges.isEmpty, let desc = formatDesc else { return }
-
-        if !hasSyncedFirstIDR {
-            if !containsIDR {
-                requestIDRLimited(nowNs: DispatchTime.now().uptimeNanoseconds)
+            stateLock.lock()
+            if !running {
+                stateLock.unlock()
+                Darwin.close(fd)
                 return
             }
-            hasSyncedFirstIDR = true
-        }
+            sockFD = fd
+            stateLock.unlock()
 
-        var totalBytes = 0
-        for r in sliceNaluRanges {
-            totalBytes += 4 + r.length
-        }
-        if avccScratch.count < totalBytes {
-            avccScratch = [UInt8](repeating: 0, count: max(totalBytes, avccScratch.count * 2))
-        }
+            var gotAnyFrame = false
+            while isRunning() {
+                guard readExact(fd: fd, into: &hdr, count: streamVideoHeaderSize) else { break }
+                guard let vHdr = StreamVideoFrameHeader.parse(from: hdr) else { break }
+                let payloadLen = vHdr.payloadLen
+                guard payloadLen > 0, payloadLen <= 16 * 1024 * 1024 else { break }
 
-        var writePos = 0
-        avccScratch.withUnsafeMutableBufferPointer { dstRaw in
-            frameScratch.withUnsafeBufferPointer { srcRaw in
-                guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
-                for r in sliceNaluRanges {
-                    let uLen = UInt32(r.length)
-                    dstBase[writePos] = UInt8((uLen >> 24) & 0xFF)
-                    dstBase[writePos + 1] = UInt8((uLen >> 16) & 0xFF)
-                    dstBase[writePos + 2] = UInt8((uLen >> 8) & 0xFF)
-                    dstBase[writePos + 3] = UInt8(uLen & 0xFF)
-                    writePos += 4
-                    memcpy(dstBase + writePos, srcBase + r.start, r.length)
-                    writePos += r.length
+                guard readExact(fd: fd, into: &frameScratch, count: payloadLen) else { break }
+                gotAnyFrame = true
+                bytesInWindow += streamVideoHeaderSize + payloadLen
+                if vHdr.vidW > 0 && vHdr.vidH > 0 {
+                    lastVidW = vHdr.vidW
+                    lastVidH = vHdr.vidH
+                }
+
+                let isKey = (vHdr.flags & flagKeyFrame) != 0
+                if assembler.processAnnexBFrame(frameScratch, length: payloadLen, vidW: vHdr.vidW, vidH: vHdr.vidH, isKeyHint: isKey) {
+                    framesInWindow += 1
+                    deliveredTotal += 1
+                }
+
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let elapsed = nowNs &- lastStatsNs
+                if elapsed >= 1_000_000_000 {
+                    let secs = Double(elapsed) / 1_000_000_000.0
+                    let fps = Int((Double(framesInWindow) / secs).rounded())
+                    let mbps = (Double(bytesInWindow) * 8.0) / (secs * 1_000_000.0)
+                    framesInWindow = 0
+                    bytesInWindow = 0
+                    lastStatsNs = nowNs
+                    onTelemetry?(UDPTelemetry(
+                        fps: fps,
+                        mbps: mbps,
+                        fecRecovered: 0,
+                        droppedFrames: 0,
+                        corruptGaps: 0,
+                        deliveredFrames: deliveredTotal,
+                        videoWidth: lastVidW,
+                        videoHeight: lastVidH
+                    ))
                 }
             }
-        }
 
-        var blockBuf: CMBlockBuffer?
-        let bStatus = CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault,
-            memoryBlock: nil,
-            blockLength: totalBytes,
-            blockAllocator: kCFAllocatorDefault,
-            customBlockSource: nil,
-            offsetToData: 0,
-            dataLength: totalBytes,
-            flags: kCMBlockBufferAssureMemoryNowFlag,
-            blockBufferOut: &blockBuf
-        )
-        guard bStatus == kCMBlockBufferNoErr, let blockBuf else { return }
-
-        let copyStatus = avccScratch.withUnsafeBufferPointer { raw -> OSStatus in
-            guard let base = raw.baseAddress else { return -1 }
-            return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: blockBuf, offsetIntoDestination: 0, dataLength: totalBytes)
-        }
-        guard copyStatus == kCMBlockBufferNoErr else { return }
-
-        var pts = CMClockGetTime(CMClockGetHostTimeClock())
-        if lastPTS.isValid && CMTimeCompare(pts, lastPTS) <= 0 {
-            pts = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 1_000_000))
-        }
-        lastPTS = pts
-        var timing = CMSampleTimingInfo(
-            duration: .invalid,
-            presentationTimeStamp: pts,
-            decodeTimeStamp: .invalid
-        )
-
-        var sampleBuf: CMSampleBuffer?
-        var sampleSize = totalBytes
-        let sStatus = CMSampleBufferCreateReady(
-            allocator: kCFAllocatorDefault,
-            dataBuffer: blockBuf,
-            formatDescription: desc,
-            sampleCount: 1,
-            sampleTimingEntryCount: 1,
-            sampleTimingArray: &timing,
-            sampleSizeEntryCount: 1,
-            sampleSizeArray: &sampleSize,
-            sampleBufferOut: &sampleBuf
-        )
-        guard sStatus == noErr, let sampleBuf else { return }
-
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuf, createIfNecessary: true) {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(
-                dict,
-                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-            )
-            if !containsIDR {
-                CFDictionarySetValue(
-                    dict,
-                    Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
-                    Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-                )
+            stateLock.lock()
+            if sockFD == fd {
+                sockFD = -1
             }
-        }
+            stateLock.unlock()
+            Darwin.close(fd)
 
-        framesInWindow += 1
-        deliveredTotal += 1
-        onSampleBuffer?(sampleBuf, vidW, vidH)
+            if gotAnyFrame || !isRunning() {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.08)
+        }
     }
 }
 
@@ -1387,6 +1763,104 @@ func runInputCoalescingCheck() -> Bool {
     return true
 }
 
+func runProtocolV4Check() -> Bool {
+    // 1. UDPV 18B header parse + H264SampleAssembler check
+    let sps: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x80, 0x0A, 0xDA, 0x03, 0xA0, 0x3C, 0x68, 0x06, 0xD0, 0xA1, 0x35]
+    let pps: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x06, 0xE2]
+    let idr: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xA0]
+    let frameBytes = sps + pps + idr
+    let plen = UInt32(frameBytes.count)
+    let udpvHdr: [UInt8] = [
+        0x55, 0x44, 0x50, 0x56, // "UDPV"
+        0x00, 0x00, 0x00, 0x07, // seq = 7
+        0x03,                   // flags = CONFIG | KEY
+        0x02,                   // rot = 2
+        0x05, 0xA0,             // vidW = 1440
+        0x0B, 0x90,             // vidH = 2960
+        UInt8((plen >> 24) & 0xFF), UInt8((plen >> 16) & 0xFF), UInt8((plen >> 8) & 0xFF), UInt8(plen & 0xFF),
+    ]
+    guard let vHdr = StreamVideoFrameHeader.parse(from: udpvHdr),
+          vHdr.frameSeq == 7,
+          vHdr.flags == 0x03,
+          vHdr.rot == 2,
+          vHdr.vidW == 1440,
+          vHdr.vidH == 2960,
+          vHdr.payloadLen == frameBytes.count else {
+        return false
+    }
+    let assembler = H264SampleAssembler()
+    var emitted = 0
+    assembler.onSampleBuffer = { _, w, h in
+        if w == 1440 && h == 2960 { emitted += 1 }
+    }
+    guard assembler.processAnnexBFrame(frameBytes, length: frameBytes.count, vidW: vHdr.vidW, vidH: vHdr.vidH, isKeyHint: true),
+          emitted == 1 else {
+        return false
+    }
+
+    // 2. Control cmds 20/21/22 wire serialization (24B BE each)
+    let delayMs: UInt32 = 45
+    let flags: UInt32 = 0x01 | 0x02 | 0x04 | 0x08 // 0x0F
+    let p3Audio = (delayMs & 0xFFFF) | ((flags & 0xFFFF) << 16)
+    let cmds = ContiguousArray<ControlEvent>([
+        ControlEvent(seq: 1, cmd: cmdSetAudioConfig, p1: 1, p2: 2, p3: p3Audio),
+        ControlEvent(seq: 2, cmd: cmdSetAudioSyncOffset, p1: 60, p2: 0, p3: 0),
+        ControlEvent(seq: 3, cmd: cmdSetOrientation, p1: 3, p2: 1, p3: 0),
+    ])
+    var txBuf = [UInt8](repeating: 0, count: 128)
+    let txLen = ControlEventRing.serialize(cmds, into: &txBuf)
+    guard txLen == 72,
+          readUInt32BE(txBuf, 0) == udpMagicCtrl,
+          readUInt32BE(txBuf, 8) == 20,
+          readUInt32BE(txBuf, 12) == 1,
+          readUInt32BE(txBuf, 16) == 2,
+          readUInt32BE(txBuf, 20) == 0x000F_002D,
+          readUInt32BE(txBuf, 32) == 21,
+          readUInt32BE(txBuf, 36) == 60,
+          readUInt32BE(txBuf, 56) == 22,
+          readUInt32BE(txBuf, 60) == 3,
+          readUInt32BE(txBuf, 64) == 1 else {
+        return false
+    }
+
+    // 3. REPLY_AUDIO_STATUS (UDPE 16B payload after magic) parse
+    let w0: UInt32 = 1 | (2 << 8) | (1 << 16) | (3 << 24)
+    let w1: UInt32 = 1 | (2 << 8) | (45 << 16)
+    let w2: UInt32 = 3
+    let udpePayload: [UInt8] = [
+        UInt8((w0 >> 24) & 0xFF), UInt8((w0 >> 16) & 0xFF), UInt8((w0 >> 8) & 0xFF), UInt8(w0 & 0xFF),
+        UInt8((w1 >> 24) & 0xFF), UInt8((w1 >> 16) & 0xFF), UInt8((w1 >> 8) & 0xFF), UInt8(w1 & 0xFF),
+        UInt8((w2 >> 24) & 0xFF), UInt8((w2 >> 16) & 0xFF), UInt8((w2 >> 8) & 0xFF), UInt8(w2 & 0xFF),
+        0, 0, 0, 0,
+    ]
+    guard let status = parseUDPEAudioStatus(payload16: udpePayload),
+          status.mediaMode == 1,
+          status.callMode == 2,
+          status.inCallDetected,
+          status.micUplinkState == 3,
+          status.feedbackTripped,
+          status.captureBackend == 2,
+          status.syncDelayMs == 45,
+          status.sourceRotation == 3 else {
+        return false
+    }
+
+    // 4. Backward-compatible MirrorPreferences decode from v3.8 JSON
+    let v38Json = #"{"engine":"usb","turnScreenOff":true,"smoothMode":false,"alwaysOnTop":true,"enableAudio":true,"autoSyncClipboard":true}"#
+    guard let jsonData = v38Json.data(using: .utf8),
+          let decoded = try? JSONDecoder().decode(MirrorPreferences.self, from: jsonData),
+          decoded.resolvedMode == .usb,
+          decoded.mediaAudioMode == 2,
+          decoded.callAudioMode == 0,
+          decoded.audioSyncDelayMs == 25,
+          !decoded.usbUseScrcpyFallback,
+          !decoded.wifiFullUseScrcpy else {
+        return false
+    }
+
+    return true
+}
+
 // MARK: - Loopback TCP Control Client (via adb forward)
 
 final class ADBControlClient: @unchecked Sendable {
@@ -1401,6 +1875,7 @@ final class ADBControlClient: @unchecked Sendable {
 
     var onClipboardReceived: ((String) -> Void)?
     var onPongReceived: ((UInt32) -> Void)?
+    var onAudioStatusReceived: ((RemoteAudioStatus) -> Void)?
 
     private init(sockFD: Int32) {
         self.sockFD = sockFD
@@ -1532,6 +2007,10 @@ final class ADBControlClient: @unchecked Sendable {
                 guard let seqBuf = readExact(count: 4) else { break }
                 let pongSeq = readUInt32BE(seqBuf, 0)
                 onPongReceived?(pongSeq)
+            } else if magic == replyMagicAudioStatus {
+                guard let payload = readExact(count: 16),
+                      let status = parseUDPEAudioStatus(payload16: payload) else { break }
+                onAudioStatusReceived?(status)
             } else {
                 break
             }
@@ -1685,6 +2164,38 @@ final class ADBControlClient: @unchecked Sendable {
         sendTextPacket(cmd: cmdSetClipboard, text: text)
     }
 
+    func sendAudioConfig(
+        mediaMode: Int,
+        callMode: Int,
+        syncDelayMs: Int,
+        micUplink: Bool,
+        preferPcm: Bool,
+        autoCallDetect: Bool = true,
+        preferBtHfp: Bool
+    ) {
+        let m = UInt32(max(0, min(2, mediaMode)))
+        let c = UInt32(max(0, min(2, callMode)))
+        let d = UInt32(max(0, min(150, syncDelayMs))) & 0xFFFF
+        var flags: UInt32 = 0
+        if micUplink { flags |= 0x01 }
+        if preferPcm { flags |= 0x02 }
+        if autoCallDetect { flags |= 0x04 }
+        if preferBtHfp { flags |= 0x08 }
+        let p3 = d | (flags << 16)
+        sendPacket(cmd: cmdSetAudioConfig, p1: m, p2: c, p3: p3)
+    }
+
+    func sendAudioSyncOffset(syncDelayMs: Int) {
+        let d = UInt32(max(0, min(150, syncDelayMs)))
+        sendPacket(cmd: cmdSetAudioSyncOffset, p1: d, p2: 0, p3: 0)
+    }
+
+    func sendOrientationMode(mode: Int, forceIgnoreApp: Bool) {
+        let m = UInt32(max(0, min(5, mode)))
+        let p2: UInt32 = forceIgnoreApp ? 1 : 0
+        sendPacket(cmd: cmdSetOrientation, p1: m, p2: p2, p3: 0)
+    }
+
     private func sendTextPacket(cmd: UInt32, text: String) {
         let utf8 = Array(text.utf8.prefix(16384))
         guard !utf8.isEmpty else { return }
@@ -1802,6 +2313,11 @@ private final class ToastView: NSView {
 private final class VideoCanvasView: NSView {
     let displayLayer = AVSampleBufferDisplayLayer()
     var videoAspect: CGFloat = 1440.0 / 2960.0
+    var rotQuarter: Int = 0 {
+        didSet {
+            applyRotationLayout()
+        }
+    }
 
     var onPointerEvent: ((UInt32, Int, Int) -> Void)?
     var onPinchEvent: ((UInt32, Int, Int, Int, Int) -> Void)?
@@ -1878,9 +2394,21 @@ private final class VideoCanvasView: NSView {
 
     override func layout() {
         super.layout()
+        applyRotationLayout()
+    }
+
+    func applyRotationLayout() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        displayLayer.frame = bounds
+        let r = rotQuarter & 3
+        let isOdd = (r & 1) == 1
+        let layerW = isOdd ? bounds.height : bounds.width
+        let layerH = isOdd ? bounds.width : bounds.height
+        displayLayer.bounds = CGRect(x: 0, y: 0, width: max(0, layerW), height: max(0, layerH))
+        displayLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        displayLayer.transform = (r == 0)
+            ? CATransform3DIdentity
+            : CATransform3DMakeRotation(-CGFloat(r) * (.pi * 0.5), 0, 0, 1)
         CATransaction.commit()
     }
 
@@ -1909,7 +2437,7 @@ private final class VideoCanvasView: NSView {
 
     private func mappedPoint(from event: NSEvent) -> (nx: Int, ny: Int, inside: Bool) {
         let pt = convert(event.locationInWindow, from: nil)
-        return mapViewPointToNormalized(pt, in: bounds, videoAspect: videoAspect)
+        return mapViewPointToNormalized(pt, in: bounds, videoAspect: videoAspect, rotQuarter: rotQuarter)
     }
 
     private func updatePinchDots(nx0: Int, ny0: Int, nx1: Int, ny1: Int, visible: Bool) {
@@ -1919,13 +2447,15 @@ private final class VideoCanvasView: NSView {
         pinchDot1.isHidden = !visible
         if visible {
             let vRect = computeVideoRect(in: bounds, videoAspect: videoAspect)
+            let p0 = forwardRotateNormalized(nx: nx0, ny: ny0, rotQuarter: rotQuarter)
+            let p1 = forwardRotateNormalized(nx: nx1, ny: ny1, rotQuarter: rotQuarter)
             pinchDot0.position = CGPoint(
-                x: vRect.minX + (CGFloat(nx0) / 65535.0) * vRect.width,
-                y: vRect.maxY - (CGFloat(ny0) / 65535.0) * vRect.height
+                x: vRect.minX + p0.u * vRect.width,
+                y: vRect.maxY - p0.v * vRect.height
             )
             pinchDot1.position = CGPoint(
-                x: vRect.minX + (CGFloat(nx1) / 65535.0) * vRect.width,
-                y: vRect.maxY - (CGFloat(ny1) / 65535.0) * vRect.height
+                x: vRect.minX + p1.u * vRect.width,
+                y: vRect.maxY - p1.v * vRect.height
             )
         }
         CATransaction.commit()
@@ -1999,10 +2529,11 @@ private final class VideoCanvasView: NSView {
         let mapped = mappedPoint(from: event)
         guard mapped.inside else { return }
         let scale: Double = event.hasPreciseScrollingDeltas ? 0.08 : 1.0
-        let vMilli = Int32((event.scrollingDeltaY * scale * 1000.0).rounded())
-        let hMilli = Int32((-event.scrollingDeltaX * scale * 1000.0).rounded())
-        if vMilli != 0 || hMilli != 0 {
-            onScrollEvent?(mapped.nx, mapped.ny, vMilli, hMilli)
+        let vRaw = Int32((event.scrollingDeltaY * scale * 1000.0).rounded())
+        let hRaw = Int32((-event.scrollingDeltaX * scale * 1000.0).rounded())
+        let rotated = rotateScrollDelta(hMilli: hRaw, vMilli: vRaw, rotQuarter: rotQuarter)
+        if rotated.vMilli != 0 || rotated.hMilli != 0 {
+            onScrollEvent?(mapped.nx, mapped.ny, rotated.vMilli, rotated.hMilli)
         }
     }
 
@@ -2076,12 +2607,415 @@ private final class VideoCanvasView: NSView {
     }
 }
 
-// MARK: - UDP Mirror Window Controller
+// MARK: - Toolbar Popover Controllers (Audio 3-Mode & Independent Rotation)
+
+private final class AudioControlPopoverController: NSViewController {
+    private var prefs: MirrorPreferences
+    private var remoteStatus: RemoteAudioStatus
+
+    var onConfigChanged: ((Int, Int, Int, Bool, Bool) -> Void)? // media, call, delay, mic, btHfp
+    var onDelayChanged: ((Int) -> Void)?
+    var onResetFeedbackGuard: (() -> Void)?
+
+    private var statusBadge: NSTextField!
+    private var mediaSegment: NSSegmentedControl!
+    private var callSegment: NSSegmentedControl!
+    private var delaySlider: NSSlider!
+    private var delayValueLabel: NSTextField!
+    private var micCheck: NSButton!
+    private var btHfpCheck: NSButton!
+    private var micStatusLabel: NSTextField!
+    private var backendStatusLabel: NSTextField!
+    private var feedbackBox: NSView!
+    private var feedbackLabel: NSTextField!
+
+    init(prefs: MirrorPreferences, remoteStatus: RemoteAudioStatus) {
+        self.prefs = prefs
+        self.remoteStatus = remoteStatus
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 328, height: 300))
+        self.view = root
+
+        let titleLabel = NSTextField(labelWithString: "🔊 Âm thanh 3 chế độ")
+        titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+
+        statusBadge = NSTextField(labelWithString: "")
+        statusBadge.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        statusBadge.alignment = .right
+
+        let hdrRow = NSStackView(views: [titleLabel, statusBadge])
+        hdrRow.orientation = .horizontal
+        hdrRow.alignment = .centerY
+        hdrRow.distribution = .equalSpacing
+
+        let mediaLbl = NSTextField(labelWithString: "Media (Nhạc / Video / Game)")
+        mediaLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        mediaLbl.textColor = .secondaryLabelColor
+
+        mediaSegment = NSSegmentedControl(
+            labels: ["Máy gốc", "Đồng bộ 2 máy", "Chỉ Mac"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(onMediaModeChanged)
+        )
+        mediaSegment.controlSize = .small
+        mediaSegment.segmentStyle = .rounded
+
+        let callLbl = NSTextField(labelWithString: "Đàm thoại (Cuộc gọi / Zalo / Meet)")
+        callLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        callLbl.textColor = .secondaryLabelColor
+
+        callSegment = NSSegmentedControl(
+            labels: ["Máy gốc", "Đồng bộ 2 máy", "Chỉ Mac"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(onCallModeChanged)
+        )
+        callSegment.controlSize = .small
+        callSegment.segmentStyle = .rounded
+
+        let delayTitle = NSTextField(labelWithString: "Đồng bộ loa máy (Android 11–12):")
+        delayTitle.font = NSFont.systemFont(ofSize: 11)
+        delayTitle.textColor = .secondaryLabelColor
+
+        delayValueLabel = NSTextField(labelWithString: "25 ms")
+        delayValueLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        delayValueLabel.alignment = .right
+
+        let delayHdr = NSStackView(views: [delayTitle, delayValueLabel])
+        delayHdr.orientation = .horizontal
+        delayHdr.distribution = .equalSpacing
+
+        delaySlider = NSSlider(value: Double(prefs.audioSyncDelayMs), minValue: 0, maxValue: 150, target: self, action: #selector(onDelaySliderChanged))
+        delaySlider.isContinuous = true
+        delaySlider.controlSize = .small
+
+        micCheck = NSButton(checkboxWithTitle: "🎤 Gửi Mic Mac lên điện thoại (Uplink)", target: self, action: #selector(onMicOrBtToggled))
+        micCheck.controlSize = .small
+
+        btHfpCheck = NSButton(checkboxWithTitle: "🎧 Ưu tiên Bluetooth HFP (không cần root)", target: self, action: #selector(onMicOrBtToggled))
+        btHfpCheck.controlSize = .small
+
+        micStatusLabel = NSTextField(wrappingLabelWithString: "")
+        micStatusLabel.font = NSFont.systemFont(ofSize: 10.5)
+        micStatusLabel.textColor = .secondaryLabelColor
+
+        backendStatusLabel = NSTextField(labelWithString: "")
+        backendStatusLabel.font = NSFont.systemFont(ofSize: 10.5)
+        backendStatusLabel.textColor = .tertiaryLabelColor
+
+        feedbackBox = NSView()
+        feedbackBox.wantsLayer = true
+        feedbackBox.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.16).cgColor
+        feedbackBox.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.6).cgColor
+        feedbackBox.layer?.borderWidth = 1
+        feedbackBox.layer?.cornerRadius = 8
+
+        feedbackLabel = NSTextField(wrappingLabelWithString: "⚠️ Feedback Safety Guard: đã ngắt loa máy gốc để chống hú âm!")
+        feedbackLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        feedbackLabel.textColor = .systemOrange
+
+        let resetBtn = NSButton(title: "Đặt lại", target: self, action: #selector(onResetGuardClicked))
+        resetBtn.bezelStyle = .rounded
+        resetBtn.controlSize = .mini
+
+        let fbRow = NSStackView(views: [feedbackLabel, resetBtn])
+        fbRow.orientation = .horizontal
+        fbRow.alignment = .centerY
+        fbRow.spacing = 6
+        fbRow.translatesAutoresizingMaskIntoConstraints = false
+        feedbackBox.addSubview(fbRow)
+        NSLayoutConstraint.activate([
+            fbRow.topAnchor.constraint(equalTo: feedbackBox.topAnchor, constant: 6),
+            fbRow.bottomAnchor.constraint(equalTo: feedbackBox.bottomAnchor, constant: -6),
+            fbRow.leadingAnchor.constraint(equalTo: feedbackBox.leadingAnchor, constant: 8),
+            fbRow.trailingAnchor.constraint(equalTo: feedbackBox.trailingAnchor, constant: -8),
+        ])
+
+        let sep1 = NSBox(); sep1.boxType = .separator
+        let sep2 = NSBox(); sep2.boxType = .separator
+
+        let stack = NSStackView(views: [
+            hdrRow, sep1,
+            mediaLbl, mediaSegment,
+            callLbl, callSegment,
+            delayHdr, delaySlider,
+            sep2,
+            micCheck, btHfpCheck, micStatusLabel, backendStatusLabel,
+            feedbackBox
+        ])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 7
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            stack.widthAnchor.constraint(equalToConstant: 300),
+            hdrRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            mediaSegment.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            callSegment.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            delayHdr.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            delaySlider.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            feedbackBox.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep1.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep2.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+
+        syncUI()
+    }
+
+    func updateState(prefs: MirrorPreferences, remoteStatus: RemoteAudioStatus) {
+        self.prefs = prefs
+        self.remoteStatus = remoteStatus
+        if isViewLoaded {
+            syncUI()
+        }
+    }
+
+    private func syncUI() {
+        let effMedia = prefs.enableAudio ? max(0, min(2, prefs.mediaAudioMode)) : 0
+        let effCall = prefs.enableAudio ? max(0, min(2, prefs.callAudioMode)) : 0
+        mediaSegment.selectedSegment = effMedia
+        callSegment.selectedSegment = effCall
+        delaySlider.integerValue = prefs.audioSyncDelayMs
+        delayValueLabel.stringValue = "\(prefs.audioSyncDelayMs) ms"
+        micCheck.state = prefs.micUplinkEnabled ? .on : .off
+        btHfpCheck.state = prefs.preferBtHfp ? .on : .off
+
+        if remoteStatus.inCallDetected {
+            statusBadge.stringValue = "📞 Đang đàm thoại"
+            statusBadge.textColor = .systemGreen
+        } else if effMedia > 0 {
+            statusBadge.stringValue = "🎵 Media"
+            statusBadge.textColor = .systemCyan
+        } else {
+            statusBadge.stringValue = "Tắt"
+            statusBadge.textColor = .secondaryLabelColor
+        }
+
+        micStatusLabel.stringValue = remoteStatus.micStateLabel
+        micStatusLabel.textColor = (remoteStatus.micUplinkState == 3) ? .systemOrange : .secondaryLabelColor
+        backendStatusLabel.stringValue = "Nguồn thu: \(remoteStatus.backendLabel) • Trễ: \(remoteStatus.syncDelayMs) ms"
+        feedbackBox.isHidden = !remoteStatus.feedbackTripped
+    }
+
+    @objc private func onMediaModeChanged() {
+        let m = max(0, min(2, mediaSegment.selectedSegment))
+        let c = max(0, min(2, callSegment.selectedSegment))
+        onConfigChanged?(m, c, delaySlider.integerValue, micCheck.state == .on, btHfpCheck.state == .on)
+    }
+
+    @objc private func onCallModeChanged() {
+        let m = max(0, min(2, mediaSegment.selectedSegment))
+        let c = max(0, min(2, callSegment.selectedSegment))
+        onConfigChanged?(m, c, delaySlider.integerValue, micCheck.state == .on, btHfpCheck.state == .on)
+    }
+
+    @objc private func onDelaySliderChanged() {
+        let val = max(0, min(150, delaySlider.integerValue))
+        delayValueLabel.stringValue = "\(val) ms"
+        onDelayChanged?(val)
+    }
+
+    @objc private func onMicOrBtToggled() {
+        let m = max(0, min(2, mediaSegment.selectedSegment))
+        let c = max(0, min(2, callSegment.selectedSegment))
+        onConfigChanged?(m, c, delaySlider.integerValue, micCheck.state == .on, btHfpCheck.state == .on)
+    }
+
+    @objc private func onResetGuardClicked() {
+        onResetFeedbackGuard?()
+    }
+}
+
+private final class OrientationControlPopoverController: NSViewController {
+    private var prefs: MirrorPreferences
+    private var sourceRotation: Int
+
+    var onModeSelected: ((Int, Bool) -> Void)?
+    var onLocalRotateDelta: ((Int) -> Void)?
+    var onLocalRotateReset: (() -> Void)?
+
+    private var sourceLabel: NSTextField!
+    private var mainSegment: NSSegmentedControl!
+    private var revPortraitBtn: NSButton!
+    private var revLandscapeBtn: NSButton!
+    private var localAngleLabel: NSTextField!
+    private var forceIgnoreCheck: NSButton!
+
+    init(prefs: MirrorPreferences, sourceRotation: Int) {
+        self.prefs = prefs
+        self.sourceRotation = sourceRotation
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 210))
+        self.view = root
+
+        let titleLabel = NSTextField(labelWithString: "⟳ Chế độ xoay màn hình")
+        titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+
+        sourceLabel = NSTextField(labelWithString: "")
+        sourceLabel.font = NSFont.systemFont(ofSize: 11)
+        sourceLabel.textColor = .secondaryLabelColor
+        sourceLabel.alignment = .right
+
+        let hdrRow = NSStackView(views: [titleLabel, sourceLabel])
+        hdrRow.orientation = .horizontal
+        hdrRow.distribution = .equalSpacing
+
+        mainSegment = NSSegmentedControl(
+            labels: ["Theo gốc", "Độc lập", "Force Dọc", "Force Ngang"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(onMainSegmentChanged)
+        )
+        mainSegment.controlSize = .small
+        mainSegment.segmentStyle = .rounded
+
+        revPortraitBtn = NSButton(title: "Dọc ngược (180°)", target: self, action: #selector(onRevPortrait))
+        revPortraitBtn.bezelStyle = .rounded
+        revPortraitBtn.controlSize = .small
+
+        revLandscapeBtn = NSButton(title: "Ngang ngược (270°)", target: self, action: #selector(onRevLandscape))
+        revLandscapeBtn.bezelStyle = .rounded
+        revLandscapeBtn.controlSize = .small
+
+        let revRow = NSStackView(views: [revPortraitBtn, revLandscapeBtn])
+        revRow.orientation = .horizontal
+        revRow.spacing = 6
+
+        let localTitle = NSTextField(labelWithString: "Xoay khung Mac:")
+        localTitle.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+
+        let ccwBtn = NSButton(title: "↺ -90°", target: self, action: #selector(onRotateCCW))
+        ccwBtn.bezelStyle = .rounded
+        ccwBtn.controlSize = .small
+
+        let cwBtn = NSButton(title: "↻ +90°", target: self, action: #selector(onRotateCW))
+        cwBtn.bezelStyle = .rounded
+        cwBtn.controlSize = .small
+
+        let zeroBtn = NSButton(title: "0°", target: self, action: #selector(onRotateReset))
+        zeroBtn.bezelStyle = .rounded
+        zeroBtn.controlSize = .small
+
+        localAngleLabel = NSTextField(labelWithString: "0°")
+        localAngleLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        localAngleLabel.textColor = .secondaryLabelColor
+
+        let localRow = NSStackView(views: [localTitle, ccwBtn, cwBtn, zeroBtn, localAngleLabel])
+        localRow.orientation = .horizontal
+        localRow.alignment = .centerY
+        localRow.spacing = 5
+
+        forceIgnoreCheck = NSButton(checkboxWithTitle: "Ép app cứng đầu (bỏ qua khóa xoay của app)", target: self, action: #selector(onForceIgnoreToggled))
+        forceIgnoreCheck.controlSize = .small
+
+        let sep1 = NSBox(); sep1.boxType = .separator
+        let sep2 = NSBox(); sep2.boxType = .separator
+
+        let stack = NSStackView(views: [
+            hdrRow, sep1,
+            mainSegment, revRow,
+            sep2,
+            localRow, forceIgnoreCheck
+        ])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            stack.widthAnchor.constraint(equalToConstant: 296),
+            hdrRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            mainSegment.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep1.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep2.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+
+        syncUI()
+    }
+
+    func updateState(prefs: MirrorPreferences, sourceRotation: Int) {
+        self.prefs = prefs
+        self.sourceRotation = sourceRotation
+        if isViewLoaded {
+            syncUI()
+        }
+    }
+
+    private func syncUI() {
+        let mode = prefs.orientationMode
+        if mode >= 0 && mode <= 3 {
+            mainSegment.selectedSegment = mode
+        } else {
+            mainSegment.selectedSegment = -1
+        }
+        revPortraitBtn.bezelColor = (mode == OrientationMode.forceReversePortrait.rawValue) ? .controlAccentColor : nil
+        revLandscapeBtn.bezelColor = (mode == OrientationMode.forceReverseLandscape.rawValue) ? .controlAccentColor : nil
+
+        let srcDeg = (sourceRotation & 3) * 90
+        sourceLabel.stringValue = "Gốc máy: \(srcDeg)°"
+
+        let localDeg = prefs.effectiveLocalRot * 90
+        localAngleLabel.stringValue = "\(localDeg)°"
+        forceIgnoreCheck.state = prefs.forceIgnoreAppOrient ? .on : .off
+    }
+
+    @objc private func onMainSegmentChanged() {
+        let idx = mainSegment.selectedSegment
+        guard idx >= 0 && idx <= 3 else { return }
+        onModeSelected?(idx, forceIgnoreCheck.state == .on)
+    }
+
+    @objc private func onRevPortrait() {
+        onModeSelected?(OrientationMode.forceReversePortrait.rawValue, forceIgnoreCheck.state == .on)
+    }
+
+    @objc private func onRevLandscape() {
+        onModeSelected?(OrientationMode.forceReverseLandscape.rawValue, forceIgnoreCheck.state == .on)
+    }
+
+    @objc private func onRotateCCW() { onLocalRotateDelta?(-1) }
+    @objc private func onRotateCW() { onLocalRotateDelta?(1) }
+    @objc private func onRotateReset() { onLocalRotateReset?() }
+
+    @objc private func onForceIgnoreToggled() {
+        onModeSelected?(prefs.orientationMode, forceIgnoreCheck.state == .on)
+    }
+}
+
+// MARK: - Mirror Window Controller (UDP Wi-Fi + USB Native LMAX + Wi-Fi TCP)
 
 final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     private let device: DisplayDevice
     private let adbTarget: String
-    private let prefs: MirrorPreferences
+    private var prefs: MirrorPreferences
+    let transportMode: MirrorTransportMode
+    private let store: HistoryStore?
     private let macIP: String
     private let controlSocketName: String
 
@@ -2095,22 +3029,39 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     private var toastView: ToastView!
     private var toastHideWorkItem: DispatchWorkItem?
     private var telemetryLabel: NSTextField!
+    private var audioBtn: NSButton!
+    private var rotateBtn: NSButton!
     private var screenPowerBtn: NSButton!
     private var floatBtn: NSButton!
     private var fullScreenBtn: NSButton!
+
+    private var audioPopover: NSPopover?
+    private var audioPopoverVC: AudioControlPopoverController?
+    private var orientPopover: NSPopover?
+    private var orientPopoverVC: OrientationControlPopoverController?
 
     private var toolbarHeightConstraint: NSLayoutConstraint!
     private var canvasBottomConstraint: NSLayoutConstraint!
     private var canvasLeadingConstraint: NSLayoutConstraint!
     private var canvasTrailingConstraint: NSLayoutConstraint!
 
-    private var receiver: UDPVideoReceiver?
+    private var receiver: VideoReceiverProtocol?
+    private var audioReceiver: AudioReceiverProtocol?
+    private var micRecorder: AudioMicRecorder?
     private var ctrlClient: ADBControlClient?
-    private var forwardedPort: UInt16 = 0
+
+    private let portLock = NSLock()
+    private var forwardedCtrlPort: UInt16 = 0
+    private var forwardedVidPort: UInt16 = 0
+    private var forwardedAudPort: UInt16 = 0
+
     private var serverProcess: Process?
     private var keepaliveTimer: Timer?
     private var fileExplorer: VMFileExplorerController?
+    private var rawVideoAspect: CGFloat = 1440.0 / 2960.0
     private var currentVideoAspect: CGFloat = 1440.0 / 2960.0
+    private var remoteAudioStatus = RemoteAudioStatus()
+    private var lastFeedbackTripped = false
     private var isScreenOn: Bool
     private var isFloating: Bool
     private var isFullScreen = false
@@ -2131,6 +3082,9 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     var onClipboardSynced: ((String) -> Void)?
     var onRemoteClipboardForContinuity: ((String) -> Void)?
     var onPong: ((UInt32) -> Void)?
+    var onPreferencesUpdated: ((MirrorPreferences) -> Void)?
+
+    var connectionMode: ConnectionMode { transportMode.connectionMode }
 
     func pushClipboardFromHost(_ text: String) {
         guard !text.isEmpty else { return }
@@ -2177,26 +3131,64 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         return nil
     }
 
-    init(device: DisplayDevice, adbTarget: String, prefs: MirrorPreferences) {
+    init(
+        device: DisplayDevice,
+        adbTarget: String,
+        prefs: MirrorPreferences,
+        transportMode: MirrorTransportMode = .udpWifi,
+        store: HistoryStore? = nil
+    ) {
         self.device = device
         self.adbTarget = adbTarget
         self.prefs = prefs
-        self.macIP = localIPv4ForTarget(device.ip)
+        self.transportMode = transportMode
+        self.store = store
+        self.macIP = transportMode.isLocalStream ? "127.0.0.1" : localIPv4ForTarget(device.ip)
         self.controlSocketName = "udpmirror_\(UInt32.random(in: 100000...999999))"
         self.isScreenOn = !prefs.turnScreenOff
         self.isFloating = prefs.alwaysOnTop
+        self.currentVideoAspect = displayedVideoAspect(rawAspect: rawVideoAspect, rotQuarter: prefs.effectiveLocalRot)
         super.init()
     }
 
     func start() -> Bool {
-        guard let rx = UDPVideoReceiver() else {
-            onError?("Không mở được cổng UDP trên Mac.")
-            return false
+        var udpVidPort: UInt16 = 0
+        var udpAudPort: UInt16 = 0
+
+        if transportMode == .udpWifi {
+            guard let vidRx = UDPVideoReceiver() else {
+                onError?("Không mở được cổng video UDP trên Mac.")
+                return false
+            }
+            self.receiver = vidRx
+            udpVidPort = vidRx.localPort
+
+            if let audRx = UDPAudioReceiver(smoothMode: prefs.smoothMode) {
+                self.audioReceiver = audRx
+                udpAudPort = audRx.localPort
+            }
         }
-        self.receiver = rx
 
         buildWindow()
 
+        if let vidRx = self.receiver {
+            wireVideoReceiver(vidRx)
+            vidRx.start()
+        }
+        audioReceiver?.start()
+
+        if prefs.micUplinkEnabled && prefs.enableAudio {
+            startMicUplinkIfAuthorized()
+        }
+
+        launchDeviceServer(udpVideoPort: udpVidPort, udpAudioPort: udpAudPort)
+        keepaliveTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.ctrlClient?.sendKeepalive()
+        }
+        return true
+    }
+
+    private func wireVideoReceiver(_ rx: VideoReceiverProtocol) {
         rx.onRequestIDR = { [weak self] in
             self?.ctrlClient?.sendRequestIDR()
         }
@@ -2210,13 +3202,6 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                 self?.enqueueSample(sample, width: w, height: h)
             }
         }
-        rx.start()
-
-        launchDeviceServer(videoPort: rx.localPort)
-        keepaliveTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            self?.ctrlClient?.sendKeepalive()
-        }
-        return true
     }
 
     func closeMirror() {
@@ -2243,25 +3228,27 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         var targetH: CGFloat
 
         if dw > dh {
-            targetW = max(340.0, frameSize.width)
+            targetW = max(380.0, frameSize.width)
             let canvasW = max(200.0, targetW - overheadW)
             let canvasH = (canvasW / max(0.2, currentVideoAspect)).rounded()
             targetH = max(380.0, canvasH + overheadH)
             if targetH > maxVisibleH {
                 targetH = maxVisibleH
                 let clampedCanvasH = max(200.0, targetH - overheadH)
-                targetW = max(340.0, (clampedCanvasH * currentVideoAspect).rounded() + overheadW)
+                targetW = max(380.0, (clampedCanvasH * currentVideoAspect).rounded() + overheadW)
             }
         } else {
             targetH = min(maxVisibleH, max(380.0, frameSize.height))
             let canvasH = max(200.0, targetH - overheadH)
             let canvasW = (canvasH * currentVideoAspect).rounded()
-            targetW = max(340.0, canvasW + overheadW)
+            targetW = max(380.0, canvasW + overheadW)
         }
         return NSSize(width: targetW, height: targetH)
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
+        audioPopover?.performClose(nil)
+        orientPopover?.performClose(nil)
         isFullScreen = true
         toolbarView?.isHidden = true
         toolbarHeightConstraint?.constant = 0
@@ -2336,7 +3323,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             initCanvasW = (vis.width - 40.0 - overheadW).rounded()
             initCanvasH = (initCanvasW / max(0.2, currentVideoAspect)).rounded()
         }
-        let winW = max(360.0, initCanvasW + overheadW)
+        let winW = max(380.0, initCanvasW + overheadW)
         let winH = max(380.0, initCanvasH + overheadH)
 
         window = MirrorWindow(
@@ -2350,7 +3337,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
         window.backgroundColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 1.0)
-        window.minSize = NSSize(width: 340, height: 380)
+        window.minSize = NSSize(width: 380, height: 380)
         window.collectionBehavior = [.fullScreenPrimary]
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -2373,7 +3360,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         toolbar.translatesAutoresizingMaskIntoConstraints = false
         self.toolbarView = toolbar
 
-        telemetryLabel = NSTextField(labelWithString: "⚡ Đang kết nối...")
+        telemetryLabel = NSTextField(labelWithString: "\(transportMode.shortBadge) Đang kết nối...")
         telemetryLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
         telemetryLabel.textColor = NSColor.white.withAlphaComponent(0.75)
         telemetryLabel.lineBreakMode = .byTruncatingTail
@@ -2382,7 +3369,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         let backBtn = makeHUDIconButton("chevron.left", tooltip: "Back (Chuột phải / ⌘B)", action: #selector(onBackClicked))
         let homeBtn = makeHUDIconButton("circle", tooltip: "Home (⌘H)", action: #selector(onHomeClicked))
         let recentBtn = makeHUDIconButton("square.on.square", tooltip: "Đa nhiệm (⌘S)", action: #selector(onRecentsClicked))
-        let rotateBtn = makeHUDIconButton("rotate.right", tooltip: "Xoay màn hình (⌘R)", action: #selector(onRotateClicked))
+        audioBtn = makeHUDIconButton("speaker.wave.2", tooltip: "Âm thanh 3 chế độ & Mic Uplink", action: #selector(onAudioPopoverClicked))
+        rotateBtn = makeHUDIconButton("rotate.right", tooltip: "Chế độ xoay & Xoay độc lập (⌘R xoay nhanh)", action: #selector(onRotatePopoverClicked))
         screenPowerBtn = makeHUDIconButton(
             isScreenOn ? "iphone" : "iphone.slash",
             tooltip: "Bật/tắt màn hình vật lý (⌘O)",
@@ -2403,7 +3391,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         let shotBtn = makeHUDIconButton("camera", tooltip: "Chụp ảnh màn hình Pixel về Mac", action: #selector(onScreenshotClicked))
 
         let btnStack = NSStackView(views: [
-            backBtn, homeBtn, recentBtn, rotateBtn, screenPowerBtn, floatBtn, fullScreenBtn, pasteBtn, filesBtn, shotBtn
+            backBtn, homeBtn, recentBtn, audioBtn, rotateBtn, screenPowerBtn, floatBtn, fullScreenBtn, pasteBtn, filesBtn, shotBtn
         ])
         btnStack.orientation = .horizontal
         btnStack.alignment = .centerY
@@ -2414,6 +3402,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         toolbar.addSubview(btnStack)
 
         canvas = VideoCanvasView(frame: .zero)
+        canvas.rotQuarter = prefs.effectiveLocalRot
         canvas.videoAspect = currentVideoAspect
         canvas.translatesAutoresizingMaskIntoConstraints = false
 
@@ -2439,7 +3428,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             telemetryLabel.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
             telemetryLabel.trailingAnchor.constraint(lessThanOrEqualTo: btnStack.leadingAnchor, constant: -6),
 
-            btnStack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -10),
+            btnStack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -8),
             btnStack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
 
             canvas.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
@@ -2452,6 +3441,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             toastView.widthAnchor.constraint(lessThanOrEqualTo: chassis.widthAnchor, constant: -32),
         ])
 
+        refreshToolbarIcons()
         wireCanvasEvents()
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(canvas)
@@ -2464,13 +3454,36 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         btn.isBordered = false
         btn.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip)
         btn.contentTintColor = NSColor.white.withAlphaComponent(0.85)
-        btn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        btn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
         btn.toolTip = tooltip
         btn.target = self
         btn.action = action
-        btn.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        btn.widthAnchor.constraint(equalToConstant: 20).isActive = true
         btn.heightAnchor.constraint(equalToConstant: 22).isActive = true
         return btn
+    }
+
+    private func refreshToolbarIcons() {
+        let effMedia = prefs.enableAudio ? prefs.mediaAudioMode : 0
+        let effCall = prefs.enableAudio ? prefs.callAudioMode : 0
+        if remoteAudioStatus.feedbackTripped {
+            audioBtn?.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Cảnh báo hú âm")
+            audioBtn?.contentTintColor = .systemOrange
+        } else if effMedia == 0 && (!remoteAudioStatus.inCallDetected || effCall == 0) {
+            audioBtn?.image = NSImage(systemSymbolName: "speaker.slash", accessibilityDescription: "Âm thanh tắt")
+            audioBtn?.contentTintColor = NSColor.white.withAlphaComponent(0.70)
+        } else {
+            audioBtn?.image = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: "Âm thanh đang bật")
+            audioBtn?.contentTintColor = (effMedia == AudioRoutingMode.syncBoth.rawValue) ? .systemCyan : .systemGreen
+        }
+
+        if prefs.resolvedOrientationMode == .independentRemote && prefs.effectiveLocalRot != 0 {
+            rotateBtn?.contentTintColor = .systemCyan
+        } else if prefs.orientationMode >= 2 {
+            rotateBtn?.contentTintColor = .systemGreen
+        } else {
+            rotateBtn?.contentTintColor = NSColor.white.withAlphaComponent(0.85)
+        }
     }
 
     private func wireCanvasEvents() {
@@ -2549,7 +3562,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             ctrlClient?.sendKey(keyCode: 26) // POWER
             return true
         case "r":
-            onRotateClicked()
+            onQuickRotateShortcut()
             return true
         case "g", "0":
             resetWindowToDefaultSize()
@@ -2657,13 +3670,225 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    // MARK: - Audio & Rotation Popover Actions
+
+    @objc private func onAudioPopoverClicked() {
+        orientPopover?.performClose(nil)
+        if let pop = audioPopover, pop.isShown {
+            pop.performClose(nil)
+            return
+        }
+        let vc = AudioControlPopoverController(prefs: prefs, remoteStatus: remoteAudioStatus)
+        vc.onConfigChanged = { [weak self] media, call, delay, mic, btHfp in
+            self?.applyAudioConfig(mediaMode: media, callMode: call, syncDelayMs: delay, micUplink: mic, preferBtHfp: btHfp)
+        }
+        vc.onDelayChanged = { [weak self] delay in
+            self?.applyAudioSyncDelay(delay)
+        }
+        vc.onResetFeedbackGuard = { [weak self] in
+            guard let self else { return }
+            self.applyAudioConfig(
+                mediaMode: self.prefs.mediaAudioMode,
+                callMode: self.prefs.callAudioMode,
+                syncDelayMs: self.prefs.audioSyncDelayMs,
+                micUplink: self.prefs.micUplinkEnabled,
+                preferBtHfp: self.prefs.preferBtHfp
+            )
+            self.showToast("Đã đặt lại Feedback Safety Guard", duration: 1.6)
+        }
+
+        let pop = NSPopover()
+        pop.contentViewController = vc
+        pop.behavior = .transient
+        pop.animates = true
+        pop.show(relativeTo: audioBtn.bounds, of: audioBtn, preferredEdge: .minY)
+        self.audioPopoverVC = vc
+        self.audioPopover = pop
+    }
+
+    @objc private func onRotatePopoverClicked() {
+        audioPopover?.performClose(nil)
+        if let pop = orientPopover, pop.isShown {
+            pop.performClose(nil)
+            return
+        }
+        let vc = OrientationControlPopoverController(prefs: prefs, sourceRotation: remoteAudioStatus.sourceRotation)
+        vc.onModeSelected = { [weak self] mode, forceIgnore in
+            self?.applyOrientationChange(mode: mode, forceIgnoreApp: forceIgnore, localRot: nil)
+        }
+        vc.onLocalRotateDelta = { [weak self] delta in
+            guard let self else { return }
+            let nextRot = (self.prefs.remoteLocalRot + delta + 4) & 3
+            self.applyOrientationChange(mode: OrientationMode.independentRemote.rawValue, forceIgnoreApp: self.prefs.forceIgnoreAppOrient, localRot: nextRot)
+        }
+        vc.onLocalRotateReset = { [weak self] in
+            guard let self else { return }
+            self.applyOrientationChange(mode: OrientationMode.independentRemote.rawValue, forceIgnoreApp: self.prefs.forceIgnoreAppOrient, localRot: 0)
+        }
+
+        let pop = NSPopover()
+        pop.contentViewController = vc
+        pop.behavior = .transient
+        pop.animates = true
+        pop.show(relativeTo: rotateBtn.bounds, of: rotateBtn, preferredEdge: .minY)
+        self.orientPopoverVC = vc
+        self.orientPopover = pop
+    }
+
+    private func applyAudioConfig(mediaMode: Int, callMode: Int, syncDelayMs: Int, micUplink: Bool, preferBtHfp: Bool) {
+        let m = max(0, min(2, mediaMode))
+        let c = max(0, min(2, callMode))
+        let d = max(0, min(150, syncDelayMs))
+
+        var requestedMic = micUplink
+        if requestedMic && !prefs.micUplinkEnabled {
+            let auth = AVCaptureDevice.authorizationStatus(for: .audio)
+            if auth == .denied || auth == .restricted {
+                requestedMic = false
+                showToast("Vui lòng cấp quyền Micro trong Cài đặt macOS", duration: 2.4)
+            } else if auth == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        if granted {
+                            self.applyAudioConfig(mediaMode: m, callMode: c, syncDelayMs: d, micUplink: true, preferBtHfp: preferBtHfp)
+                        } else {
+                            self.applyAudioConfig(mediaMode: m, callMode: c, syncDelayMs: d, micUplink: false, preferBtHfp: preferBtHfp)
+                            self.showToast("Chưa cấp quyền Micro — Mic Uplink đã tắt", duration: 2.2)
+                        }
+                    }
+                }
+                requestedMic = false
+            }
+        }
+
+        prefs.mediaAudioMode = m
+        prefs.callAudioMode = c
+        prefs.audioSyncDelayMs = d
+        prefs.micUplinkEnabled = requestedMic
+        prefs.preferBtHfp = preferBtHfp
+        prefs.enableAudio = (m > 0 || c > 0 || requestedMic)
+
+        persistPrefs()
+
+        let preferPcm = (transportMode == .usbLocalStream)
+        ctrlClient?.sendAudioConfig(
+            mediaMode: m,
+            callMode: c,
+            syncDelayMs: d,
+            micUplink: requestedMic,
+            preferPcm: preferPcm,
+            autoCallDetect: true,
+            preferBtHfp: preferBtHfp
+        )
+
+        if requestedMic {
+            startMicUplinkIfAuthorized()
+        } else {
+            micRecorder?.stop()
+            micRecorder = nil
+        }
+
+        audioPopoverVC?.updateState(prefs: prefs, remoteStatus: remoteAudioStatus)
+        refreshToolbarIcons()
+    }
+
+    private func applyAudioSyncDelay(_ delayMs: Int) {
+        let d = max(0, min(150, delayMs))
+        prefs.audioSyncDelayMs = d
+        persistPrefs()
+        ctrlClient?.sendAudioSyncOffset(syncDelayMs: d)
+        audioPopoverVC?.updateState(prefs: prefs, remoteStatus: remoteAudioStatus)
+    }
+
+    private func applyOrientationChange(mode: Int, forceIgnoreApp: Bool, localRot: Int?) {
+        let clampedMode = max(0, min(5, mode))
+        prefs.orientationMode = clampedMode
+        prefs.forceIgnoreAppOrient = forceIgnoreApp
+        if let lr = localRot {
+            prefs.remoteLocalRot = lr & 3
+        }
+        persistPrefs()
+
+        ctrlClient?.sendOrientationMode(mode: clampedMode, forceIgnoreApp: forceIgnoreApp)
+
+        let effRot = prefs.effectiveLocalRot
+        canvas.rotQuarter = effRot
+        updateAspectForCurrentRotation()
+        orientPopoverVC?.updateState(prefs: prefs, sourceRotation: remoteAudioStatus.sourceRotation)
+        refreshToolbarIcons()
+
+        if let lr = localRot {
+            showToast("Xoay khung Mac: \((lr & 3) * 90)°", duration: 1.2)
+        } else if let mEnum = OrientationMode(rawValue: clampedMode) {
+            showToast("Xoay: \(mEnum.shortLabel)", duration: 1.3)
+        }
+    }
+
+    private func persistPrefs() {
+        let snapshot = prefs
+        if let store {
+            _ = store.updatePreferences { p in
+                p.enableAudio = snapshot.enableAudio
+                p.mediaAudioMode = snapshot.mediaAudioMode
+                p.callAudioMode = snapshot.callAudioMode
+                p.audioSyncDelayMs = snapshot.audioSyncDelayMs
+                p.micUplinkEnabled = snapshot.micUplinkEnabled
+                p.preferBtHfp = snapshot.preferBtHfp
+                p.orientationMode = snapshot.orientationMode
+                p.forceIgnoreAppOrient = snapshot.forceIgnoreAppOrient
+                p.remoteLocalRot = snapshot.remoteLocalRot
+            }
+        }
+        onPreferencesUpdated?(snapshot)
+    }
+
+    private func startMicUplinkIfAuthorized() {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        if micRecorder == nil {
+            micRecorder = AudioMicRecorder()
+        }
+        micRecorder?.onEncodedPacket = { [weak self] buf, len in
+            self?.audioReceiver?.sendUplinkPacket(buf, length: len)
+        }
+        _ = micRecorder?.start(preferPcm: transportMode.isLocalStream)
+    }
+
+    private func handleAudioStatus(_ status: RemoteAudioStatus) {
+        let newlyTripped = status.feedbackTripped && !lastFeedbackTripped
+        lastFeedbackTripped = status.feedbackTripped
+        remoteAudioStatus = status
+        audioPopoverVC?.updateState(prefs: prefs, remoteStatus: status)
+        orientPopoverVC?.updateState(prefs: prefs, sourceRotation: status.sourceRotation)
+        refreshToolbarIcons()
+        if newlyTripped {
+            showToast("⚠️ Feedback Safety Guard đã tự ngắt loa máy gốc để chống hú âm!", duration: 3.5)
+        }
+    }
+
+    private func updateAspectForCurrentRotation() {
+        let targetAspect = displayedVideoAspect(rawAspect: rawVideoAspect, rotQuarter: canvas.rotQuarter)
+        if abs(targetAspect - currentVideoAspect) > 0.02 {
+            currentVideoAspect = targetAspect
+            canvas.videoAspect = targetAspect
+            if !isFullScreen && !(window?.styleMask.contains(.fullScreen) ?? false) {
+                updateWindowAspectRatio(targetAspect)
+            }
+        }
+    }
+
     @objc private func onBackClicked() { ctrlClient?.sendKey(keyCode: 4) }
     @objc private func onHomeClicked() { ctrlClient?.sendKey(keyCode: 3) }
     @objc private func onRecentsClicked() { ctrlClient?.sendKey(keyCode: 187) }
 
-    @objc private func onRotateClicked() {
-        ctrlClient?.sendRotate()
-        showToast("Đang xoay màn hình...", duration: 1.3)
+    private func onQuickRotateShortcut() {
+        if prefs.resolvedOrientationMode == .independentRemote {
+            let nextRot = (prefs.remoteLocalRot + 1) & 3
+            applyOrientationChange(mode: OrientationMode.independentRemote.rawValue, forceIgnoreApp: prefs.forceIgnoreAppOrient, localRot: nextRot)
+        } else {
+            ctrlClient?.sendRotate()
+            showToast("Đang xoay màn hình...", duration: 1.3)
+        }
     }
 
     @objc private func onToggleScreenClicked() {
@@ -2778,14 +4003,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     private func enqueueSample(_ sampleBuffer: CMSampleBuffer, width: Int, height: Int) {
         guard canvas != nil else { return }
         if width > 0 && height > 0 {
-            let aspect = CGFloat(width) / CGFloat(height)
-            if abs(aspect - currentVideoAspect) > 0.02 {
-                currentVideoAspect = aspect
-                canvas.videoAspect = aspect
-                if !isFullScreen && !(window?.styleMask.contains(.fullScreen) ?? false) {
-                    updateWindowAspectRatio(aspect)
-                }
-            }
+            rawVideoAspect = CGFloat(width) / CGFloat(height)
+            updateAspectForCurrentRotation()
         }
 
         if #available(macOS 14.0, *) {
@@ -2825,7 +4044,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             canvasH = (maxH - overheadH).rounded()
             canvasW = (canvasH * aspect).rounded()
         }
-        let newW = max(340.0, canvasW + overheadW)
+        let newW = max(380.0, canvasW + overheadW)
         let newH = max(380.0, canvasH + overheadH)
 
         var nextFrame = win.frame
@@ -2851,7 +4070,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             canvasW = (vis.width - 40.0 - overheadW).rounded()
             canvasH = (canvasW / max(0.2, currentVideoAspect)).rounded()
         }
-        let newW = max(360.0, canvasW + overheadW)
+        let newW = max(380.0, canvasW + overheadW)
         let newH = max(380.0, canvasH + overheadH)
         var nextFrame = win.frame
         nextFrame.size = NSSize(width: newW, height: newH)
@@ -2871,17 +4090,54 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         currentCorruptGaps = telem.corruptGaps
         currentDeliveredFrames = telem.deliveredFrames
         if telem.fecRecovered > 0 {
-            telemetryLabel?.stringValue = "⚡ \(telem.fps) fps • FEC +\(telem.fecRecovered)"
+            telemetryLabel?.stringValue = "\(transportMode.shortBadge) \(telem.fps) fps • FEC +\(telem.fecRecovered)"
         } else {
-            telemetryLabel?.stringValue = "⚡ \(telem.fps) fps"
+            telemetryLabel?.stringValue = "\(transportMode.shortBadge) \(telem.fps) fps"
         }
     }
 
-    private func launchDeviceServer(videoPort: UInt16) {
+    private func forwardLocalAbstract(target: String, socketName: String) -> UInt16? {
+        let res = runCommand(adbPath, ["-s", target, "forward", "tcp:0", "localabstract:\(socketName)"])
+        guard res.status == 0,
+              let port = UInt16(res.output.trimmingCharacters(in: .whitespacesAndNewlines)),
+              port > 0 else {
+            return nil
+        }
+        return port
+    }
+
+    private func launchDeviceServer(udpVideoPort: UInt16, udpAudioPort: UInt16) {
         let target = self.adbTarget
         let turnOffArg = prefs.turnScreenOff ? "1" : "0"
-        let ipForMac = self.macIP
         let sockName = self.controlSocketName
+        let mode = self.transportMode
+        let ipArg = mode.isLocalStream ? "local" : self.macIP
+        let vidPortArg = mode.isLocalStream ? "0" : "\(udpVideoPort)"
+        let maxSizeArg: Int
+        let bitrateArg: Int
+        switch mode {
+        case .usbLocalStream:
+            maxSizeArg = 0
+            bitrateArg = 28_000_000
+        case .tcpWifiLocalStream:
+            maxSizeArg = 1920
+            bitrateArg = 12_000_000
+        case .udpWifi:
+            maxSizeArg = 1920
+            bitrateArg = 5_000_000
+        }
+
+        let initMedia = prefs.enableAudio ? prefs.mediaAudioMode : 0
+        let initCall = prefs.enableAudio ? prefs.callAudioMode : 0
+        let preferPcm = (mode == .usbLocalStream)
+        let audioFlags = prefs.audioModeFlags(preferPcm: preferPcm)
+        let audioTransportArg = mode.isLocalStream
+            ? "audio_sock=\(sockName)_aud"
+            : "audio_port=\(udpAudioPort)"
+        let audioModeArg = "audio_mode=\(initMedia),\(initCall),\(prefs.audioSyncDelayMs),\(audioFlags)"
+        let orientArg = "orient=\(prefs.orientationMode),\(prefs.forceIgnoreAppOrient ? 1 : 0)"
+
+        let serverCmd = "CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server \(ipArg) \(vidPortArg) localabstract:\(sockName) \(maxSizeArg) \(bitrateArg) 60 \(turnOffArg) \(audioTransportArg) \(audioModeArg) \(orientArg)"
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -2897,10 +4153,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
 
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: adbPath)
-            proc.arguments = [
-                "-s", target, "shell",
-                "CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server \(ipForMac) \(videoPort) localabstract:\(sockName) 1920 5000000 60 \(turnOffArg)"
-            ]
+            proc.arguments = ["-s", target, "shell", serverCmd]
             var env = ProcessInfo.processInfo.environment
             let curPath = env["PATH"] ?? ""
             env["PATH"] = runtimePATHPrefix + curPath
@@ -2916,7 +4169,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     if !self.didNotifyClose && p.terminationStatus != 0 && p.terminationStatus != 15 && !errText.isEmpty {
-                        self.onError?("UDP Server thoát: \(errText)")
+                        self.onError?("Mirror Server thoát: \(errText)")
                     }
                     self.shutdown()
                     self.window?.close()
@@ -2930,25 +4183,43 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.onError?("Lỗi khởi chạy UDP Server: \(error.localizedDescription)")
+                    self.onError?("Lỗi khởi chạy Mirror Server: \(error.localizedDescription)")
                     self.closeMirror()
                 }
                 return
             }
 
-            let fwdRes = runCommand(adbPath, ["-s", target, "forward", "tcp:0", "localabstract:\(sockName)"])
-            guard fwdRes.status == 0,
-                  let localPort = UInt16(fwdRes.output.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  localPort > 0 else {
+            guard let ctrlPort = self.forwardLocalAbstract(target: target, socketName: sockName) else {
                 DispatchQueue.main.async {
-                    self.onError?("Không mở được kênh điều khiển adb forward: \(fwdRes.output)")
+                    self.onError?("Không mở được kênh điều khiển adb forward.")
                     self.closeMirror()
                 }
                 return
             }
+            self.portLock.lock()
+            self.forwardedCtrlPort = ctrlPort
+            self.portLock.unlock()
 
-            guard let client = ADBControlClient.connectWithHandshake(port: localPort, timeoutSeconds: 6.0) else {
-                _ = runCommand(adbPath, ["-s", target, "forward", "--remove", "tcp:\(localPort)"])
+            var vidPort: UInt16 = 0
+            var audPort: UInt16 = 0
+            if mode.isLocalStream {
+                guard let vp = self.forwardLocalAbstract(target: target, socketName: "\(sockName)_vid"),
+                      let ap = self.forwardLocalAbstract(target: target, socketName: "\(sockName)_aud") else {
+                    DispatchQueue.main.async {
+                        self.onError?("Không mở được kênh stream video/audio qua adb forward.")
+                        self.closeMirror()
+                    }
+                    return
+                }
+                vidPort = vp
+                audPort = ap
+                self.portLock.lock()
+                self.forwardedVidPort = vidPort
+                self.forwardedAudPort = audPort
+                self.portLock.unlock()
+            }
+
+            guard let client = ADBControlClient.connectWithHandshake(port: ctrlPort, timeoutSeconds: 6.0) else {
                 DispatchQueue.main.async {
                     self.onError?("Hết thời gian kết nối điều khiển qua ADB loopback.")
                     self.closeMirror()
@@ -2973,6 +4244,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                     self?.onPong?(pongSeq)
                 }
             }
+            client.onAudioStatusReceived = { [weak self] status in
+                DispatchQueue.main.async {
+                    self?.handleAudioStatus(status)
+                }
+            }
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else {
@@ -2983,8 +4259,23 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                     client.closeSocket()
                     return
                 }
-                self.forwardedPort = localPort
                 self.ctrlClient = client
+
+                if mode.isLocalStream {
+                    let streamVid = StreamVideoReceiver(port: vidPort)
+                    self.wireVideoReceiver(streamVid)
+                    self.receiver = streamVid
+                    streamVid.start()
+
+                    let streamAud = StreamAudioReceiver(port: audPort)
+                    self.audioReceiver = streamAud
+                    streamAud.start()
+
+                    if self.prefs.micUplinkEnabled && self.prefs.enableAudio {
+                        self.startMicUplinkIfAuthorized()
+                    }
+                }
+
                 if !self.isScreenOn {
                     client.sendScreenPower(on: false)
                 }
@@ -2998,17 +4289,34 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         didNotifyClose = true
         keepaliveTimer?.invalidate()
         keepaliveTimer = nil
+        audioPopover?.performClose(nil)
+        orientPopover?.performClose(nil)
+
+        micRecorder?.stop()
+        micRecorder = nil
+        audioReceiver?.stop()
+        audioReceiver = nil
+
         ctrlClient?.sendStop()
         ctrlClient?.closeSocket()
         ctrlClient = nil
         receiver?.stop()
         receiver = nil
+
+        portLock.lock()
+        let pCtrl = forwardedCtrlPort
+        let pVid = forwardedVidPort
+        let pAud = forwardedAudPort
+        forwardedCtrlPort = 0
+        forwardedVidPort = 0
+        forwardedAudPort = 0
+        portLock.unlock()
+
         let target = self.adbTarget
-        let fPort = self.forwardedPort
-        self.forwardedPort = 0
-        if fPort > 0 {
-            _ = runCommand(adbPath, ["-s", target, "forward", "--remove", "tcp:\(fPort)"])
+        for p in [pCtrl, pVid, pAud] where p > 0 {
+            _ = runCommand(adbPath, ["-s", target, "forward", "--remove", "tcp:\(p)"])
         }
+
         if let proc = serverProcess, proc.isRunning {
             proc.terminate()
         }

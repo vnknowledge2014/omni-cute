@@ -8,6 +8,8 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Rect;
@@ -37,6 +39,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -64,6 +67,11 @@ public final class MirrorActivity extends Activity {
     private static final int REQ_PICK_APK = 2001;
     private static final int REQ_PICK_FILE = 2002;
     private static final int REQ_PICK_CONTINUITY_FILE = 2003;
+    private static final int REQ_PERM_RECORD_AUDIO = 2004;
+
+    private static final int COLOR_ACTIVE_BTN = 0xFF3B82F6;
+    private static final int COLOR_IDLE_BTN = 0xFF23293A;
+    private static final int COLOR_WARN_BTN = 0xFF92400E;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService bgPool = Executors.newCachedThreadPool();
@@ -76,6 +84,16 @@ public final class MirrorActivity extends Activity {
     private boolean pixelScreenOn;
     private boolean autoFitEnabled;
     private boolean autoClipboardEnabled;
+    private int mediaAudioMode;
+    private int callAudioMode;
+    private int audioSyncDelayMs;
+    private boolean micUplinkEnabled;
+    private boolean preferBtHfp;
+    private int orientationMode;
+    private boolean forceIgnoreAppOrient;
+    private int remoteLocalRot;
+    private int lockFoldRotation;
+    private ControlClient.AudioStatus lastAudioStatus;
 
     private FrameLayout rootLayout;
     private MirrorSurfaceView surfaceView;
@@ -95,6 +113,19 @@ public final class MirrorActivity extends Activity {
     private Button sheetScreenBtn;
     private Button sheetFitBtn;
     private Button sheetAutoClipBtn;
+    private final Button[] mediaModeBtns = new Button[3];
+    private final Button[] callModeBtns = new Button[3];
+    private TextView audioSyncLabel;
+    private SeekBar audioSyncSeekBar;
+    private Button micUplinkBtn;
+    private Button btHfpBtn;
+    private TextView audioStatusLabel;
+    private final Button[] orientModeBtns = new Button[6];
+    private Button localRotLeftBtn;
+    private Button localRotResetBtn;
+    private Button localRotRightBtn;
+    private final Button[] foldLockBtns = new Button[4];
+    private Button forceIgnoreAppBtn;
     private LinearLayout imeBar;
     private EditText imeInput;
 
@@ -222,6 +253,12 @@ public final class MirrorActivity extends Activity {
         }
 
         @Override
+        public void onAudioStatusUpdated(ControlClient.AudioStatus status) {
+            lastAudioStatus = status;
+            refreshAudioAndOrientControls();
+        }
+
+        @Override
         public void onStatusNotice(String msg) {
             if (overlayLayout != null && overlayLayout.getVisibility() == View.VISIBLE) {
                 overlayStatusText.setText(msg);
@@ -243,6 +280,10 @@ public final class MirrorActivity extends Activity {
             }
             if (autoClipboardEnabled) {
                 boundService.syncHostClipboardNow();
+            }
+            if (boundService.getLastAudioStatus() != null) {
+                lastAudioStatus = boundService.getLastAudioStatus();
+                refreshAudioAndOrientControls();
             }
             if (boundService.getCurrentState() == VmSessionService.State.ERROR) {
                 boundService.reconnectNow();
@@ -276,7 +317,17 @@ public final class MirrorActivity extends Activity {
         pixelScreenOn = !prefs.turnScreenOff;
         autoFitEnabled = prefs.autoFitVmDisplay;
         autoClipboardEnabled = prefs.autoSyncClipboard;
+        mediaAudioMode = prefs.mediaAudioMode;
+        callAudioMode = prefs.callAudioMode;
+        audioSyncDelayMs = prefs.audioSyncDelayMs;
+        micUplinkEnabled = prefs.micUplinkEnabled;
+        preferBtHfp = prefs.preferBtHfp;
+        orientationMode = prefs.orientationMode;
+        forceIgnoreAppOrient = prefs.forceIgnoreAppOrient;
+        remoteLocalRot = prefs.remoteLocalRot;
+        lockFoldRotation = prefs.lockFoldRotation;
 
+        applyFoldOrientationLock();
         buildUI();
         applyImmersiveFlags();
     }
@@ -480,6 +531,7 @@ public final class MirrorActivity extends Activity {
             }
         });
         surfaceView.setFullBleedWhenClose(autoFitEnabled);
+        surfaceView.setRotQuarter(effectiveRotQuarter());
         FrameLayout.LayoutParams lpSurface = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER);
         rootLayout.addView(surfaceView, lpSurface);
@@ -720,6 +772,94 @@ public final class MirrorActivity extends Activity {
                 makeSheetButton("🔒 Khóa / Mở", 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_POWER); closeVmSheet(); })
         ));
 
+        body.addView(makeSectionTitle("🔊 Âm thanh (Media & Đàm thoại)"));
+        body.addView(makeSubLabel("Media (Nhạc / Video / Game):"));
+        mediaModeBtns[0] = makeSheetButton("Máy gốc", COLOR_IDLE_BTN, v -> selectMediaAudioMode(0));
+        mediaModeBtns[1] = makeSheetButton("Đồng bộ 2 máy", COLOR_IDLE_BTN, v -> selectMediaAudioMode(1));
+        mediaModeBtns[2] = makeSheetButton("Chỉ Fold", COLOR_IDLE_BTN, v -> selectMediaAudioMode(2));
+        body.addView(makeButtonRow(mediaModeBtns[0], mediaModeBtns[1], mediaModeBtns[2]));
+
+        body.addView(makeSubLabel("Đàm thoại (Call / Zalo / Meet):"));
+        callModeBtns[0] = makeSheetButton("Máy gốc", COLOR_IDLE_BTN, v -> selectCallAudioMode(0));
+        callModeBtns[1] = makeSheetButton("Đồng bộ 2 máy", COLOR_IDLE_BTN, v -> selectCallAudioMode(1));
+        callModeBtns[2] = makeSheetButton("Chỉ Fold", COLOR_IDLE_BTN, v -> selectCallAudioMode(2));
+        body.addView(makeButtonRow(callModeBtns[0], callModeBtns[1], callModeBtns[2]));
+
+        audioSyncLabel = makeSubLabel("Thanh kéo Sync (đồng bộ 2 loa): " + audioSyncDelayMs + " ms");
+        body.addView(audioSyncLabel);
+        audioSyncSeekBar = new SeekBar(this);
+        audioSyncSeekBar.setMax(150);
+        audioSyncSeekBar.setProgress(audioSyncDelayMs);
+        LinearLayout.LayoutParams lpSync = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpSync.bottomMargin = dp(6);
+        audioSyncSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                audioSyncDelayMs = progress;
+                if (audioSyncLabel != null) {
+                    audioSyncLabel.setText("Thanh kéo Sync (đồng bộ 2 loa): " + progress + " ms");
+                }
+                if (fromUser && boundService != null) {
+                    ControlClient cc = boundService.getControlClient();
+                    if (cc != null) cc.sendAudioSyncOffset(progress);
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {}
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                commitAudioSyncOffset(seekBar.getProgress());
+            }
+        });
+        body.addView(audioSyncSeekBar, lpSync);
+
+        micUplinkBtn = makeSheetButton("🎤 Mic Uplink: Tắt", COLOR_IDLE_BTN, v -> toggleMicUplink());
+        btHfpBtn = makeSheetButton("🎧 BT HFP: Tắt", COLOR_IDLE_BTN, v -> togglePreferBtHfp());
+        body.addView(makeButtonRow(micUplinkBtn, btHfpBtn));
+
+        audioStatusLabel = new TextView(this);
+        audioStatusLabel.setTextColor(0xFFCBD5E1);
+        audioStatusLabel.setTextSize(11.5f);
+        audioStatusLabel.setPadding(dp(10), dp(7), dp(10), dp(7));
+        GradientDrawable audStatBg = new GradientDrawable();
+        audStatBg.setColor(0xFF10141E);
+        audStatBg.setCornerRadius(dp(8));
+        audStatBg.setStroke(dp(1), 0x22FFFFFF);
+        audioStatusLabel.setBackground(audStatBg);
+        LinearLayout.LayoutParams lpAudStat = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpAudStat.bottomMargin = dp(4);
+        body.addView(audioStatusLabel, lpAudStat);
+
+        body.addView(makeSectionTitle("⟳ Chế độ Xoay (Pixel 3 XL & Pixel Fold)"));
+        orientModeBtns[0] = makeSheetButton("Theo Pixel 3 XL", COLOR_IDLE_BTN, v -> selectOrientationMode(ControlClient.ORIENT_FOLLOW_SOURCE));
+        orientModeBtns[1] = makeSheetButton("Xoay độc lập", COLOR_IDLE_BTN, v -> selectOrientationMode(ControlClient.ORIENT_INDEPENDENT_REMOTE));
+        orientModeBtns[2] = makeSheetButton("Force Dọc", COLOR_IDLE_BTN, v -> selectOrientationMode(ControlClient.ORIENT_FORCE_PORTRAIT));
+        body.addView(makeButtonRow(orientModeBtns[0], orientModeBtns[1], orientModeBtns[2]));
+
+        orientModeBtns[3] = makeSheetButton("Force Ngang", COLOR_IDLE_BTN, v -> selectOrientationMode(ControlClient.ORIENT_FORCE_LANDSCAPE));
+        orientModeBtns[4] = makeSheetButton("Dọc ngược", COLOR_IDLE_BTN, v -> selectOrientationMode(ControlClient.ORIENT_FORCE_REV_PORTRAIT));
+        orientModeBtns[5] = makeSheetButton("Ngang ngược", COLOR_IDLE_BTN, v -> selectOrientationMode(ControlClient.ORIENT_FORCE_REV_LANDSCAPE));
+        body.addView(makeButtonRow(orientModeBtns[3], orientModeBtns[4], orientModeBtns[5]));
+
+        localRotLeftBtn = makeSheetButton("↺ Xoay trái", COLOR_IDLE_BTN, v -> stepLocalRotation(-1));
+        localRotResetBtn = makeSheetButton("Góc Fold: 0°", COLOR_IDLE_BTN, v -> resetLocalRotation());
+        localRotRightBtn = makeSheetButton("↻ Xoay phải", COLOR_IDLE_BTN, v -> stepLocalRotation(1));
+        body.addView(makeButtonRow(localRotLeftBtn, localRotResetBtn, localRotRightBtn));
+
+        body.addView(makeSubLabel("Khóa xoay riêng Pixel Fold:"));
+        foldLockBtns[0] = makeSheetButton("Tự do", COLOR_IDLE_BTN, v -> selectFoldLock(0));
+        foldLockBtns[1] = makeSheetButton("Khóa góc", COLOR_IDLE_BTN, v -> selectFoldLock(1));
+        foldLockBtns[2] = makeSheetButton("Fold Dọc", COLOR_IDLE_BTN, v -> selectFoldLock(2));
+        foldLockBtns[3] = makeSheetButton("Fold Ngang", COLOR_IDLE_BTN, v -> selectFoldLock(3));
+        body.addView(makeButtonRow(foldLockBtns[0], foldLockBtns[1], foldLockBtns[2], foldLockBtns[3]));
+
+        forceIgnoreAppBtn = makeSheetButton("Ép app cứng đầu: Tắt", COLOR_IDLE_BTN, v -> toggleForceIgnoreApp());
+        body.addView(makeButtonRow(forceIgnoreAppBtn));
+
         body.addView(makeSectionTitle("Quản lý Tệp & Ứng dụng (2 chiều như AirDrop)"));
         body.addView(makeButtonRow(
                 makeSheetButton("📂 Tệp VM (Lấy về)", 0xFF1E3A5F, v -> { closeVmSheet(); openVmFilesDialog("/sdcard/Download"); }),
@@ -776,12 +916,17 @@ public final class MirrorActivity extends Activity {
         FrameLayout.LayoutParams lpCard = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         sheetOverlay.addView(sheetCard, lpCard);
+        refreshAudioAndOrientControls();
     }
 
     private void openVmSheet() {
         mainHandler.removeCallbacks(dimOrbRunnable);
         if (vmOrb != null) vmOrb.setAlpha(1.0f);
+        if (boundService != null && boundService.getLastAudioStatus() != null) {
+            lastAudioStatus = boundService.getLastAudioStatus();
+        }
         refreshSheetHeaders();
+        refreshAudioAndOrientControls();
         sheetOverlay.setVisibility(View.VISIBLE);
         mainHandler.removeCallbacks(healthPollRunnable);
         mainHandler.post(healthPollRunnable);
@@ -1079,6 +1224,17 @@ public final class MirrorActivity extends Activity {
         }
     }
 
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_PERM_RECORD_AUDIO) {
+            if (boundService != null) {
+                boundService.notifyMicPermissionChanged();
+            }
+            refreshAudioAndOrientControls();
+        }
+    }
+
     private void sendUriToContinuityPeer(ContinuityPeer.PeerInfo peer, Uri uri) {
         Toast.makeText(this, "Đang gửi tệp tới " + peer.name + "...", Toast.LENGTH_SHORT).show();
         bgPool.execute(() -> {
@@ -1178,6 +1334,251 @@ public final class MirrorActivity extends Activity {
     private void sendKey(int keyCode) {
         ControlClient cc = currentControl();
         if (cc != null) cc.sendKeyTap(keyCode);
+    }
+
+    private int effectiveRotQuarter() {
+        return (orientationMode == ControlClient.ORIENT_INDEPENDENT_REMOTE) ? remoteLocalRot : 0;
+    }
+
+    private void selectMediaAudioMode(int mode) {
+        mediaAudioMode = mode;
+        pushAudioConfig();
+        refreshAudioAndOrientControls();
+    }
+
+    private void selectCallAudioMode(int mode) {
+        callAudioMode = mode;
+        pushAudioConfig();
+        refreshAudioAndOrientControls();
+    }
+
+    private void commitAudioSyncOffset(int delayMs) {
+        audioSyncDelayMs = Math.max(0, Math.min(150, delayMs));
+        if (boundService != null) {
+            boundService.updateAudioSyncOffset(audioSyncDelayMs);
+        } else {
+            DeviceStore.Prefs p = store.loadPrefs();
+            p.audioSyncDelayMs = audioSyncDelayMs;
+            store.savePrefs(p);
+        }
+        refreshAudioAndOrientControls();
+    }
+
+    private void toggleMicUplink() {
+        micUplinkEnabled = !micUplinkEnabled;
+        if (micUplinkEnabled && checkSelfPermission("android.permission.RECORD_AUDIO") != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, REQ_PERM_RECORD_AUDIO);
+        }
+        pushAudioConfig();
+        refreshAudioAndOrientControls();
+    }
+
+    private void togglePreferBtHfp() {
+        preferBtHfp = !preferBtHfp;
+        pushAudioConfig();
+        refreshAudioAndOrientControls();
+    }
+
+    private void pushAudioConfig() {
+        if (boundService != null) {
+            boundService.updateAudioConfig(mediaAudioMode, callAudioMode, audioSyncDelayMs, micUplinkEnabled, preferBtHfp);
+        } else {
+            DeviceStore.Prefs p = store.loadPrefs();
+            p.mediaAudioMode = mediaAudioMode;
+            p.callAudioMode = callAudioMode;
+            p.audioSyncDelayMs = audioSyncDelayMs;
+            p.micUplinkEnabled = micUplinkEnabled;
+            p.preferBtHfp = preferBtHfp;
+            store.savePrefs(p);
+        }
+    }
+
+    private void selectOrientationMode(int mode) {
+        orientationMode = mode;
+        applySurfaceRotationAndPushOrientation();
+        refreshAudioAndOrientControls();
+    }
+
+    private void stepLocalRotation(int delta) {
+        orientationMode = ControlClient.ORIENT_INDEPENDENT_REMOTE;
+        remoteLocalRot = ((remoteLocalRot + delta) % 4 + 4) % 4;
+        DeviceStore.Prefs p = store.loadPrefs();
+        p.remoteLocalRot = remoteLocalRot;
+        store.savePrefs(p);
+        applySurfaceRotationAndPushOrientation();
+        refreshAudioAndOrientControls();
+    }
+
+    private void resetLocalRotation() {
+        orientationMode = ControlClient.ORIENT_INDEPENDENT_REMOTE;
+        remoteLocalRot = 0;
+        DeviceStore.Prefs p = store.loadPrefs();
+        p.remoteLocalRot = 0;
+        store.savePrefs(p);
+        applySurfaceRotationAndPushOrientation();
+        refreshAudioAndOrientControls();
+    }
+
+    private void selectFoldLock(int lockMode) {
+        lockFoldRotation = lockMode;
+        DeviceStore.Prefs p = store.loadPrefs();
+        p.lockFoldRotation = lockMode;
+        store.savePrefs(p);
+        applyFoldOrientationLock();
+        refreshAudioAndOrientControls();
+    }
+
+    private void toggleForceIgnoreApp() {
+        forceIgnoreAppOrient = !forceIgnoreAppOrient;
+        applySurfaceRotationAndPushOrientation();
+        refreshAudioAndOrientControls();
+    }
+
+    private void applySurfaceRotationAndPushOrientation() {
+        if (surfaceView != null) {
+            surfaceView.setRotQuarter(effectiveRotQuarter());
+        }
+        if (boundService != null) {
+            boundService.updateOrientationMode(orientationMode, forceIgnoreAppOrient);
+        } else {
+            DeviceStore.Prefs p = store.loadPrefs();
+            p.orientationMode = orientationMode;
+            p.forceIgnoreAppOrient = forceIgnoreAppOrient;
+            store.savePrefs(p);
+        }
+    }
+
+    private void applyFoldOrientationLock() {
+        int req;
+        switch (lockFoldRotation) {
+            case 1:
+                req = ActivityInfo.SCREEN_ORIENTATION_LOCKED;
+                break;
+            case 2:
+                req = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+                break;
+            case 3:
+                req = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
+                break;
+            case 0:
+            default:
+                req = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+                break;
+        }
+        setRequestedOrientation(req);
+    }
+
+    private void refreshAudioAndOrientControls() {
+        if (mediaModeBtns[0] == null) return;
+        for (int i = 0; i < 3; i++) {
+            setButtonFill(mediaModeBtns[i], mediaAudioMode == i ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+            setButtonFill(callModeBtns[i], callAudioMode == i ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+        }
+        if (audioSyncLabel != null) {
+            audioSyncLabel.setText("Thanh kéo Sync (đồng bộ 2 loa): " + audioSyncDelayMs + " ms");
+        }
+        if (audioSyncSeekBar != null && audioSyncSeekBar.getProgress() != audioSyncDelayMs) {
+            audioSyncSeekBar.setProgress(audioSyncDelayMs);
+        }
+        if (micUplinkBtn != null) {
+            micUplinkBtn.setText(micUplinkEnabled ? "🎤 Mic Uplink: Bật" : "🎤 Mic Uplink: Tắt");
+            setButtonFill(micUplinkBtn, micUplinkEnabled ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+        }
+        if (btHfpBtn != null) {
+            btHfpBtn.setText(preferBtHfp ? "🎧 BT HFP: Bật" : "🎧 BT HFP: Tắt");
+            setButtonFill(btHfpBtn, preferBtHfp ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+        }
+        if (audioStatusLabel != null) {
+            ControlClient.AudioStatus st = lastAudioStatus;
+            if (st == null) {
+                audioStatusLabel.setText("Trạng thái Audio: Chưa kết nối / Nguồn: Máy gốc");
+                audioStatusLabel.setTextColor(0xFFCBD5E1);
+            } else {
+                String backendName = formatBackendName(st.backend);
+                String micDesc = formatMicState(st.micState);
+                String callTag = st.inCall ? "📞 Đang gọi • " : "";
+                StringBuilder sb = new StringBuilder();
+                sb.append(callTag).append("Backend: ").append(backendName)
+                        .append(" • Sync: ").append(st.syncDelayMs).append("ms\n")
+                        .append(micDesc);
+                if (st.feedbackTripped) {
+                    sb.append("\n🛡 Feedback Guard: ĐÃ NGẮT loa máy gốc chống hú!");
+                    audioStatusLabel.setTextColor(0xFFFCA5A5);
+                } else if (st.micState == ControlClient.MIC_NONROOT_USE_BT_HFP) {
+                    audioStatusLabel.setTextColor(0xFFFCD34D);
+                } else {
+                    audioStatusLabel.setTextColor(0xFFCBD5E1);
+                }
+                audioStatusLabel.setText(sb.toString());
+            }
+        }
+        for (int i = 0; i < 6; i++) {
+            if (orientModeBtns[i] != null) {
+                setButtonFill(orientModeBtns[i], orientationMode == i ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+            }
+        }
+        if (localRotResetBtn != null) {
+            boolean indep = (orientationMode == ControlClient.ORIENT_INDEPENDENT_REMOTE);
+            localRotResetBtn.setText("Góc Fold: " + (remoteLocalRot * 90) + "°");
+            setButtonFill(localRotResetBtn, indep ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+        }
+        for (int i = 0; i < 4; i++) {
+            if (foldLockBtns[i] != null) {
+                setButtonFill(foldLockBtns[i], lockFoldRotation == i ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+            }
+        }
+        if (forceIgnoreAppBtn != null) {
+            forceIgnoreAppBtn.setText(forceIgnoreAppOrient ? "Ép app cứng đầu: Bật" : "Ép app cứng đầu: Tắt");
+            setButtonFill(forceIgnoreAppBtn, forceIgnoreAppOrient ? COLOR_WARN_BTN : COLOR_IDLE_BTN);
+        }
+    }
+
+    private static String formatBackendName(int backend) {
+        switch (backend) {
+            case ControlClient.BACKEND_REMOTE_SUBMIX:
+                return "RemoteSubmix";
+            case ControlClient.BACKEND_AUDIO_POLICY_DUP:
+                return "AudioPolicy Dup";
+            case ControlClient.BACKEND_VOICE_DOWNLINK:
+                return "Voice Downlink";
+            case ControlClient.BACKEND_VOICE_CALL:
+                return "Voice Call";
+            case ControlClient.BACKEND_NONE:
+            default:
+                return "Chờ nguồn";
+        }
+    }
+
+    private static String formatMicState(int micState) {
+        switch (micState) {
+            case ControlClient.MIC_SOFTWARE_INJECTOR:
+                return "Mic: Software Injector ✓";
+            case ControlClient.MIC_BT_HFP_ACTIVE:
+                return "Mic: Bluetooth HFP đang hoạt động ✓";
+            case ControlClient.MIC_NONROOT_USE_BT_HFP:
+                return "⚠ Android 12 non-root: Kết nối BT HFP vào Pixel 3 XL để dùng mic";
+            case ControlClient.MIC_OFF:
+            default:
+                return "Mic: Tắt";
+        }
+    }
+
+    private static void setButtonFill(Button btn, int color) {
+        if (btn == null) return;
+        if (btn.getBackground() instanceof GradientDrawable) {
+            ((GradientDrawable) btn.getBackground()).setColor(color);
+        } else {
+            btn.setBackgroundColor(color);
+        }
+    }
+
+    private TextView makeSubLabel(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(0xFFCBD5E1);
+        tv.setTextSize(11.5f);
+        tv.setPadding(0, dp(2), 0, dp(4));
+        return tv;
     }
 
     @Override

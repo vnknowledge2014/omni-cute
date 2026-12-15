@@ -9,11 +9,13 @@
   <key>CFBundleIdentifier</key>
   <string>local.mike.pixel3xl-mirror</string>
   <key>CFBundleVersion</key>
-  <string>3.8</string>
+  <string>4.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>3.8</string>
+  <string>4.0</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Pixel 3 XL.app cần quyền mạng cục bộ để nhận luồng video độ trễ thấp và đồng bộ điều khiển với điện thoại Android trong cùng Wi-Fi.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Pixel 3 XL.app cần quyền micro để truyền giọng nói từ Mac lên cuộc gọi trên điện thoại Android (Mic Uplink).</string>
   <key>CFBundleExecutable</key>
   <string>mirror-hub</string>
   <key>CFBundlePackageType</key>

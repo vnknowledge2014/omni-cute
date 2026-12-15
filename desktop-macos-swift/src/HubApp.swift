@@ -40,6 +40,7 @@ private final class DeviceCardView: NSView {
     private let selectedMode: ConnectionMode
     private let onPrimary: (DisplayDevice) -> Void
     private let onLaunchSpecificMode: (DisplayDevice, ConnectionMode) -> Void
+    private let onLaunchScrcpyPro: (DisplayDevice, Bool) -> Void
     private let onTcpip: (DisplayDevice) -> Void
     private let onDelete: (DisplayDevice) -> Void
     private var trackingArea: NSTrackingArea?
@@ -50,6 +51,7 @@ private final class DeviceCardView: NSView {
         selectedMode: ConnectionMode,
         onPrimary: @escaping (DisplayDevice) -> Void,
         onLaunchSpecificMode: @escaping (DisplayDevice, ConnectionMode) -> Void,
+        onLaunchScrcpyPro: @escaping (DisplayDevice, Bool) -> Void,
         onTcpip: @escaping (DisplayDevice) -> Void,
         onDelete: @escaping (DisplayDevice) -> Void
     ) {
@@ -57,6 +59,7 @@ private final class DeviceCardView: NSView {
         self.selectedMode = selectedMode
         self.onPrimary = onPrimary
         self.onLaunchSpecificMode = onLaunchSpecificMode
+        self.onLaunchScrcpyPro = onLaunchScrcpyPro
         self.onTcpip = onTcpip
         self.onDelete = onDelete
         super.init(frame: .zero)
@@ -305,10 +308,21 @@ private final class DeviceCardView: NSView {
         udpItem.isEnabled = (device.wifiTarget != nil) && !device.isMirroring
         menu.addItem(udpItem)
 
-        let scrcpyItem = NSMenuItem(title: "Điều khiển Wi-Fi Đầy đủ", action: #selector(onCtxScrcpy), keyEquivalent: "")
+        let scrcpyItem = NSMenuItem(title: "Điều khiển Wi-Fi Đầy đủ (Native TCP)", action: #selector(onCtxScrcpy), keyEquivalent: "")
         scrcpyItem.target = self
         scrcpyItem.isEnabled = (device.wifiTarget != nil) && !device.isMirroring
         menu.addItem(scrcpyItem)
+
+        menu.addItem(NSMenuItem.separator())
+        let scrcpyUsbItem = NSMenuItem(title: "Mở qua scrcpy Pro (USB)", action: #selector(onCtxScrcpyUSB), keyEquivalent: "")
+        scrcpyUsbItem.target = self
+        scrcpyUsbItem.isEnabled = (device.usbTarget != nil) && !device.isMirroring
+        menu.addItem(scrcpyUsbItem)
+
+        let scrcpyWifiItem = NSMenuItem(title: "Mở qua scrcpy Pro (Wi-Fi)", action: #selector(onCtxScrcpyWifi), keyEquivalent: "")
+        scrcpyWifiItem.target = self
+        scrcpyWifiItem.isEnabled = (device.wifiTarget != nil) && !device.isMirroring
+        menu.addItem(scrcpyWifiItem)
 
         menu.addItem(NSMenuItem.separator())
         let tcpItem = NSMenuItem(title: "Chuyển Wi-Fi sang TCP 5555", action: #selector(onTcpipBtn), keyEquivalent: "")
@@ -330,6 +344,8 @@ private final class DeviceCardView: NSView {
     @objc private func onCtxUSB() { onLaunchSpecificMode(device, .usb) }
     @objc private func onCtxUDP() { onLaunchSpecificMode(device, .udp) }
     @objc private func onCtxScrcpy() { onLaunchSpecificMode(device, .scrcpy) }
+    @objc private func onCtxScrcpyUSB() { onLaunchScrcpyPro(device, true) }
+    @objc private func onCtxScrcpyWifi() { onLaunchScrcpyPro(device, false) }
 }
 
 // MARK: - Main Hub + Menu Bar Delegate
@@ -357,6 +373,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
     private var prefsRow2: NSStackView!
     private var audioCheck: NSButton!
     private var smoothCheck: NSButton!
+    private var scrcpyFallbackCheck: NSButton!
     private var awdlRow: NSStackView!
     private var awdlStatusLabel: NSTextField!
     private var awdlButton: NSButton!
@@ -697,13 +714,14 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         syncClipCheck = NSButton(checkboxWithTitle: "Đồng bộ Clipboard", target: self, action: #selector(onPrefChanged))
         audioCheck = NSButton(checkboxWithTitle: "Âm thanh", target: self, action: #selector(onPrefChanged))
         smoothCheck = NSButton(checkboxWithTitle: "Chống rung 30ms", target: self, action: #selector(onPrefChanged))
+        scrcpyFallbackCheck = NSButton(checkboxWithTitle: "Dùng scrcpy Pro (dự phòng)", target: self, action: #selector(onPrefChanged))
 
         let prefsRow1 = NSStackView(views: [screenOffCheck, floatCheck, syncClipCheck])
         prefsRow1.orientation = .horizontal
         prefsRow1.alignment = .centerY
         prefsRow1.spacing = 14
 
-        prefsRow2 = NSStackView(views: [audioCheck, smoothCheck])
+        prefsRow2 = NSStackView(views: [audioCheck, smoothCheck, scrcpyFallbackCheck])
         prefsRow2.orientation = .horizontal
         prefsRow2.alignment = .centerY
         prefsRow2.spacing = 14
@@ -809,28 +827,34 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         syncClipCheck.state = prefs.autoSyncClipboard ? .on : .off
         audioCheck.state = prefs.enableAudio ? .on : .off
         smoothCheck.state = prefs.smoothMode ? .on : .off
-        applyModeUI(mode)
+        applyModeUI(mode, prefs: prefs)
     }
 
-    private func applyModeUI(_ mode: ConnectionMode) {
+    private func applyModeUI(_ mode: ConnectionMode, prefs: MirrorPreferences? = nil) {
+        let curPrefs = prefs ?? store.load().preferences
         switch mode {
         case .usb:
-            modeDescLabel.stringValue = "Cắm cáp USB-C — độ trễ gần như = 0, nét căng gốc 2K và tự sạc pin."
+            modeDescLabel.stringValue = "Cắm cáp USB-C (Native LMAX 28 Mbps 2K) — độ trễ ≈ 0, âm thanh PCM 3 chế độ & xoay độc lập."
             prefsRow2.isHidden = false
             audioCheck.isHidden = false
             smoothCheck.isHidden = true
+            scrcpyFallbackCheck.isHidden = false
+            scrcpyFallbackCheck.state = curPrefs.usbUseScrcpyFallback ? .on : .off
             awdlRow.isHidden = true
         case .udp:
-            modeDescLabel.stringValue = "Không dây mượt nhất — điều khiển đầy đủ, toàn màn hình (⌘F), zoom 2 ngón, kéo thả & tải file 2 chiều."
-            prefsRow2.isHidden = true
-            audioCheck.isHidden = true
-            smoothCheck.isHidden = true
-            awdlRow.isHidden = true
-        case .scrcpy:
-            modeDescLabel.stringValue = "Không dây qua scrcpy — có thêm truyền âm thanh và chống rung 30ms."
+            modeDescLabel.stringValue = "Không dây mượt nhất (UDP + FEC + Âm thanh) — toàn màn hình (⌘F), xoay độc lập, kéo thả & tải file 2 chiều."
             prefsRow2.isHidden = false
             audioCheck.isHidden = false
             smoothCheck.isHidden = false
+            scrcpyFallbackCheck.isHidden = true
+            awdlRow.isHidden = false
+        case .scrcpy:
+            modeDescLabel.stringValue = "Không dây sắc nét (Native TCP 12 Mbps) — video không mất gói, âm thanh 3 chế độ & xoay độc lập."
+            prefsRow2.isHidden = false
+            audioCheck.isHidden = false
+            smoothCheck.isHidden = !curPrefs.wifiFullUseScrcpy
+            scrcpyFallbackCheck.isHidden = false
+            scrcpyFallbackCheck.state = curPrefs.wifiFullUseScrcpy ? .on : .off
             awdlRow.isHidden = false
         }
     }
@@ -849,7 +873,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setSelectedMode(_ mode: ConnectionMode) {
-        _ = store.updatePreferences { prefs in
+        let updated = store.updatePreferences { prefs in
             prefs.engine = mode.rawValue
         }
         switch mode {
@@ -857,21 +881,39 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         case .udp: modeSegment?.selectedSegment = 1
         case .scrcpy: modeSegment?.selectedSegment = 2
         }
-        applyModeUI(mode)
+        applyModeUI(mode, prefs: updated)
         renderDeviceList(lastRenderedDevices, force: true)
         rebuildStatusMenu(devices: lastRenderedDevices)
         setFooterStatus("Đã chọn chế độ \(mode.displayName).", isError: false)
     }
 
     @objc private func onPrefChanged() {
-        _ = store.updatePreferences { prefs in
+        let mode = selectedModeFromSegment()
+        let updated = store.updatePreferences { prefs in
             prefs.turnScreenOff = (screenOffCheck.state == .on)
             prefs.alwaysOnTop = (floatCheck.state == .on)
             prefs.autoSyncClipboard = (syncClipCheck.state == .on)
-            prefs.enableAudio = (audioCheck.state == .on)
+            let wantAudio = (audioCheck.state == .on)
+            prefs.enableAudio = wantAudio
+            if wantAudio && prefs.mediaAudioMode == 0 {
+                prefs.mediaAudioMode = AudioRoutingMode.remoteOnly.rawValue
+            }
             prefs.smoothMode = (smoothCheck.state == .on)
+            if mode == .usb {
+                prefs.usbUseScrcpyFallback = (scrcpyFallbackCheck.state == .on)
+            } else if mode == .scrcpy {
+                prefs.wifiFullUseScrcpy = (scrcpyFallbackCheck.state == .on)
+            }
         }
+        applyModeUI(mode, prefs: updated)
         setFooterStatus("Đã lưu tùy chọn.", isError: false)
+    }
+
+    private func syncPreferencesFromMirror(_ updated: MirrorPreferences) {
+        audioCheck?.state = updated.enableAudio ? .on : .off
+        screenOffCheck?.state = updated.turnScreenOff ? .on : .off
+        floatCheck?.state = updated.alwaysOnTop ? .on : .off
+        syncClipCheck?.state = updated.autoSyncClipboard ? .on : .off
     }
 
     // MARK: - Continuity (AirDrop / Universal Clipboard :5567)
@@ -1239,8 +1281,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         for (serial, entry) in activeScrcpy {
             map[serial] = entry.mode
         }
-        for serial in activeUDP.keys {
-            map[serial] = .udp
+        for (serial, ctrl) in activeUDP {
+            map[serial] = ctrl.connectionMode
         }
         return map
     }
@@ -1322,6 +1364,9 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
                 },
                 onLaunchSpecificMode: { [weak self] clicked, specificMode in
                     self?.launchControl(for: clicked, modeOverride: specificMode)
+                },
+                onLaunchScrcpyPro: { [weak self] clicked, isUSB in
+                    self?.launchScrcpyDirect(device: clicked, isUSB: isUSB)
                 },
                 onTcpip: { [weak self] clicked in
                     self?.switchToTCPIP(clicked, autoStartMode: nil)
@@ -1447,6 +1492,30 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func launchScrcpyDirect(device: DisplayDevice, isUSB: Bool) {
+        procLock.lock()
+        let alreadyOpen = (activeScrcpy[device.serial] != nil) || (activeUDP[device.serial] != nil)
+        procLock.unlock()
+        if alreadyOpen {
+            setFooterStatus("\(device.model) đang được mở điều khiển rồi.", isError: false)
+            return
+        }
+        let prefs = store.load().preferences
+        if isUSB {
+            guard let usbTarget = device.usbTarget else {
+                setFooterStatus("Chưa cắm cáp USB cho \(device.model).", isError: true)
+                return
+            }
+            launchScrcpyEngine(device: device, adbTarget: usbTarget, needsConnect: false, isUSB: true, mode: .usb, prefs: prefs)
+        } else {
+            guard let wifiTarget = device.wifiTarget else {
+                setFooterStatus("Chưa có kết nối Wi-Fi cho \(device.model).", isError: true)
+                return
+            }
+            launchScrcpyEngine(device: device, adbTarget: wifiTarget, needsConnect: device.wifiNeedsConnect, isUSB: false, mode: .scrcpy, prefs: prefs)
+        }
+    }
+
     private func launchControl(for device: DisplayDevice, modeOverride: ConnectionMode?) {
         procLock.lock()
         let alreadyOpen = (activeScrcpy[device.serial] != nil) || (activeUDP[device.serial] != nil)
@@ -1466,24 +1535,39 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
                 setFooterStatus("Chưa cắm cáp USB cho \(device.model).", isError: true)
                 return
             }
-            launchScrcpyEngine(device: device, adbTarget: usbTarget, needsConnect: false, isUSB: true, mode: .usb, prefs: prefs)
+            if prefs.usbUseScrcpyFallback {
+                launchScrcpyEngine(device: device, adbTarget: usbTarget, needsConnect: false, isUSB: true, mode: .usb, prefs: prefs)
+            } else {
+                launchNativeEngine(device: device, adbTarget: usbTarget, needsConnect: false, transportMode: .usbLocalStream, prefs: prefs)
+            }
         case .udp:
             guard let wifiTarget = device.wifiTarget, !device.ip.isEmpty else {
                 setFooterStatus("Chưa có kết nối Wi-Fi cho \(device.model).", isError: true)
                 return
             }
-            launchUDPEngine(device: device, adbTarget: wifiTarget, needsConnect: device.wifiNeedsConnect, prefs: prefs)
+            launchNativeEngine(device: device, adbTarget: wifiTarget, needsConnect: device.wifiNeedsConnect, transportMode: .udpWifi, prefs: prefs)
         case .scrcpy:
             guard let wifiTarget = device.wifiTarget else {
                 setFooterStatus("Chưa có kết nối Wi-Fi cho \(device.model).", isError: true)
                 return
             }
-            launchScrcpyEngine(device: device, adbTarget: wifiTarget, needsConnect: device.wifiNeedsConnect, isUSB: false, mode: .scrcpy, prefs: prefs)
+            if prefs.wifiFullUseScrcpy {
+                launchScrcpyEngine(device: device, adbTarget: wifiTarget, needsConnect: device.wifiNeedsConnect, isUSB: false, mode: .scrcpy, prefs: prefs)
+            } else {
+                launchNativeEngine(device: device, adbTarget: wifiTarget, needsConnect: device.wifiNeedsConnect, transportMode: .tcpWifiLocalStream, prefs: prefs)
+            }
         }
     }
 
-    private func launchUDPEngine(device: DisplayDevice, adbTarget: String, needsConnect: Bool, prefs: MirrorPreferences) {
-        setFooterStatus("Đang mở ⚡ Wi-Fi Mượt cho \(device.model)...", isError: false)
+    private func launchNativeEngine(
+        device: DisplayDevice,
+        adbTarget: String,
+        needsConnect: Bool,
+        transportMode: MirrorTransportMode,
+        prefs: MirrorPreferences
+    ) {
+        let modeName = transportMode.connectionMode.displayName
+        setFooterStatus("Đang mở \(modeName) cho \(device.model)...", isError: false)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             if needsConnect {
@@ -1505,11 +1589,17 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
                 hardware: props?.hardware ?? device.hardware,
                 ip: device.ip,
                 port: device.port,
-                transport: device.wifiTransport.label
+                transport: transportMode == .usbLocalStream ? "USB" : device.wifiTransport.label
             )
 
             DispatchQueue.main.async {
-                let ctrl = UDPMirrorWindowController(device: device, adbTarget: adbTarget, prefs: prefs)
+                let ctrl = UDPMirrorWindowController(
+                    device: device,
+                    adbTarget: adbTarget,
+                    prefs: prefs,
+                    transportMode: transportMode,
+                    store: self.store
+                )
                 ctrl.onClosed = { [weak self] serial in
                     self?.procLock.lock()
                     self?.activeUDP.removeValue(forKey: serial)
@@ -1523,13 +1613,18 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
                 ctrl.onRemoteClipboardForContinuity = { [weak self] text in
                     self?.handleIncomingRemoteClipboard(text)
                 }
+                ctrl.onPreferencesUpdated = { [weak self] updated in
+                    DispatchQueue.main.async {
+                        self?.syncPreferencesFromMirror(updated)
+                    }
+                }
 
                 self.procLock.lock()
                 self.activeUDP[device.serial] = ctrl
                 self.procLock.unlock()
 
                 if ctrl.start() {
-                    self.setFooterStatus("Đang điều khiển \(device.model) (⚡ Wi-Fi Mượt).", isError: false)
+                    self.setFooterStatus("Đang điều khiển \(device.model) (\(modeName)).", isError: false)
                 } else {
                     self.procLock.lock()
                     self.activeUDP.removeValue(forKey: device.serial)
@@ -1548,7 +1643,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         mode: ConnectionMode,
         prefs: MirrorPreferences
     ) {
-        let modeTitle = isUSB ? "🔌 USB" : "🎬 Wi-Fi Đầy đủ"
+        let modeTitle = isUSB ? "🔌 scrcpy Pro (USB)" : "🎬 scrcpy Pro (Wi-Fi)"
         setFooterStatus("Đang mở \(modeTitle) cho \(device.model)...", isError: false)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1591,7 +1686,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
                 "--stay-awake",
                 "--screen-off-timeout=600",
                 "--power-off-on-close",
-                "--video-bit-rate=\(isUSB ? "20M" : "8M")",
+                "--video-bit-rate=\(isUSB ? "28M" : "12M")",
             ]
 
             if !isUSB {
@@ -1604,10 +1699,38 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
             if prefs.turnScreenOff { args.append("--turn-screen-off") }
             if !isUSB && prefs.smoothMode { args.append("--video-buffer=30") }
             if prefs.alwaysOnTop { args.append("--always-on-top") }
-            if prefs.enableAudio {
+
+            let effectiveMediaMode = prefs.enableAudio ? prefs.mediaAudioMode : 0
+            switch effectiveMediaMode {
+            case AudioRoutingMode.syncBoth.rawValue:
+                args.append("--audio-codec=opus")
                 args.append("--audio-buffer=20")
-            } else {
+                args.append("--audio-source=playback")
+                args.append("--audio-dup")
+            case AudioRoutingMode.remoteOnly.rawValue:
+                args.append("--audio-codec=opus")
+                args.append("--audio-buffer=20")
+                args.append("--audio-source=output")
+            default:
                 args.append("--no-audio")
+            }
+
+            switch prefs.resolvedOrientationMode {
+            case .followSource:
+                break
+            case .independentRemote:
+                let deg = (prefs.remoteLocalRot & 3) * 90
+                if deg != 0 {
+                    args.append("--display-orientation=\(deg)")
+                }
+            case .forcePortrait:
+                args.append("--capture-orientation=@0")
+            case .forceLandscape:
+                args.append("--capture-orientation=@90")
+            case .forceReversePortrait:
+                args.append("--capture-orientation=@180")
+            case .forceReverseLandscape:
+                args.append("--capture-orientation=@270")
             }
 
             let process = Process()
@@ -1974,13 +2097,21 @@ struct MirrorHubEntry {
                 fputs("ERROR: LMAX input coalescing check failed\n", stderr)
                 exit(1)
             }
+            guard runAudioCodecSelfCheck() else {
+                fputs("ERROR: Audio IMA-ADPCM / jitter ring check failed\n", stderr)
+                exit(1)
+            }
+            guard runProtocolV4Check() else {
+                fputs("ERROR: v4.0 wire protocol / prefs compatibility check failed\n", stderr)
+                exit(1)
+            }
             guard runContinuityLoopbackCheck() else {
                 fputs("ERROR: Continuity PXDR loopback check failed\n", stderr)
                 exit(1)
             }
             let store = HistoryStore()
             let history = store.load()
-            print("OK: mirror-hub v3.8 verified (QR 280x280, LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect mapping OK, Continuity PXDR loopback OK, \(history.devices.count) saved device(s))")
+            print("OK: mirror-hub v4.0 verified (QR 280x280, LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0 UDPV/UDPE/UDPC OK, Continuity PXDR loopback OK, \(history.devices.count) saved device(s))")
             exit(0)
         }
 

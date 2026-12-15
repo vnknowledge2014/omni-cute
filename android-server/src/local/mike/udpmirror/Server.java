@@ -23,6 +23,7 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -30,9 +31,11 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public final class Server {
     private static final int CTRL_MAGIC = 0x55445043; // "UDPC"
+    private static final int VIDEO_STREAM_MAGIC = 0x55445056; // "UDPV"
     private static final int REPLY_HELLO = 0x55445041; // "UDPA"
     private static final int REPLY_CLIPBOARD = 0x55445052; // "UDPR"
     private static final int REPLY_PONG = 0x55445050; // "UDPP"
+    private static final int REPLY_AUDIO_STATUS = 0x55445045; // "UDPE"
 
     private static final int CMD_DOWN = 1;
     private static final int CMD_MOVE = 2;
@@ -53,6 +56,9 @@ public final class Server {
     private static final int CMD_PING = 17;
     private static final int CMD_SET_CLIPBOARD = 18;
     private static final int CMD_SET_VM_DISPLAY = 19;
+    private static final int CMD_SET_AUDIO_CONFIG = 20;
+    private static final int CMD_SET_AUDIO_SYNC_OFFSET = 21;
+    private static final int CMD_SET_ORIENTATION = 22;
 
     private static final AtomicBoolean running = new AtomicBoolean(true);
     private static final AtomicBoolean vmDisplayModified = new AtomicBoolean(false);
@@ -71,7 +77,9 @@ public final class Server {
     private static final FrameRingBuffer frameRing = new FrameRingBuffer();
     private static final AtomicReference<String> lastSyncedClipboard = new AtomicReference<>("");
     private static volatile DataOutputStream activeCtrlOut = null;
+    private static volatile DataOutputStream activeLocalVideoOut = null;
     private static volatile InputInjector activeInputInjector = null;
+    private static volatile AudioEngine activeAudioEngine = null;
 
     private static void stopServer() {
         running.set(false);
@@ -95,11 +103,12 @@ public final class Server {
 
     public static void main(String[] args) throws Exception {
         if (args.length < 7) {
-            System.err.println("Usage: Server <macIp> <macVideoPort> <ctrlSpec(port|localabstract:name)> <maxSize> <bitrateBps> <fps> <turnScreenOff(0|1)>");
+            System.err.println("Usage: Server <macIp|local> <macVideoPort|0> <ctrlSpec(port|localabstract:name)> <maxSize> <bitrateBps> <fps> <turnScreenOff(0|1)> [WxH dpi] [audio_port=N] [audio_sock=name] [audio_mode=m,c,d,f] [orient=mode,ignore]");
             System.exit(1);
         }
 
         SurfaceControlCompat.ensureMainLooper();
+        SurfaceControlCompat.captureOriginalOrientation();
 
         final String macIp = args[0];
         final int macVideoPort = Integer.parseInt(args[1]);
@@ -109,28 +118,86 @@ public final class Server {
         final int fps = Integer.parseInt(args[5]);
         final boolean initialScreenOff = "1".equals(args[6]);
 
-        if (args.length >= 9) {
-            String[] wh = args[7].split("x");
-            if (wh.length == 2) {
-                try {
-                    int vmW = Integer.parseInt(wh[0]);
-                    int vmH = Integer.parseInt(wh[1]);
-                    int vmDpi = Integer.parseInt(args[8]);
-                    if (vmW >= 480 && vmH >= 480) {
-                        SurfaceControlCompat.setVmDisplay(vmW, vmH, vmDpi);
-                        vmDisplayModified.set(true);
-                    }
-                } catch (Throwable ignored) {}
+        final boolean localVideoStreamMode = "local".equalsIgnoreCase(macIp) || macVideoPort == 0;
+        int audioUdpPort = 0;
+        String audioSockName = null;
+        int initMediaMode = AudioEngine.MODE_SOURCE_ONLY;
+        int initCallMode = AudioEngine.MODE_SOURCE_ONLY;
+        int initSyncDelay = 25;
+        int initAudioFlags = 0x04 | (localVideoStreamMode ? 0x02 : 0x00);
+        int initOrientMode = -1;
+        boolean initOrientIgnore = false;
+
+        for (int i = 7; i < args.length; i++) {
+            String a = args[i];
+            if (a.startsWith("audio_port=")) {
+                try { audioUdpPort = Integer.parseInt(a.substring("audio_port=".length())); } catch (Throwable ignored) {}
+            } else if (a.startsWith("audio_sock=")) {
+                String v = a.substring("audio_sock=".length());
+                if (v.startsWith("localabstract:")) v = v.substring("localabstract:".length());
+                if (!v.isEmpty()) audioSockName = v;
+            } else if (a.startsWith("audio_mode=")) {
+                String[] parts = a.substring("audio_mode=".length()).split(",");
+                if (parts.length >= 1) initMediaMode = parseIntSafe(parts[0], 0);
+                if (parts.length >= 2) initCallMode = parseIntSafe(parts[1], 0);
+                if (parts.length >= 3) initSyncDelay = parseIntSafe(parts[2], 25);
+                if (parts.length >= 4) initAudioFlags = parseIntSafe(parts[3], initAudioFlags);
+            } else if (a.startsWith("orient=")) {
+                String[] parts = a.substring("orient=".length()).split(",");
+                if (parts.length >= 1) initOrientMode = parseIntSafe(parts[0], -1);
+                if (parts.length >= 2) initOrientIgnore = "1".equals(parts[1]) || "true".equalsIgnoreCase(parts[1]);
+            } else if (a.contains("x") && i + 1 < args.length) {
+                String[] wh = a.split("x");
+                if (wh.length == 2) {
+                    try {
+                        int vmW = Integer.parseInt(wh[0]);
+                        int vmH = Integer.parseInt(wh[1]);
+                        int vmDpi = Integer.parseInt(args[i + 1]);
+                        if (vmW >= 480 && vmH >= 480) {
+                            SurfaceControlCompat.setVmDisplay(vmW, vmH, vmDpi);
+                            vmDisplayModified.set(true);
+                        }
+                        i++;
+                    } catch (Throwable ignored) {}
+                }
             }
         }
 
-        final InetAddress macAddr = InetAddress.getByName(macIp);
-        final DatagramSocket videoSocket = new DatagramSocket();
-        videoSocket.setSendBufferSize(2 * 1024 * 1024);
-        try {
-            videoSocket.setTrafficClass(0x80);
-        } catch (Throwable ignored) {}
-        final UdpPacketizer packetizer = new UdpPacketizer(videoSocket, macAddr, macVideoPort);
+        if (initOrientMode >= 0) {
+            SurfaceControlCompat.applyOrientationMode(initOrientMode, initOrientIgnore);
+        }
+
+        final InetAddress macAddr = (!localVideoStreamMode || audioUdpPort > 0) && !"local".equalsIgnoreCase(macIp)
+                ? InetAddress.getByName(macIp)
+                : null;
+
+        final DatagramSocket videoSocket;
+        final UdpPacketizer packetizer;
+        final LocalServerSocket localVideoServer;
+        final String ctrlSocketName;
+
+        if (ctrlSpec.startsWith("localabstract:")) {
+            ctrlSocketName = ctrlSpec.substring("localabstract:".length());
+        } else {
+            ctrlSocketName = "udpmirror_ctrl";
+        }
+
+        if (localVideoStreamMode) {
+            videoSocket = null;
+            packetizer = null;
+            localVideoServer = new LocalServerSocket(ctrlSocketName + "_vid");
+            if (audioSockName == null && audioUdpPort == 0) {
+                audioSockName = ctrlSocketName + "_aud";
+            }
+        } else {
+            localVideoServer = null;
+            videoSocket = new DatagramSocket();
+            videoSocket.setSendBufferSize(2 * 1024 * 1024);
+            try {
+                videoSocket.setTrafficClass(0x80);
+            } catch (Throwable ignored) {}
+            packetizer = new UdpPacketizer(videoSocket, macAddr, macVideoPort);
+        }
 
         final InputInjector inputInjector = new InputInjector();
         activeInputInjector = inputInjector;
@@ -139,10 +206,8 @@ public final class Server {
         final DatagramSocket udpCtrlSocket;
         if (ctrlSpec.startsWith("localabstract:")) {
             localMode.set(true);
-            String socketName = ctrlSpec.substring("localabstract:".length());
-            localServer = new LocalServerSocket(socketName);
+            localServer = new LocalServerSocket(ctrlSocketName);
             udpCtrlSocket = null;
-            System.err.println("UDPMirror control ready: " + ctrlSpec);
         } else {
             localMode.set(false);
             localServer = null;
@@ -152,8 +217,43 @@ public final class Server {
             udpCtrlSocket.setSoTimeout(500);
         }
 
+        // Bind AudioEngine sockets BEFORE printing "UDPMirror control ready:" so clients can connect immediately
+        AudioEngine audioEngine = null;
+        if (audioSockName != null || audioUdpPort > 0) {
+            try {
+                audioEngine = new AudioEngine(
+                        macAddr,
+                        audioUdpPort,
+                        audioSockName,
+                        localVideoStreamMode,
+                        Server::pushAudioStatusNow
+                );
+                activeAudioEngine = audioEngine;
+                audioEngine.setConfig(initMediaMode, initCallMode, initSyncDelay, initAudioFlags);
+            } catch (Throwable t) {
+                System.err.println("AudioEngine init warning (video continues): " + t.getMessage());
+            }
+        }
+
+        // Print ready banner AFTER all LocalServerSockets (ctrl, _vid, _aud) are bound
+        if (localMode.get()) {
+            System.err.println("UDPMirror control ready: " + ctrlSpec
+                    + (localVideoServer != null ? " vid=" + ctrlSocketName + "_vid" : "")
+                    + (audioSockName != null ? " aud=" + audioSockName : ""));
+        }
+
         if (initialScreenOff) {
             SurfaceControlCompat.setDisplayPowerMode(SurfaceControlCompat.POWER_MODE_OFF);
+        }
+
+        if (localVideoServer != null) {
+            Thread vidAcceptThread = new Thread(() -> runLocalVideoAcceptLoop(localVideoServer), "vid-local-acc");
+            vidAcceptThread.setDaemon(true);
+            vidAcceptThread.start();
+        }
+
+        if (audioEngine != null) {
+            audioEngine.start();
         }
 
         Thread ctrlThread = new Thread(() -> {
@@ -166,11 +266,11 @@ public final class Server {
         ctrlThread.setDaemon(true);
         ctrlThread.start();
 
-        Thread watchThread = new Thread(() -> runDisplayAndWatchdogLoop(), "udp-watch");
+        Thread watchThread = new Thread(Server::runDisplayAndWatchdogLoop, "udp-watch");
         watchThread.setDaemon(true);
         watchThread.start();
 
-        Thread netThread = new Thread(() -> runNetSenderLoop(packetizer), "udp-net");
+        Thread netThread = new Thread(() -> runNetSenderLoop(packetizer, localVideoStreamMode), "udp-net");
         netThread.setDaemon(true);
         netThread.setPriority(Thread.MAX_PRIORITY);
         frameRing.setConsumerThread(netThread);
@@ -181,6 +281,11 @@ public final class Server {
         } finally {
             stopServer();
             try { netThread.join(250L); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            if (activeAudioEngine != null) {
+                activeAudioEngine.stopAndRestore();
+                activeAudioEngine = null;
+            }
+            SurfaceControlCompat.restoreOriginalOrientation();
             if (vmDisplayModified.getAndSet(false)) {
                 SurfaceControlCompat.resetVmDisplay();
             }
@@ -193,39 +298,121 @@ public final class Server {
             if (localServer != null) {
                 try { localServer.close(); } catch (Throwable ignored) {}
             }
-            try { videoSocket.close(); } catch (Throwable ignored) {}
+            if (localVideoServer != null) {
+                try { localVideoServer.close(); } catch (Throwable ignored) {}
+            }
+            if (videoSocket != null) {
+                try { videoSocket.close(); } catch (Throwable ignored) {}
+            }
         }
         System.exit(0);
     }
 
-    private static void runNetSenderLoop(UdpPacketizer packetizer) {
+    private static int parseIntSafe(String s, int fallback) {
+        try { return Integer.parseInt(s.trim()); } catch (Throwable ignored) { return fallback; }
+    }
+
+    private static void runLocalVideoAcceptLoop(LocalServerSocket vidServer) {
+        LocalSocket sock = null;
+        try {
+            sock = vidServer.accept();
+            try { sock.setSendBufferSize(2 * 1024 * 1024); } catch (Throwable ignored) {}
+            activeLocalVideoOut = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream(), 128 * 1024));
+            requestSyncFrameNow();
+        } catch (IOException io) {
+            if (running.get()) {
+                System.err.println("Local video accept ended: " + io.getMessage());
+            }
+        }
+    }
+
+    private static void runNetSenderLoop(UdpPacketizer packetizer, boolean localVideoStreamMode) {
         frameRing.setConsumerThread(Thread.currentThread());
+        byte[] cachedConfig = null;
+        byte[] keyScratch = new byte[256 * 1024];
+        byte[] vidHdr = new byte[18];
+        int localFrameSeq = 0;
+
         while (running.get()) {
             FrameRingBuffer.Slot slot = frameRing.pollOrPark(running);
             if (slot == null) {
                 continue;
             }
             try {
-                if (slot.isConfig) {
-                    packetizer.updateConfig(slot.data, slot.length);
+                if (localVideoStreamMode) {
+                    if (slot.isConfig) {
+                        cachedConfig = Arrays.copyOf(slot.data, slot.length);
+                    }
+                    DataOutputStream vOut = activeLocalVideoOut;
+                    if (vOut != null && slot.length > 0) {
+                        byte[] payload = slot.data;
+                        int totalLen = slot.length;
+                        if (slot.isKey && cachedConfig != null && cachedConfig.length > 0 && !startsWith(slot.data, slot.length, cachedConfig)) {
+                            int needed = cachedConfig.length + slot.length;
+                            if (keyScratch.length < needed) {
+                                keyScratch = new byte[Math.max(needed, keyScratch.length * 2)];
+                            }
+                            System.arraycopy(cachedConfig, 0, keyScratch, 0, cachedConfig.length);
+                            System.arraycopy(slot.data, 0, keyScratch, cachedConfig.length, slot.length);
+                            payload = keyScratch;
+                            totalLen = needed;
+                        }
+                        int flags = (slot.isConfig ? 0x01 : 0) | (slot.isKey ? 0x02 : 0);
+                        int seq = ++localFrameSeq;
+                        writeIntBE(vidHdr, 0, VIDEO_STREAM_MAGIC);
+                        writeIntBE(vidHdr, 4, seq);
+                        vidHdr[8] = (byte) (flags & 0xFF);
+                        vidHdr[9] = (byte) (slot.rotation & 0x0F);
+                        vidHdr[10] = (byte) ((slot.vidW >>> 8) & 0xFF);
+                        vidHdr[11] = (byte) (slot.vidW & 0xFF);
+                        vidHdr[12] = (byte) ((slot.vidH >>> 8) & 0xFF);
+                        vidHdr[13] = (byte) (slot.vidH & 0xFF);
+                        writeIntBE(vidHdr, 14, totalLen);
+
+                        vOut.write(vidHdr, 0, 18);
+                        vOut.write(payload, 0, totalLen);
+                        vOut.flush();
+                    }
+                } else if (packetizer != null) {
+                    if (slot.isConfig) {
+                        packetizer.updateConfig(slot.data, slot.length);
+                    }
+                    packetizer.sendFrame(
+                            slot.data,
+                            slot.length,
+                            slot.isConfig,
+                            slot.isKey,
+                            slot.rotation,
+                            slot.vidW,
+                            slot.vidH
+                    );
                 }
-                packetizer.sendFrame(
-                        slot.data,
-                        slot.length,
-                        slot.isConfig,
-                        slot.isKey,
-                        slot.rotation,
-                        slot.vidW,
-                        slot.vidH
-                );
             } catch (IOException io) {
                 if (running.get()) {
                     System.err.println("UDPMirror net send error: " + io.getMessage());
+                }
+                if (localVideoStreamMode) {
+                    activeLocalVideoOut = null;
                 }
             } finally {
                 frameRing.commitConsume();
             }
         }
+    }
+
+    private static boolean startsWith(byte[] hay, int len, byte[] prefix) {
+        if (len < prefix.length) return false;
+        for (int i = 0; i < prefix.length; i++) {
+            if (hay[i] != prefix[i]) return false;
+        }
+        return true;
+    }
+
+    private static void writeIntBE(byte[] b, int off, int v) {
+        b[off] = (byte) ((v >>> 24) & 0xFF);
+        b[off + 1] = (byte) ((v >>> 16) & 0xFF);
+        b[off + 2] = (byte) ((v >>> 8) & 0xFF);
+        b[off + 3] = (byte) (v & 0xFF);
     }
 
     private static void runDisplayAndWatchdogLoop() {
@@ -274,13 +461,17 @@ public final class Server {
             SurfaceControlCompat.DisplayInfoData info = SurfaceControlCompat.getDisplayInfo();
             int oldW = dispW.get();
             int oldH = dispH.get();
-            if (info.width != oldW || info.height != oldH || info.rotation != dispRot.get()) {
+            int oldRot = dispRot.get();
+            if (info.width != oldW || info.height != oldH || info.rotation != oldRot) {
                 dispW.set(info.width);
                 dispH.set(info.height);
                 dispRot.set(info.rotation);
                 dispLayerStack.set(info.layerStack);
                 if (info.width != oldW || info.height != oldH) {
                     reconfigNeeded.set(true);
+                }
+                if (info.rotation != oldRot) {
+                    pushAudioStatusNow();
                 }
             }
         }
@@ -301,6 +492,7 @@ public final class Server {
                 out.flush();
             }
             activeCtrlOut = out;
+            pushAudioStatusNow();
 
             while (running.get()) {
                 int magic = in.readInt();
@@ -495,12 +687,57 @@ public final class Server {
                     }
                     reconfigNeeded.set(true);
                     break;
+                case CMD_SET_AUDIO_CONFIG:
+                    if (activeAudioEngine != null) {
+                        int delayMs = p3 & 0xFFFF;
+                        int flags = (p3 >>> 16) & 0xFFFF;
+                        activeAudioEngine.setConfig(p1, p2, delayMs, flags);
+                    }
+                    break;
+                case CMD_SET_AUDIO_SYNC_OFFSET:
+                    if (activeAudioEngine != null) {
+                        activeAudioEngine.setSyncDelayMs(p1);
+                    }
+                    break;
+                case CMD_SET_ORIENTATION:
+                    SurfaceControlCompat.applyOrientationMode(p1, (p2 & 0x01) != 0);
+                    pushAudioStatusNow();
+                    break;
                 default:
                     break;
             }
         } catch (Throwable t) {
             System.err.println("UDPMirror ctrl error cmd=" + cmd + ": " + t);
         }
+    }
+
+    private static void pushAudioStatusNow() {
+        DataOutputStream out = activeCtrlOut;
+        if (out == null) return;
+        AudioEngine ae = activeAudioEngine;
+        int w0 = 0;
+        int w1 = 0;
+        if (ae != null) {
+            w0 = (ae.getMediaMode() & 0xFF)
+                    | ((ae.getCallMode() & 0xFF) << 8)
+                    | ((ae.isInCallDetected() ? 1 : 0) << 16)
+                    | ((ae.getMicUplinkState() & 0xFF) << 24);
+            w1 = (ae.isSyncFeedbackTripped() ? 1 : 0)
+                    | ((ae.getCaptureBackend() & 0xFF) << 8)
+                    | ((ae.getSyncDelayMs() & 0xFFFF) << 16);
+        }
+        int w2 = dispRot.get() & 0x03;
+        int w3 = 0;
+        try {
+            synchronized (out) {
+                out.writeInt(REPLY_AUDIO_STATUS);
+                out.writeInt(w0);
+                out.writeInt(w1);
+                out.writeInt(w2);
+                out.writeInt(w3);
+                out.flush();
+            }
+        } catch (IOException ignored) {}
     }
 
     private static void sendClipboardReply(DataOutputStream out, String text) throws IOException {
@@ -667,7 +904,6 @@ public final class Server {
         try {
             codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         } catch (Throwable t) {
-            // Fallback for devices that reject vendor low-latency/priority keys
             MediaFormat fallback = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
             fallback.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             fallback.setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps);

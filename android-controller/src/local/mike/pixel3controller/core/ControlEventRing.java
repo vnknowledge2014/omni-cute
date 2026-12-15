@@ -31,6 +31,9 @@ public final class ControlEventRing {
     public static final int CMD_PING = 17;
     public static final int CMD_SET_CLIPBOARD = 18;
     public static final int CMD_SET_VM_DISPLAY = 19;
+    public static final int CMD_SET_AUDIO_CONFIG = 20;
+    public static final int CMD_SET_AUDIO_SYNC_OFFSET = 21;
+    public static final int CMD_SET_ORIENTATION = 22;
 
     public static final class Event {
         public int seq;
@@ -136,6 +139,11 @@ public final class ControlEventRing {
                 }
                 if ((ev.cmd == CMD_KEEPALIVE || ev.cmd == CMD_REQUEST_IDR) && last.cmd == ev.cmd) {
                     last.seq = ev.seq;
+                    continue;
+                }
+                if (ev.cmd == CMD_SET_AUDIO_SYNC_OFFSET && last.cmd == CMD_SET_AUDIO_SYNC_OFFSET) {
+                    last.seq = ev.seq;
+                    last.p1 = ev.p1;
                     continue;
                 }
             }

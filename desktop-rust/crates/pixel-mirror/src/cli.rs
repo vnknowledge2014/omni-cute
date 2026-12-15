@@ -3,14 +3,20 @@ use crate::gpu_video::enumerate_gpu_adapters;
 use crate::EMBEDDED_SERVER_JAR;
 use pixel_core::adb::AdbTcpClient;
 use pixel_core::adb_crypto::AdbCrypto;
+use pixel_core::adb_usb::{list_usb_devices, AdbHostClient, AdbSession};
+use pixel_core::audio_proto::{
+    AudioHeader, AudioListener, ImaAdpcm, StreamAudioReceiver, UdpAudioReceiver,
+};
 use pixel_core::continuity::{ContinuityPeer, CONTINUITY_DEFAULT_PORT};
-use pixel_core::control::{ControlClient, ControlListener};
-use pixel_core::coord::{compute_video_rect, DEFAULT_VM_SNAP_TOLERANCE};
+use pixel_core::control::{AudioStatus, ControlClient, ControlListener};
+use pixel_core::coord::{
+    compute_video_rect, map_touch_rotated, rotate_scroll_delta, DEFAULT_VM_SNAP_TOLERANCE,
+};
 use pixel_core::discovery::{
     local_ipv4_for_target, probe_tcp_port, scan_local_subnet_5555, start_mdns_discovery, DeviceStore,
 };
 use pixel_core::qr::{build_adb_qr_payload, generate_qr_matrix};
-use pixel_core::video::{UdpVideoReceiver, VideoListener, VideoTelemetry};
+use pixel_core::video::{StreamVideoReceiver, UdpVideoReceiver, VideoListener, VideoTelemetry};
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,12 +50,12 @@ pub fn try_run_cli(args: &[String]) -> Option<i32> {
 
 fn print_help() {
     println!(
-        "Pixel Mirror + Continuity v0.2.0 (Rust Multi-GPU HW + ADB/scrcpy/AirDrop replacement)\n\
+        "Pixel Mirror + Continuity v0.3.0 (Rust Multi-GPU HW + Pure-Rust USB/Wi-Fi ADB + Audio + Continuity)\n\
          Usage:\n\
          \tpixel-mirror                             Launch GUI dashboard & mirror (wgpu)\n\
-         \tpixel-mirror --check                     Verify HW/SW decoder, crypto, FEC, QR & store\n\
+         \tpixel-mirror --check                     Verify HW/SW decoder, crypto, FEC, ADPCM, QR & coord\n\
          \tpixel-mirror gpu-info                    List onboard iGPU, discrete dGPU & video decoder\n\
-         \tpixel-mirror scan                        Scan LAN :5555 + mDNS for Android devices\n\
+         \tpixel-mirror scan                        Scan USB ADB + LAN :5555 + mDNS for Android devices\n\
          \tpixel-mirror ls <ip[:port]> [dir]        List files over ADB sync LIST\n\
          \tpixel-mirror push <ip[:port]> <src> [dst] Push file over ADB sync SEND\n\
          \tpixel-mirror pull <ip[:port]> <src> [dst] Pull file over ADB sync RECV\n\
@@ -57,7 +63,7 @@ fn print_help() {
          \tpixel-mirror shell <ip[:port]> <cmd...>  Run remote ADB shell command\n\
          \tpixel-mirror drop <peer-ip[:port]> <file> Send file via Continuity (PixelDrop)\n\
          \tpixel-mirror clip <peer-ip[:port]> <text> Send clipboard via Continuity\n\
-         \tpixel-mirror live-probe <ip[:port]> [--gpu auto|discrete|integrated|cpu]"
+         \tpixel-mirror live-probe <ip[:port]|--usb [serial]> [--gpu auto|discrete|integrated|cpu] [--audio-mode 0|1|2]"
     );
 }
 
@@ -106,10 +112,27 @@ fn cmd_check() -> i32 {
         eprintln!("FAIL coord snap check");
         return 1;
     }
+    let rot_pt = map_touch_rotated(0.0, 0.0, 2000.0, 1000.0, 0.5, 0.0, 1);
+    if !rot_pt.inside || rot_pt.nx != 0 || rot_pt.ny != 65535 {
+        eprintln!("FAIL rotated coord check");
+        return 1;
+    }
+    if rotate_scroll_delta(100, 0, 1) != (0, 100) {
+        eprintln!("FAIL rotated scroll check");
+        return 1;
+    }
+    let test_pcm: Vec<i16> = (0..320).map(|i| ((i * 313) % 10000) as i16).collect();
+    let mut adpcm = Vec::new();
+    let mut pcm_out = Vec::new();
+    ImaAdpcm::encode_block(&test_pcm, 2, &mut adpcm);
+    if ImaAdpcm::decode_block(&adpcm, 2, &mut pcm_out) != 160 {
+        eprintln!("FAIL IMA-ADPCM check");
+        return 1;
+    }
     let store = DeviceStore::open_default();
     let saved = store.load_devices();
     println!(
-        "OK: pixel-mirror v0.2.0 verified (Decoder={}, hw={}, wgpuGPUs={}, ADB key={}, server.jar={} B, QR OK, snap coord OK, {} saved device(s))",
+        "OK: pixel-mirror v0.3.0 verified (Decoder={}, hw={}, wgpuGPUs={}, ADB key={}, server.jar={} B, QR/ADPCM/RotCoord OK, {} saved device(s))",
         dec.backend_label(),
         dec.is_hardware_accelerated(),
         gpus.len(),
@@ -150,6 +173,23 @@ fn cmd_gpu_info() -> i32 {
 }
 
 fn cmd_scan() -> i32 {
+    match list_usb_devices() {
+        Ok(usb_devs) if !usb_devs.is_empty() => {
+            println!("USB ADB devices:");
+            for u in usb_devs {
+                println!(
+                    "  [USB] {} ({}) state={} usb={}",
+                    u.display_name(),
+                    u.serial,
+                    u.state,
+                    u.usb_path
+                );
+            }
+        }
+        Ok(_) => println!("USB ADB devices: (none)"),
+        Err(e) => println!("USB ADB daemon unavailable: {e}"),
+    }
+
     let local_ip = local_ipv4_for_target("");
     println!("Local Wi-Fi/LAN IPv4: {local_ip}");
     let store = DeviceStore::open_default();
@@ -365,7 +405,7 @@ fn cmd_drop(args: &[String]) -> i32 {
         }
     };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let host_name = format!("pixel-mirror-cli");
+    let host_name = "pixel-mirror-cli".to_string();
     match pixel_core::continuity::send_frame_raw(
         &ip,
         port,
@@ -420,61 +460,123 @@ fn cmd_clip(args: &[String]) -> i32 {
 
 fn cmd_live_probe(args: &[String]) -> i32 {
     if args.is_empty() {
-        eprintln!("Usage: pixel-mirror live-probe <ip[:port]> [--gpu auto|discrete|integrated|cpu]");
+        eprintln!("Usage: pixel-mirror live-probe <ip[:port]|--usb [serial]> [--gpu auto|discrete|integrated|cpu] [--audio-mode 0|1|2]");
         return 2;
     }
     let mut gpu_pref = GpuPreference::Auto;
-    let mut i = 1usize;
+    let mut use_usb = false;
+    let mut usb_serial: Option<String> = None;
+    let mut target_spec: Option<String> = None;
+    let mut audio_mode: i32 = 0;
+
+    let mut i = 0usize;
     while i < args.len() {
-        if args[i] == "--gpu" && i + 1 < args.len() {
-            gpu_pref = GpuPreference::from_str_pref(&args[i + 1]);
-            i += 2;
-        } else {
-            i += 1;
+        match args[i].as_str() {
+            "--usb" => {
+                use_usb = true;
+                if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                    usb_serial = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--gpu" if i + 1 < args.len() => {
+                gpu_pref = GpuPreference::from_str_pref(&args[i + 1]);
+                i += 2;
+            }
+            "--audio-mode" if i + 1 < args.len() => {
+                let first = args[i + 1].split(',').next().unwrap_or("0");
+                audio_mode = first.parse::<i32>().unwrap_or(0).clamp(0, 2);
+                i += 2;
+            }
+            other if !other.starts_with("--") && target_spec.is_none() => {
+                target_spec = Some(other.to_string());
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
-    let (ip, port) = parse_host_port(&args[0], 5555);
-    println!("[1/7] Connecting ADB TCP to {ip}:{port} (gpu={})...", gpu_pref.as_str());
-    let (crypto, key_path) = match AdbCrypto::load_default_or_create() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("FAIL AdbCrypto: {e}");
-            return 1;
-        }
-    };
-    println!("      Using RSA key: {}", key_path.display());
 
-    let client = match AdbTcpClient::connect(&ip, port, &crypto, Duration::from_secs(20), Some(&|| {
-        println!("      Waiting for RSA authorization popup on device...");
-    })) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("FAIL ADB connect: {e}");
-            return 1;
+    let (session, target_ip_opt): (AdbSession, Option<String>) = if use_usb {
+        let serial = match usb_serial {
+            Some(s) => s,
+            None => match list_usb_devices() {
+                Ok(devs) => match devs.into_iter().find(|d| d.is_ready()) {
+                    Some(d) => d.serial,
+                    None => {
+                        eprintln!("FAIL no ready USB ADB device found");
+                        return 1;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("FAIL USB ADB discovery: {e}");
+                    return 1;
+                }
+            },
+        };
+        println!("[1/7] Connecting USB ADB host-daemon for serial={serial} (gpu={})...", gpu_pref.as_str());
+        match AdbHostClient::connect(&serial) {
+            Ok(c) => (AdbSession::Usb(Arc::new(c)), None),
+            Err(e) => {
+                eprintln!("FAIL USB ADB connect: {e}");
+                return 1;
+            }
         }
+    } else {
+        let spec = match target_spec {
+            Some(s) => s,
+            None => {
+                eprintln!("Usage: pixel-mirror live-probe <ip[:port]|--usb [serial]> ...");
+                return 2;
+            }
+        };
+        let (ip, port) = parse_host_port(&spec, 5555);
+        println!("[1/7] Connecting ADB TCP to {ip}:{port} (gpu={})...", gpu_pref.as_str());
+        let (crypto, key_path) = match AdbCrypto::load_default_or_create() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("FAIL AdbCrypto: {e}");
+                return 1;
+            }
+        };
+        println!("      Using RSA key: {}", key_path.display());
+        let client = match AdbTcpClient::connect(&ip, port, &crypto, Duration::from_secs(20), Some(&|| {
+            println!("      Waiting for RSA authorization popup on device...");
+        })) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("FAIL ADB connect: {e}");
+                return 1;
+            }
+        };
+        println!("      Banner: {}", client.device_banner);
+        (AdbSession::Tcp(Arc::new(client)), Some(ip))
     };
 
-    let model = client
+    let model = session
         .exec_shell("getprop ro.product.model", Duration::from_secs(3))
         .unwrap_or_default();
-    let release = client
+    let release = session
         .exec_shell("getprop ro.build.version.release", Duration::from_secs(3))
         .unwrap_or_default();
     println!(
-        "      Connected! model={} android={} banner={}",
+        "      Connected! model={} android={} transport={}",
         model.trim(),
         release.trim(),
-        client.device_banner
+        if session.is_usb() { "USB" } else { "Wi-Fi" }
     );
 
     println!("[2/7] Testing ADB sync SEND / LIST / RECV round-trip...");
     let probe_path = "/data/local/tmp/rust_probe_sync.txt";
     let probe_body = b"pixel-mirror-rust-sync-check-2026";
-    if let Err(e) = client.push_file_sync(probe_body, probe_path, 0o644) {
+    if let Err(e) = session.push_file_sync(probe_body, probe_path, 0o644) {
         eprintln!("FAIL SEND: {e}");
         return 1;
     }
-    match client.list_dir_sync("/data/local/tmp") {
+    match session.list_dir_sync("/data/local/tmp") {
         Ok(list) => {
             if !list.iter().any(|f| f.name == "rust_probe_sync.txt") {
                 eprintln!("FAIL LIST missing uploaded probe file");
@@ -486,7 +588,7 @@ fn cmd_live_probe(args: &[String]) -> i32 {
             return 1;
         }
     }
-    match client.pull_file_sync(probe_path) {
+    match session.pull_file_sync(probe_path) {
         Ok(pulled) => {
             if pulled != probe_body {
                 eprintln!("FAIL RECV mismatch");
@@ -498,16 +600,16 @@ fn cmd_live_probe(args: &[String]) -> i32 {
             return 1;
         }
     }
-    let _ = client.exec_shell(&format!("rm -f {probe_path}"), Duration::from_secs(2));
+    let _ = session.exec_shell(&format!("rm -f {probe_path}"), Duration::from_secs(2));
     println!("      PASS sync SEND/LIST/RECV verified.");
 
-    println!("[3/7] Pushing embedded udp-mirror-server.jar v3.9 & starting stream...");
-    let _ = client.exec_shell("pkill -f local.mike.udpmirror.Server || true", Duration::from_secs(3));
-    if let Err(e) = client.push_file_sync(EMBEDDED_SERVER_JAR, "/data/local/tmp/udp-mirror-server.jar", 0o644) {
+    println!("[3/7] Pushing embedded udp-mirror-server.jar v4.0 & starting stream...");
+    let _ = session.exec_shell("pkill -f local.mike.udpmirror.Server || true", Duration::from_secs(3));
+    if let Err(e) = session.push_file_sync(EMBEDDED_SERVER_JAR, "/data/local/tmp/udp-mirror-server.jar", 0o644) {
         eprintln!("FAIL push server jar: {e}");
         return 1;
     }
-    let _ = client.exec_shell("input keyevent 224", Duration::from_secs(3));
+    let _ = session.exec_shell("input keyevent 224", Duration::from_secs(3));
 
     let decoder = Arc::new(H264Decoder::new(gpu_pref).expect("H264Decoder init"));
     println!("      Decoder initialized: {}", decoder.backend_label());
@@ -515,6 +617,7 @@ fn cmd_live_probe(args: &[String]) -> i32 {
     let non_black_pixels = Arc::new(AtomicU64::new(0));
     let raw_frames = Arc::new(AtomicU64::new(0));
     let config_frames = Arc::new(AtomicU64::new(0));
+    let audio_packets = Arc::new(AtomicU64::new(0));
 
     struct VL {
         dec: Arc<H264Decoder>,
@@ -543,9 +646,7 @@ fn cmd_live_probe(args: &[String]) -> i32 {
                     }
                 }
                 Ok(false) => {}
-                Err(e) => {
-                    eprintln!("      [decode warn] {e}");
-                }
+                Err(e) => eprintln!("      [decode warn] {e}"),
             }
         }
         fn on_request_idr(&self) {
@@ -556,6 +657,15 @@ fn cmd_live_probe(args: &[String]) -> i32 {
         fn on_telemetry(&self, _t: VideoTelemetry) {}
     }
 
+    struct AL {
+        count: Arc<AtomicU64>,
+    }
+    impl AudioListener for AL {
+        fn on_audio_frame(&self, _hdr: AudioHeader, _pcm: &[i16]) {
+            self.count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     let vl = Arc::new(VL {
         dec: Arc::clone(&decoder),
         decoded_frames: Arc::clone(&decoded_frames),
@@ -564,29 +674,56 @@ fn cmd_live_probe(args: &[String]) -> i32 {
         config_frames: Arc::clone(&config_frames),
         ctrl_ref: Mutex::new(None),
     });
-    let mut rx = match UdpVideoReceiver::bind(vl.clone()) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("FAIL UDP bind: {e}");
-            return 1;
-        }
-    };
-    let udp_port = rx.local_port;
-    rx.start();
-    let local_ip = local_ipv4_for_target(&ip);
-    println!("      Target UDP stream: {local_ip}:{udp_port}");
+    let al = Arc::new(AL {
+        count: Arc::clone(&audio_packets),
+    });
+
     let sock_name = format!("udpmirror_probe_{}", std::process::id());
-    let shell_cmd = format!(
-        "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server {local_ip} {udp_port} localabstract:{sock_name} 1440 4000000 60 0"
-    );
-    let shell_stream = match client.open_stream(&shell_cmd, Duration::from_secs(5)) {
+    let mut udp_vid_rx: Option<UdpVideoReceiver> = None;
+    let mut udp_aud_rx: Option<UdpAudioReceiver> = None;
+
+    let shell_cmd = if session.is_usb() {
+        format!(
+            "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server local 0 localabstract:{sock_name} 0 28000000 60 0 audio_mode={audio_mode},0,25,6"
+        )
+    } else {
+        let mut vr = match UdpVideoReceiver::bind(vl.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("FAIL UDP bind: {e}");
+                return 1;
+            }
+        };
+        let vid_port = vr.local_port;
+        vr.start();
+        udp_vid_rx = Some(vr);
+
+        let mut ar = match UdpAudioReceiver::bind(al.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("FAIL audio UDP bind: {e}");
+                return 1;
+            }
+        };
+        let aud_port = ar.local_port;
+        ar.start();
+        udp_aud_rx = Some(ar);
+
+        let local_ip = local_ipv4_for_target(target_ip_opt.as_deref().unwrap_or(""));
+        println!("      Target UDP stream: {local_ip} video={vid_port} audio={aud_port}");
+        format!(
+            "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server {local_ip} {vid_port} localabstract:{sock_name} 1440 4000000 60 0 audio_port={aud_port} audio_mode={audio_mode},0,25,4"
+        )
+    };
+
+    let shell_stream = match session.open_stream(&shell_cmd, Duration::from_secs(5)) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("FAIL open server shell: {e}");
             return 1;
         }
     };
-    let shell_drain = Arc::clone(&shell_stream);
+    let shell_drain = shell_stream.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 1024];
         while let Ok(n) = shell_drain.read_bytes(&mut buf) {
@@ -601,7 +738,8 @@ fn cmd_live_probe(args: &[String]) -> i32 {
             }
         }
     });
-    let ctrl_stream = match client.open_localabstract_with_retry(&sock_name, Duration::from_secs(6)) {
+
+    let ctrl_stream = match session.open_localabstract_with_retry(&sock_name, Duration::from_secs(6)) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("FAIL localabstract connect: {e}");
@@ -609,9 +747,31 @@ fn cmd_live_probe(args: &[String]) -> i32 {
         }
     };
 
+    let stream_vid_rx = if session.is_usb() {
+        match session.open_localabstract_raw_with_retry(&format!("{sock_name}_vid"), Duration::from_secs(6)) {
+            Ok(vs) => Some(StreamVideoReceiver::start(vs, vl.clone())),
+            Err(e) => {
+                eprintln!("FAIL USB video stream connect: {e}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+
+    let stream_aud_rx = if session.is_usb() {
+        session
+            .open_localabstract_raw_with_retry(&format!("{sock_name}_aud"), Duration::from_secs(3))
+            .ok()
+            .map(|as_| StreamAudioReceiver::start(as_, al.clone()))
+    } else {
+        None
+    };
+
     struct CL {
         pong_tx: mpsc::Sender<i32>,
         clip_tx: mpsc::Sender<String>,
+        aud_tx: mpsc::Sender<AudioStatus>,
     }
     impl ControlListener for CL {
         fn on_clipboard(&self, text: String) {
@@ -621,15 +781,26 @@ fn cmd_live_probe(args: &[String]) -> i32 {
             let _ = self.pong_tx.send(seq);
         }
         fn on_disconnected(&self) {}
+        fn on_audio_status(&self, status: AudioStatus) {
+            let _ = self.aud_tx.send(status);
+        }
     }
     let (pong_tx, pong_rx) = mpsc::channel();
     let (clip_tx, clip_rx) = mpsc::channel();
-    let cc = Arc::new(ControlClient::start(ctrl_stream, Some(Arc::new(CL { pong_tx, clip_tx }))));
+    let (aud_tx, aud_rx) = mpsc::channel();
+    let cc = Arc::new(ControlClient::start(
+        ctrl_stream,
+        Some(Arc::new(CL {
+            pong_tx,
+            clip_tx,
+            aud_tx,
+        })),
+    ));
     *vl.ctrl_ref.lock().unwrap() = Some(Arc::clone(&cc));
     cc.send_screen_power(true);
     cc.send_request_idr();
 
-    println!("[4/7] Decoding live UDP video via {}...", decoder.backend_label());
+    println!("[4/7] Decoding live video via {}...", decoder.backend_label());
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(4) {
         if decoded_frames.load(Ordering::Relaxed) >= 25 && non_black_pixels.load(Ordering::Relaxed) > 100 {
@@ -644,8 +815,19 @@ fn cmd_live_probe(args: &[String]) -> i32 {
     let rf = raw_frames.load(Ordering::Relaxed);
     let cf = config_frames.load(Ordering::Relaxed);
     let nb = non_black_pixels.load(Ordering::Relaxed);
+    let ap = audio_packets.load(Ordering::Relaxed);
+    if let Ok(st) = aud_rx.try_recv() {
+        println!(
+            "      AudioStatus: media={} call={} backend={} delay={}ms rot={}",
+            st.media_mode,
+            st.call_mode,
+            st.backend_label(),
+            st.sync_delay_ms,
+            st.source_rotation
+        );
+    }
     println!(
-        "      backend='{}' hw={} fmt={} cfgFrames={cf} rawFrames={rf} decodedFrames={df} avgDecode={}us/f nonBlackLuma={nb}/50000",
+        "      backend='{}' hw={} fmt={} cfgFrames={cf} rawFrames={rf} decodedFrames={df} avgDecode={}us/f nonBlackLuma={nb}/50000 audioPkts={ap}",
         decoder.backend_label(),
         decoder.is_hardware_accelerated(),
         decoder.latest_pixel_format().label(),
@@ -654,7 +836,10 @@ fn cmd_live_probe(args: &[String]) -> i32 {
     if df == 0 || nb == 0 {
         eprintln!("FAIL live video decode returned 0 decoded or 0 non-black pixels");
         cc.send_stop_and_close();
-        rx.stop();
+        if let Some(r) = udp_vid_rx { r.stop(); }
+        if let Some(r) = udp_aud_rx { r.stop(); }
+        if let Some(r) = stream_vid_rx { r.stop(); }
+        if let Some(r) = stream_aud_rx { r.stop(); }
         return 1;
     }
 
@@ -668,14 +853,17 @@ fn cmd_live_probe(args: &[String]) -> i32 {
         _ => {
             eprintln!("FAIL Ping/Pong timeout");
             cc.send_stop_and_close();
-            rx.stop();
+            if let Some(r) = udp_vid_rx { r.stop(); }
+            if let Some(r) = udp_aud_rx { r.stop(); }
+            if let Some(r) = stream_vid_rx { r.stop(); }
+            if let Some(r) = stream_aud_rx { r.stop(); }
             return 1;
         }
     }
 
     let auto_pushed: Vec<String> = clip_rx.try_iter().collect();
     if let Some(first) = auto_pushed.last() {
-        println!("      Observed v3.9 auto-push clipboard from Pixel: '{}'", first);
+        println!("      Observed auto-push clipboard: '{}'", first);
     }
 
     let test_clip = format!("rust_universal_clip_{}", std::process::id());
@@ -691,23 +879,24 @@ fn cmd_live_probe(args: &[String]) -> i32 {
                 matched = true;
                 break;
             }
-            Ok(other) => {
-                println!("      (skipping earlier clipboard packet '{other}')");
-            }
+            Ok(other) => println!("      (skipping earlier clipboard packet '{other}')"),
             Err(_) => break,
         }
     }
     if !matched {
         eprintln!("FAIL Clipboard read timeout (expected '{test_clip}')");
         cc.send_stop_and_close();
-        rx.stop();
+        if let Some(r) = udp_vid_rx { r.stop(); }
+        if let Some(r) = udp_aud_rx { r.stop(); }
+        if let Some(r) = stream_vid_rx { r.stop(); }
+        if let Some(r) = stream_aud_rx { r.stop(); }
         return 1;
     }
 
     println!("[6/7] Verifying Rust ContinuityPeer UDP/TCP listener...");
     let cp = ContinuityPeer::start(
         "probe_rust".into(),
-        "MacProbe".into(),
+        "HostProbe".into(),
         0,
         0,
         std::env::temp_dir().join("pixel_probe_dl"),
@@ -721,13 +910,16 @@ fn cmd_live_probe(args: &[String]) -> i32 {
 
     println!("[7/7] Clean shutdown & verifying no stale server process...");
     cc.send_stop_and_close();
-    rx.stop();
+    if let Some(r) = udp_vid_rx { r.stop(); }
+    if let Some(r) = udp_aud_rx { r.stop(); }
+    if let Some(r) = stream_vid_rx { r.stop(); }
+    if let Some(r) = stream_aud_rx { r.stop(); }
     shell_stream.close();
     std::thread::sleep(Duration::from_millis(400));
-    let ps = client
+    let ps = session
         .exec_shell("ps -Af | grep udpmirror.Server | grep -v grep || true", Duration::from_secs(3))
         .unwrap_or_default();
-    client.close();
+    session.close();
     if !ps.trim().is_empty() {
         eprintln!("FAIL stale udpmirror.Server remained: {ps}");
         return 1;
@@ -735,7 +927,7 @@ fn cmd_live_probe(args: &[String]) -> i32 {
     let avg_us = decoder.avg_decode_us();
     let is_hw = decoder.is_hardware_accelerated();
     println!(
-        "LIVE_PROBE_ALL_PASSED model={} android={} hw={} avgUs={} raw={rf} decoded={df} nonBlack={nb}",
+        "LIVE_PROBE_ALL_PASSED model={} android={} hw={} avgUs={} raw={rf} decoded={df} nonBlack={nb} audioPkts={ap}",
         model.trim(),
         release.trim(),
         is_hw,

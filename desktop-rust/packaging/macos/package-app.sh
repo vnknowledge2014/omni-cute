@@ -33,15 +33,17 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0</string>
+    <string>0.3.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Pixel Mirror connects to your Android VM and Continuity peers over local Wi-Fi.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Pixel Mirror uses your microphone for optional call audio uplink to your Android device.</string>
 </dict>
 </plist>
 EOF

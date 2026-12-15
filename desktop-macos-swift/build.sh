@@ -16,6 +16,7 @@ fi
 
 swiftc -O -parse-as-library \
   "$PROJECT_DIR/src/Models.swift" \
+  "$PROJECT_DIR/src/AudioEngine.swift" \
   "$PROJECT_DIR/src/QRPairing.swift" \
   "$PROJECT_DIR/src/ContinuityPeer.swift" \
   "$PROJECT_DIR/src/VMFileExplorer.swift" \
