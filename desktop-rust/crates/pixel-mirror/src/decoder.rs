@@ -442,13 +442,35 @@ mod tests {
 
     #[test]
     fn decode_sps_pps_does_not_deadlock() {
-        let dec = H264Decoder::new(GpuPreference::Auto).expect("decoder init");
-        // Baseline 704x1440-style SPS + PPS Annex-B config packet
-        let cfg: Vec<u8> = vec![
-            0, 0, 0, 1, 0x67, 0x42, 0x80, 0x28, 0xDA, 0x02, 0xC0, 0x5A, 0x88,
-            0, 0, 0, 1, 0x68, 0xCE, 0x06, 0xE2,
-        ];
-        let res = dec.decode_annexb(&cfg);
-        assert!(res.is_ok());
+        use openh264::encoder::Encoder;
+        use openh264::formats::{RgbSliceU8, YUVBuffer};
+
+        // Generate a standards-compliant H.264 Baseline Annex-B bitstream (SPS + PPS + IDR)
+        let raw_rgb = vec![128u8; 64 * 64 * 3];
+        let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&raw_rgb, (64, 64)));
+        let mut enc = Encoder::new().expect("encoder init");
+        let bs = enc.encode(&yuv).expect("encode test frame").to_vec();
+
+        // Extract standalone SPS+PPS prefix (all NALs before IDR) to verify config-only path too
+        let mut cfg_prefix = Vec::new();
+        for nal in split_annexb_nals(&bs) {
+            if nal.is_empty() {
+                continue;
+            }
+            let ntype = nal[0] & 0x1F;
+            if ntype == 7 || ntype == 8 {
+                cfg_prefix.extend_from_slice(&[0, 0, 0, 1]);
+                cfg_prefix.extend_from_slice(nal);
+            }
+        }
+        assert!(!cfg_prefix.is_empty());
+
+        for pref in [GpuPreference::Auto, GpuPreference::CpuOnly] {
+            let dec = H264Decoder::new(pref).expect("decoder init");
+            let res_cfg = dec.decode_annexb(&cfg_prefix);
+            assert!(res_cfg.is_ok(), "cfg decode failed for {pref:?}: {res_cfg:?}");
+            let res_full = dec.decode_annexb(&bs);
+            assert!(res_full.is_ok(), "frame decode failed for {pref:?}: {res_full:?}");
+        }
     }
 }
