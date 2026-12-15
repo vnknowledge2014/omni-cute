@@ -368,7 +368,7 @@ struct DisplayDevice: Equatable, Sendable {
     var connectTarget: String {
         if let usb = usbTarget { return usb }
         if let wifi = wifiTarget { return wifi }
-        return ip.isEmpty ? serial : "\(ip):\(port > 0 ? port : 5555)"
+        return ip.isEmpty ? serial : formatAdbTarget(host: ip, port: port > 0 ? port : 5555)
     }
 }
 
@@ -504,6 +504,7 @@ func runCommand(_ executable: String, _ arguments: [String]) -> CommandResult {
     var env = ProcessInfo.processInfo.environment
     let currentPath = env["PATH"] ?? ""
     env["PATH"] = runtimePATHPrefix + currentPath
+    env["ADB_MDNS_OPENSCREEN"] = "0"
     process.environment = env
 
     let pipe = Pipe()
@@ -522,6 +523,74 @@ func runCommand(_ executable: String, _ arguments: [String]) -> CommandResult {
     return CommandResult(status: process.terminationStatus, output: text)
 }
 
+func runBoundedCommand(_ executable: String, _ arguments: [String], timeoutMs: Int) -> String {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments
+
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = pipe
+
+    let outputLock = NSLock()
+    var collected = Data()
+    let handle = pipe.fileHandleForReading
+    handle.readabilityHandler = { fh in
+        let chunk = fh.availableData
+        if chunk.isEmpty {
+            fh.readabilityHandler = nil
+            return
+        }
+        outputLock.lock()
+        collected.append(chunk)
+        outputLock.unlock()
+    }
+
+    let exitSem = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in
+        exitSem.signal()
+    }
+
+    do {
+        try process.run()
+    } catch {
+        handle.readabilityHandler = nil
+        return ""
+    }
+
+    let deadline = DispatchTime.now() + .milliseconds(max(50, timeoutMs))
+    if exitSem.wait(timeout: deadline) == .timedOut {
+        if process.isRunning {
+            process.terminate()
+            if exitSem.wait(timeout: .now() + .milliseconds(250)) == .timedOut && process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+                _ = exitSem.wait(timeout: .now() + .milliseconds(250))
+            }
+        }
+    }
+    handle.readabilityHandler = nil
+    let remaining = handle.readDataToEndOfFile()
+    outputLock.lock()
+    collected.append(remaining)
+    outputLock.unlock()
+    return String(data: collected, encoding: .utf8) ?? ""
+}
+
+func formatAdbTarget(host: String, port: Int) -> String {
+    let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return "" }
+    let unwrapped: String
+    if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+        unwrapped = String(trimmed.dropFirst().dropLast())
+    } else {
+        unwrapped = trimmed
+    }
+    if unwrapped.contains(":") {
+        return "[\(unwrapped)]:\(port)"
+    }
+    return "\(unwrapped):\(port)"
+}
+
 func randomAlnum(_ length: Int) -> String {
     var result = ""
     result.reserveCapacity(length)
@@ -534,14 +603,66 @@ func randomAlnum(_ length: Int) -> String {
 }
 
 func checkTCPOpen(host: String, port: Int, timeoutMs: Int32 = 250) -> Bool {
-    guard !host.isEmpty, port > 0, port <= 65535 else { return false }
+    var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+    if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
+        cleanHost = String(cleanHost.dropFirst().dropLast())
+    }
+    guard !cleanHost.isEmpty, port > 0, port <= 65535 else { return false }
+
+    if cleanHost.contains(":") {
+        var addrPart = cleanHost
+        var scopeId: UInt32 = 0
+        if let pctIdx = cleanHost.firstIndex(of: "%") {
+            addrPart = String(cleanHost[..<pctIdx])
+            let ifName = String(cleanHost[cleanHost.index(after: pctIdx)...])
+            if !ifName.isEmpty {
+                scopeId = ifName.withCString { if_nametoindex($0) }
+                if scopeId == 0, let parsedScope = UInt32(ifName) {
+                    scopeId = parsedScope
+                }
+            }
+        }
+        var addr6 = sockaddr_in6()
+        addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr6.sin6_family = sa_family_t(AF_INET6)
+        addr6.sin6_port = UInt16(port).bigEndian
+        addr6.sin6_scope_id = scopeId
+
+        let valid = addrPart.withCString { cstr in
+            inet_pton(AF_INET6, cstr, &addr6.sin6_addr)
+        }
+        guard valid == 1 else { return false }
+
+        let fd = socket(AF_INET6, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+        let connRes = withUnsafePointer(to: &addr6) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        if connRes == 0 { return true }
+        guard errno == EINPROGRESS else { return false }
+
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        let pollRes = poll(&pfd, 1, timeoutMs)
+        guard pollRes > 0, (pfd.revents & Int16(POLLOUT)) != 0 else { return false }
+
+        var sockErr: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        return getsockopt(fd, SOL_SOCKET, SO_ERROR, &sockErr, &len) == 0 && sockErr == 0
+    }
 
     var addr = sockaddr_in()
     addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     addr.sin_family = sa_family_t(AF_INET)
     addr.sin_port = UInt16(port).bigEndian
 
-    let valid = host.withCString { cstr in
+    let valid = cleanHost.withCString { cstr in
         inet_pton(AF_INET, cstr, &addr.sin_addr)
     }
     guard valid == 1 else { return false }
@@ -657,11 +778,122 @@ func extractSerialFromMDNSName(_ name: String) -> String? {
 }
 
 func splitHostPort(_ addr: String) -> (host: String, port: Int)? {
-    guard let colonIdx = addr.lastIndex(of: ":") else { return nil }
-    let host = String(addr[..<colonIdx])
-    let portStr = String(addr[addr.index(after: colonIdx)...])
+    let trimmed = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.hasPrefix("[") {
+        guard let closeIdx = trimmed.firstIndex(of: "]") else { return nil }
+        let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx])
+        let after = trimmed[trimmed.index(after: closeIdx)...]
+        guard after.hasPrefix(":"), let port = Int(after.dropFirst()), !host.isEmpty else { return nil }
+        return (host, port)
+    }
+    guard let colonIdx = trimmed.lastIndex(of: ":") else { return nil }
+    let host = String(trimmed[..<colonIdx])
+    // Avoid misparsing a bare unbracketed IPv6 address (no :port)
+    if host.contains(":") { return nil }
+    let portStr = String(trimmed[trimmed.index(after: colonIdx)...])
     guard let port = Int(portStr), !host.isEmpty else { return nil }
     return (host, port)
+}
+
+func runAdbTlsTargetCheck() -> Bool {
+    guard let v6 = splitHostPort("[2001:db8::1]:40523"),
+          v6.host == "2001:db8::1", v6.port == 40523 else { return false }
+    guard let v4 = splitHostPort("192.0.2.10:5555"),
+          v4.host == "192.0.2.10", v4.port == 5555 else { return false }
+    guard formatAdbTarget(host: "2001:db8::1", port: 40523) == "[2001:db8::1]:40523" else { return false }
+    guard formatAdbTarget(host: "192.0.2.10", port: 5555) == "192.0.2.10:5555" else { return false }
+    return true
+}
+
+struct BonjourAdbTlsEntry {
+    let serial: String
+    let target: String
+    let host: String
+    let port: Int
+}
+
+func discoverBonjourAdbTls() -> [BonjourAdbTlsEntry] {
+    let browseOut = runBoundedCommand("/usr/bin/dns-sd", ["-B", "_adb-tls-connect._tcp", "local."], timeoutMs: 650)
+    var seenNames = Set<String>()
+    var serviceNames: [String] = []
+    for line in browseOut.split(whereSeparator: \.isNewline) {
+        let s = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.contains("_adb-tls-connect._tcp.") else { continue }
+        let fields = s.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let last = fields.last, last.hasPrefix("adb-") else { continue }
+        if !fields.contains("Add") { continue }
+        if seenNames.insert(last).inserted {
+            serviceNames.append(last)
+        }
+    }
+    guard !serviceNames.isEmpty else { return [] }
+
+    var results: [BonjourAdbTlsEntry] = []
+    for svcName in serviceNames {
+        guard let serial = extractSerialFromMDNSName(svcName) else { continue }
+        let lookupOut = runBoundedCommand("/usr/bin/dns-sd", ["-L", svcName, "_adb-tls-connect._tcp", "local."], timeoutMs: 450)
+        var srvHost = ""
+        var srvPort = 0
+        for line in lookupOut.split(whereSeparator: \.isNewline) {
+            let s = String(line)
+            guard let range = s.range(of: "can be reached at ") else { continue }
+            let after = String(s[range.upperBound...])
+            let token = after.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+            if let colon = token.lastIndex(of: ":"),
+               let port = Int(token[token.index(after: colon)...]),
+               port > 0 {
+                srvHost = String(token[..<colon])
+                srvPort = port
+                break
+            }
+        }
+        guard !srvHost.isEmpty, srvPort > 0 else { continue }
+
+        let qA = runBoundedCommand("/usr/bin/dns-sd", ["-Q", srvHost, "A"], timeoutMs: 350)
+        let qAAAA = runBoundedCommand("/usr/bin/dns-sd", ["-Q", srvHost, "AAAA"], timeoutMs: 350)
+
+        var v4Candidates: [String] = []
+        var v6GlobalCandidates: [String] = []
+        var v6LinkLocalCandidates: [String] = []
+        var seenIPs = Set<String>()
+
+        func parseDnsSdQ(_ text: String, isV6: Bool) {
+            for line in text.split(whereSeparator: \.isNewline) {
+                let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
+                guard fields.count >= 6, fields[1] == "Add", let ip = fields.last else { continue }
+                let lower = ip.lowercased()
+                if isV6 {
+                    guard lower.contains(":"), !lower.hasPrefix("ff") else { continue }
+                    if lower.hasPrefix("fe80:") {
+                        let scoped = lower.contains("%") ? lower : "\(lower)%en0"
+                        if seenIPs.insert(scoped).inserted { v6LinkLocalCandidates.append(scoped) }
+                    } else {
+                        if seenIPs.insert(lower).inserted { v6GlobalCandidates.append(lower) }
+                    }
+                } else {
+                    guard !lower.hasPrefix("127."), lower.split(separator: ".").count == 4 else { continue }
+                    if seenIPs.insert(lower).inserted { v4Candidates.append(lower) }
+                }
+            }
+        }
+
+        parseDnsSdQ(qA, isV6: false)
+        parseDnsSdQ(qAAAA, isV6: true)
+
+        let ordered = v4Candidates + v6GlobalCandidates + v6LinkLocalCandidates
+        for candidate in ordered {
+            if checkTCPOpen(host: candidate, port: srvPort, timeoutMs: 220) {
+                results.append(BonjourAdbTlsEntry(
+                    serial: serial,
+                    target: formatAdbTarget(host: candidate, port: srvPort),
+                    host: candidate,
+                    port: srvPort
+                ))
+                break
+            }
+        }
+    }
+    return results
 }
 
 func formatRelativeOrShortDate(_ iso: String) -> String {
@@ -715,6 +947,7 @@ final class DeviceScanner: @unchecked Sendable {
     private let lock = NSLock()
     private var probedTargets: Set<String> = []
     private var targetSerialCache: [String: String] = [:]
+    private var autoBridgedTlsTargets: Set<String> = []
 
     init(store: HistoryStore) {
         self.store = store
@@ -724,6 +957,7 @@ final class DeviceScanner: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         probedTargets.removeAll()
+        autoBridgedTlsTargets.removeAll()
     }
 
     func scan(activeModes: [String: ConnectionMode]) -> [DisplayDevice] {
@@ -865,7 +1099,15 @@ final class DeviceScanner: @unchecked Sendable {
             }
         }
 
-        // 2. Parse `adb mdns services`
+        // 2. Native Bonjour `_adb-tls-connect._tcp` (handles IPv6 + Android.local. collision) + `adb mdns services`
+        for entry in discoverBonjourAdbTls() {
+            mergeWifi(
+                entry.serial,
+                modelHint: "",
+                cand: WifiCandidate(target: entry.target, ip: entry.host, port: entry.port, transport: .tls, needsConnect: true)
+            )
+        }
+
         if mdnsRes.status == 0 {
             for line in mdnsRes.output.split(whereSeparator: \.isNewline) {
                 let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -876,11 +1118,13 @@ final class DeviceScanner: @unchecked Sendable {
                 guard svcType.hasPrefix("_adb-tls-connect._tcp") else { continue }
                 guard let serial = extractSerialFromMDNSName(svcName),
                       let hp = splitHostPort(addr) else { continue }
+                if buckets[serial]?.wifi != nil { continue }
+                guard checkTCPOpen(host: hp.host, port: hp.port, timeoutMs: 200) else { continue }
 
                 mergeWifi(
                     serial,
                     modelHint: "",
-                    cand: WifiCandidate(target: addr, ip: hp.host, port: hp.port, transport: .tls, needsConnect: true)
+                    cand: WifiCandidate(target: formatAdbTarget(host: hp.host, port: hp.port), ip: hp.host, port: hp.port, transport: .tls, needsConnect: true)
                 )
             }
         }
@@ -892,7 +1136,7 @@ final class DeviceScanner: @unchecked Sendable {
                 continue
             }
             var portsToCheck = [5555]
-            if saved.lastTransport.lowercased().contains("tcp") && saved.lastPort > 0 && saved.lastPort != 5555 {
+            if saved.lastPort > 0 && saved.lastPort != 5555 {
                 portsToCheck.append(saved.lastPort)
             }
             for port in portsToCheck {
@@ -901,7 +1145,7 @@ final class DeviceScanner: @unchecked Sendable {
                         saved.serial,
                         modelHint: saved.model,
                         cand: WifiCandidate(
-                            target: "\(saved.lastIP):\(port)",
+                            target: formatAdbTarget(host: saved.lastIP, port: port),
                             ip: saved.lastIP,
                             port: port,
                             transport: (port == 5555) ? .tcpip : .tls,
@@ -909,6 +1153,54 @@ final class DeviceScanner: @unchecked Sendable {
                         )
                     )
                     break
+                }
+            }
+        }
+
+        // 3b. Zero-touch auto-bridge saved TLS devices (random reboot port -> :5555) once per TLS endpoint
+        for saved in history.devices {
+            guard activeModes[saved.serial] == nil,
+                  let wifi = buckets[saved.serial]?.wifi,
+                  wifi.transport == .tls,
+                  wifi.port != 5555 else { continue }
+
+            lock.lock()
+            let shouldBridge = autoBridgedTlsTargets.insert(wifi.target).inserted
+            lock.unlock()
+            if !shouldBridge { continue }
+
+            let tlsTarget = wifi.target
+            let fallbackHost = wifi.ip
+            let storeRef = store
+            DispatchQueue.global(qos: .utility).async {
+                if wifi.needsConnect {
+                    let conn = runCommand(adbPath, ["connect", tlsTarget])
+                    guard conn.status == 0 || conn.output.contains("connected") else { return }
+                }
+                let props = queryDeviceProps(target: tlsTarget)
+                let wlanIP = props?.wlanIP ?? ""
+                let tcpRes = runCommand(adbPath, ["-s", tlsTarget, "tcpip", "5555"])
+                guard tcpRes.status == 0 else { return }
+                Thread.sleep(forTimeInterval: 1.4)
+
+                var chosenHost = ""
+                if !wlanIP.isEmpty && checkTCPOpen(host: wlanIP, port: 5555, timeoutMs: 400) {
+                    chosenHost = wlanIP
+                } else if !fallbackHost.isEmpty && checkTCPOpen(host: fallbackHost, port: 5555, timeoutMs: 400) {
+                    chosenHost = fallbackHost
+                }
+                if !chosenHost.isEmpty {
+                    let target5555 = formatAdbTarget(host: chosenHost, port: 5555)
+                    _ = runCommand(adbPath, ["connect", target5555])
+                    storeRef.upsertDevice(
+                        serial: props?.serial ?? saved.serial,
+                        model: props?.model ?? saved.model,
+                        androidVersion: props?.androidVersion ?? saved.androidVersion,
+                        hardware: props?.hardware ?? saved.hardware,
+                        ip: chosenHost,
+                        port: 5555,
+                        transport: "Wi-Fi TCP"
+                    )
                 }
             }
         }

@@ -343,9 +343,18 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
                     let svcType = fields[1]
                     let connectAddr = fields[2]
                     guard svcType.hasPrefix("_adb-tls-connect._tcp") else { continue }
-                    if pairedIP.isEmpty || connectAddr.hasPrefix(pairedIP + ":") {
+                    if pairedIP.isEmpty || splitHostPort(connectAddr)?.host == pairedIP {
                         foundAddr = connectAddr
                         foundSerialFromMDNS = extractSerialFromMDNSName(svcName) ?? ""
+                        break
+                    }
+                }
+            }
+            if foundAddr.isEmpty {
+                for entry in discoverBonjourAdbTls() {
+                    if pairedIP.isEmpty || entry.host == pairedIP || checkTCPOpen(host: entry.host, port: entry.port, timeoutMs: 200) {
+                        foundAddr = entry.target
+                        foundSerialFromMDNS = entry.serial
                         break
                     }
                 }

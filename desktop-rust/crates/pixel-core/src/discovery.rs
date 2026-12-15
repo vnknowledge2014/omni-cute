@@ -1,7 +1,8 @@
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -138,14 +139,18 @@ pub struct DeviceStore {
 }
 
 impl DeviceStore {
+    pub fn open_at(path: PathBuf) -> Self {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        Self { path }
+    }
+
     pub fn open_default() -> Self {
         let dir = dirs::config_dir()
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
             .join("pixel-mirror");
-        let _ = fs::create_dir_all(&dir);
-        Self {
-            path: dir.join("devices.json"),
-        }
+        Self::open_at(dir.join("devices.json"))
     }
 
     fn load_state(&self) -> StoredState {
@@ -191,33 +196,86 @@ impl DeviceStore {
     }
 
     pub fn upsert_device(&self, name: &str, ip: &str, port: u16, android_ver: &str) {
-        if ip.is_empty() {
+        self.upsert_device_with_serial(name, ip, port, android_ver, "");
+    }
+
+    pub fn upsert_device_with_serial(
+        &self,
+        name: &str,
+        ip: &str,
+        port: u16,
+        android_ver: &str,
+        serial: &str,
+    ) {
+        let clean_ip = strip_ip_brackets(ip);
+        if clean_ip.is_empty() {
             return;
         }
+        let clean_serial = serial.trim();
         let mut st = self.load_state();
         let now = now_ms();
-        let id = format!("{ip}:{port}");
-        if let Some(dev) = st.devices.iter_mut().find(|d| d.ip == ip && d.port == port) {
-            if !name.is_empty() && (!name.starts_with("Android (") || dev.name.is_empty()) {
+        let id = format_host_port(&clean_ip, port);
+
+        let existing_idx = if !clean_serial.is_empty() {
+            st.devices
+                .iter()
+                .position(|d| d.serial == clean_serial)
+                .or_else(|| st.devices.iter().position(|d| d.ip == clean_ip))
+        } else {
+            st.devices
+                .iter()
+                .position(|d| d.ip == clean_ip && d.port == port)
+        };
+
+        if let Some(idx) = existing_idx {
+            let dev = &mut st.devices[idx];
+            dev.id = id;
+            dev.ip = clean_ip.clone();
+            if port > 0 {
+                dev.port = port;
+            }
+            if !clean_serial.is_empty() {
+                dev.serial = clean_serial.to_string();
+            }
+            if !name.is_empty()
+                && (!name.starts_with("Android (") || dev.name.is_empty() || dev.name.starts_with("Android ("))
+            {
                 dev.name = name.to_string();
             }
             if !android_ver.is_empty() {
                 dev.android_version = normalize_android_ver(android_ver);
             }
             dev.last_seen_ms = now;
+            if !clean_serial.is_empty() {
+                let keep_ip = dev.ip.clone();
+                let keep_port = dev.port;
+                let mut i = 0usize;
+                while i < st.devices.len() {
+                    if i != idx
+                        && ((st.devices[i].serial == clean_serial)
+                            || (st.devices[i].serial.is_empty()
+                                && st.devices[i].ip == keep_ip
+                                && st.devices[i].port == keep_port))
+                    {
+                        st.devices.remove(i);
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
         } else {
             st.devices.insert(
                 0,
                 SavedDevice {
                     id,
                     name: if name.is_empty() {
-                        format!("Android ({ip})")
+                        format!("Android ({clean_ip})")
                     } else {
                         name.to_string()
                     },
-                    ip: ip.to_string(),
+                    ip: clean_ip,
                     port,
-                    serial: String::new(),
+                    serial: clean_serial.to_string(),
                     android_version: normalize_android_ver(android_ver),
                     last_seen_ms: now,
                     online: false,
@@ -299,8 +357,76 @@ pub fn local_ipv4_for_target(target_ip: &str) -> String {
         .unwrap_or_else(|| "0.0.0.0".to_string())
 }
 
+pub fn strip_ip_brackets(ip: &str) -> String {
+    let t = ip.trim();
+    if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        inner.to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+pub fn format_host_port(ip: &str, port: u16) -> String {
+    let clean = strip_ip_brackets(ip);
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
+pub fn split_host_port(spec: &str, default_port: u16) -> (String, u16) {
+    let t = spec.trim();
+    if let Some(rest) = t.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            if let Some(port_str) = after.strip_prefix(':') {
+                if let Ok(p) = port_str.parse::<u16>() {
+                    return (host.to_string(), p);
+                }
+            }
+            return (host.to_string(), default_port);
+        }
+    }
+    if let Some((h, p)) = t.rsplit_once(':') {
+        // Only treat trailing :PORT as a port if host has no colons (not bare IPv6)
+        if !h.contains(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                return (h.to_string(), port);
+            }
+        }
+    }
+    (t.to_string(), default_port)
+}
+
+pub fn extract_serial_from_mdns(name: &str) -> Option<String> {
+    let head = name.split('.').next().unwrap_or(name).trim();
+    let rest = head.strip_prefix("adb-")?;
+    if let Some((serial, suffix)) = rest.rsplit_once('-') {
+        if !serial.is_empty() && !suffix.is_empty() {
+            return Some(serial.to_string());
+        }
+    }
+    if !rest.is_empty() {
+        Some(rest.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn resolve_socket_addr(ip: &str, port: u16) -> Option<SocketAddr> {
+    let clean = strip_ip_brackets(ip);
+    if clean.is_empty() {
+        return None;
+    }
+    let formatted = format_host_port(&clean, port);
+    if let Ok(addr) = formatted.parse::<SocketAddr>() {
+        return Some(addr);
+    }
+    formatted.to_socket_addrs().ok()?.next()
+}
+
 pub fn probe_tcp_port(ip: &str, port: u16, timeout_ms: u64) -> bool {
-    let Ok(addr) = format!("{ip}:{port}").parse::<SocketAddr>() else {
+    let Some(addr) = resolve_socket_addr(ip, port) else {
         return false;
     };
     let timeout = Duration::from_millis(timeout_ms);
@@ -386,9 +512,9 @@ pub fn start_mdns_discovery(on_found: Arc<dyn Fn(String, String, u16) + Send + S
                             Ok(ServiceEvent::ServiceResolved(info)) => {
                                 let port = info.get_port();
                                 let raw_name = info.get_fullname().to_string();
-                                for v4 in info.get_addresses_v4() {
-                                    if !v4.is_loopback() {
-                                        cb(raw_name.clone(), v4.to_string(), port);
+                                for ip in info.get_addresses() {
+                                    if !ip.is_loopback() && !ip.is_multicast() {
+                                        cb(raw_name.clone(), ip.to_string(), port);
                                     }
                                 }
                             }
@@ -407,6 +533,149 @@ pub fn start_mdns_discovery(on_found: Arc<dyn Fn(String, String, u16) + Send + S
         running,
         daemon: Some(daemon),
     })
+}
+
+/// Discovers active `_adb-tls-connect._tcp` endpoints via macOS Bonjour (`dns-sd`),
+/// resolving both `A` (IPv4) and `AAAA` (IPv6) records and verifying which IP
+/// actually listens on the advertised random TLS port (handles `Android.local.` collisions).
+#[cfg(target_os = "macos")]
+pub fn discover_adb_tls_bonjour() -> Vec<(String, String, u16)> {
+    let browse_out = run_bounded_cmd("/usr/bin/dns-sd", &["-B", "_adb-tls-connect._tcp", "local."], 650);
+    let mut seen_names = HashSet::new();
+    let mut service_names = Vec::new();
+    for line in browse_out.lines() {
+        let s = line.trim();
+        if !s.contains("_adb-tls-connect._tcp.") {
+            continue;
+        }
+        let fields: Vec<&str> = s.split_whitespace().collect();
+        if !fields.contains(&"Add") {
+            continue;
+        }
+        if let Some(last) = fields.last() {
+            if last.starts_with("adb-") && seen_names.insert((*last).to_string()) {
+                service_names.push((*last).to_string());
+            }
+        }
+    }
+    if service_names.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for svc in service_names {
+        let lookup = run_bounded_cmd(
+            "/usr/bin/dns-sd",
+            &["-L", &svc, "_adb-tls-connect._tcp", "local."],
+            450,
+        );
+        let mut srv_host = String::new();
+        let mut srv_port = 0u16;
+        for line in lookup.lines() {
+            if let Some(idx) = line.find("can be reached at ") {
+                let rest = &line[idx + "can be reached at ".len()..];
+                let token = rest.split_whitespace().next().unwrap_or("");
+                if let Some((h, p_str)) = token.rsplit_once(':') {
+                    if let Ok(p) = p_str.parse::<u16>() {
+                        if p > 0 {
+                            srv_host = h.to_string();
+                            srv_port = p;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if srv_host.is_empty() || srv_port == 0 {
+            continue;
+        }
+
+        let qa = run_bounded_cmd("/usr/bin/dns-sd", &["-Q", &srv_host, "A"], 350);
+        let qaaaa = run_bounded_cmd("/usr/bin/dns-sd", &["-Q", &srv_host, "AAAA"], 350);
+
+        let mut v4s = Vec::new();
+        let mut v6_globals = Vec::new();
+        let mut v6_links = Vec::new();
+        let mut seen_ips = HashSet::new();
+
+        for line in qa.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 6 && fields[1] == "Add" {
+                if let Some(ip) = fields.last() {
+                    if !ip.starts_with("127.") && ip.parse::<Ipv4Addr>().is_ok() && seen_ips.insert((*ip).to_string()) {
+                        v4s.push((*ip).to_string());
+                    }
+                }
+            }
+        }
+        for line in qaaaa.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 6 && fields[1] == "Add" {
+                if let Some(ip) = fields.last() {
+                    let lower = ip.to_ascii_lowercase();
+                    if lower.contains(':') && !lower.starts_with("ff") {
+                        if lower.starts_with("fe80:") {
+                            let scoped = if lower.contains('%') {
+                                lower
+                            } else {
+                                format!("{lower}%en0")
+                            };
+                            if seen_ips.insert(scoped.clone()) {
+                                v6_links.push(scoped);
+                            }
+                        } else if seen_ips.insert(lower.clone()) {
+                            v6_globals.push(lower);
+                        }
+                    }
+                }
+            }
+        }
+
+        for candidate in v4s.into_iter().chain(v6_globals).chain(v6_links) {
+            if probe_tcp_port(&candidate, srv_port, 220) {
+                out.push((svc.clone(), candidate, srv_port));
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn run_bounded_cmd(bin: &str, args: &[&str], timeout_ms: u64) -> String {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = match Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return String::new(),
+    };
+
+    let stdout = child.stdout.take();
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    std::thread::sleep(Duration::from_millis(timeout_ms));
+    let _ = child.kill();
+    let _ = child.wait();
+    let bytes = reader_handle.join().unwrap_or_default();
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn discover_adb_tls_bonjour() -> Vec<(String, String, u16)> {
+    Vec::new()
 }
 
 fn prefix24(ip: &str) -> &str {
@@ -431,5 +700,43 @@ mod tests {
         assert_eq!(prefs.multicast_group, "239.255.42.1");
         assert_eq!(prefs.multicast_video_port, 5600);
         assert_eq!(prefs.multicast_audio_port, 5601);
+    }
+
+    #[test]
+    fn host_port_ipv6_mdns_and_serial_dedup() {
+        assert_eq!(format_host_port("192.0.2.10", 5555), "192.0.2.10:5555");
+        assert_eq!(format_host_port("2001:db8::1", 40523), "[2001:db8::1]:40523");
+        assert_eq!(format_host_port("[2001:db8::1]", 40523), "[2001:db8::1]:40523");
+
+        assert_eq!(
+            split_host_port("[2001:db8::1]:40523", 5555),
+            ("2001:db8::1".to_string(), 40523)
+        );
+        assert_eq!(
+            split_host_port("2001:db8::1", 5555),
+            ("2001:db8::1".to_string(), 5555)
+        );
+        assert_eq!(
+            split_host_port("192.0.2.10:5555", 5555),
+            ("192.0.2.10".to_string(), 5555)
+        );
+
+        assert_eq!(
+            extract_serial_from_mdns("adb-TESTSER123-abcxyz._adb-tls-connect._tcp.local."),
+            Some("TESTSER123".to_string())
+        );
+
+        let tmp = std::env::temp_dir().join(format!("pm_store_test_{}.json", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let store = DeviceStore::open_at(tmp.clone());
+        store.upsert_device_with_serial("Pixel 3 XL", "2001:db8::1", 40523, "12", "TESTSER123");
+        store.upsert_device_with_serial("Pixel 3 XL", "2001:db8::1", 41859, "12", "TESTSER123");
+        store.upsert_device_with_serial("Pixel 3 XL", "192.0.2.50", 5555, "12", "TESTSER123");
+        let list = store.load_devices();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].ip, "192.0.2.50");
+        assert_eq!(list[0].port, 5555);
+        assert_eq!(list[0].serial, "TESTSER123");
+        let _ = fs::remove_file(&tmp);
     }
 }

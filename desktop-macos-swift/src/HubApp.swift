@@ -1489,9 +1489,19 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
             var connectedTarget = ""
             if !device.ip.isEmpty {
                 let port = device.port > 0 ? device.port : 5555
-                let res = runCommand(adbPath, ["connect", "\(device.ip):\(port)"])
+                let candidate = formatAdbTarget(host: device.ip, port: port)
+                let res = runCommand(adbPath, ["connect", candidate])
                 if res.status == 0 && (res.output.contains("connected") || res.output.contains("already")) {
-                    connectedTarget = "\(device.ip):\(port)"
+                    connectedTarget = candidate
+                }
+            }
+            if connectedTarget.isEmpty {
+                for entry in discoverBonjourAdbTls() where entry.serial == device.serial {
+                    let res = runCommand(adbPath, ["connect", entry.target])
+                    if res.status == 0 && (res.output.contains("connected") || res.output.contains("already")) {
+                        connectedTarget = entry.target
+                        break
+                    }
                 }
             }
             if connectedTarget.isEmpty {
@@ -1500,7 +1510,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
                     let f = line.split(whereSeparator: \.isWhitespace).map(String.init)
                     if f.count >= 3, f[1].hasPrefix("_adb-tls-connect._tcp"), f[0].contains(device.serial) {
                         let res = runCommand(adbPath, ["connect", f[2]])
-                        if res.status == 0 {
+                        if res.status == 0 && (res.output.contains("connected") || res.output.contains("already")) {
                             connectedTarget = f[2]
                             break
                         }
@@ -1511,9 +1521,14 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 if !connectedTarget.isEmpty {
                     var updated = device
+                    let parsed = splitHostPort(connectedTarget)
+                    if let parsed {
+                        updated.ip = parsed.host
+                        updated.port = parsed.port
+                    }
                     updated.wifiTarget = connectedTarget
                     updated.wifiNeedsConnect = false
-                    updated.wifiTransport = connectedTarget.hasSuffix(":5555") ? .tcpip : .tls
+                    updated.wifiTransport = (parsed?.port == 5555) ? .tcpip : .tls
                     self.launchControl(for: updated, modeOverride: nil)
                     self.refreshDevicesAsync(force: true)
                 } else {
@@ -1529,26 +1544,38 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let target = device.usbTarget ?? device.wifiTarget ?? device.connectTarget
+            let fallbackHost = splitHostPort(target)?.host ?? device.ip
             if device.usbTarget == nil && device.wifiNeedsConnect {
                 _ = runCommand(adbPath, ["connect", target])
             }
+            let props = queryDeviceProps(target: target)
             let res = runCommand(adbPath, ["-s", target, "tcpip", "5555"])
-            var resolvedIP = device.ip
-            if resolvedIP.isEmpty, let props = queryDeviceProps(target: target) {
-                resolvedIP = props.wlanIP
-            }
-            if res.status == 0 && !resolvedIP.isEmpty {
-                Thread.sleep(forTimeInterval: 1.8)
-                _ = runCommand(adbPath, ["connect", "\(resolvedIP):5555"])
-                self.store.upsertDevice(
-                    serial: device.serial,
-                    model: device.model,
-                    androidVersion: device.androidVersion,
-                    hardware: device.hardware,
-                    ip: resolvedIP,
-                    port: 5555,
-                    transport: "Wi-Fi TCP"
-                )
+            var resolvedIP = ""
+            if res.status == 0 {
+                Thread.sleep(forTimeInterval: 1.5)
+                let wlanIP = props?.wlanIP ?? ""
+                if !wlanIP.isEmpty && checkTCPOpen(host: wlanIP, port: 5555, timeoutMs: 400) {
+                    resolvedIP = wlanIP
+                } else if !fallbackHost.isEmpty && checkTCPOpen(host: fallbackHost, port: 5555, timeoutMs: 400) {
+                    resolvedIP = fallbackHost
+                } else if !wlanIP.isEmpty {
+                    resolvedIP = wlanIP
+                } else {
+                    resolvedIP = fallbackHost
+                }
+                if !resolvedIP.isEmpty {
+                    let tcpTarget = formatAdbTarget(host: resolvedIP, port: 5555)
+                    _ = runCommand(adbPath, ["connect", tcpTarget])
+                    self.store.upsertDevice(
+                        serial: props?.serial ?? device.serial,
+                        model: props?.model ?? device.model,
+                        androidVersion: props?.androidVersion ?? device.androidVersion,
+                        hardware: props?.hardware ?? device.hardware,
+                        ip: resolvedIP,
+                        port: 5555,
+                        transport: "Wi-Fi TCP"
+                    )
+                }
             }
             DispatchQueue.main.async {
                 if res.status == 0 {
@@ -1557,7 +1584,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
                         var updated = device
                         updated.ip = resolvedIP
                         updated.port = 5555
-                        updated.wifiTarget = "\(resolvedIP):5555"
+                        updated.wifiTarget = formatAdbTarget(host: resolvedIP, port: 5555)
                         updated.wifiNeedsConnect = false
                         updated.wifiTransport = .tcpip
                         self.launchControl(for: updated, modeOverride: nextMode)
@@ -1660,6 +1687,16 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
             }
 
             let props = queryDeviceProps(target: adbTarget)
+            var effectiveMode = transportMode
+            var effectiveDevice = device
+            if transportMode == .udpWifi && device.ip.contains(":") {
+                if let wlanIP = props?.wlanIP, !wlanIP.isEmpty {
+                    effectiveDevice.ip = wlanIP
+                } else {
+                    effectiveMode = .tcpWifiLocalStream
+                }
+            }
+            let effectiveModeName = effectiveMode.connectionMode.displayName
             self.store.upsertDevice(
                 serial: props?.serial ?? device.serial,
                 model: props?.model ?? device.model,
@@ -1667,15 +1704,15 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
                 hardware: props?.hardware ?? device.hardware,
                 ip: device.ip,
                 port: device.port,
-                transport: transportMode == .usbLocalStream ? "USB" : device.wifiTransport.label
+                transport: effectiveMode == .usbLocalStream ? "USB" : device.wifiTransport.label
             )
 
             DispatchQueue.main.async {
                 let ctrl = UDPMirrorWindowController(
-                    device: device,
+                    device: effectiveDevice,
                     adbTarget: adbTarget,
                     prefs: prefs,
-                    transportMode: transportMode,
+                    transportMode: effectiveMode,
                     store: self.store
                 )
                 ctrl.onClosed = { [weak self] serial in
@@ -1702,7 +1739,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
                 self.procLock.unlock()
 
                 if ctrl.start() {
-                    self.setFooterStatus("Đang điều khiển \(device.model) (\(modeName)).", isError: false)
+                    let note = (effectiveMode != transportMode)
+                        ? "Đang điều khiển \(device.model) (IPv6 TCP fallback)."
+                        : "Đang điều khiển \(device.model) (\(effectiveModeName))."
+                    self.setFooterStatus(note, isError: false)
                 } else {
                     self.procLock.lock()
                     self.activeUDP.removeValue(forKey: device.serial)
@@ -2189,6 +2229,10 @@ struct MirrorHubEntry {
             }
             guard runContinuityLoopbackCheck() else {
                 fputs("ERROR: Continuity PXDR loopback check failed\n", stderr)
+                exit(1)
+            }
+            guard runAdbTlsTargetCheck() else {
+                fputs("ERROR: IPv4/IPv6 ADB TLS target format/parse check failed\n", stderr)
                 exit(1)
             }
             let store = HistoryStore()

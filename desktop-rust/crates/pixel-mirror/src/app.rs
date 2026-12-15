@@ -8,7 +8,8 @@ use pixel_core::adb::AdbTcpClient;
 use pixel_core::adb::RemoteFile;
 use pixel_core::adb_crypto::AdbCrypto;
 use pixel_core::adb_usb::{
-    list_usb_devices, AdbByteStream, AdbHostClient, AdbSession, UsbAdbDevice,
+    adb_host_connect, list_adb_host_wireless_devices, list_usb_devices, AdbByteStream,
+    AdbHostClient, AdbSession, UsbAdbDevice,
 };
 use pixel_core::audio_proto::{
     AudioHeader, AudioListener, StreamAudioReceiver, UdpAudioReceiver,
@@ -25,21 +26,127 @@ use pixel_core::coord::{
     compute_video_rect_rotated, map_touch_rotated, rotate_scroll_delta, DEFAULT_VM_SNAP_TOLERANCE,
 };
 use pixel_core::discovery::{
-    local_ipv4_for_target, probe_tcp_port, scan_local_subnet_5555, start_mdns_discovery,
-    DeviceStore, MdnsHandle, SavedDevice, StreamPrefs,
+    discover_adb_tls_bonjour, extract_serial_from_mdns, format_host_port, local_ipv4_for_target,
+    probe_tcp_port, scan_local_subnet_5555, split_host_port, start_mdns_discovery, DeviceStore,
+    MdnsHandle, SavedDevice, StreamPrefs,
 };
 use pixel_core::qr::{build_adb_qr_payload, generate_qr_matrix};
 use pixel_core::video::{
     StreamVideoReceiver, UdpVideoReceiver, VideoListener, VideoTelemetry,
     DEFAULT_MULTICAST_AUDIO_PORT, DEFAULT_MULTICAST_GROUP, DEFAULT_MULTICAST_VIDEO_PORT,
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+static BRIDGED_TLS_TARGETS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn mark_tls_target_once(target: &str) -> bool {
+    let set = BRIDGED_TLS_TARGETS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut g = set.lock().unwrap();
+    if g.len() > 256 {
+        g.clear();
+    }
+    g.insert(target.to_string())
+}
+
+fn try_auto_bridge_tls(name_hint: &str, ip: &str, port: u16) -> bool {
+    if ip.is_empty() || port == 0 {
+        return false;
+    }
+    if !probe_tcp_port(ip, port, 300) {
+        return false;
+    }
+    let target = format_host_port(ip, port);
+    if !mark_tls_target_once(&target) {
+        return false;
+    }
+
+    let store = DeviceStore::open_default();
+    let mdns_serial = extract_serial_from_mdns(name_hint).unwrap_or_default();
+    let friendly_hint = if !name_hint.is_empty() && !name_hint.starts_with("adb-") {
+        name_hint.to_string()
+    } else {
+        String::new()
+    };
+
+    if port == 5555 {
+        let _ = adb_host_connect(&target);
+        store.upsert_device_with_serial(&friendly_hint, ip, 5555, "", &mdns_serial);
+        return true;
+    }
+
+    if let Ok(msg) = adb_host_connect(&target) {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("failed") || lower.contains("cannot") || lower.contains("refused") {
+            return false;
+        }
+    }
+
+    let Ok(client) = AdbHostClient::connect(&target) else {
+        return false;
+    };
+    let serial = client
+        .exec_shell("getprop ro.serialno", Duration::from_secs(2))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let serial = if serial.is_empty() { mdns_serial } else { serial };
+    let model = client
+        .exec_shell("getprop ro.product.model", Duration::from_secs(2))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let model = if model.is_empty() { friendly_hint } else { model };
+    let release = client
+        .exec_shell("getprop ro.build.version.release", Duration::from_secs(2))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let wlan_ip = client
+        .exec_shell(
+            "ip -f inet addr show wlan0 2>/dev/null | awk '/inet / {sub(/\\/.*/, \"\", $2); print $2; exit}'",
+            Duration::from_secs(2),
+        )
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    store.upsert_device_with_serial(&model, ip, port, &release, &serial);
+
+    if port != 5555 {
+        if !wlan_ip.is_empty() && probe_tcp_port(&wlan_ip, 5555, 250) {
+            let _ = adb_host_connect(&format_host_port(&wlan_ip, 5555));
+            store.upsert_device_with_serial(&model, &wlan_ip, 5555, &release, &serial);
+            return true;
+        }
+        if probe_tcp_port(ip, 5555, 250) {
+            let _ = adb_host_connect(&format_host_port(ip, 5555));
+            store.upsert_device_with_serial(&model, ip, 5555, &release, &serial);
+            return true;
+        }
+        if client.enable_tcpip_5555().is_ok() {
+            std::thread::sleep(Duration::from_millis(1300));
+            let chosen = if !wlan_ip.is_empty() && probe_tcp_port(&wlan_ip, 5555, 400) {
+                Some(wlan_ip.as_str())
+            } else if probe_tcp_port(ip, 5555, 400) {
+                Some(ip)
+            } else {
+                None
+            };
+            if let Some(host5555) = chosen {
+                let tcp_target = format_host_port(host5555, 5555);
+                let _ = adb_host_connect(&tcp_target);
+                store.upsert_device_with_serial(&model, host5555, 5555, &release, &serial);
+            }
+        }
+    }
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnectionMode {
@@ -365,23 +472,24 @@ impl PixelMirrorApp {
         let mdns_events = Arc::clone(&events);
         let mdns_ctx = cc.egui_ctx.clone();
         let mdns = start_mdns_discovery(Arc::new(move |name, ip, port| {
-            let st = DeviceStore::open_default();
-            let friendly = if !name.is_empty() && !name.starts_with("adb-") {
-                name.as_str()
-            } else {
-                ""
-            };
-            if port == 5555 || probe_tcp_port(&ip, 5555, 700) {
-                st.upsert_device(friendly, &ip, 5555, "");
-                let devs = st.load_devices();
-                let usbs = list_usb_devices().unwrap_or_default();
-                let lip = local_ipv4_for_target(&ip);
-                mdns_events
-                    .lock()
-                    .unwrap()
-                    .push_back(UiEvent::DevicesRefreshed(devs, usbs, lip));
-                mdns_ctx.request_repaint();
-            }
+            let events_t = Arc::clone(&mdns_events);
+            let ctx_t = mdns_ctx.clone();
+            std::thread::spawn(move || {
+                if try_auto_bridge_tls(&name, &ip, port) {
+                    let st = DeviceStore::open_default();
+                    let mut devs = st.load_devices();
+                    for d in &mut devs {
+                        d.online = probe_tcp_port(&d.ip, d.port, 500);
+                    }
+                    let usbs = list_usb_devices().unwrap_or_default();
+                    let lip = local_ipv4_for_target(&ip);
+                    events_t
+                        .lock()
+                        .unwrap()
+                        .push_back(UiEvent::DevicesRefreshed(devs, usbs, lip));
+                    ctx_t.request_repaint();
+                }
+            });
         }));
 
         for d in &mut devices {
@@ -489,10 +597,32 @@ impl PixelMirrorApp {
             let sample = devs.first().map(|d| d.ip.clone()).unwrap_or_default();
             let lip = local_ipv4_for_target(&sample);
 
-            if scan_subnet && lip != "0.0.0.0" {
-                let hits = scan_local_subnet_5555(&lip);
-                for ip in hits {
-                    store.upsert_device("", &ip, 5555, "");
+            if scan_subnet {
+                if let Ok(wireless) = list_adb_host_wireless_devices() {
+                    for w in wireless {
+                        if !w.is_ready() {
+                            continue;
+                        }
+                        if w.serial.contains(':') {
+                            let (wip, wport) = split_host_port(&w.serial, 5555);
+                            store.upsert_device(&w.display_name(), &wip, wport, "");
+                        }
+                    }
+                }
+                for (svc_name, bip, bport) in discover_adb_tls_bonjour() {
+                    let _ = try_auto_bridge_tls(&svc_name, &bip, bport);
+                }
+                if lip != "0.0.0.0" {
+                    let hits = scan_local_subnet_5555(&lip);
+                    for ip in hits {
+                        store.upsert_device("", &ip, 5555, "");
+                    }
+                }
+                devs = store.load_devices();
+            } else {
+                // Fast periodic Bonjour check for random TLS ports after a device reboot
+                for (svc_name, bip, bport) in discover_adb_tls_bonjour() {
+                    let _ = try_auto_bridge_tls(&svc_name, &bip, bport);
                 }
                 devs = store.load_devices();
             }
@@ -1013,7 +1143,7 @@ impl PixelMirrorApp {
             } => {
                 if reliable_tcp && self.prefs.use_scrcpy_fallback && self.scrcpy_path.is_some() {
                     self.launch_scrcpy_pro(
-                        format!("{}:{}", device.ip, device.port),
+                        format_host_port(&device.ip, device.port),
                         device.name.clone(),
                         false,
                     );
@@ -1164,8 +1294,14 @@ impl PixelMirrorApp {
             prefer_pcm,
             status: match mode {
                 ConnectionMode::Usb => format!("Đang kết nối USB tới {}...", dev.name),
-                ConnectionMode::WifiSmooth => format!("Đang kết nối Wi-Fi Mượt tới {}:{}...", dev.ip, dev.port),
-                ConnectionMode::WifiFull => format!("Đang kết nối Wi-Fi TCP Đầy đủ tới {}:{}...", dev.ip, dev.port),
+                ConnectionMode::WifiSmooth => format!(
+                    "Đang kết nối Wi-Fi Mượt tới {}...",
+                    format_host_port(&dev.ip, dev.port)
+                ),
+                ConnectionMode::WifiFull => format!(
+                    "Đang kết nối Wi-Fi TCP Đầy đủ tới {}...",
+                    format_host_port(&dev.ip, dev.port)
+                ),
             },
             connected: false,
             adb: None,
@@ -1225,6 +1361,18 @@ impl PixelMirrorApp {
                         return;
                     }
                 }
+            } else if port != 5555 || ip.contains(':') {
+                let target = format_host_port(&ip, port);
+                emit_status(format!("Đang kết nối ADB TLS / IPv6 tới {target}..."));
+                let _ = adb_host_connect(&target);
+                match AdbHostClient::connect(&target) {
+                    Ok(c) => AdbSession::Usb(Arc::new(c)),
+                    Err(e) => {
+                        events.lock().unwrap().push_back(UiEvent::SessionError(e.to_string()));
+                        ctx_c.request_repaint();
+                        return;
+                    }
+                }
             } else {
                 let (crypto, _) = match AdbCrypto::load_default_or_create() {
                     Ok(v) => v,
@@ -1255,6 +1403,11 @@ impl PixelMirrorApp {
                 }
             };
 
+            let serial_prop = adb
+                .exec_shell("getprop ro.serialno", Duration::from_secs(2))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             let model = adb
                 .exec_shell("getprop ro.product.model", Duration::from_secs(2))
                 .unwrap_or_default()
@@ -1266,7 +1419,8 @@ impl PixelMirrorApp {
                 .trim()
                 .to_string();
             if !ip.is_empty() && port > 0 {
-                DeviceStore::open_default().upsert_device(&model, &ip, port, &release);
+                DeviceStore::open_default()
+                    .upsert_device_with_serial(&model, &ip, port, &release, &serial_prop);
             }
 
             emit_status("Đang nạp engine Omni-Cute v5.0...".into());
@@ -2101,11 +2255,20 @@ impl PixelMirrorApp {
                                         let port = d.port;
                                         let ev = Arc::clone(&self.events);
                                         std::thread::spawn(move || {
-                                            if let Ok((c, _)) = AdbCrypto::load_default_or_create() {
-                                                if let Ok(adb) = AdbTcpClient::connect(&ip, port, &c, Duration::from_secs(10), None) {
-                                                    let _ = adb.reset_display();
-                                                    ev.lock().unwrap().push_back(UiEvent::Status("✓ Đã reset độ phân giải Pixel gốc".into()));
-                                                }
+                                            let res = if port != 5555 || ip.contains(':') {
+                                                let target = format_host_port(&ip, port);
+                                                let _ = adb_host_connect(&target);
+                                                AdbHostClient::connect(&target)
+                                                    .map_err(|e| e.to_string())
+                                                    .and_then(|c| c.reset_display().map_err(|e| e.to_string()))
+                                            } else if let Ok((c, _)) = AdbCrypto::load_default_or_create() {
+                                                AdbTcpClient::connect(&ip, port, &c, Duration::from_secs(10), None)
+                                                    .and_then(|adb| adb.reset_display().map_err(|e| e.to_string()))
+                                            } else {
+                                                Err("Key error".into())
+                                            };
+                                            if res.is_ok() {
+                                                ev.lock().unwrap().push_back(UiEvent::Status("✓ Đã reset độ phân giải Pixel gốc".into()));
                                             }
                                         });
                                     }
@@ -3316,8 +3479,8 @@ impl PixelMirrorApp {
                     });
                     ui.horizontal(|ui| {
                         if ui.button("Lưu").clicked() {
-                            let port = self.add_port.trim().parse::<u16>().unwrap_or(5555);
-                            let ip = self.add_ip.trim().to_string();
+                            let default_port = self.add_port.trim().parse::<u16>().unwrap_or(5555);
+                            let (ip, port) = split_host_port(&self.add_ip, default_port);
                             let name = self.add_name.trim().to_string();
                             if !ip.is_empty() && port > 0 {
                                 self.store.upsert_device(&name, &ip, port, "");

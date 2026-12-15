@@ -442,6 +442,26 @@ pub fn list_usb_devices() -> io::Result<Vec<UsbAdbDevice>> {
 }
 
 pub fn list_usb_devices_at(addr: SocketAddr, auto_spawn: bool) -> io::Result<Vec<UsbAdbDevice>> {
+    let all = list_all_host_devices_at(addr, auto_spawn)?;
+    Ok(all.into_iter().filter(is_usb_device_entry).collect())
+}
+
+pub fn list_adb_host_wireless_devices() -> io::Result<Vec<UsbAdbDevice>> {
+    list_adb_host_wireless_devices_at(default_adb_host_addr(), true)
+}
+
+pub fn list_adb_host_wireless_devices_at(
+    addr: SocketAddr,
+    auto_spawn: bool,
+) -> io::Result<Vec<UsbAdbDevice>> {
+    let all = list_all_host_devices_at(addr, auto_spawn)?;
+    Ok(all
+        .into_iter()
+        .filter(|d| !is_usb_device_entry(d))
+        .collect())
+}
+
+pub fn list_all_host_devices_at(addr: SocketAddr, auto_spawn: bool) -> io::Result<Vec<UsbAdbDevice>> {
     let mut sock = connect_adb_host(addr, Duration::from_secs(2), auto_spawn)?;
     let _ = sock.set_nodelay(true);
     let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
@@ -450,10 +470,40 @@ pub fn list_usb_devices_at(addr: SocketAddr, auto_spawn: bool) -> io::Result<Vec
     send_host_cmd(&mut sock, "host:devices-l")?;
     read_host_status(&mut sock)?;
     let payload = read_host_string_payload(&mut sock)?;
-    Ok(parse_devices_l(&payload))
+    Ok(parse_all_devices_l(&payload))
+}
+
+pub fn adb_host_connect(target: &str) -> io::Result<String> {
+    adb_host_connect_at(default_adb_host_addr(), target, true)
+}
+
+pub fn adb_host_connect_at(addr: SocketAddr, target: &str, auto_spawn: bool) -> io::Result<String> {
+    let mut sock = connect_adb_host(addr, Duration::from_secs(3), auto_spawn)?;
+    let _ = sock.set_nodelay(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let cmd = format!("host:connect:{target}");
+    send_host_cmd(&mut sock, &cmd)?;
+    read_host_status(&mut sock)?;
+    read_host_string_payload(&mut sock)
+}
+
+fn is_usb_device_entry(d: &UsbAdbDevice) -> bool {
+    !d.usb_path.is_empty()
+        || (!d.serial.contains(':')
+            && !d.serial.starts_with("adb-")
+            && !d.serial.contains("._adb"))
 }
 
 pub fn parse_devices_l(raw: &str) -> Vec<UsbAdbDevice> {
+    parse_all_devices_l(raw)
+        .into_iter()
+        .filter(is_usb_device_entry)
+        .collect()
+}
+
+pub fn parse_all_devices_l(raw: &str) -> Vec<UsbAdbDevice> {
     let mut out = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -486,13 +536,6 @@ pub fn parse_devices_l(raw: &str) -> Vec<UsbAdbDevice> {
             }
         }
 
-        let is_usb = !usb_path.is_empty()
-            || (!serial.contains(':')
-                && !serial.starts_with("adb-")
-                && !serial.contains("._adb"));
-        if !is_usb {
-            continue;
-        }
         out.push(UsbAdbDevice {
             serial: serial.to_string(),
             state: state.to_string(),
@@ -521,6 +564,10 @@ fn connect_adb_host(addr: SocketAddr, timeout: Duration, auto_spawn: bool) -> io
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
+                #[cfg(target_os = "macos")]
+                {
+                    cmd.env("ADB_MDNS_OPENSCREEN", "0");
+                }
                 #[cfg(target_os = "windows")]
                 {
                     use std::os::windows::process::CommandExt;
@@ -852,5 +899,34 @@ mod tests {
             srv_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(pushed, expected_push);
         assert!(saw_tcpip && saw_audio_cfg && saw_stop);
+    }
+
+    #[test]
+    fn mock_5037_wireless_connect_and_ipv6_list() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept() else { break };
+                let Ok(req) = read_host_req(&mut s) else { break };
+                if req == "host:connect:[2001:db8::1]:40523" {
+                    write_host_payload(&mut s, b"connected to [2001:db8::1]:40523");
+                } else if req == "host:devices-l" {
+                    let list = b"USB111 device usb:1-1 product:blueline model:Pixel_3 transport_id:1\n\
+                                 [2001:db8::1]:40523 device product:crosshatch model:Pixel_3_XL transport_id:2\n\
+                                 adb-TEST99-xyz._adb-tls-connect._tcp device model:Pixel_Fold transport_id:3\n";
+                    write_host_payload(&mut s, list);
+                }
+            }
+        });
+
+        let msg = adb_host_connect_at(addr, "[2001:db8::1]:40523", false).unwrap();
+        assert!(msg.contains("connected"));
+
+        let wireless = list_adb_host_wireless_devices_at(addr, false).unwrap();
+        assert_eq!(wireless.len(), 2);
+        assert_eq!(wireless[0].serial, "[2001:db8::1]:40523");
+        assert_eq!(wireless[1].serial, "adb-TEST99-xyz._adb-tls-connect._tcp");
     }
 }

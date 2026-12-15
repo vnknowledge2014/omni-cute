@@ -3,7 +3,9 @@ use crate::gpu_video::enumerate_gpu_adapters;
 use crate::EMBEDDED_SERVER_JAR;
 use pixel_core::adb::AdbTcpClient;
 use pixel_core::adb_crypto::AdbCrypto;
-use pixel_core::adb_usb::{list_usb_devices, AdbHostClient, AdbSession};
+use pixel_core::adb_usb::{
+    adb_host_connect, list_adb_host_wireless_devices, list_usb_devices, AdbHostClient, AdbSession,
+};
 use pixel_core::audio_proto::{
     AudioHeader, AudioListener, ImaAdpcm, StreamAudioReceiver, UdpAudioReceiver,
 };
@@ -16,7 +18,8 @@ use pixel_core::coord::{
     compute_video_rect, map_touch_rotated, rotate_scroll_delta, DEFAULT_VM_SNAP_TOLERANCE,
 };
 use pixel_core::discovery::{
-    local_ipv4_for_target, probe_tcp_port, scan_local_subnet_5555, start_mdns_discovery, DeviceStore,
+    discover_adb_tls_bonjour, format_host_port, local_ipv4_for_target, probe_tcp_port,
+    scan_local_subnet_5555, split_host_port, start_mdns_discovery, DeviceStore,
 };
 use pixel_core::qr::{build_adb_qr_payload, generate_qr_matrix};
 use pixel_core::video::{
@@ -75,18 +78,22 @@ fn print_help() {
 }
 
 fn parse_host_port(spec: &str, default_port: u16) -> (String, u16) {
-    if let Some((h, p)) = spec.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            return (h.to_string(), port);
-        }
-    }
-    (spec.to_string(), default_port)
+    split_host_port(spec, default_port)
 }
 
-fn connect_adb(spec: &str) -> Result<AdbTcpClient, String> {
+fn connect_adb_session(spec: &str) -> Result<AdbSession, String> {
     let (ip, port) = parse_host_port(spec, 5555);
-    let (crypto, _) = AdbCrypto::load_default_or_create()?;
-    AdbTcpClient::connect(&ip, port, &crypto, Duration::from_secs(15), None)
+    if port != 5555 || ip.contains(':') {
+        let target = format_host_port(&ip, port);
+        let _ = adb_host_connect(&target);
+        AdbHostClient::connect(&target)
+            .map(|c| AdbSession::Usb(Arc::new(c)))
+            .map_err(|e| format!("ADB host connect {target}: {e}"))
+    } else {
+        let (crypto, _) = AdbCrypto::load_default_or_create()?;
+        AdbTcpClient::connect(&ip, port, &crypto, Duration::from_secs(15), None)
+            .map(|c| AdbSession::Tcp(Arc::new(c)))
+    }
 }
 
 fn cmd_check() -> i32 {
@@ -347,10 +354,21 @@ fn cmd_scan() -> i32 {
         store.upsert_device("", ip, 5555, "");
         println!("  [TCP :5555] {ip}:5555");
     }
+    for (svc, ip, port) in discover_adb_tls_bonjour() {
+        println!("  [Bonjour TLS] {svc} -> {}", format_host_port(&ip, port));
+        store.upsert_device("", &ip, port, "");
+    }
+    if let Ok(wdevs) = list_adb_host_wireless_devices() {
+        for w in wdevs.into_iter().filter(|w| w.is_ready()) {
+            println!("  [ADB Host Wi-Fi] {} ({})", w.display_name(), w.serial);
+        }
+    }
     for (name, ip, port) in discovered.lock().unwrap().iter() {
-        println!("  [mDNS] {name} -> {ip}:{port}");
+        println!("  [mDNS] {name} -> {}", format_host_port(ip, *port));
         if *port == 5555 || probe_tcp_port(ip, 5555, 800) {
             store.upsert_device("", ip, 5555, "");
+        } else if probe_tcp_port(ip, *port, 400) {
+            store.upsert_device("", ip, *port, "");
         }
     }
     println!("Saved devices in store:");
@@ -374,7 +392,7 @@ fn cmd_ls(args: &[String]) -> i32 {
         return 2;
     }
     let dir = args.get(1).map(|s| s.as_str()).unwrap_or("/sdcard/Download");
-    let client = match connect_adb(&args[0]) {
+    let client = match connect_adb_session(&args[0]) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ERR: {e}");
@@ -418,7 +436,7 @@ fn cmd_push(args: &[String]) -> i32 {
         .get(2)
         .cloned()
         .unwrap_or_else(|| format!("/sdcard/Download/{name}"));
-    let client = match connect_adb(&args[0]) {
+    let client = match connect_adb_session(&args[0]) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ERR: {e}");
@@ -449,7 +467,7 @@ fn cmd_pull(args: &[String]) -> i32 {
         .unwrap_or("pulled.bin")
         .to_string();
     let dst_path = args.get(2).cloned().unwrap_or(default_name);
-    let client = match connect_adb(&args[0]) {
+    let client = match connect_adb_session(&args[0]) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ERR: {e}");
@@ -487,7 +505,7 @@ fn cmd_install(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let client = match connect_adb(&args[0]) {
+    let client = match connect_adb_session(&args[0]) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ERR: {e}");
@@ -512,7 +530,7 @@ fn cmd_shell(args: &[String]) -> i32 {
         return 2;
     }
     let cmd = args[1..].join(" ");
-    let client = match connect_adb(&args[0]) {
+    let client = match connect_adb_session(&args[0]) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ERR: {e}");
@@ -602,11 +620,12 @@ fn cmd_clip(args: &[String]) -> i32 {
 
 fn cmd_live_probe(args: &[String]) -> i32 {
     if args.is_empty() {
-        eprintln!("Usage: pixel-mirror live-probe <ip[:port]|--usb [serial]> [--gpu auto|discrete|integrated|cpu] [--audio-mode 0|1|2]");
+        eprintln!("Usage: pixel-mirror live-probe <ip[:port]|--usb [serial]> [--tcp] [--gpu auto|discrete|integrated|cpu] [--audio-mode 0|1|2]");
         return 2;
     }
     let mut gpu_pref = GpuPreference::Auto;
     let mut use_usb = false;
+    let mut use_tcp_stream = false;
     let mut usb_serial: Option<String> = None;
     let mut target_spec: Option<String> = None;
     let mut audio_mode: i32 = 0;
@@ -616,12 +635,17 @@ fn cmd_live_probe(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--usb" => {
                 use_usb = true;
+                use_tcp_stream = true;
                 if i + 1 < args.len() && !args[i + 1].starts_with("--") {
                     usb_serial = Some(args[i + 1].clone());
                     i += 2;
                 } else {
                     i += 1;
                 }
+            }
+            "--tcp" => {
+                use_tcp_stream = true;
+                i += 1;
             }
             "--gpu" if i + 1 < args.len() => {
                 gpu_pref = GpuPreference::from_str_pref(&args[i + 1]);
@@ -676,26 +700,41 @@ fn cmd_live_probe(args: &[String]) -> i32 {
             }
         };
         let (ip, port) = parse_host_port(&spec, 5555);
-        println!("[1/7] Connecting ADB TCP to {ip}:{port} (gpu={})...", gpu_pref.as_str());
-        let (crypto, key_path) = match AdbCrypto::load_default_or_create() {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("FAIL AdbCrypto: {e}");
-                return 1;
+        if port != 5555 || ip.contains(':') {
+            let target = format_host_port(&ip, port);
+            println!("[1/7] Connecting ADB host-daemon TLS/IPv6 to {target} (gpu={})...", gpu_pref.as_str());
+            if let Err(e) = adb_host_connect(&target) {
+                println!("      (adb host:connect note: {e})");
             }
-        };
-        println!("      Using RSA key: {}", key_path.display());
-        let client = match AdbTcpClient::connect(&ip, port, &crypto, Duration::from_secs(20), Some(&|| {
-            println!("      Waiting for RSA authorization popup on device...");
-        })) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("FAIL ADB connect: {e}");
-                return 1;
+            match AdbHostClient::connect(&target) {
+                Ok(c) => (AdbSession::Usb(Arc::new(c)), Some(ip)),
+                Err(e) => {
+                    eprintln!("FAIL ADB host connect {target}: {e}");
+                    return 1;
+                }
             }
-        };
-        println!("      Banner: {}", client.device_banner);
-        (AdbSession::Tcp(Arc::new(client)), Some(ip))
+        } else {
+            println!("[1/7] Connecting ADB TCP to {ip}:{port} (gpu={})...", gpu_pref.as_str());
+            let (crypto, key_path) = match AdbCrypto::load_default_or_create() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("FAIL AdbCrypto: {e}");
+                    return 1;
+                }
+            };
+            println!("      Using RSA key: {}", key_path.display());
+            let client = match AdbTcpClient::connect(&ip, port, &crypto, Duration::from_secs(20), Some(&|| {
+                println!("      Waiting for RSA authorization popup on device...");
+            })) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("FAIL ADB connect: {e}");
+                    return 1;
+                }
+            };
+            println!("      Banner: {}", client.device_banner);
+            (AdbSession::Tcp(Arc::new(client)), Some(ip))
+        }
     };
 
     let model = session
@@ -708,7 +747,7 @@ fn cmd_live_probe(args: &[String]) -> i32 {
         "      Connected! model={} android={} transport={}",
         model.trim(),
         release.trim(),
-        if session.is_usb() { "USB" } else { "Wi-Fi" }
+        if use_usb { "USB" } else { "Wi-Fi" }
     );
 
     println!("[2/7] Testing ADB sync SEND / LIST / RECV round-trip...");
@@ -840,9 +879,10 @@ fn cmd_live_probe(args: &[String]) -> i32 {
     let mut udp_vid_rx: Option<UdpVideoReceiver> = None;
     let mut udp_aud_rx: Option<UdpAudioReceiver> = None;
 
-    let shell_cmd = if session.is_usb() {
+    let shell_cmd = if use_tcp_stream {
+        let (max_sz, bps, pcm_flag) = if use_usb { (0, 28_000_000, 6) } else { (1920, 12_000_000, 6) };
         format!(
-            "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server local 0 localabstract:{sock_name} 0 28000000 60 0 audio_mode={audio_mode},0,25,6"
+            "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server local 0 localabstract:{sock_name} {max_sz} {bps} 60 0 audio_mode={audio_mode},0,25,{pcm_flag}"
         )
     } else {
         let mut vr = match UdpVideoReceiver::bind(vl.clone()) {
@@ -905,11 +945,11 @@ fn cmd_live_probe(args: &[String]) -> i32 {
         }
     };
 
-    let stream_vid_rx = if session.is_usb() {
+    let stream_vid_rx = if use_tcp_stream {
         match session.open_localabstract_raw_with_retry(&format!("{sock_name}_vid"), Duration::from_secs(6)) {
             Ok(vs) => Some(StreamVideoReceiver::start(vs, vl.clone())),
             Err(e) => {
-                eprintln!("FAIL USB video stream connect: {e}");
+                eprintln!("FAIL local video stream connect: {e}");
                 return 1;
             }
         }
@@ -917,7 +957,7 @@ fn cmd_live_probe(args: &[String]) -> i32 {
         None
     };
 
-    let stream_aud_rx = if session.is_usb() {
+    let stream_aud_rx = if use_tcp_stream {
         session
             .open_localabstract_raw_with_retry(&format!("{sock_name}_aud"), Duration::from_secs(3))
             .ok()

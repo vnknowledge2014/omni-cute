@@ -1,0 +1,128 @@
+name: Release Build (Windows & Linux)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and attach artifacts to (e.g. v5.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x86_64 (.exe + .zip)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install NASM (for OpenH264 assembly)
+        uses: ilammy/setup-nasm@v1
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            desktop-rust/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('desktop-rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run Rust unit tests
+        working-directory: desktop-rust
+        run: cargo test --locked
+
+      - name: Build Windows x86_64 release binary
+        working-directory: desktop-rust
+        run: cargo build --release --locked -p pixel-mirror
+
+      - name: Verify self-check (--check)
+        working-directory: desktop-rust
+        run: .\target\release\pixel-mirror.exe --check
+
+      - name: Package Windows release artifacts
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "desktop-rust\target\release\pixel-mirror.exe" "dist\pixel-mirror-windows-x86_64.exe"
+          $bundleDir = "dist\pixel-mirror-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+          Copy-Item "desktop-rust\target\release\pixel-mirror.exe" "$bundleDir\pixel-mirror.exe"
+          Copy-Item "README.md" "$bundleDir\README.md"
+          Compress-Archive -Path "$bundleDir\*" -DestinationPath "dist\pixel-mirror-windows-x86_64.zip" -Force
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Upload Windows artifacts to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          gh release upload "$env:RELEASE_TAG" `
+            "dist\pixel-mirror-windows-x86_64.exe" `
+            "dist\pixel-mirror-windows-x86_64.zip" `
+            --clobber
+
+  build-linux-deb:
+    name: Linux x86_64 (.deb)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config nasm \
+            libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            desktop-rust/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('desktop-rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run Rust unit tests
+        working-directory: desktop-rust
+        run: cargo test --locked
+
+      - name: Build Linux release binary & .deb package
+        working-directory: desktop-rust
+        run: |
+          cargo build --release --locked -p pixel-mirror
+          bash packaging/debian/build-deb.sh target/release/pixel-mirror
+          ls -lh dist/
+
+      - name: Upload Linux .deb to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="${GITHUB_REF_NAME}"; fi
+          gh release upload "$TAG" \
+            desktop-rust/dist/pixel-mirror_0.4.0_amd64.deb \
+            --clobber

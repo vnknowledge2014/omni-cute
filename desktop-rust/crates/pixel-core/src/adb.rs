@@ -1,7 +1,7 @@
 use crate::adb_crypto::AdbCrypto;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -233,10 +233,9 @@ impl AdbTcpClient {
         auth_timeout: Duration,
         on_waiting_auth: Option<&dyn Fn()>,
     ) -> Result<Self, String> {
-        let addr_str = format!("{host}:{port}");
-        let addr: SocketAddr = addr_str
-            .parse()
-            .map_err(|e| format!("Invalid ADB address {addr_str}: {e}"))?;
+        let addr_str = crate::discovery::format_host_port(host, port);
+        let addr = crate::discovery::resolve_socket_addr(host, port)
+            .ok_or_else(|| format!("Invalid ADB address {addr_str}"))?;
         let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
             .map_err(|e| format!("TCP connect {addr_str} failed: {e}"))?;
         let _ = sock.set_nodelay(true);
