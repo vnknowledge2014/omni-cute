@@ -19,11 +19,15 @@ jobs:
     name: Windows x86_64 (.exe + .zip)
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || '' }}
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REF: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh auth setup-git
+          git clone --depth=1 --branch "$TARGET_REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git rev-parse --show-object-format HEAD
 
       - name: Install NASM (for OpenH264 assembly)
         uses: ilammy/setup-nasm@v1
@@ -75,6 +79,7 @@ jobs:
         shell: pwsh
         run: |
           gh release upload "$env:RELEASE_TAG" `
+            --repo "${{ github.repository }}" `
             "dist\pixel-mirror-windows-x86_64.exe" `
             "dist\pixel-mirror-windows-x86_64.zip" `
             --clobber
@@ -83,11 +88,15 @@ jobs:
     name: Linux x86_64 (.deb)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || '' }}
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REF: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh auth setup-git
+          git clone --depth=1 --branch "$TARGET_REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git rev-parse --show-object-format HEAD
 
       - name: Install Linux build dependencies
         run: |
@@ -130,5 +139,6 @@ jobs:
           TAG="${{ inputs.tag }}"
           if [ -z "$TAG" ]; then TAG="${GITHUB_REF_NAME}"; fi
           gh release upload "$TAG" \
+            --repo "${{ github.repository }}" \
             desktop-rust/dist/pixel-mirror_0.4.0_amd64.deb \
             --clobber
