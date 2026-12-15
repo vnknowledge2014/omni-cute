@@ -47,6 +47,7 @@ import java.util.concurrent.Executors;
 import local.mike.pixel3controller.core.AdbCrypto;
 import local.mike.pixel3controller.core.AdbTcpClient;
 import local.mike.pixel3controller.core.ContinuityPeer;
+import local.mike.pixel3controller.core.ControlClient;
 
 /**
  * Mac-inspired responsive Dashboard supporting Fold/Unfold screens, VPN-bypass Wi-Fi
@@ -124,6 +125,7 @@ public final class MainActivity extends Activity {
     private CheckBox screenOffCheck;
     private CheckBox autoClipCheck;
     private Button qualityBtn;
+    private TextView mcastSummaryLabel;
     private TextView footerStatusLabel;
     private ContinuityPeer.PeerInfo pendingContinuityPeer;
 
@@ -311,7 +313,7 @@ public final class MainActivity extends Activity {
 
         // Mac-parity mode info strip
         TextView modeStrip = new TextView(this);
-        modeStrip.setText("⚡ LMAX v4.0 • Âm thanh 3 chế độ + Xoay độc lập + Continuity AirDrop");
+        modeStrip.setText("⚡ Aeron LMAX v5.0 • ABR/FEC + IDR NAK + Multicast 1→N + Continuity");
         modeStrip.setTextColor(0xFFBFDBFE);
         modeStrip.setTextSize(12);
         modeStrip.setPadding(dp(12), dp(8), dp(12), dp(8));
@@ -360,7 +362,10 @@ public final class MainActivity extends Activity {
         activeVmLabel.setTypeface(Typeface.DEFAULT_BOLD);
         activeVmLabel.setOnClickListener(v -> {
             VmSessionService svc = VmSessionService.getActiveInstance();
-            if (svc != null && !svc.getTargetIp().isEmpty()) {
+            if (svc == null) return;
+            if (svc.isWatchOnlyMulticast()) {
+                launchMulticastWatch(svc.getMcastGroup(), svc.getMcastVideoPort(), svc.getMcastAudioPort());
+            } else if (!svc.getTargetIp().isEmpty()) {
                 launchMirror(new DeviceStore.SavedDevice(
                         svc.getTargetIp() + ":" + svc.getTargetPort(),
                         svc.getTargetName(),
@@ -386,6 +391,55 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpActiveCard.bottomMargin = dp(10);
         root.addView(activeVmCard, lpActiveCard);
+
+        // Watch-Only Multicast 1->N card (no ADB conflict while Mac controls Pixel 3 XL)
+        LinearLayout mcastCard = makeCardLayout(BG_SUBCARD);
+        LinearLayout.LayoutParams lpMcast = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpMcast.bottomMargin = dp(10);
+        mcastCard.setLayoutParams(lpMcast);
+
+        LinearLayout mcastRow = new LinearLayout(this);
+        mcastRow.setOrientation(LinearLayout.HORIZONTAL);
+        mcastRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout mcastCol = new LinearLayout(this);
+        mcastCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView mcastTitle = new TextView(this);
+        mcastTitle.setText("Multicast 1→N (Xem đồng thời với Mac)");
+        mcastTitle.setTextColor(TEXT_PRIMARY);
+        mcastTitle.setTextSize(13.5f);
+        mcastTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        mcastCol.addView(mcastTitle);
+
+        DeviceStore.Prefs initPrefs = store.loadPrefs();
+        mcastSummaryLabel = new TextView(this);
+        mcastSummaryLabel.setText(formatMulticastSummary(initPrefs));
+        mcastSummaryLabel.setTextColor(TEXT_SECONDARY);
+        mcastSummaryLabel.setTextSize(11.5f);
+        mcastSummaryLabel.setPadding(0, dp(2), 0, 0);
+        mcastCol.addView(mcastSummaryLabel);
+
+        mcastRow.addView(mcastCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+
+        Button watchMcastBtn = makePillButton("📡 Xem Multicast (1→N)", 0xFF0F766E, TEXT_PRIMARY);
+        watchMcastBtn.setOnClickListener(v -> {
+            DeviceStore.Prefs p = store.loadPrefs();
+            launchMulticastWatch(p.multicastGroup, p.multicastVideoPort, p.multicastAudioPort);
+        });
+        LinearLayout.LayoutParams lpWatch = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+        lpWatch.leftMargin = dp(8);
+        lpWatch.rightMargin = dp(6);
+        mcastRow.addView(watchMcastBtn, lpWatch);
+
+        Button mcastCfgBtn = makePillButton("⚙", ACCENT_SLATE, TEXT_PRIMARY);
+        mcastCfgBtn.setOnClickListener(v -> showMulticastConfigDialog());
+        mcastRow.addView(mcastCfgBtn, new LinearLayout.LayoutParams(dp(38), dp(36)));
+
+        mcastCard.addView(mcastRow);
+        root.addView(mcastCard);
 
         // Device list
         deviceListContainer = new LinearLayout(this);
@@ -605,7 +659,11 @@ public final class MainActivity extends Activity {
         if (activeVmCard == null || activeVmLabel == null) return;
         VmSessionService svc = VmSessionService.getActiveInstance();
         if (svc != null && VmSessionService.isSessionActive()) {
-            activeVmLabel.setText("⚡ " + svc.getTargetName() + " đang chạy nền (" + svc.getLastFps() + " fps) — Chạm quay lại ngay");
+            if (svc.isWatchOnlyMulticast()) {
+                activeVmLabel.setText("📡 Đang xem Multicast (" + svc.getLastFps() + " fps) — Chạm quay lại ngay");
+            } else {
+                activeVmLabel.setText("⚡ " + svc.getTargetName() + " đang chạy nền (" + svc.getLastFps() + " fps) — Chạm quay lại ngay");
+            }
             activeVmCard.setVisibility(View.VISIBLE);
         } else {
             activeVmCard.setVisibility(View.GONE);
@@ -944,6 +1002,74 @@ public final class MainActivity extends Activity {
         it.putExtra(MirrorActivity.EXTRA_IP, d.ip);
         it.putExtra(MirrorActivity.EXTRA_PORT, d.port);
         startActivity(it);
+    }
+
+    private void launchMulticastWatch(String group, int vPort, int aPort) {
+        Intent it = new Intent(this, MirrorActivity.class);
+        it.putExtra(MirrorActivity.EXTRA_MULTICAST_WATCH, true);
+        it.putExtra(MirrorActivity.EXTRA_MCAST_GROUP, group);
+        it.putExtra(MirrorActivity.EXTRA_MCAST_VPORT, vPort);
+        it.putExtra(MirrorActivity.EXTRA_MCAST_APORT, aPort);
+        it.putExtra(MirrorActivity.EXTRA_NAME, "Multicast 1→N");
+        startActivity(it);
+    }
+
+    private String formatMulticastSummary(DeviceStore.Prefs p) {
+        return p.multicastGroup + ":" + p.multicastVideoPort + " / Audio :" + p.multicastAudioPort + " • Không cần ADB";
+    }
+
+    private void showMulticastConfigDialog() {
+        DeviceStore.Prefs cur = store.loadPrefs();
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(12), dp(20), dp(4));
+
+        EditText groupInput = new EditText(this);
+        groupInput.setHint("Multicast Group IPv4 (VD: 239.255.42.1)");
+        groupInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        groupInput.setText(cur.multicastGroup);
+        form.addView(groupInput);
+
+        EditText vPortInput = new EditText(this);
+        vPortInput.setHint("Cổng Video UDP (mặc định 5600)");
+        vPortInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        vPortInput.setText(String.valueOf(cur.multicastVideoPort));
+        form.addView(vPortInput);
+
+        EditText aPortInput = new EditText(this);
+        aPortInput.setHint("Cổng Audio UDP (mặc định 5601)");
+        aPortInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        aPortInput.setText(String.valueOf(cur.multicastAudioPort));
+        form.addView(aPortInput);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Cấu hình LAN Multicast 1→N")
+                .setView(form)
+                .setPositiveButton("Lưu", (dlg, w) -> {
+                    String g = groupInput.getText().toString().trim();
+                    if (ControlClient.parseIpv4BE(g) == 0) {
+                        Toast.makeText(this, "Địa chỉ Multicast không hợp lệ", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    int vp = ControlClient.DEFAULT_MCAST_VIDEO_PORT;
+                    int ap = ControlClient.DEFAULT_MCAST_AUDIO_PORT;
+                    try { vp = Integer.parseInt(vPortInput.getText().toString().trim()); } catch (NumberFormatException ignored) {}
+                    try { ap = Integer.parseInt(aPortInput.getText().toString().trim()); } catch (NumberFormatException ignored) {}
+                    if (vp <= 0 || vp > 65535 || ap <= 0 || ap > 65535) {
+                        Toast.makeText(this, "Cổng UDP không hợp lệ", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    DeviceStore.Prefs p = store.loadPrefs();
+                    p.multicastGroup = g;
+                    p.multicastVideoPort = vp;
+                    p.multicastAudioPort = ap;
+                    store.savePrefs(p);
+                    if (mcastSummaryLabel != null) {
+                        mcastSummaryLabel.setText(formatMulticastSummary(p));
+                    }
+                })
+                .setNegativeButton("Hủy", null)
+                .show();
     }
 
     private void showAddDeviceDialog(DeviceStore.SavedDevice existing) {

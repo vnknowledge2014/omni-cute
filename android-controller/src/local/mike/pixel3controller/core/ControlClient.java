@@ -11,6 +11,16 @@ public final class ControlClient {
     public static final int REPLY_CLIPBOARD = 0x55445052;    // "UDPR"
     public static final int REPLY_PONG = 0x55445050;         // "UDPP"
     public static final int REPLY_AUDIO_STATUS = 0x55445045; // "UDPE"
+    public static final int REPLY_TRANSPORT_STATS = 0x55445054; // "UDPT"
+
+    public static final int FEC_LEAN = 0;
+    public static final int FEC_NORMAL = 1;
+    public static final int FEC_HIGH = 2;
+
+    public static final int DEFAULT_MCAST_GROUP_BE = 0xEFFF2A01; // 239.255.42.1
+    public static final String DEFAULT_MCAST_GROUP = "239.255.42.1";
+    public static final int DEFAULT_MCAST_VIDEO_PORT = 5600;
+    public static final int DEFAULT_MCAST_AUDIO_PORT = 5601;
 
     public static final int AUDIO_MODE_SOURCE_ONLY = 0;
     public static final int AUDIO_MODE_SYNC_BOTH = 1;
@@ -77,10 +87,53 @@ public final class ControlClient {
         }
     }
 
+    public static final class TransportStats {
+        public final int appliedBitrateKbps;
+        public final int fecLevel;
+        public final int nackRetransmits;
+        public final boolean multicastActive;
+        public final int multicastVideoPort;
+        public final int pacingUsPerPkt;
+        public final int multicastGroupIpv4BE;
+
+        public TransportStats(
+                int appliedBitrateKbps,
+                int fecLevel,
+                int nackRetransmits,
+                boolean multicastActive,
+                int multicastVideoPort,
+                int pacingUsPerPkt,
+                int multicastGroupIpv4BE
+        ) {
+            this.appliedBitrateKbps = appliedBitrateKbps;
+            this.fecLevel = fecLevel;
+            this.nackRetransmits = nackRetransmits;
+            this.multicastActive = multicastActive;
+            this.multicastVideoPort = multicastVideoPort;
+            this.pacingUsPerPkt = pacingUsPerPkt;
+            this.multicastGroupIpv4BE = multicastGroupIpv4BE;
+        }
+
+        public static TransportStats fromWords(int w0, int w1, int w2, int w3) {
+            int kbps = w0;
+            int fec = w1 & 0xFF;
+            int nackRetx = (w1 >>> 8) & 0xFFFFFF;
+            boolean mcastActive = (w2 & 0x01) != 0;
+            int mcastPort = (w2 >>> 8) & 0xFFFF;
+            int pacingUs = (w2 >>> 24) & 0xFF;
+            return new TransportStats(kbps, fec, nackRetx, mcastActive, mcastPort, pacingUs, w3);
+        }
+
+        public String multicastGroupString() {
+            return formatIpv4BE(multicastGroupIpv4BE);
+        }
+    }
+
     public interface Listener {
         void onClipboardReceived(String text);
         void onPongReceived(int seq);
         default void onAudioStatusReceived(AudioStatus status) {}
+        default void onTransportStatsReceived(TransportStats stats) {}
         void onDisconnected();
     }
 
@@ -202,6 +255,73 @@ public final class ControlClient {
         enqueue(ControlEventRing.CMD_SET_ORIENTATION, m, forceIgnoreApp ? 1 : 0, 0, null);
     }
 
+    public void sendReceiverStatus(
+            int lossPermille,
+            int fecPermille,
+            int jitterMs,
+            int rttMs,
+            int nackDelta,
+            boolean adaptiveEnabled
+    ) {
+        int loss = clampRange(lossPermille, 0, 65535);
+        int fec = clampRange(fecPermille, 0, 65535);
+        int jitter = clampRange(jitterMs, 0, 65535);
+        int rtt = clampRange(rttMs, 0, 65535);
+        int nack = clampRange(nackDelta, 0, 65535);
+        int p1 = (loss & 0xFFFF) | ((fec & 0xFFFF) << 16);
+        int p2 = (jitter & 0xFFFF) | ((rtt & 0xFFFF) << 16);
+        int p3 = (nack & 0xFFFF) | ((adaptiveEnabled ? 1 : 0) << 16);
+        enqueue(ControlEventRing.CMD_RECEIVER_STATUS, p1, p2, p3, null);
+    }
+
+    public void sendNackIDR(long frameSeq, int baseFragIdx, int missingMask32) {
+        if (baseFragIdx < 0 || missingMask32 == 0) return;
+        enqueue(ControlEventRing.CMD_NACK_IDR, (int) frameSeq, baseFragIdx, missingMask32, null);
+    }
+
+    public void sendSetMulticast(boolean enable, int groupIpv4BE, int videoPort, int audioPort) {
+        int vp = clampRange(videoPort, 0, 65535);
+        int ap = clampRange(audioPort, 0, 65535);
+        int p3 = (vp & 0xFFFF) | ((ap & 0xFFFF) << 16);
+        enqueue(ControlEventRing.CMD_SET_MULTICAST, enable ? 1 : 0, groupIpv4BE, p3, null);
+    }
+
+    public void sendSetMulticast(boolean enable, String groupIp, int videoPort, int audioPort) {
+        int g = parseIpv4BE(groupIp);
+        if (g == 0 && enable) {
+            g = DEFAULT_MCAST_GROUP_BE;
+        }
+        int vp = (videoPort > 0 && videoPort <= 65535) ? videoPort : (enable ? DEFAULT_MCAST_VIDEO_PORT : 0);
+        int ap = (audioPort > 0 && audioPort <= 65535) ? audioPort : (enable ? DEFAULT_MCAST_AUDIO_PORT : 0);
+        sendSetMulticast(enable, g, vp, ap);
+    }
+
+    public static int parseIpv4BE(String ipv4) {
+        if (ipv4 == null) return 0;
+        String trimmed = ipv4.trim();
+        if (trimmed.isEmpty()) return 0;
+        String[] parts = trimmed.split("\\.");
+        if (parts.length != 4) return 0;
+        int out = 0;
+        for (int i = 0; i < 4; i++) {
+            try {
+                int v = Integer.parseInt(parts[i]);
+                if (v < 0 || v > 255) return 0;
+                out = (out << 8) | v;
+            } catch (NumberFormatException e) {
+                return 0;
+            }
+        }
+        return out;
+    }
+
+    public static String formatIpv4BE(int ipBE) {
+        return ((ipBE >>> 24) & 0xFF)
+                + "." + ((ipBE >>> 16) & 0xFF)
+                + "." + ((ipBE >>> 8) & 0xFF)
+                + "." + (ipBE & 0xFF);
+    }
+
     private void sendTextCommand(int cmd, String text) {
         if (text == null || text.isEmpty()) return;
         byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
@@ -294,6 +414,14 @@ public final class ControlClient {
                     int w3 = stream.readIntBE();
                     if (listener != null) {
                         listener.onAudioStatusReceived(AudioStatus.fromWords(w0, w1, w2, w3));
+                    }
+                } else if (magic == REPLY_TRANSPORT_STATS) {
+                    int w0 = stream.readIntBE();
+                    int w1 = stream.readIntBE();
+                    int w2 = stream.readIntBE();
+                    int w3 = stream.readIntBE();
+                    if (listener != null) {
+                        listener.onTransportStatsReceived(TransportStats.fromWords(w0, w1, w2, w3));
                     }
                 } else {
                     break;

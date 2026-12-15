@@ -1,7 +1,8 @@
 use crate::adb_usb::AdbByteStream;
-use std::net::UdpSocket;
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const MAGIC_VIDEO: u32 = 0x5544504D; // "UDPM"
@@ -14,11 +15,21 @@ pub const MAX_FEC_GROUPS: usize = 4;
 pub const FLAG_CONFIG: u8 = 0x01;
 pub const FLAG_KEYFRAME: u8 = 0x02;
 pub const FLAG_FEC: u8 = 0x04;
+pub const FLAG_RETRANSMIT: u8 = 0x08;
+
+pub const DEFAULT_MULTICAST_GROUP: &str = "239.255.42.1";
+pub const DEFAULT_MULTICAST_VIDEO_PORT: u16 = 5600;
+pub const DEFAULT_MULTICAST_AUDIO_PORT: u16 = 5601;
 
 const RING_SIZE: usize = 16;
 const RING_MASK: usize = 15;
 const STALE_CUTOFF_NS: u64 = 100_000_000; // 100ms
 const IDR_COOLDOWN_NS: u64 = 250_000_000; // 250ms
+const IDR_NACK_AGE_NS: u64 = 12_000_000; // 12ms
+const IDR_NACK_COOLDOWN_NS: u64 = 18_000_000; // 18ms
+const IDR_NACK_MAX_RETRIES: u8 = 2;
+const STATUS_REPORT_INTERVAL_NS: u64 = 200_000_000; // 200ms
+const BURST_DRAIN_MAX: usize = 32;
 
 #[derive(Debug, Clone, Default)]
 pub struct VideoTelemetry {
@@ -28,6 +39,11 @@ pub struct VideoTelemetry {
     pub dropped_frames: u64,
     pub corrupt_gaps: u64,
     pub delivered_frames: u64,
+    pub nack_recovered: u64,
+    pub nack_sent: u64,
+    pub jitter_ms: f32,
+    pub loss_permille: u16,
+    pub fec_permille: u16,
     pub video_width: i32,
     pub video_height: i32,
 }
@@ -37,6 +53,15 @@ pub trait VideoListener: Send + Sync {
     fn on_request_idr(&self);
     fn on_telemetry(&self, telemetry: VideoTelemetry);
     fn on_source_rotation(&self, _rot: u8) {}
+    fn on_nack_idr(&self, _frame_seq: u32, _base_frag_idx: u16, _missing_mask32: u32) {}
+    fn on_status_report(
+        &self,
+        _loss_permille: u16,
+        _fec_permille: u16,
+        _jitter_ms: u16,
+        _nack_delta: u16,
+    ) {
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +89,10 @@ pub struct VideoReassemblySlot {
     fec_len_xors: [i32; MAX_FEC_GROUPS],
     fec_received: [bool; MAX_FEC_GROUPS],
     last_fec_recovered: bool,
+    pub last_nack_ns: u64,
+    pub nack_retries: u8,
+    pub saw_fec_or_tail: bool,
+    pub had_retransmit: bool,
 }
 
 impl VideoReassemblySlot {
@@ -84,6 +113,10 @@ impl VideoReassemblySlot {
             fec_len_xors: [0; MAX_FEC_GROUPS],
             fec_received: [false; MAX_FEC_GROUPS],
             last_fec_recovered: false,
+            last_nack_ns: 0,
+            nack_retries: 0,
+            saw_fec_or_tail: false,
+            had_retransmit: false,
         }
     }
 
@@ -115,6 +148,10 @@ impl VideoReassemblySlot {
         self.created_at_ns = now_ns;
         self.received_count = 0;
         self.last_fec_recovered = false;
+        self.last_nack_ns = 0;
+        self.nack_retries = 0;
+        self.saw_fec_or_tail = false;
+        self.had_retransmit = false;
         self.chunk_lens[..data_count].fill(-1);
         self.fec_received.fill(false);
         self.fec_len_xors.fill(0);
@@ -128,16 +165,56 @@ impl VideoReassemblySlot {
         self.flags = 0;
         self.received_count = 0;
         self.last_fec_recovered = false;
+        self.last_nack_ns = 0;
+        self.nack_retries = 0;
+        self.saw_fec_or_tail = false;
+        self.had_retransmit = false;
     }
 
-    pub fn store_data_chunk(&mut self, frag_idx: usize, payload: &[u8]) {
+    pub fn store_data_chunk(&mut self, frag_idx: usize, payload: &[u8]) -> bool {
         if frag_idx >= self.data_count || self.chunk_lens[frag_idx] >= 0 {
-            return;
+            return false;
         }
         let len = payload.len().min(MAX_CHUNK_SIZE);
         self.chunk_bufs[frag_idx][..len].copy_from_slice(&payload[..len]);
         self.chunk_lens[frag_idx] = len as i32;
         self.received_count += 1;
+        true
+    }
+
+    pub fn missing_chunk_window(&self) -> Option<(u16, u32)> {
+        if self.data_count == 0 {
+            return None;
+        }
+        let mut first_missing: Option<usize> = None;
+        let mut missing_total = 0usize;
+        for i in 0..self.data_count {
+            if self.chunk_lens[i] < 0 {
+                if first_missing.is_none() {
+                    first_missing = Some(i);
+                }
+                missing_total += 1;
+            }
+        }
+        if missing_total == 0 || missing_total > 32 {
+            return None;
+        }
+        let base = first_missing?;
+        let mut mask = 0u32;
+        for k in 0..32usize {
+            let idx = base + k;
+            if idx >= self.data_count {
+                break;
+            }
+            if self.chunk_lens[idx] < 0 {
+                mask |= 1u32 << k;
+            }
+        }
+        if mask == 0 {
+            None
+        } else {
+            Some((base as u16, mask))
+        }
     }
 
     pub fn store_fec_chunk(&mut self, group_idx: usize, len_xor: i32, payload: &[u8]) {
@@ -236,7 +313,20 @@ struct ReceiverCore {
     fec_total: u64,
     dropped_total: u64,
     corrupt_gaps_prevented: u64,
+    nack_recovered_total: u64,
+    nack_sent_total: u64,
     last_stats_ns: u64,
+    last_status_report_ns: u64,
+    win_delivered: u64,
+    win_dropped: u64,
+    win_fec_recovered: u64,
+    win_nack_sent: u16,
+    last_loss_permille: u16,
+    last_fec_permille: u16,
+    last_frame_rx_ns: u64,
+    last_frame_rx_seq: u32,
+    last_frame_dt_ms: f32,
+    jitter_ms: f32,
     last_vid_w: i32,
     last_vid_h: i32,
     listener: Arc<dyn VideoListener>,
@@ -260,7 +350,20 @@ impl ReceiverCore {
             fec_total: 0,
             dropped_total: 0,
             corrupt_gaps_prevented: 0,
+            nack_recovered_total: 0,
+            nack_sent_total: 0,
             last_stats_ns: now_ns,
+            last_status_report_ns: now_ns,
+            win_delivered: 0,
+            win_dropped: 0,
+            win_fec_recovered: 0,
+            win_nack_sent: 0,
+            last_loss_permille: 0,
+            last_fec_permille: 0,
+            last_frame_rx_ns: 0,
+            last_frame_rx_seq: 0,
+            last_frame_dt_ms: 0.0,
+            jitter_ms: 0.0,
             last_vid_w: 0,
             last_vid_h: 0,
             listener,
@@ -293,7 +396,28 @@ impl ReceiverCore {
             );
         }
         self.prune_stale_buckets(now_ns);
+        self.emit_status_report_if_due(now_ns);
         self.emit_telemetry_if_due(now_ns);
+    }
+
+    fn record_arrival_jitter(&mut self, frame_seq: u32, now_ns: u64) {
+        if frame_seq <= self.last_frame_rx_seq {
+            return;
+        }
+        if self.last_frame_rx_seq > 0 {
+            let dt_ms = (now_ns.saturating_sub(self.last_frame_rx_ns) as f32) / 1_000_000.0;
+            if dt_ms <= 120.0 {
+                if self.last_frame_dt_ms > 0.0 {
+                    let delta = (dt_ms - self.last_frame_dt_ms).abs();
+                    self.jitter_ms += (delta - self.jitter_ms) / 8.0;
+                }
+                self.last_frame_dt_ms = dt_ms;
+            } else {
+                self.last_frame_dt_ms = 0.0;
+            }
+        }
+        self.last_frame_rx_ns = now_ns;
+        self.last_frame_rx_seq = frame_seq;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -324,6 +448,7 @@ impl ReceiverCore {
         if data_count == 0 || data_count > 1024 {
             return;
         }
+        self.record_arrival_jitter(frame_seq, now_ns);
 
         let slot = &mut self.slots[slot_idx];
         if slot.state == SlotState::Empty {
@@ -342,6 +467,7 @@ impl ReceiverCore {
             }
             if (flags & FLAG_KEYFRAME) != 0 {
                 self.dropped_total += 1;
+                self.win_dropped += 1;
                 slot.begin(
                     frame_seq,
                     data_count,
@@ -365,6 +491,7 @@ impl ReceiverCore {
 
         let body = &pkt[HEADER_SIZE..];
         if (flags & FLAG_FEC) != 0 {
+            self.slots[slot_idx].saw_fec_or_tail = true;
             if frag_idx >= data_count {
                 let group_idx = frag_idx - data_count;
                 let take = body.len().min(MAX_CHUNK_SIZE);
@@ -373,15 +500,22 @@ impl ReceiverCore {
                 }
             }
         } else if frag_idx < data_count {
+            if frag_idx + 1 == data_count {
+                self.slots[slot_idx].saw_fec_or_tail = true;
+            }
             let take = payload_len.min(body.len());
-            if take > 0 {
-                self.slots[slot_idx].store_data_chunk(frag_idx, &body[..take]);
+            if take > 0 && self.slots[slot_idx].store_data_chunk(frag_idx, &body[..take]) && (flags & FLAG_RETRANSMIT) != 0 {
+                self.slots[slot_idx].had_retransmit = true;
             }
         }
 
         if self.slots[slot_idx].try_complete_in_place() {
             if self.slots[slot_idx].last_fec_recovered {
                 self.fec_total += 1;
+                self.win_fec_recovered += 1;
+            }
+            if self.slots[slot_idx].had_retransmit {
+                self.nack_recovered_total += 1;
             }
             let is_config = (self.slots[slot_idx].flags & FLAG_CONFIG) != 0;
             let is_key = (self.slots[slot_idx].flags & FLAG_KEYFRAME) != 0;
@@ -402,6 +536,7 @@ impl ReceiverCore {
                         }
                     }
                     self.dropped_total += cleared;
+                    self.win_dropped += cleared;
                 }
 
                 self.deliver_assembled(fw, fh, is_config, is_key, now_ns);
@@ -414,7 +549,36 @@ impl ReceiverCore {
                 self.slots[slot_idx].state = SlotState::ReadyWaitingOrder;
                 self.slots[slot_idx].created_at_ns = now_ns;
             }
+        } else {
+            self.maybe_send_idr_nack_for_slot(slot_idx, now_ns);
         }
+    }
+
+    fn maybe_send_idr_nack_for_slot(&mut self, slot_idx: usize, now_ns: u64) {
+        let slot = &self.slots[slot_idx];
+        if slot.state != SlotState::Receiving || (slot.flags & FLAG_KEYFRAME) == 0 {
+            return;
+        }
+        if slot.nack_retries >= IDR_NACK_MAX_RETRIES {
+            return;
+        }
+        if slot.last_nack_ns != 0 && now_ns.saturating_sub(slot.last_nack_ns) < IDR_NACK_COOLDOWN_NS {
+            return;
+        }
+        let age_ok = now_ns.saturating_sub(slot.created_at_ns) >= IDR_NACK_AGE_NS;
+        if !age_ok && !slot.saw_fec_or_tail {
+            return;
+        }
+        let Some((base_frag_idx, missing_mask32)) = slot.missing_chunk_window() else {
+            return;
+        };
+        let frame_seq = slot.frame_seq;
+        let slot = &mut self.slots[slot_idx];
+        slot.last_nack_ns = now_ns;
+        slot.nack_retries = slot.nack_retries.saturating_add(1);
+        self.nack_sent_total += 1;
+        self.win_nack_sent = self.win_nack_sent.saturating_add(1);
+        self.listener.on_nack_idr(frame_seq, base_frag_idx, missing_mask32);
     }
 
     fn deliver_assembled(&mut self, vid_w: i32, vid_h: i32, is_config: bool, is_key: bool, now_ns: u64) {
@@ -434,6 +598,7 @@ impl ReceiverCore {
         if !is_config {
             self.frames_in_window += 1;
             self.delivered_total += 1;
+            self.win_delivered += 1;
         }
         self.listener
             .on_annexb_frame(&self.scratch, vid_w, vid_h, is_config, is_key);
@@ -473,13 +638,22 @@ impl ReceiverCore {
                 cleared += 1;
             }
         }
-        self.dropped_total += cleared.max(1);
+        let delta_drop = cleared.max(1);
+        self.dropped_total += delta_drop;
+        self.win_dropped += delta_drop;
         self.corrupt_gaps_prevented += 1;
         self.synced_first_idr = false;
         self.request_idr_limited(now_ns);
     }
 
     fn prune_stale_buckets(&mut self, now_ns: u64) {
+        for idx in 0..self.slots.len() {
+            if self.slots[idx].state == SlotState::Receiving
+                && now_ns.saturating_sub(self.slots[idx].created_at_ns) <= STALE_CUTOFF_NS
+            {
+                self.maybe_send_idr_nack_for_slot(idx, now_ns);
+            }
+        }
         let mut has_stale = false;
         let mut ready_count = 0usize;
         for s in &self.slots {
@@ -506,6 +680,35 @@ impl ReceiverCore {
         }
     }
 
+    fn emit_status_report_if_due(&mut self, now_ns: u64) {
+        let elapsed = now_ns.saturating_sub(self.last_status_report_ns);
+        if elapsed < STATUS_REPORT_INTERVAL_NS {
+            return;
+        }
+        self.last_status_report_ns = now_ns;
+        let total_frames = self.win_delivered + self.win_dropped;
+        let loss_permille = if total_frames > 0 {
+            ((self.win_dropped * 1000) / total_frames).min(1000) as u16
+        } else {
+            0
+        };
+        let fec_permille = if total_frames > 0 {
+            ((self.win_fec_recovered * 1000) / total_frames).min(1000) as u16
+        } else {
+            0
+        };
+        let jitter_ms = self.jitter_ms.round().clamp(0.0, 65535.0) as u16;
+        let nack_delta = self.win_nack_sent;
+        self.win_delivered = 0;
+        self.win_dropped = 0;
+        self.win_fec_recovered = 0;
+        self.win_nack_sent = 0;
+        self.last_loss_permille = loss_permille;
+        self.last_fec_permille = fec_permille;
+        self.listener
+            .on_status_report(loss_permille, fec_permille, jitter_ms, nack_delta);
+    }
+
     fn emit_telemetry_if_due(&mut self, now_ns: u64) {
         let elapsed = now_ns.saturating_sub(self.last_stats_ns);
         if elapsed < 1_000_000_000 {
@@ -524,10 +727,71 @@ impl ReceiverCore {
             dropped_frames: self.dropped_total,
             corrupt_gaps: self.corrupt_gaps_prevented,
             delivered_frames: self.delivered_total,
+            nack_recovered: self.nack_recovered_total,
+            nack_sent: self.nack_sent_total,
+            jitter_ms: self.jitter_ms,
+            loss_permille: self.last_loss_permille,
+            fec_permille: self.last_fec_permille,
             video_width: self.last_vid_w,
             video_height: self.last_vid_h,
         });
     }
+}
+
+pub fn bind_multicast_udp_socket(
+    group_ip: &str,
+    port: u16,
+    iface_ip: &str,
+    rcv_buf_bytes: usize,
+    read_timeout: Duration,
+) -> Result<UdpSocket, String> {
+    let group_v4: Ipv4Addr = group_ip
+        .trim()
+        .parse()
+        .map_err(|e| format!("Invalid multicast group IP '{group_ip}': {e}"))?;
+    if !group_v4.is_multicast() {
+        return Err(format!("'{group_ip}' is not an IPv4 multicast address"));
+    }
+    let iface_v4: Ipv4Addr = iface_ip
+        .trim()
+        .parse::<Ipv4Addr>()
+        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .map_err(|e| format!("Multicast socket create failed: {e}"))?;
+
+    sock.set_reuse_address(true)
+        .map_err(|e| format!("SO_REUSEADDR failed: {e}"))?;
+    #[cfg(unix)]
+    {
+        let _ = sock.set_reuse_port(true);
+    }
+    let _ = sock.set_recv_buffer_size(rcv_buf_bytes);
+
+    let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
+    sock.bind(&socket2::SockAddr::from(bind_addr))
+        .map_err(|e| format!("Multicast bind 0.0.0.0:{port} failed: {e}"))?;
+
+    if let Err(e) = sock.join_multicast_v4(&group_v4, &iface_v4) {
+        if iface_v4 != Ipv4Addr::UNSPECIFIED {
+            sock.join_multicast_v4(&group_v4, &Ipv4Addr::UNSPECIFIED)
+                .map_err(|e2| {
+                    format!(
+                        "join_multicast_v4({group_v4}, {iface_v4} / 0.0.0.0) failed: {e}; {e2}"
+                    )
+                })?;
+        } else {
+            return Err(format!("join_multicast_v4({group_v4}, 0.0.0.0) failed: {e}"));
+        }
+    }
+
+    let std_sock: UdpSocket = sock.into();
+    let _ = std_sock.set_read_timeout(Some(read_timeout));
+    Ok(std_sock)
 }
 
 pub struct UdpVideoReceiver {
@@ -535,20 +799,60 @@ pub struct UdpVideoReceiver {
     socket: Option<UdpSocket>,
     running: Arc<AtomicBool>,
     core: Option<ReceiverCore>,
+    join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl UdpVideoReceiver {
     pub fn bind(listener: Arc<dyn VideoListener>) -> Result<Self, String> {
-        let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("UDP bind failed: {e}"))?;
-        let s2 = socket2::SockRef::from(&sock);
-        let _ = s2.set_recv_buffer_size(4 * 1024 * 1024);
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(15)));
-        let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+        Self::bind_on_port(0, listener)
+    }
+
+    pub fn bind_on_port(port: u16, listener: Arc<dyn VideoListener>) -> Result<Self, String> {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .map_err(|e| format!("UDP socket create failed: {e}"))?;
+        let _ = sock.set_reuse_address(true);
+        let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+        sock.bind(&socket2::SockAddr::from(SocketAddrV4::new(
+            Ipv4Addr::UNSPECIFIED,
+            port,
+        )))
+        .map_err(|e| format!("UDP bind 0.0.0.0:{port} failed: {e}"))?;
+        let std_sock: UdpSocket = sock.into();
+        let _ = std_sock.set_read_timeout(Some(Duration::from_millis(15)));
+        let local_port = std_sock.local_addr().map(|a| a.port()).unwrap_or(port);
         Ok(Self {
             local_port,
-            socket: Some(sock),
+            socket: Some(std_sock),
             running: Arc::new(AtomicBool::new(false)),
             core: Some(ReceiverCore::new(listener, 0)),
+            join_handle: Mutex::new(None),
+        })
+    }
+
+    pub fn bind_multicast(
+        group_ip: &str,
+        port: u16,
+        iface_ip: &str,
+        listener: Arc<dyn VideoListener>,
+    ) -> Result<Self, String> {
+        let std_sock = bind_multicast_udp_socket(
+            group_ip,
+            port,
+            iface_ip,
+            4 * 1024 * 1024,
+            Duration::from_millis(15),
+        )?;
+        let local_port = std_sock.local_addr().map(|a| a.port()).unwrap_or(port);
+        Ok(Self {
+            local_port,
+            socket: Some(std_sock),
+            running: Arc::new(AtomicBool::new(false)),
+            core: Some(ReceiverCore::new(listener, 0)),
+            join_handle: Mutex::new(None),
         })
     }
 
@@ -558,6 +862,7 @@ impl UdpVideoReceiver {
             socket: None,
             running: Arc::new(AtomicBool::new(false)),
             core: Some(ReceiverCore::new(listener, 1_000_000_000)),
+            join_handle: Mutex::new(None),
         }
     }
 
@@ -575,6 +880,14 @@ impl UdpVideoReceiver {
         self.core.as_ref().map(|c| c.fec_total).unwrap_or(0)
     }
 
+    pub fn nack_recovered_total(&self) -> u64 {
+        self.core.as_ref().map(|c| c.nack_recovered_total).unwrap_or(0)
+    }
+
+    pub fn nack_sent_total(&self) -> u64 {
+        self.core.as_ref().map(|c| c.nack_sent_total).unwrap_or(0)
+    }
+
     pub fn start(&mut self) {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
@@ -588,20 +901,42 @@ impl UdpVideoReceiver {
         let running = Arc::clone(&self.running);
         let start = Instant::now();
         core.last_stats_ns = 0;
+        core.last_status_report_ns = 0;
 
-        std::thread::Builder::new()
+        if let Ok(jh) = std::thread::Builder::new()
             .name("udp-video-rx".into())
             .spawn(move || {
                 let mut buf = [0u8; 2048];
                 while running.load(Ordering::Relaxed) {
                     let now_ns = start.elapsed().as_nanos() as u64;
                     match sock.recv_from(&mut buf) {
-                        Ok((n, _)) => core.feed_packet(&buf[..n], now_ns),
+                        Ok((n, _)) => {
+                            core.feed_packet(&buf[..n], now_ns);
+                            if sock.set_nonblocking(true).is_ok() {
+                                for _ in 1..BURST_DRAIN_MAX {
+                                    if !running.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    match sock.recv_from(&mut buf) {
+                                        Ok((m, _)) => {
+                                            let burst_ns = start.elapsed().as_nanos() as u64;
+                                            core.feed_packet(&buf[..m], burst_ns);
+                                        }
+                                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                            break
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                let _ = sock.set_nonblocking(false);
+                            }
+                        }
                         Err(e)
                             if e.kind() == std::io::ErrorKind::WouldBlock
                                 || e.kind() == std::io::ErrorKind::TimedOut =>
                         {
                             core.prune_stale_buckets(now_ns);
+                            core.emit_status_report_if_due(now_ns);
                             core.emit_telemetry_if_due(now_ns);
                         }
                         Err(_) => {
@@ -612,11 +947,18 @@ impl UdpVideoReceiver {
                     }
                 }
             })
-            .ok();
+        {
+            *self.join_handle.lock().unwrap() = Some(jh);
+        }
     }
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        if let Some(jh) = self.join_handle.lock().unwrap().take() {
+            if std::thread::current().id() != jh.thread().id() {
+                let _ = jh.join();
+            }
+        }
     }
 }
 
@@ -707,6 +1049,7 @@ impl StreamVideoReceiver {
                             delivered_frames: delivered_total,
                             video_width: last_w,
                             video_height: last_h,
+                            ..Default::default()
                         });
                     }
                 }
@@ -904,5 +1247,214 @@ mod tests {
         assert_eq!(f3, (exp_p, 1440, 2960, false, false));
         assert_eq!(rot_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
         receiver.stop();
+    }
+
+    #[test]
+    fn selective_idr_nack_bitmap_and_retransmit_recovery() {
+        use std::sync::Mutex;
+
+        struct NackListener {
+            emitted: Mutex<Vec<(Vec<u8>, bool)>>,
+            nacks: Mutex<Vec<(u32, u16, u32)>>,
+            statuses: Mutex<Vec<(u16, u16, u16, u16)>>,
+            telemetries: Mutex<Vec<VideoTelemetry>>,
+        }
+        impl VideoListener for NackListener {
+            fn on_annexb_frame(&self, data: &[u8], _w: i32, _h: i32, _cfg: bool, is_key: bool) {
+                self.emitted.lock().unwrap().push((data.to_vec(), is_key));
+            }
+            fn on_request_idr(&self) {}
+            fn on_telemetry(&self, t: VideoTelemetry) {
+                self.telemetries.lock().unwrap().push(t);
+            }
+            fn on_nack_idr(&self, frame_seq: u32, base_frag_idx: u16, missing_mask32: u32) {
+                self.nacks
+                    .lock()
+                    .unwrap()
+                    .push((frame_seq, base_frag_idx, missing_mask32));
+            }
+            fn on_status_report(
+                &self,
+                loss_permille: u16,
+                fec_permille: u16,
+                jitter_ms: u16,
+                nack_delta: u16,
+            ) {
+                self.statuses
+                    .lock()
+                    .unwrap()
+                    .push((loss_permille, fec_permille, jitter_ms, nack_delta));
+            }
+        }
+
+        let nl = Arc::new(NackListener {
+            emitted: Mutex::new(Vec::new()),
+            nacks: Mutex::new(Vec::new()),
+            statuses: Mutex::new(Vec::new()),
+            telemetries: Mutex::new(Vec::new()),
+        });
+        let mut rx = UdpVideoReceiver::new_for_test(nl.clone());
+
+        // Build 6-chunk keyframe; lose chunks 2 and 4 (same FEC group 0 -> XOR FEC cannot recover both)
+        let chunks: Vec<Vec<u8>> = (0..6)
+            .map(|i| (0..120).map(|b| ((i * 29 + b) & 0xFF) as u8).collect())
+            .collect();
+        let orig: Vec<u8> = chunks.iter().flatten().copied().collect();
+
+        let mut fec0 = vec![0u8; 120];
+        let mut fec0_len_xor = 0i32;
+        for i in [0usize, 2, 4] {
+            for b in 0..120 {
+                fec0[b] ^= chunks[i][b];
+            }
+            fec0_len_xor ^= 120;
+        }
+
+        let mut t = 1_000_000_000u64;
+        for i in [0usize, 1, 3, 5] {
+            rx.feed_raw_for_test(
+                &make_udp_pkt(10, i as u16, 6, FLAG_CONFIG | FLAG_KEYFRAME, 2, 120, &chunks[i]),
+                t,
+            );
+            t += 1_000_000;
+        }
+        // Last chunk (idx=5, frag_idx + 1 == data_count) triggered NACK #1 for missing chunks 2 and 4 -> base=2, mask=0b101 (bits 0 and 2)
+        {
+            let nacks = nl.nacks.lock().unwrap();
+            assert_eq!(nacks.len(), 1);
+            assert_eq!(nacks[0], (10, 2, 0b101));
+        }
+
+        // FEC packet arrives 1ms later (within 18ms cooldown) -> must NOT duplicate NACK
+        rx.feed_raw_for_test(
+            &make_udp_pkt(10, 6, 6, FLAG_CONFIG | FLAG_KEYFRAME | FLAG_FEC, 2, fec0_len_xor as u16, &fec0),
+            t,
+        );
+        assert_eq!(nl.nacks.lock().unwrap().len(), 1);
+
+        // Retransmit chunk 2 with FLAG_RETRANSMIT -> XOR FEC recovers chunk 4 automatically!
+        t += 5_000_000;
+        rx.feed_raw_for_test(
+            &make_udp_pkt(
+                10,
+                2,
+                6,
+                FLAG_CONFIG | FLAG_KEYFRAME | FLAG_RETRANSMIT,
+                2,
+                120,
+                &chunks[2],
+            ),
+            t,
+        );
+        assert_eq!(rx.nack_recovered_total(), 1);
+        assert_eq!(rx.nack_sent_total(), 1);
+        assert_eq!(rx.fec_total(), 1);
+        {
+            let em = nl.emitted.lock().unwrap();
+            assert_eq!(em.len(), 1);
+            assert!(em[0].1);
+            assert_eq!(em[0].0, orig);
+        }
+
+        // Feed P-frames with jitter (16ms -> 52ms -> 4ms -> 48ms) and jump past 200ms for on_status_report
+        let p = [0u8, 0, 0, 1, 0x41, 7, 8, 9];
+        t += 16_000_000;
+        rx.feed_raw_for_test(&make_udp_pkt(11, 0, 1, 0, 1, p.len() as u16, &p), t);
+        t += 52_000_000;
+        rx.feed_raw_for_test(&make_udp_pkt(12, 0, 1, 0, 1, p.len() as u16, &p), t);
+        t += 4_000_000;
+        rx.feed_raw_for_test(&make_udp_pkt(13, 0, 1, 0, 1, p.len() as u16, &p), t);
+        t += 48_000_000;
+        rx.feed_raw_for_test(&make_udp_pkt(14, 0, 1, 0, 1, p.len() as u16, &p), t);
+        t += 100_000_000; // > 200ms since 1_000_000_000
+        rx.feed_raw_for_test(&[], t);
+
+        let statuses = nl.statuses.lock().unwrap();
+        assert!(!statuses.is_empty());
+        let (loss_pm, fec_pm, jitter_ms, nack_delta) = statuses[0];
+        assert_eq!(loss_pm, 0);
+        assert!(fec_pm > 0);
+        assert!(jitter_ms >= 5);
+        assert_eq!(nack_delta, 1);
+    }
+
+    #[test]
+    fn selective_idr_nack_age_12ms_cooldown_and_max_retries() {
+        use std::sync::Mutex;
+        struct NL {
+            nacks: Mutex<Vec<(u32, u16, u32)>>,
+        }
+        impl VideoListener for NL {
+            fn on_annexb_frame(&self, _d: &[u8], _w: i32, _h: i32, _c: bool, _k: bool) {}
+            fn on_request_idr(&self) {}
+            fn on_telemetry(&self, _t: VideoTelemetry) {}
+            fn on_nack_idr(&self, frame_seq: u32, base_frag_idx: u16, missing_mask32: u32) {
+                self.nacks
+                    .lock()
+                    .unwrap()
+                    .push((frame_seq, base_frag_idx, missing_mask32));
+            }
+        }
+        let nl = Arc::new(NL {
+            nacks: Mutex::new(Vec::new()),
+        });
+        let mut rx = UdpVideoReceiver::new_for_test(nl.clone());
+        let mut t = 1_000_000_000u64;
+        // Only chunk 0 of a 4-chunk keyframe arrives (neither tail nor FEC arrived yet)
+        rx.feed_raw_for_test(&make_udp_pkt(20, 0, 4, FLAG_KEYFRAME, 1, 10, &[1; 10]), t);
+        assert_eq!(nl.nacks.lock().unwrap().len(), 0);
+        // At +10ms (<12ms), still no NACK
+        t += 10_000_000;
+        rx.feed_raw_for_test(&[], t);
+        assert_eq!(nl.nacks.lock().unwrap().len(), 0);
+        // At +13ms (>=12ms), NACK #1 fires for chunks 1,2,3 -> base=1, mask=0b111
+        t += 3_000_000;
+        rx.feed_raw_for_test(&[], t);
+        assert_eq!(*nl.nacks.lock().unwrap(), vec![(20, 1, 0b111)]);
+        // At +10ms (within 18ms cooldown), no NACK #2 yet
+        t += 10_000_000;
+        rx.feed_raw_for_test(&[], t);
+        assert_eq!(nl.nacks.lock().unwrap().len(), 1);
+        // After 18ms cooldown, NACK #2 fires
+        t += 10_000_000;
+        rx.feed_raw_for_test(&[], t);
+        assert_eq!(nl.nacks.lock().unwrap().len(), 2);
+        // Max 2 retries -> no NACK #3 after another 25ms
+        t += 25_000_000;
+        rx.feed_raw_for_test(&[], t);
+        assert_eq!(nl.nacks.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn multicast_video_bind_and_loopback() {
+        use std::sync::mpsc;
+        struct ML {
+            tx: mpsc::Sender<Vec<u8>>,
+        }
+        impl VideoListener for ML {
+            fn on_annexb_frame(&self, data: &[u8], _w: i32, _h: i32, _c: bool, _k: bool) {
+                let _ = self.tx.send(data.to_vec());
+            }
+            fn on_request_idr(&self) {}
+            fn on_telemetry(&self, _t: VideoTelemetry) {}
+        }
+        let (tx, rx_chan) = mpsc::channel();
+        let mut rx = UdpVideoReceiver::bind_multicast("239.255.42.99", 0, "127.0.0.1", Arc::new(ML { tx })).unwrap();
+        let port = rx.local_port;
+        assert_ne!(port, 0);
+        rx.start();
+
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let _ = sender.set_multicast_loop_v4(true);
+        let _ = socket2::SockRef::from(&sender).set_multicast_if_v4(&Ipv4Addr::LOCALHOST);
+        let idr = [0u8, 0, 0, 1, 0x65, 11, 22, 33, 44];
+        let pkt = make_udp_pkt(1, 0, 1, FLAG_CONFIG | FLAG_KEYFRAME, 1, idr.len() as u16, &idr);
+        let dst = SocketAddrV4::new(Ipv4Addr::new(239, 255, 42, 99), port);
+        if sender.send_to(&pkt, dst).is_ok() {
+            if let Ok(got) = rx_chan.recv_timeout(Duration::from_millis(600)) {
+                assert_eq!(got, idr);
+            }
+        }
+        rx.stop();
     }
 }

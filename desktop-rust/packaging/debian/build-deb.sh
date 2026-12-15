@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 BIN_PATH="${1:-$ROOT_DIR/dist/linux-x86_64/pixel-mirror}"
-OUT_DEB="$ROOT_DIR/dist/pixel-mirror_0.3.0_amd64.deb"
+OUT_DEB="$ROOT_DIR/dist/pixel-mirror_0.4.0_amd64.deb"
 
 if [ ! -f "$BIN_PATH" ]; then
   echo "Building release binary locally..."
@@ -21,7 +21,7 @@ cp "$ROOT_DIR/packaging/linux/pixel-mirror.desktop" "$STAGE/usr/share/applicatio
 
 cat > "$STAGE/DEBIAN/control" << 'EOF'
 Package: pixel-mirror
-Version: 0.3.0
+Version: 0.4.0
 Section: utils
 Priority: optional
 Architecture: amd64

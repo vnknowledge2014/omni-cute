@@ -60,6 +60,7 @@ import local.mike.pixel3controller.core.UdpVideoReceiver;
  */
 public final class VmSessionService extends Service {
     public static final String ACTION_START_SESSION = "local.mike.pixel3controller.ACTION_START_SESSION";
+    public static final String ACTION_START_MULTICAST_WATCH = "local.mike.pixel3controller.ACTION_START_MULTICAST_WATCH";
     public static final String ACTION_DISCONNECT = "local.mike.pixel3controller.ACTION_DISCONNECT";
 
     public static final String EXTRA_NAME = "device_name";
@@ -70,6 +71,9 @@ public final class VmSessionService extends Service {
     public static final String EXTRA_VM_DPI = "vm_dpi";
     public static final String EXTRA_AUTO_FIT = "auto_fit";
     public static final String EXTRA_SCREEN_OFF = "screen_off";
+    public static final String EXTRA_MCAST_GROUP = "mcast_group";
+    public static final String EXTRA_MCAST_VPORT = "mcast_vport";
+    public static final String EXTRA_MCAST_APORT = "mcast_aport";
 
     private static final String CHANNEL_ID = "pixel_vm_session";
     private static final int NOTIF_ID = 3001;
@@ -84,6 +88,8 @@ public final class VmSessionService extends Service {
         void onVideoSizeChanged(int width, int height);
         void onFirstFrameRendered();
         void onTelemetryUpdated(int fps, long fecRecovered);
+        default void onAeronTelemetryUpdated(UdpVideoReceiver.Telemetry telemetry, int rttMs) {}
+        default void onTransportStatsUpdated(ControlClient.TransportStats stats) {}
         void onAudioStatusUpdated(ControlClient.AudioStatus status);
         void onStatusNotice(String msg);
     }
@@ -270,6 +276,7 @@ public final class VmSessionService extends Service {
     private DeviceStore store;
     private DeviceStore.Prefs prefs;
     private WifiManager.WifiLock wifiLock;
+    private WifiManager.MulticastLock multicastLock;
     private ClipboardManager clipboardManager;
     private ClipboardManager.OnPrimaryClipChangedListener clipListener;
 
@@ -278,6 +285,12 @@ public final class VmSessionService extends Service {
     private volatile String targetName = "Pixel 3 XL";
     private volatile String targetIp = "";
     private volatile int targetPort = 5555;
+    private volatile boolean watchOnlyMulticast = false;
+    private volatile String mcastGroup = ControlClient.DEFAULT_MCAST_GROUP;
+    private volatile int mcastVideoPort = ControlClient.DEFAULT_MCAST_VIDEO_PORT;
+    private volatile int mcastAudioPort = ControlClient.DEFAULT_MCAST_AUDIO_PORT;
+    private volatile int unicastVideoPort = 0;
+    private volatile int unicastAudioPort = 0;
     private volatile int vmWidth = 1080;
     private volatile int vmHeight = 2092;
     private volatile int vmDpi = 420;
@@ -285,9 +298,15 @@ public final class VmSessionService extends Service {
     private volatile boolean pixelScreenOn = false;
     private volatile int lastFps = 0;
     private volatile long lastFec = 0L;
+    private volatile UdpVideoReceiver.Telemetry lastTelemetry;
+    private volatile ControlClient.TransportStats lastTransportStats;
+    private volatile int lastPingSeq = -1;
+    private volatile long lastPingSentNs = 0L;
+    private volatile int lastRttMs = 0;
     private volatile int videoWidth = 0;
     private volatile int videoHeight = 0;
     private volatile int reconnectAttempt = 0;
+    private final Object transportSwapLock = new Object();
 
     private volatile UiCallback uiCallback;
     private volatile Surface pendingSurface;
@@ -344,6 +363,46 @@ public final class VmSessionService extends Service {
             return START_NOT_STICKY;
         }
 
+        if (ACTION_START_MULTICAST_WATCH.equals(action) && intent != null) {
+            this.prefs = store.loadPrefs();
+            String grp = intent.getStringExtra(EXTRA_MCAST_GROUP);
+            if (grp == null || ControlClient.parseIpv4BE(grp) == 0) {
+                grp = prefs.multicastGroup;
+            }
+            int vp = intent.getIntExtra(EXTRA_MCAST_VPORT, prefs.multicastVideoPort);
+            int ap = intent.getIntExtra(EXTRA_MCAST_APORT, prefs.multicastAudioPort);
+            if (vp <= 0 || vp > 65535) vp = ControlClient.DEFAULT_MCAST_VIDEO_PORT;
+            if (ap <= 0 || ap > 65535) ap = ControlClient.DEFAULT_MCAST_AUDIO_PORT;
+            String newName = intent.getStringExtra(EXTRA_NAME);
+
+            boolean sameWatch = watchOnlyMulticast
+                    && sessionDesired.get()
+                    && mcastGroup.equals(grp)
+                    && mcastVideoPort == vp
+                    && mcastAudioPort == ap
+                    && currentState != State.ERROR;
+
+            this.watchOnlyMulticast = true;
+            this.targetIp = "";
+            this.targetPort = 0;
+            this.mcastGroup = grp;
+            this.mcastVideoPort = vp;
+            this.mcastAudioPort = ap;
+            this.targetName = (newName != null && !newName.isEmpty()) ? newName : ("Multicast " + grp);
+
+            enterForeground("Đang xem Multicast " + grp + ":" + vp);
+            acquireWifiLock();
+            acquireMulticastLock();
+            if (!sameWatch) {
+                sessionDesired.set(true);
+                reconnectAttempt = 0;
+                startMulticastWatchInternal();
+            } else {
+                updateNotificationText();
+            }
+            return START_NOT_STICKY;
+        }
+
         if (intent != null && intent.hasExtra(EXTRA_IP)) {
             String newIp = intent.getStringExtra(EXTRA_IP);
             int newPort = intent.getIntExtra(EXTRA_PORT, 5555);
@@ -354,11 +413,13 @@ public final class VmSessionService extends Service {
             boolean af = intent.getBooleanExtra(EXTRA_AUTO_FIT, true);
             boolean soff = intent.getBooleanExtra(EXTRA_SCREEN_OFF, true);
 
-            boolean sameTarget = sessionDesired.get()
+            boolean sameTarget = !watchOnlyMulticast
+                    && sessionDesired.get()
                     && targetIp.equals(newIp)
                     && targetPort == newPort
                     && currentState != State.ERROR;
 
+            this.watchOnlyMulticast = false;
             this.targetIp = newIp != null ? newIp : "";
             this.targetPort = newPort;
             this.targetName = (newName != null && !newName.isEmpty()) ? newName : "Pixel 3 XL";
@@ -368,9 +429,17 @@ public final class VmSessionService extends Service {
             this.autoFitVm = af;
             this.pixelScreenOn = !soff;
             this.prefs = store.loadPrefs();
+            this.mcastGroup = prefs.multicastGroup;
+            this.mcastVideoPort = prefs.multicastVideoPort;
+            this.mcastAudioPort = prefs.multicastAudioPort;
 
             enterForeground("Đang chạy máy ảo " + this.targetName);
             acquireWifiLock();
+            if (prefs.multicastEnabled) {
+                acquireMulticastLock();
+            } else {
+                releaseMulticastLock();
+            }
             if (!sameTarget && !this.targetIp.isEmpty()) {
                 sessionDesired.set(true);
                 reconnectAttempt = 0;
@@ -390,6 +459,7 @@ public final class VmSessionService extends Service {
             } catch (Throwable ignored) {}
         }
         teardownTransportOnly();
+        releaseMulticastLock();
         releaseWifiLock();
         activeService = null;
         bgPool.shutdownNow();
@@ -397,15 +467,22 @@ public final class VmSessionService extends Service {
     }
 
     public boolean matchesTarget(String ip, int port) {
-        return sessionDesired.get() && targetIp.equals(ip) && targetPort == port;
+        return !watchOnlyMulticast && sessionDesired.get() && targetIp.equals(ip) && targetPort == port;
     }
 
+    public boolean isWatchOnlyMulticast() { return watchOnlyMulticast; }
+    public String getMcastGroup() { return mcastGroup; }
+    public int getMcastVideoPort() { return mcastVideoPort; }
+    public int getMcastAudioPort() { return mcastAudioPort; }
     public String getTargetName() { return targetName; }
     public String getTargetIp() { return targetIp; }
     public int getTargetPort() { return targetPort; }
     public State getCurrentState() { return currentState; }
     public int getLastFps() { return lastFps; }
     public long getLastFec() { return lastFec; }
+    public UdpVideoReceiver.Telemetry getLastTelemetry() { return lastTelemetry; }
+    public ControlClient.TransportStats getLastTransportStats() { return lastTransportStats; }
+    public int getLastRttMs() { return lastRttMs; }
     public boolean isAutoClipboardEnabled() { return store == null || store.loadPrefs().autoSyncClipboard; }
     public ControlClient getControlClient() { return controlClient; }
     public AdbTcpClient getAdbClient() { return adbClient; }
@@ -423,6 +500,14 @@ public final class VmSessionService extends Service {
                     cb.onFirstFrameRendered();
                 }
                 cb.onTelemetryUpdated(lastFps, lastFec);
+                UdpVideoReceiver.Telemetry tel = lastTelemetry;
+                if (tel != null) {
+                    cb.onAeronTelemetryUpdated(tel, lastRttMs);
+                }
+                ControlClient.TransportStats ts = lastTransportStats;
+                if (ts != null) {
+                    cb.onTransportStatsUpdated(ts);
+                }
                 ControlClient.AudioStatus st = lastAudioStatus;
                 if (st != null) {
                     cb.onAudioStatusUpdated(st);
@@ -455,11 +540,108 @@ public final class VmSessionService extends Service {
     }
 
     public void reconnectNow() {
+        if (watchOnlyMulticast) {
+            mainHandler.removeCallbacks(reconnectRunnable);
+            sessionDesired.set(true);
+            reconnectAttempt = 0;
+            startMulticastWatchInternal();
+            return;
+        }
         if (targetIp.isEmpty()) return;
         mainHandler.removeCallbacks(reconnectRunnable);
         sessionDesired.set(true);
         reconnectAttempt = 0;
         startOrReconnectInternal(false);
+    }
+
+    public void setAdaptiveBitrateEnabled(boolean enabled) {
+        DeviceStore.Prefs p = store.loadPrefs();
+        p.adaptiveBitrate = enabled;
+        store.savePrefs(p);
+        this.prefs = p;
+
+        ControlClient cc = controlClient;
+        if (cc != null && !watchOnlyMulticast) {
+            UdpVideoReceiver.Telemetry tel = lastTelemetry;
+            int lossP = tel != null ? tel.lossPermille : 0;
+            int fecP = tel != null ? tel.fecPermille : 0;
+            int jitter = tel != null ? (int) Math.round(tel.jitterMs) : 0;
+            cc.sendReceiverStatus(lossP, fecP, jitter, lastRttMs, 0, enabled);
+        }
+    }
+
+    public void setMulticastEnabled(boolean enable) {
+        if (watchOnlyMulticast) return;
+        DeviceStore.Prefs p = store.loadPrefs();
+        p.multicastEnabled = enable;
+        store.savePrefs(p);
+        this.prefs = p;
+        this.mcastGroup = p.multicastGroup;
+        this.mcastVideoPort = p.multicastVideoPort;
+        this.mcastAudioPort = p.multicastAudioPort;
+
+        final ControlClient cc = controlClient;
+        if (cc == null || !sessionDesired.get()) return;
+        final int gen = connectGen;
+        final WifiNetworkHelper wifi = getSharedWifiHelper(this);
+
+        bgPool.execute(() -> {
+            synchronized (transportSwapLock) {
+                if (gen != connectGen || !sessionDesired.get() || watchOnlyMulticast) return;
+                wifi.refreshCachedNetwork();
+                if (enable) {
+                    try {
+                        acquireMulticastLock();
+                        UdpVideoReceiver newRx = UdpVideoReceiver.forMulticast(
+                                mcastGroup, mcastVideoPort, wifi, makeVideoListener(gen));
+                        AudioStreamClient newAc = AudioStreamClient.forMulticast(
+                                mcastGroup, mcastAudioPort, wifi, new AndroidAudioSink());
+                        stopMicUplinkLoop();
+                        UdpVideoReceiver oldRx = this.videoReceiver;
+                        AudioStreamClient oldAc = this.audioClient;
+                        this.videoReceiver = newRx;
+                        this.audioClient = newAc;
+                        if (oldRx != null) oldRx.stop();
+                        if (oldAc != null) oldAc.stop();
+                        newAc.start();
+                        newRx.start();
+                        cc.sendSetMulticast(true, mcastGroup, mcastVideoPort, mcastAudioPort);
+                        notifyUser("📡 Đã bật Multicast 1→N (" + mcastGroup + ":" + mcastVideoPort + ")");
+                    } catch (Throwable t) {
+                        releaseMulticastLock();
+                        DeviceStore.Prefs rev = store.loadPrefs();
+                        rev.multicastEnabled = false;
+                        store.savePrefs(rev);
+                        this.prefs = rev;
+                        notifyUser("Lỗi bật Multicast: " + t.getMessage());
+                    }
+                } else {
+                    try {
+                        UdpVideoReceiver oldRx = this.videoReceiver;
+                        AudioStreamClient oldAc = this.audioClient;
+                        this.videoReceiver = null;
+                        this.audioClient = null;
+                        if (oldRx != null) oldRx.stop();
+                        if (oldAc != null) oldAc.stop();
+                        releaseMulticastLock();
+
+                        UdpVideoReceiver newRx = new UdpVideoReceiver(
+                                unicastVideoPort, makeVideoListener(gen), wifi);
+                        AudioStreamClient newAc = new AudioStreamClient(
+                                unicastAudioPort, new AndroidAudioSink(), wifi);
+                        this.videoReceiver = newRx;
+                        this.audioClient = newAc;
+                        newAc.start();
+                        newRx.start();
+                        cc.sendSetMulticast(false, 0, 0, 0);
+                        refreshMicUplinkLoopState();
+                        notifyUser("Đã chuyển về Unicast trực tiếp");
+                    } catch (Throwable t) {
+                        notifyUser("Lỗi chuyển về Unicast: " + t.getMessage());
+                    }
+                }
+            }
+        });
     }
 
     public void updateVmDisplayGeometry(int w, int h, int dpi, boolean autoFit) {
@@ -656,35 +838,19 @@ public final class VmSessionService extends Service {
 
     public void disconnectAndStop() {
         sessionDesired.set(false);
+        watchOnlyMulticast = false;
         mainHandler.removeCallbacks(reconnectRunnable);
         connectGen++;
         teardownTransportOnly();
+        releaseMulticastLock();
         releaseWifiLock();
         stopForeground(STOP_FOREGROUND_REMOVE);
         updateState(State.IDLE, "Đã ngắt kết nối máy ảo.", false);
         stopSelf();
     }
 
-    private void startOrReconnectInternal(boolean isAutoRetry) {
-        final int gen = ++connectGen;
-        teardownTransportOnly();
-        firstFrameDelivered.set(false);
-        prefs = store.loadPrefs();
-
-        final WifiNetworkHelper wifi = getSharedWifiHelper(this);
-        if (sharedContinuity != null && !targetIp.isEmpty()) {
-            sharedContinuity.addHintIp(targetIp);
-        }
-
-        updateState(
-                isAutoRetry ? State.RECONNECTING : State.CONNECTING,
-                isAutoRetry
-                        ? ("Đang tự kết nối lại " + targetName + " (lần " + reconnectAttempt + ")...")
-                        : ("Đang khởi động máy ảo " + targetName + " (" + targetIp + ":" + targetPort + ")..."),
-                false
-        );
-
-        final H264SurfaceDecoder dec = new H264SurfaceDecoder(new H264SurfaceDecoder.Listener() {
+    private H264SurfaceDecoder createConfiguredDecoder(int gen) {
+        H264SurfaceDecoder dec = new H264SurfaceDecoder(new H264SurfaceDecoder.Listener() {
             @Override
             public void onVideoSizeChanged(int width, int height) {
                 if (gen != connectGen) return;
@@ -696,7 +862,7 @@ public final class VmSessionService extends Service {
 
             @Override
             public void onNeedKeyFrame() {
-                if (gen != connectGen) return;
+                if (gen != connectGen || watchOnlyMulticast) return;
                 ControlClient cc = controlClient;
                 if (cc != null) cc.sendRequestIDR();
             }
@@ -711,63 +877,198 @@ public final class VmSessionService extends Service {
         if (pendingSurface != null) {
             dec.setSurface(pendingSurface);
         }
+        return dec;
+    }
+
+    private UdpVideoReceiver.Listener makeVideoListener(int gen) {
+        return new UdpVideoReceiver.Listener() {
+            @Override
+            public void onAnnexBFrame(byte[] data, int length, int vidW, int vidH, boolean isConfig, boolean isKey) {
+                if (gen != connectGen || !sessionDesired.get()) return;
+                if (!isConfig && firstFrameDelivered.compareAndSet(false, true)) {
+                    String msg = watchOnlyMulticast
+                            ? ("Đang xem Multicast " + mcastGroup + ":" + mcastVideoPort)
+                            : ("Đang chạy " + targetName);
+                    updateState(State.STREAMING, msg, false);
+                    UiCallback cb = uiCallback;
+                    if (cb != null) mainHandler.post(cb::onFirstFrameRendered);
+                }
+                H264SurfaceDecoder activeDec = decoder;
+                if (activeDec != null) {
+                    activeDec.feedAnnexBFrame(data, length, vidW, vidH, isConfig, isKey);
+                }
+            }
+
+            @Override
+            public void onRequestIDR() {
+                if (gen != connectGen || watchOnlyMulticast) return;
+                ControlClient cc = controlClient;
+                if (cc != null) cc.sendRequestIDR();
+            }
+
+            @Override
+            public void onNackIDR(long frameSeq, int baseFragIdx, int missingMask32) {
+                if (gen != connectGen || watchOnlyMulticast) return;
+                ControlClient cc = controlClient;
+                if (cc != null) cc.sendNackIDR(frameSeq, baseFragIdx, missingMask32);
+            }
+
+            @Override
+            public void onStatusReport(int lossPermille, int fecPermille, int jitterMs, int nackDelta) {
+                if (gen != connectGen || watchOnlyMulticast) return;
+                ControlClient cc = controlClient;
+                DeviceStore.Prefs cur = prefs;
+                boolean abr = (cur == null) || cur.adaptiveBitrate;
+                if (cc != null) {
+                    cc.sendReceiverStatus(lossPermille, fecPermille, jitterMs, lastRttMs, nackDelta, abr);
+                }
+            }
+
+            @Override
+            public void onTelemetry(UdpVideoReceiver.Telemetry t) {
+                if (gen != connectGen) return;
+                lastTelemetry = t;
+                lastFps = t.fps;
+                lastFec = t.fecRecovered;
+                UiCallback cb = uiCallback;
+                if (cb != null) {
+                    mainHandler.post(() -> {
+                        cb.onTelemetryUpdated(t.fps, t.fecRecovered);
+                        cb.onAeronTelemetryUpdated(t, lastRttMs);
+                    });
+                }
+            }
+        };
+    }
+
+    private void startMulticastWatchInternal() {
+        final int gen = ++connectGen;
+        teardownTransportOnly();
+        firstFrameDelivered.set(false);
+        prefs = store.loadPrefs();
+
+        final WifiNetworkHelper wifi = getSharedWifiHelper(this);
+        acquireMulticastLock();
+
+        updateState(
+                State.CONNECTING,
+                "Đang lắng nghe Multicast " + mcastGroup + ":" + mcastVideoPort + " / " + mcastAudioPort
+                        + "\n(Chỉ xem/nghe, không chiếm ADB — chờ IDR từ máy phát...)",
+                false
+        );
+        createConfiguredDecoder(gen);
 
         bgPool.execute(() -> {
             if (!connectionGenerationBusy.compareAndSet(false, true)) {
                 try { Thread.sleep(150L); } catch (InterruptedException ignored) {}
             }
             try {
-                if (gen != connectGen || !sessionDesired.get()) return;
+                if (gen != connectGen || !sessionDesired.get() || !watchOnlyMulticast) return;
                 wifi.refreshCachedNetwork();
-                byte[] jarBytes = loadServerJarAsset();
-                AdbCrypto crypto = AdbCrypto.loadOrCreate(getFilesDir());
-
-                UdpVideoReceiver rx = new UdpVideoReceiver(true, new UdpVideoReceiver.Listener() {
-                    @Override
-                    public void onAnnexBFrame(byte[] data, int length, int vidW, int vidH, boolean isConfig, boolean isKey) {
-                        if (gen != connectGen || !sessionDesired.get()) return;
-                        if (!isConfig && firstFrameDelivered.compareAndSet(false, true)) {
-                            updateState(State.STREAMING, "Đang chạy " + targetName, false);
-                            UiCallback cb = uiCallback;
-                            if (cb != null) mainHandler.post(cb::onFirstFrameRendered);
-                        }
-                        H264SurfaceDecoder activeDec = decoder;
-                        if (activeDec != null) {
-                            activeDec.feedAnnexBFrame(data, length, vidW, vidH, isConfig, isKey);
-                        }
-                    }
-
-                    @Override
-                    public void onRequestIDR() {
-                        if (gen != connectGen) return;
-                        ControlClient cc = controlClient;
-                        if (cc != null) cc.sendRequestIDR();
-                    }
-
-                    @Override
-                    public void onTelemetry(UdpVideoReceiver.Telemetry t) {
-                        if (gen != connectGen) return;
-                        lastFps = t.fps;
-                        lastFec = t.fecRecovered;
-                        UiCallback cb = uiCallback;
-                        if (cb != null) mainHandler.post(() -> cb.onTelemetryUpdated(t.fps, t.fecRecovered));
-                    }
-                }, wifi);
-                if (gen != connectGen || !sessionDesired.get()) {
+                UdpVideoReceiver rx = UdpVideoReceiver.forMulticast(
+                        mcastGroup, mcastVideoPort, wifi, makeVideoListener(gen));
+                if (gen != connectGen || !sessionDesired.get() || !watchOnlyMulticast) {
                     rx.stop();
                     return;
                 }
                 this.videoReceiver = rx;
-                int udpPort = rx.localPort;
 
-                AudioStreamClient ac = new AudioStreamClient(true, new AndroidAudioSink(), wifi);
-                if (gen != connectGen || !sessionDesired.get()) {
+                AudioStreamClient ac = AudioStreamClient.forMulticast(
+                        mcastGroup, mcastAudioPort, wifi, new AndroidAudioSink());
+                if (gen != connectGen || !sessionDesired.get() || !watchOnlyMulticast) {
                     ac.stop();
                     rx.stop();
                     return;
                 }
                 this.audioClient = ac;
+                ac.start();
+                rx.start();
+                updateNotificationText();
+            } catch (Throwable t) {
+                if (gen == connectGen && sessionDesired.get() && watchOnlyMulticast) {
+                    updateState(State.ERROR, "Lỗi mở Multicast: " + t.getMessage(), true);
+                }
+            } finally {
+                connectionGenerationBusy.set(false);
+            }
+        });
+    }
+
+    private void startOrReconnectInternal(boolean isAutoRetry) {
+        final int gen = ++connectGen;
+        teardownTransportOnly();
+        firstFrameDelivered.set(false);
+        prefs = store.loadPrefs();
+        this.mcastGroup = prefs.multicastGroup;
+        this.mcastVideoPort = prefs.multicastVideoPort;
+        this.mcastAudioPort = prefs.multicastAudioPort;
+
+        final WifiNetworkHelper wifi = getSharedWifiHelper(this);
+        if (sharedContinuity != null && !targetIp.isEmpty()) {
+            sharedContinuity.addHintIp(targetIp);
+        }
+
+        updateState(
+                isAutoRetry ? State.RECONNECTING : State.CONNECTING,
+                isAutoRetry
+                        ? ("Đang tự kết nối lại " + targetName + " (lần " + reconnectAttempt + ")...")
+                        : ("Đang khởi động máy ảo " + targetName + " (" + targetIp + ":" + targetPort + ")..."),
+                false
+        );
+
+        createConfiguredDecoder(gen);
+
+        bgPool.execute(() -> {
+            if (!connectionGenerationBusy.compareAndSet(false, true)) {
+                try { Thread.sleep(150L); } catch (InterruptedException ignored) {}
+            }
+            try {
+                if (gen != connectGen || !sessionDesired.get() || watchOnlyMulticast) return;
+                wifi.refreshCachedNetwork();
+                byte[] jarBytes = loadServerJarAsset();
+                AdbCrypto crypto = AdbCrypto.loadOrCreate(getFilesDir());
+
+                UdpVideoReceiver rx = new UdpVideoReceiver(0, makeVideoListener(gen), wifi);
+                if (gen != connectGen || !sessionDesired.get()) {
+                    rx.stop();
+                    return;
+                }
+                int udpPort = rx.localPort;
+                this.unicastVideoPort = udpPort;
+
+                AudioStreamClient ac = new AudioStreamClient(0, new AndroidAudioSink(), wifi);
+                if (gen != connectGen || !sessionDesired.get()) {
+                    ac.stop();
+                    rx.stop();
+                    return;
+                }
                 int audioPort = ac.localPort;
+                this.unicastAudioPort = audioPort;
+
+                boolean launchMulticast = prefs.multicastEnabled;
+                if (launchMulticast) {
+                    try {
+                        rx.stop();
+                        ac.stop();
+                        acquireMulticastLock();
+                        rx = UdpVideoReceiver.forMulticast(
+                                mcastGroup, mcastVideoPort, wifi, makeVideoListener(gen));
+                        ac = AudioStreamClient.forMulticast(
+                                mcastGroup, mcastAudioPort, wifi, new AndroidAudioSink());
+                    } catch (Throwable mcastErr) {
+                        releaseMulticastLock();
+                        launchMulticast = false;
+                        prefs.multicastEnabled = false;
+                        store.savePrefs(prefs);
+                        rx = new UdpVideoReceiver(udpPort, makeVideoListener(gen), wifi);
+                        ac = new AudioStreamClient(audioPort, new AndroidAudioSink(), wifi);
+                    }
+                } else {
+                    releaseMulticastLock();
+                }
+
+                this.videoReceiver = rx;
+                this.audioClient = ac;
                 ac.start();
 
                 updateState(currentState, "Đang xác thực ADB tới " + targetName + " (" + targetIp + ":" + targetPort + ")...", false);
@@ -783,7 +1084,7 @@ public final class VmSessionService extends Service {
                 this.adbClient = client;
                 bgPool.execute(() -> queryDeviceMetadata(client));
 
-                updateState(currentState, "Đang nạp engine LMAX v4.0...", false);
+                updateState(currentState, "Đang nạp engine Aeron LMAX v5.0...", false);
                 try {
                     client.execShellCommand("pkill -f local.mike.udpmirror.Server || true", 2000L);
                 } catch (Throwable ignored) {}
@@ -814,9 +1115,15 @@ public final class VmSessionService extends Service {
                         .append(",").append(prefs.audioSyncDelayMs)
                         .append(",").append(audioFlags)
                         .append(" orient=").append(prefs.orientationMode)
-                        .append(",").append(prefs.forceIgnoreAppOrient ? "1" : "0");
+                        .append(",").append(prefs.forceIgnoreAppOrient ? "1" : "0")
+                        .append(" abr=").append(prefs.adaptiveBitrate ? "1" : "0");
+                if (launchMulticast) {
+                    cmd.append(" mcast=").append(mcastGroup)
+                            .append(":").append(mcastVideoPort)
+                            .append(":").append(mcastAudioPort);
+                }
 
-                updateState(currentState, "Đang khớp màn hình " + vmWidth + "×" + vmHeight + " & mở luồng LMAX...", false);
+                updateState(currentState, "Đang khớp màn hình " + vmWidth + "×" + vmHeight + " & mở luồng LMAX v5.0...", false);
                 final AdbTcpClient.AdbStream shellStream = client.openStream("shell:" + cmd.toString(), 5000L);
                 if (shellStream == null) {
                     throw new IOException("Không mở được shell server trên Pixel 3 XL.");
@@ -855,7 +1162,13 @@ public final class VmSessionService extends Service {
                     }
 
                     @Override
-                    public void onPongReceived(int seq) {}
+                    public void onPongReceived(int seq) {
+                        if (gen != connectGen) return;
+                        if (seq == lastPingSeq && lastPingSentNs > 0L) {
+                            long rttNs = System.nanoTime() - lastPingSentNs;
+                            lastRttMs = (int) Math.max(0L, Math.min(65535L, rttNs / 1_000_000L));
+                        }
+                    }
 
                     @Override
                     public void onAudioStatusReceived(ControlClient.AudioStatus status) {
@@ -865,6 +1178,16 @@ public final class VmSessionService extends Service {
                         UiCallback cb = uiCallback;
                         if (cb != null) {
                             mainHandler.post(() -> cb.onAudioStatusUpdated(status));
+                        }
+                    }
+
+                    @Override
+                    public void onTransportStatsReceived(ControlClient.TransportStats stats) {
+                        if (gen != connectGen || stats == null) return;
+                        lastTransportStats = stats;
+                        UiCallback cb = uiCallback;
+                        if (cb != null) {
+                            mainHandler.post(() -> cb.onTransportStatsUpdated(stats));
                         }
                     }
 
@@ -893,6 +1216,13 @@ public final class VmSessionService extends Service {
                         active.sendKeepalive();
                     }
                 }, 1500L, 1500L, TimeUnit.MILLISECONDS);
+                keepaliveScheduler.scheduleAtFixedRate(() -> {
+                    ControlClient active = controlClient;
+                    if (active != null && gen == connectGen && sessionDesired.get()) {
+                        lastPingSentNs = System.nanoTime();
+                        lastPingSeq = active.sendPing();
+                    }
+                }, 500L, 2000L, TimeUnit.MILLISECONDS);
             } catch (Throwable t) {
                 if (gen == connectGen && sessionDesired.get()) {
                     handleUnexpectedDrop(t.getMessage() != null ? t.getMessage() : "Không kết nối được VM");
@@ -956,6 +1286,11 @@ public final class VmSessionService extends Service {
     private void teardownTransportOnly() {
         stopMicUplinkLoop();
         lastAudioStatus = null;
+        lastTelemetry = null;
+        lastTransportStats = null;
+        lastPingSeq = -1;
+        lastPingSentNs = 0L;
+        lastRttMs = 0;
         if (keepaliveScheduler != null) {
             keepaliveScheduler.shutdownNow();
             keepaliveScheduler = null;
@@ -964,6 +1299,7 @@ public final class VmSessionService extends Service {
         controlClient = null;
         final UdpVideoReceiver rx = videoReceiver;
         videoReceiver = null;
+        if (rx != null) rx.stop();
         final AudioStreamClient ac = audioClient;
         audioClient = null;
         final AdbTcpClient.AdbStream shell = serverShellStream;
@@ -976,7 +1312,6 @@ public final class VmSessionService extends Service {
 
         Thread bye = new Thread(() -> {
             if (cc != null) cc.sendStopAndClose();
-            if (rx != null) rx.stop();
             if (ac != null) ac.stop();
             if (shell != null) shell.close();
             if (adb != null) adb.close();
@@ -1095,9 +1430,14 @@ public final class VmSessionService extends Service {
         if (!sessionDesired.get()) return;
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) {
-            String txt = (currentState == State.STREAMING)
-                    ? ("Đang chạy nền (" + targetIp + ") — Chạm để quay lại ngay")
-                    : statusMessage;
+            String txt;
+            if (currentState == State.STREAMING) {
+                txt = watchOnlyMulticast
+                        ? ("Đang xem Multicast (" + mcastGroup + ":" + mcastVideoPort + ") — Chạm quay lại ngay")
+                        : ("Đang chạy nền (" + targetIp + ") — Chạm để quay lại ngay");
+            } else {
+                txt = statusMessage;
+            }
             nm.notify(NOTIF_ID, buildNotification(txt));
         }
     }
@@ -1106,9 +1446,17 @@ public final class VmSessionService extends Service {
     private Notification buildNotification(String content) {
         Intent openIntent = new Intent(this, MirrorActivity.class);
         openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        openIntent.putExtra(MirrorActivity.EXTRA_IP, targetIp);
-        openIntent.putExtra(MirrorActivity.EXTRA_PORT, targetPort);
-        openIntent.putExtra(MirrorActivity.EXTRA_NAME, targetName);
+        if (watchOnlyMulticast) {
+            openIntent.putExtra(MirrorActivity.EXTRA_MULTICAST_WATCH, true);
+            openIntent.putExtra(MirrorActivity.EXTRA_MCAST_GROUP, mcastGroup);
+            openIntent.putExtra(MirrorActivity.EXTRA_MCAST_VPORT, mcastVideoPort);
+            openIntent.putExtra(MirrorActivity.EXTRA_MCAST_APORT, mcastAudioPort);
+            openIntent.putExtra(MirrorActivity.EXTRA_NAME, targetName);
+        } else {
+            openIntent.putExtra(MirrorActivity.EXTRA_IP, targetIp);
+            openIntent.putExtra(MirrorActivity.EXTRA_PORT, targetPort);
+            openIntent.putExtra(MirrorActivity.EXTRA_NAME, targetName);
+        }
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         PendingIntent contentPi = PendingIntent.getActivity(this, 10, openIntent, piFlags);
 
@@ -1163,6 +1511,29 @@ public final class VmSessionService extends Service {
         try {
             if (wifiLock != null && wifiLock.isHeld()) {
                 wifiLock.release();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void acquireMulticastLock() {
+        try {
+            if (multicastLock == null) {
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    multicastLock = wm.createMulticastLock("pixel3controller:mcast");
+                    multicastLock.setReferenceCounted(false);
+                }
+            }
+            if (multicastLock != null && !multicastLock.isHeld()) {
+                multicastLock.acquire();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void releaseMulticastLock() {
+        try {
+            if (multicastLock != null && multicastLock.isHeld()) {
+                multicastLock.release();
             }
         } catch (Throwable ignored) {}
     }

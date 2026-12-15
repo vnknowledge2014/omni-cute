@@ -15,10 +15,11 @@ use pixel_core::audio_proto::{
 };
 use pixel_core::continuity::{ContinuityEvent, ContinuityPeer, PeerInfo, CONTINUITY_DEFAULT_PORT};
 use pixel_core::control::{
-    AudioStatus, ControlClient, ControlListener, CMD_DOWN, CMD_MOVE, CMD_PINCH_DOWN,
-    CMD_PINCH_MOVE, CMD_PINCH_UP, CMD_UP, MIC_STATE_BT_HFP_ACTIVE, MIC_STATE_NONROOT_USE_BT_HFP,
-    MIC_STATE_SW_INJ, ORIENT_FOLLOW_SOURCE, ORIENT_FORCE_LANDSCAPE, ORIENT_FORCE_PORTRAIT,
-    ORIENT_FORCE_REV_LANDSCAPE, ORIENT_FORCE_REV_PORTRAIT, ORIENT_INDEPENDENT_REMOTE,
+    parse_ipv4_be, AudioStatus, ControlClient, ControlListener, TransportStats, CMD_DOWN,
+    CMD_MOVE, CMD_PINCH_DOWN, CMD_PINCH_MOVE, CMD_PINCH_UP, CMD_UP, MIC_STATE_BT_HFP_ACTIVE,
+    MIC_STATE_NONROOT_USE_BT_HFP, MIC_STATE_SW_INJ, ORIENT_FOLLOW_SOURCE, ORIENT_FORCE_LANDSCAPE,
+    ORIENT_FORCE_PORTRAIT, ORIENT_FORCE_REV_LANDSCAPE, ORIENT_FORCE_REV_PORTRAIT,
+    ORIENT_INDEPENDENT_REMOTE,
 };
 use pixel_core::coord::{
     compute_video_rect_rotated, map_touch_rotated, rotate_scroll_delta, DEFAULT_VM_SNAP_TOLERANCE,
@@ -30,6 +31,7 @@ use pixel_core::discovery::{
 use pixel_core::qr::{build_adb_qr_payload, generate_qr_matrix};
 use pixel_core::video::{
     StreamVideoReceiver, UdpVideoReceiver, VideoListener, VideoTelemetry,
+    DEFAULT_MULTICAST_AUDIO_PORT, DEFAULT_MULTICAST_GROUP, DEFAULT_MULTICAST_VIDEO_PORT,
 };
 use std::collections::VecDeque;
 use std::fs::File;
@@ -149,6 +151,8 @@ enum UiEvent {
     },
     SessionError(String),
     Telemetry(VideoTelemetry),
+    TransportStatsUpdated(TransportStats),
+    RttUpdated { rtt_ms: u16, manual_seq: Option<i32> },
     AudioStatusUpdated(AudioStatus),
     SourceRotationUpdated(u8),
     VmFiles { dir: String, files: Vec<RemoteFile> },
@@ -161,9 +165,31 @@ enum UiEvent {
     ScrcpyExited { label: String, err: Option<String> },
 }
 
+#[derive(Default)]
+struct PingTracker {
+    pending: VecDeque<(i32, Instant, bool)>,
+}
+
+impl PingTracker {
+    fn record(&mut self, seq: i32, is_manual: bool) {
+        if self.pending.len() >= 32 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((seq, Instant::now(), is_manual));
+    }
+
+    fn complete(&mut self, seq: i32) -> Option<(u16, bool)> {
+        let pos = self.pending.iter().position(|(s, _, _)| *s == seq)?;
+        let (_, sent_at, is_manual) = self.pending.remove(pos)?;
+        let rtt = sent_at.elapsed().as_millis().clamp(0, 65535) as u16;
+        Some((rtt, is_manual))
+    }
+}
+
 struct ActiveMirror {
     device: SavedDevice,
     mode: ConnectionMode,
+    watch_only_multicast: bool,
     prefer_pcm: bool,
     status: String,
     connected: bool,
@@ -171,6 +197,11 @@ struct ActiveMirror {
     ctrl: Option<Arc<ControlClient>>,
     video_rx: Option<VideoRxHandle>,
     audio_rx: Option<AudioRxHandle>,
+    video_listener: Option<Arc<dyn VideoListener>>,
+    audio_listener: Option<Arc<dyn AudioListener>>,
+    unicast_vid_port: u16,
+    unicast_aud_port: u16,
+    multicast_active_local: bool,
     audio_player: Option<Arc<AudioPlayer>>,
     mic_capture: Option<MicCapture>,
     shell_stream: Option<AdbByteStream>,
@@ -179,7 +210,11 @@ struct ActiveMirror {
     video_h: i32,
     source_rotation: u8,
     telemetry: VideoTelemetry,
+    transport_stats: TransportStats,
     audio_status: AudioStatus,
+    rtt_ms: u16,
+    abr_enabled_atomic: Arc<AtomicBool>,
+    ping_tracker: Arc<Mutex<PingTracker>>,
     pixel_screen_on: bool,
     sidebar_open: bool,
     current_dir: String,
@@ -189,6 +224,7 @@ struct ActiveMirror {
     pinch_active: bool,
     last_pinch_dist: f32,
     last_keepalive: Instant,
+    last_ping: Instant,
     last_sent_vm_dims: (i32, i32),
     last_resize_check: Instant,
 }
@@ -254,6 +290,9 @@ pub struct PixelMirrorApp {
 
     show_peer_ip_modal: bool,
     manual_peer_ip: String,
+
+    mcast_vid_port_edit: String,
+    mcast_aud_port_edit: String,
 }
 
 impl PixelMirrorApp {
@@ -391,6 +430,9 @@ impl PixelMirrorApp {
             }
         }
 
+        let mcast_vid_port_edit = prefs.multicast_video_port.to_string();
+        let mcast_aud_port_edit = prefs.multicast_audio_port.to_string();
+
         let app = Self {
             store,
             prefs,
@@ -422,6 +464,8 @@ impl PixelMirrorApp {
             qr_payload: String::new(),
             show_peer_ip_modal: false,
             manual_peer_ip: String::new(),
+            mcast_vid_port_edit,
+            mcast_aud_port_edit,
         };
         app.trigger_device_probe(false);
         app
@@ -639,6 +683,311 @@ impl PixelMirrorApp {
         });
     }
 
+    fn build_video_audio_listeners(
+        &self,
+        decoder: &Arc<H264Decoder>,
+        audio_player: &Option<Arc<AudioPlayer>>,
+        ctx: &egui::Context,
+        rtt_ms_atomic: &Arc<AtomicU32>,
+        abr_enabled_atomic: &Arc<AtomicBool>,
+    ) -> (
+        Arc<dyn VideoListener>,
+        Arc<Mutex<Option<Arc<ControlClient>>>>,
+        Arc<dyn AudioListener>,
+    ) {
+        struct VL {
+            dec: Arc<H264Decoder>,
+            events: Arc<Mutex<VecDeque<UiEvent>>>,
+            ctx: egui::Context,
+            ctrl_slot: Arc<Mutex<Option<Arc<ControlClient>>>>,
+            rtt_ms: Arc<AtomicU32>,
+            abr_enabled: Arc<AtomicBool>,
+        }
+        impl VideoListener for VL {
+            fn on_annexb_frame(&self, data: &[u8], _w: i32, _h: i32, _cfg: bool, _key: bool) {
+                if let Ok(true) = self.dec.decode_annexb(data) {
+                    self.ctx.request_repaint();
+                }
+            }
+            fn on_request_idr(&self) {
+                if let Some(cc) = self.ctrl_slot.lock().unwrap().as_ref() {
+                    cc.send_request_idr();
+                }
+            }
+            fn on_telemetry(&self, t: VideoTelemetry) {
+                self.events.lock().unwrap().push_back(UiEvent::Telemetry(t));
+                self.ctx.request_repaint();
+            }
+            fn on_source_rotation(&self, rot: u8) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push_back(UiEvent::SourceRotationUpdated(rot));
+                self.ctx.request_repaint();
+            }
+            fn on_nack_idr(&self, frame_seq: u32, base_frag_idx: u16, missing_mask32: u32) {
+                if let Some(cc) = self.ctrl_slot.lock().unwrap().as_ref() {
+                    cc.send_nack_idr(frame_seq, base_frag_idx, missing_mask32);
+                }
+            }
+            fn on_status_report(
+                &self,
+                loss_permille: u16,
+                fec_permille: u16,
+                jitter_ms: u16,
+                nack_delta: u16,
+            ) {
+                if let Some(cc) = self.ctrl_slot.lock().unwrap().as_ref() {
+                    let rtt = self.rtt_ms.load(Ordering::Relaxed).min(65535) as u16;
+                    let abr = self.abr_enabled.load(Ordering::Relaxed);
+                    cc.send_receiver_status(
+                        loss_permille,
+                        fec_permille,
+                        jitter_ms,
+                        rtt,
+                        nack_delta,
+                        abr,
+                    );
+                }
+            }
+        }
+
+        struct AL {
+            player: Option<Arc<AudioPlayer>>,
+        }
+        impl AudioListener for AL {
+            fn on_audio_frame(&self, hdr: AudioHeader, pcm_i16: &[i16]) {
+                if let Some(p) = &self.player {
+                    p.push_frame(hdr, pcm_i16);
+                }
+            }
+        }
+
+        let ctrl_slot = Arc::new(Mutex::new(None));
+        let vl: Arc<dyn VideoListener> = Arc::new(VL {
+            dec: Arc::clone(decoder),
+            events: Arc::clone(&self.events),
+            ctx: ctx.clone(),
+            ctrl_slot: Arc::clone(&ctrl_slot),
+            rtt_ms: Arc::clone(rtt_ms_atomic),
+            abr_enabled: Arc::clone(abr_enabled_atomic),
+        });
+        let al: Arc<dyn AudioListener> = Arc::new(AL {
+            player: audio_player.clone(),
+        });
+        (vl, ctrl_slot, al)
+    }
+
+    fn start_multicast_watch(&mut self, ctx: &egui::Context) {
+        let gpu_pref = GpuPreference::from_str_pref(&self.prefs.gpu_preference);
+        let decoder = match H264Decoder::new(gpu_pref) {
+            Ok(d) => Arc::new(d),
+            Err(e) => {
+                self.set_toast(format!("Lỗi khởi tạo bộ giải mã H.264: {e}"));
+                return;
+            }
+        };
+        let audio_player = match AudioPlayer::new() {
+            Ok(p) => Some(Arc::new(p)),
+            Err(e) => {
+                self.set_toast(format!("Cảnh báo âm thanh (video vẫn chạy): {e}"));
+                None
+            }
+        };
+
+        let (group, vport, aport) = normalized_multicast_endpoint(&self.prefs);
+        let iface_ip = local_ipv4_for_target("");
+        let rtt_ms_atomic = Arc::new(AtomicU32::new(0));
+        let abr_enabled_atomic = Arc::new(AtomicBool::new(self.prefs.adaptive_bitrate));
+        let ping_tracker = Arc::new(Mutex::new(PingTracker::default()));
+        let (vl, _ctrl_slot, al) = self.build_video_audio_listeners(
+            &decoder,
+            &audio_player,
+            ctx,
+            &rtt_ms_atomic,
+            &abr_enabled_atomic,
+        );
+
+        let mut vr = match UdpVideoReceiver::bind_multicast(&group, vport, &iface_ip, vl.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                self.set_toast(format!("Không mở được Multicast video {group}:{vport}: {e}"));
+                return;
+            }
+        };
+        vr.start();
+
+        let audio_rx = match UdpAudioReceiver::bind_multicast(&group, aport, &iface_ip, al.clone()) {
+            Ok(mut ar) => {
+                ar.start();
+                Some(AudioRxHandle::Udp(Arc::new(ar)))
+            }
+            Err(e) => {
+                self.set_toast(format!("Cảnh báo Multicast audio {group}:{aport}: {e}"));
+                None
+            }
+        };
+
+        let mut stats = TransportStats::default();
+        stats.multicast_active = true;
+        stats.multicast_video_port = vport;
+        stats.multicast_group_ipv4_be = parse_ipv4_be(&group);
+
+        self.active = Some(ActiveMirror {
+            device: SavedDevice {
+                id: format!("mcast:{group}:{vport}"),
+                name: format!("Multicast {group}"),
+                ip: group.clone(),
+                port: vport,
+                serial: String::new(),
+                android_version: "1→N Watch-Only".into(),
+                last_seen_ms: 0,
+                online: true,
+            },
+            mode: ConnectionMode::WifiSmooth,
+            watch_only_multicast: true,
+            prefer_pcm: false,
+            status: format!(
+                "📡 Đang xem Multicast {group}:{vport}/{aport} (Watch-Only, chờ IDR frame...)"
+            ),
+            connected: true,
+            adb: None,
+            ctrl: None,
+            video_rx: Some(VideoRxHandle::Udp(vr)),
+            audio_rx,
+            video_listener: Some(vl),
+            audio_listener: Some(al),
+            unicast_vid_port: 0,
+            unicast_aud_port: 0,
+            multicast_active_local: true,
+            audio_player,
+            mic_capture: None,
+            shell_stream: None,
+            decoder,
+            video_w: 928,
+            video_h: 1920,
+            source_rotation: 0,
+            telemetry: VideoTelemetry::default(),
+            transport_stats: stats,
+            audio_status: AudioStatus::default(),
+            rtt_ms: 0,
+            abr_enabled_atomic,
+            ping_tracker,
+            pixel_screen_on: true,
+            sidebar_open: false,
+            current_dir: "/sdcard/Download".into(),
+            remote_files: Vec::new(),
+            vm_apps: Vec::new(),
+            pointer_down: false,
+            pinch_active: false,
+            last_pinch_dist: 100.0,
+            last_keepalive: Instant::now(),
+            last_ping: Instant::now(),
+            last_sent_vm_dims: (0, 0),
+            last_resize_check: Instant::now(),
+        });
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(540.0, 860.0)));
+        self.set_toast(format!("📡 Đã mở Xem Multicast {group}:{vport}/{aport}"));
+    }
+
+    fn toggle_session_multicast(&mut self, enable: bool) {
+        let (group, vport, aport) = normalized_multicast_endpoint(&self.prefs);
+        let mut toast_msg = None;
+        let mut ok_flag = false;
+
+        if let Some(m) = &mut self.active {
+            if m.watch_only_multicast || m.mode != ConnectionMode::WifiSmooth {
+                return;
+            }
+            let (Some(vl), Some(al)) = (m.video_listener.clone(), m.audio_listener.clone()) else {
+                return;
+            };
+            let iface_ip = local_ipv4_for_target(&m.device.ip);
+
+            m.mic_capture.take();
+            if let Some(vr) = m.video_rx.take() {
+                vr.stop();
+            }
+            if let Some(ar) = m.audio_rx.take() {
+                ar.stop();
+            }
+
+            if enable {
+                match (
+                    UdpVideoReceiver::bind_multicast(&group, vport, &iface_ip, vl.clone()),
+                    UdpAudioReceiver::bind_multicast(&group, aport, &iface_ip, al.clone()),
+                ) {
+                    (Ok(mut vr), Ok(mut ar)) => {
+                        vr.start();
+                        ar.start();
+                        m.video_rx = Some(VideoRxHandle::Udp(vr));
+                        m.audio_rx = Some(AudioRxHandle::Udp(Arc::new(ar)));
+                        m.multicast_active_local = true;
+                        if let Some(cc) = &m.ctrl {
+                            cc.send_set_multicast(true, parse_ipv4_be(&group), vport, aport);
+                            cc.send_request_idr();
+                        }
+                        ok_flag = true;
+                        toast_msg = Some(format!("📡 Đã bật Multicast 1→N ({group}:{vport}/{aport})"));
+                    }
+                    (vid_res, aud_res) => {
+                        let err_txt = match (vid_res, aud_res) {
+                            (Err(e), _) => e,
+                            (_, Err(e)) => e,
+                            _ => "unknown error".into(),
+                        };
+                        if let Ok(mut vr) = UdpVideoReceiver::bind_on_port(m.unicast_vid_port, vl) {
+                            vr.start();
+                            m.video_rx = Some(VideoRxHandle::Udp(vr));
+                        }
+                        if let Ok(mut ar) = UdpAudioReceiver::bind_on_port(m.unicast_aud_port, al) {
+                            ar.start();
+                            m.audio_rx = Some(AudioRxHandle::Udp(Arc::new(ar)));
+                        }
+                        m.multicast_active_local = false;
+                        toast_msg = Some(format!("Lỗi bật Multicast: {err_txt}"));
+                    }
+                }
+            } else {
+                match (
+                    UdpVideoReceiver::bind_on_port(m.unicast_vid_port, vl.clone()),
+                    UdpAudioReceiver::bind_on_port(m.unicast_aud_port, al.clone()),
+                ) {
+                    (Ok(mut vr), Ok(mut ar)) => {
+                        vr.start();
+                        ar.start();
+                        m.video_rx = Some(VideoRxHandle::Udp(vr));
+                        m.audio_rx = Some(AudioRxHandle::Udp(Arc::new(ar)));
+                    }
+                    _ => {
+                        if let Ok(mut vr) = UdpVideoReceiver::bind(vl) {
+                            vr.start();
+                            m.video_rx = Some(VideoRxHandle::Udp(vr));
+                        }
+                        if let Ok(mut ar) = UdpAudioReceiver::bind(al) {
+                            ar.start();
+                            m.audio_rx = Some(AudioRxHandle::Udp(Arc::new(ar)));
+                        }
+                    }
+                }
+                m.multicast_active_local = false;
+                if let Some(cc) = &m.ctrl {
+                    cc.send_set_multicast(false, 0, 0, 0);
+                    cc.send_request_idr();
+                }
+                ok_flag = true;
+                toast_msg = Some("⚡ Đã chuyển về Wi-Fi UDP Unicast".into());
+            }
+        }
+
+        self.prefs.multicast_enabled = if enable { ok_flag } else { false };
+        self.store.save_prefs(&self.prefs);
+        self.sync_mic_capture();
+        if let Some(msg) = toast_msg {
+            self.set_toast(msg);
+        }
+    }
+
     fn start_mirror_session(&mut self, target: LaunchTarget, ctx: &egui::Context) {
         let (mode, dev, usb_serial_opt) = match target {
             LaunchTarget::Usb(u) => {
@@ -699,81 +1048,93 @@ impl PixelMirrorApp {
         let events = Arc::clone(&self.events);
         let ctx_c = ctx.clone();
 
-        struct VL {
-            dec: Arc<H264Decoder>,
-            events: Arc<Mutex<VecDeque<UiEvent>>>,
-            ctx: egui::Context,
-            ctrl_slot: Mutex<Option<Arc<ControlClient>>>,
-        }
-        impl VideoListener for VL {
-            fn on_annexb_frame(&self, data: &[u8], _w: i32, _h: i32, _cfg: bool, _key: bool) {
-                if let Ok(true) = self.dec.decode_annexb(data) {
-                    self.ctx.request_repaint();
-                }
-            }
-            fn on_request_idr(&self) {
-                if let Some(cc) = self.ctrl_slot.lock().unwrap().as_ref() {
-                    cc.send_request_idr();
-                }
-            }
-            fn on_telemetry(&self, t: VideoTelemetry) {
-                self.events.lock().unwrap().push_back(UiEvent::Telemetry(t));
-                self.ctx.request_repaint();
-            }
-            fn on_source_rotation(&self, rot: u8) {
-                self.events
-                    .lock()
-                    .unwrap()
-                    .push_back(UiEvent::SourceRotationUpdated(rot));
-                self.ctx.request_repaint();
-            }
-        }
-
-        struct AL {
-            player: Option<Arc<AudioPlayer>>,
-        }
-        impl AudioListener for AL {
-            fn on_audio_frame(&self, hdr: AudioHeader, pcm_i16: &[i16]) {
-                if let Some(p) = &self.player {
-                    p.push_frame(hdr, pcm_i16);
-                }
-            }
-        }
-
-        let vl = Arc::new(VL {
-            dec: Arc::clone(&decoder),
-            events: Arc::clone(&events),
-            ctx: ctx_c.clone(),
-            ctrl_slot: Mutex::new(None),
-        });
-        let al = Arc::new(AL {
-            player: audio_player.clone(),
-        });
+        let rtt_ms_atomic = Arc::new(AtomicU32::new(0));
+        let abr_enabled_atomic = Arc::new(AtomicBool::new(self.prefs.adaptive_bitrate));
+        let ping_tracker = Arc::new(Mutex::new(PingTracker::default()));
+        let (vl, ctrl_slot, al) = self.build_video_audio_listeners(
+            &decoder,
+            &audio_player,
+            ctx,
+            &rtt_ms_atomic,
+            &abr_enabled_atomic,
+        );
 
         let use_local_stream = mode != ConnectionMode::WifiSmooth;
         let prefer_pcm = use_local_stream;
 
-        let (init_udp_vid, init_udp_aud, udp_vid_port, udp_aud_port) = if !use_local_stream {
-            let mut vr = match UdpVideoReceiver::bind(vl.clone()) {
-                Ok(rx) => rx,
-                Err(e) => {
-                    self.set_toast(format!("Không mở được UDP video port: {e}"));
-                    return;
-                }
-            };
-            let vp = vr.local_port;
-            vr.start();
+        let (mcast_group, mcast_vport, mcast_aport) = normalized_multicast_endpoint(&self.prefs);
+        let mut multicast_active_local = false;
 
-            let mut ar = match UdpAudioReceiver::bind(al.clone()) {
-                Ok(rx) => rx,
-                Err(e) => {
-                    self.set_toast(format!("Không mở được UDP audio port: {e}"));
-                    return;
+        let (init_udp_vid, init_udp_aud, udp_vid_port, udp_aud_port) = if !use_local_stream {
+            if self.prefs.multicast_enabled {
+                let vp = probe_ephemeral_udp_port().unwrap_or(0);
+                let ap = probe_ephemeral_udp_port().unwrap_or(0);
+                let iface_ip = local_ipv4_for_target(&dev.ip);
+                match (
+                    UdpVideoReceiver::bind_multicast(&mcast_group, mcast_vport, &iface_ip, vl.clone()),
+                    UdpAudioReceiver::bind_multicast(&mcast_group, mcast_aport, &iface_ip, al.clone()),
+                ) {
+                    (Ok(mut vr), Ok(mut ar)) if vp > 0 && ap > 0 => {
+                        vr.start();
+                        ar.start();
+                        multicast_active_local = true;
+                        (
+                            Some(VideoRxHandle::Udp(vr)),
+                            Some(AudioRxHandle::Udp(Arc::new(ar))),
+                            vp,
+                            ap,
+                        )
+                    }
+                    (vid_res, aud_res) => {
+                        let err = match (vid_res, aud_res) {
+                            (Err(e), _) => e,
+                            (_, Err(e)) => e,
+                            _ => "Port probe failed".into(),
+                        };
+                        self.set_toast(format!("Cảnh báo Multicast fallback sang Unicast: {err}"));
+                        let mut vr = match UdpVideoReceiver::bind(vl.clone()) {
+                            Ok(rx) => rx,
+                            Err(e) => {
+                                self.set_toast(format!("Không mở được UDP video port: {e}"));
+                                return;
+                            }
+                        };
+                        let uvp = vr.local_port;
+                        vr.start();
+                        let mut ar = match UdpAudioReceiver::bind(al.clone()) {
+                            Ok(rx) => rx,
+                            Err(e) => {
+                                self.set_toast(format!("Không mở được UDP audio port: {e}"));
+                                return;
+                            }
+                        };
+                        let uap = ar.local_port;
+                        ar.start();
+                        (Some(VideoRxHandle::Udp(vr)), Some(AudioRxHandle::Udp(Arc::new(ar))), uvp, uap)
+                    }
                 }
-            };
-            let ap = ar.local_port;
-            ar.start();
-            (Some(VideoRxHandle::Udp(vr)), Some(AudioRxHandle::Udp(Arc::new(ar))), vp, ap)
+            } else {
+                let mut vr = match UdpVideoReceiver::bind(vl.clone()) {
+                    Ok(rx) => rx,
+                    Err(e) => {
+                        self.set_toast(format!("Không mở được UDP video port: {e}"));
+                        return;
+                    }
+                };
+                let vp = vr.local_port;
+                vr.start();
+
+                let mut ar = match UdpAudioReceiver::bind(al.clone()) {
+                    Ok(rx) => rx,
+                    Err(e) => {
+                        self.set_toast(format!("Không mở được UDP audio port: {e}"));
+                        return;
+                    }
+                };
+                let ap = ar.local_port;
+                ar.start();
+                (Some(VideoRxHandle::Udp(vr)), Some(AudioRxHandle::Udp(Arc::new(ar))), vp, ap)
+            }
         } else {
             (None, None, 0, 0)
         };
@@ -785,9 +1146,21 @@ impl PixelMirrorApp {
         let init_w = ((screen_rect.width() * ctx.pixels_per_point()).round() as i32).clamp(480, 2560) & !1;
         let init_h = ((screen_rect.height() * ctx.pixels_per_point()).round() as i32).clamp(480, 2560) & !1;
 
+        let mut init_stats = TransportStats::default();
+        if mode == ConnectionMode::WifiSmooth {
+            init_stats.applied_bitrate_kbps = (prefs.bitrate_bps / 1000) as u32;
+            init_stats.fec_level = 1;
+            init_stats.multicast_active = multicast_active_local;
+            if multicast_active_local {
+                init_stats.multicast_video_port = mcast_vport;
+                init_stats.multicast_group_ipv4_be = parse_ipv4_be(&mcast_group);
+            }
+        }
+
         self.active = Some(ActiveMirror {
             device: dev.clone(),
             mode,
+            watch_only_multicast: false,
             prefer_pcm,
             status: match mode {
                 ConnectionMode::Usb => format!("Đang kết nối USB tới {}...", dev.name),
@@ -799,6 +1172,11 @@ impl PixelMirrorApp {
             ctrl: None,
             video_rx: init_udp_vid,
             audio_rx: init_udp_aud,
+            video_listener: Some(Arc::clone(&vl)),
+            audio_listener: Some(Arc::clone(&al)),
+            unicast_vid_port: udp_vid_port,
+            unicast_aud_port: udp_aud_port,
+            multicast_active_local,
             audio_player,
             mic_capture: None,
             shell_stream: None,
@@ -807,7 +1185,11 @@ impl PixelMirrorApp {
             video_h: 1920,
             source_rotation: 0,
             telemetry: VideoTelemetry::default(),
+            transport_stats: init_stats,
             audio_status: AudioStatus::default(),
+            rtt_ms: 0,
+            abr_enabled_atomic: Arc::clone(&abr_enabled_atomic),
+            ping_tracker: Arc::clone(&ping_tracker),
             pixel_screen_on: !prefs.turn_screen_off,
             sidebar_open: false,
             current_dir: "/sdcard/Download".into(),
@@ -817,12 +1199,16 @@ impl PixelMirrorApp {
             pinch_active: false,
             last_pinch_dist: 100.0,
             last_keepalive: Instant::now(),
+            last_ping: Instant::now(),
             last_sent_vm_dims: (0, 0),
             last_resize_check: Instant::now(),
         });
 
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(540.0, 860.0)));
 
+        let rtt_for_cl = Arc::clone(&rtt_ms_atomic);
+        let ping_for_cl = Arc::clone(&ping_tracker);
+        let mcast_group_arg = mcast_group.clone();
         std::thread::spawn(move || {
             let emit_status = |msg: String| {
                 events.lock().unwrap().push_back(UiEvent::Status(msg));
@@ -883,7 +1269,7 @@ impl PixelMirrorApp {
                 DeviceStore::open_default().upsert_device(&model, &ip, port, &release);
             }
 
-            emit_status("Đang nạp engine Omni-Cute v4.0...".into());
+            emit_status("Đang nạp engine Omni-Cute v5.0...".into());
             let _ = adb.exec_shell("pkill -f local.mike.udpmirror.Server || true", Duration::from_secs(2));
             if let Err(e) = adb.push_file_sync(
                 EMBEDDED_SERVER_JAR,
@@ -928,8 +1314,14 @@ impl PixelMirrorApp {
                 ),
                 ConnectionMode::WifiSmooth => {
                     let local_ip = local_ipv4_for_target(&ip);
+                    let abr_arg = if prefs.adaptive_bitrate { "1" } else { "0" };
+                    let mcast_arg = if multicast_active_local {
+                        format!(" mcast={mcast_group_arg}:{mcast_vport}:{mcast_aport}")
+                    } else {
+                        String::new()
+                    };
                     format!(
-                        "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server {local_ip} {udp_vid_port} localabstract:{sock_name} {} {} 60 {turn_off_arg} audio_port={udp_aud_port}",
+                        "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server {local_ip} {udp_vid_port} localabstract:{sock_name} {} {} 60 {turn_off_arg} audio_port={udp_aud_port} abr={abr_arg}{mcast_arg}",
                         prefs.max_size, prefs.bitrate_bps
                     )
                 }
@@ -994,6 +1386,8 @@ impl PixelMirrorApp {
             struct CL {
                 events: Arc<Mutex<VecDeque<UiEvent>>>,
                 ctx: egui::Context,
+                rtt_ms: Arc<AtomicU32>,
+                ping_tracker: Arc<Mutex<PingTracker>>,
             }
             impl ControlListener for CL {
                 fn on_clipboard(&self, text: String) {
@@ -1004,10 +1398,18 @@ impl PixelMirrorApp {
                     self.ctx.request_repaint();
                 }
                 fn on_pong(&self, seq: i32) {
-                    self.events
-                        .lock()
-                        .unwrap()
-                        .push_back(UiEvent::Status(format!("Ping OK (seq={seq})")));
+                    if let Some((rtt, is_manual)) = self.ping_tracker.lock().unwrap().complete(seq) {
+                        self.rtt_ms.store(rtt as u32, Ordering::Relaxed);
+                        self.events.lock().unwrap().push_back(UiEvent::RttUpdated {
+                            rtt_ms: rtt,
+                            manual_seq: if is_manual { Some(seq) } else { None },
+                        });
+                    } else {
+                        self.events.lock().unwrap().push_back(UiEvent::RttUpdated {
+                            rtt_ms: self.rtt_ms.load(Ordering::Relaxed).min(65535) as u16,
+                            manual_seq: Some(seq),
+                        });
+                    }
                     self.ctx.request_repaint();
                 }
                 fn on_disconnected(&self) {
@@ -1024,6 +1426,13 @@ impl PixelMirrorApp {
                         .push_back(UiEvent::AudioStatusUpdated(status));
                     self.ctx.request_repaint();
                 }
+                fn on_transport_stats(&self, stats: TransportStats) {
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push_back(UiEvent::TransportStatsUpdated(stats));
+                    self.ctx.request_repaint();
+                }
             }
 
             let ctrl = Arc::new(ControlClient::start(
@@ -1031,9 +1440,11 @@ impl PixelMirrorApp {
                 Some(Arc::new(CL {
                     events: Arc::clone(&events),
                     ctx: ctx_c.clone(),
+                    rtt_ms: rtt_for_cl,
+                    ping_tracker: ping_for_cl,
                 })),
             ));
-            *vl.ctrl_slot.lock().unwrap() = Some(Arc::clone(&ctrl));
+            *ctrl_slot.lock().unwrap() = Some(Arc::clone(&ctrl));
             if prefs.turn_screen_off {
                 ctrl.send_screen_power(false);
             }
@@ -1175,6 +1586,19 @@ impl PixelMirrorApp {
                         m.telemetry = t;
                     }
                 }
+                UiEvent::TransportStatsUpdated(stats) => {
+                    if let Some(m) = &mut self.active {
+                        m.transport_stats = stats;
+                    }
+                }
+                UiEvent::RttUpdated { rtt_ms, manual_seq } => {
+                    if let Some(m) = &mut self.active {
+                        m.rtt_ms = rtt_ms;
+                    }
+                    if let Some(seq) = manual_seq {
+                        self.set_toast(format!("🏓 Ping OK (seq={seq}) • RTT {rtt_ms} ms"));
+                    }
+                }
                 UiEvent::AudioStatusUpdated(st) => {
                     if let Some(m) = &mut self.active {
                         m.source_rotation = st.source_rotation;
@@ -1278,6 +1702,18 @@ impl PixelMirrorApp {
                 m.last_keepalive = Instant::now();
                 if let Some(cc) = &m.ctrl {
                     cc.send_keepalive();
+                }
+            }
+            if m.connected
+                && !m.watch_only_multicast
+                && m.last_ping.elapsed() >= Duration::from_secs(2)
+            {
+                m.last_ping = Instant::now();
+                if let Some(cc) = &m.ctrl {
+                    let seq = cc.send_ping();
+                    if seq > 0 {
+                        m.ping_tracker.lock().unwrap().record(seq, false);
+                    }
                 }
             }
         }
@@ -1447,6 +1883,7 @@ impl PixelMirrorApp {
             self.trigger_device_probe(false);
         }
 
+        let mut open_mcast_watch = false;
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(6.0);
@@ -1454,7 +1891,7 @@ impl PixelMirrorApp {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new("Pixel Mirror + Continuity v0.3.0")
+                            egui::RichText::new("Pixel Mirror + Continuity v0.4.0")
                                 .size(20.0)
                                 .strong()
                                 .color(egui::Color32::from_rgb(248, 250, 252)),
@@ -1524,12 +1961,28 @@ impl PixelMirrorApp {
                         );
                         ui.label(
                             egui::RichText::new(format!(
-                                "⚡ {} • Audio + Xoay độc lập v4.0",
+                                "⚡ {} • Aeron v5.0 (ABR/AFEC + IDR NAK + Multicast 1→N)",
                                 self.active_gpu_label
                             ))
                             .size(11.0)
                             .color(egui::Color32::from_rgb(125, 211, 252)),
                         );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button("📡 Xem Multicast (1→N)")
+                                .on_hover_text("Mở cửa sổ xem/nghe Multicast LAN (không khóa ADB)")
+                                .clicked()
+                            {
+                                open_mcast_watch = true;
+                            }
+                            let (grp, vp, ap) = normalized_multicast_endpoint(&self.prefs);
+                            ui.label(
+                                egui::RichText::new(format!("Nhận luồng thụ động {grp}:{vp}/{ap} (không chiếm ADB)"))
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                            );
+                        });
                     });
 
                 ui.add_space(10.0);
@@ -1702,7 +2155,7 @@ impl PixelMirrorApp {
                         ui.add_space(6.0);
                         if self.continuity_peers.is_empty() {
                             ui.label(
-                                egui::RichText::new("Chưa phát hiện máy khác. Mở Pixel Mirror v4.0 trên Pixel hoặc máy Linux/Windows/Mac cùng Wi-Fi.")
+                                egui::RichText::new("Chưa phát hiện máy khác. Mở Pixel Mirror v5.0 trên Pixel hoặc máy Linux/Windows/Mac cùng Wi-Fi.")
                                     .size(12.0)
                                     .color(egui::Color32::from_rgb(148, 163, 184)),
                             );
@@ -1771,6 +2224,33 @@ impl PixelMirrorApp {
                         changed |= ui.checkbox(&mut self.prefs.turn_screen_off, "Tắt màn hình vật lý Android khi mở").changed();
                         changed |= ui.checkbox(&mut self.prefs.auto_sync_clipboard, "Đồng bộ Clipboard tự động 2 chiều (Universal Clipboard)").changed();
                         changed |= ui.checkbox(&mut self.prefs.fit_vm_display, "Khớp độ phân giải máy ảo theo cửa sổ desktop").changed();
+                        changed |= ui.checkbox(&mut self.prefs.adaptive_bitrate, "🚀 Aeron ABR/FEC Tự động (Wi-Fi UDP)").changed();
+                        changed |= ui.checkbox(&mut self.prefs.multicast_enabled, "📡 Phát Multicast 1→N khi mở Wi-Fi UDP").changed();
+
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Multicast:").size(12.0));
+                            if ui.add(egui::TextEdit::singleline(&mut self.prefs.multicast_group).desired_width(115.0)).changed() {
+                                changed = true;
+                            }
+                            ui.label("V:");
+                            if ui.add(egui::TextEdit::singleline(&mut self.mcast_vid_port_edit).desired_width(52.0)).changed() {
+                                if let Ok(p) = self.mcast_vid_port_edit.trim().parse::<u16>() {
+                                    if p > 0 {
+                                        self.prefs.multicast_video_port = p;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            ui.label("A:");
+                            if ui.add(egui::TextEdit::singleline(&mut self.mcast_aud_port_edit).desired_width(52.0)).changed() {
+                                if let Ok(p) = self.mcast_aud_port_edit.trim().parse::<u16>() {
+                                    if p > 0 {
+                                        self.prefs.multicast_audio_port = p;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        });
 
                         let scrcpy_avail = self.scrcpy_path.is_some();
                         ui.horizontal(|ui| {
@@ -1855,6 +2335,9 @@ impl PixelMirrorApp {
                     });
             });
         });
+        if open_mcast_watch {
+            self.start_multicast_watch(ctx);
+        }
     }
 
     fn render_mirror(&mut self, ctx: &egui::Context) {
@@ -1864,21 +2347,23 @@ impl PixelMirrorApp {
         let mut mic_toggle_dirty = false;
         let mut orient_dirty = false;
         let mut prefs_dirty = false;
-
-        let rot_quarter = if self.prefs.orientation_mode as i32 == ORIENT_INDEPENDENT_REMOTE {
-            self.prefs.remote_local_rot & 3
-        } else {
-            0
-        };
+        let mut abr_dirty = false;
+        let mut action_toggle_mcast: Option<bool> = None;
 
         let Some(m) = self.active.as_mut() else {
             return;
+        };
+        let watch_only = m.watch_only_multicast;
+        let rot_quarter = if watch_only || self.prefs.orientation_mode as i32 == ORIENT_INDEPENDENT_REMOTE {
+            self.prefs.remote_local_rot & 3
+        } else {
+            0
         };
         let adb_opt = m.adb.clone();
         let current_dir = m.current_dir.clone();
 
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let hovering_file = !watch_only && ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         let mut action_push_pick = false;
         let mut action_screenshot = false;
@@ -1894,10 +2379,14 @@ impl PixelMirrorApp {
                 if ui.button("◀ Dashboard").clicked() {
                     exit_mirror = true;
                 }
-                let mode_tag = match m.mode {
-                    ConnectionMode::Usb => "USB",
-                    ConnectionMode::WifiSmooth => "UDP",
-                    ConnectionMode::WifiFull => "TCP",
+                let mode_tag = if watch_only {
+                    "MCAST 1→N"
+                } else {
+                    match m.mode {
+                        ConnectionMode::Usb => "USB",
+                        ConnectionMode::WifiSmooth => "UDP",
+                        ConnectionMode::WifiFull => "TCP",
+                    }
                 };
                 ui.label(
                     egui::RichText::new(format!(
@@ -1915,27 +2404,29 @@ impl PixelMirrorApp {
                 .on_hover_text(format!("{} | {}", m.decoder.backend_label(), self.active_gpu_label));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(if m.sidebar_open {
-                            "Đóng VM ▸"
-                        } else {
-                            "🔧 Quản lý VM"
-                        })
-                        .clicked()
-                    {
-                        m.sidebar_open = !m.sidebar_open;
-                        let delta = if m.sidebar_open { 320.0 } else { -320.0 };
-                        let cur = ctx.screen_rect().size();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                            (cur.x + delta).max(460.0),
-                            cur.y,
-                        )));
-                    }
-                    if ui.button("📁 Gửi/Cài").clicked() {
-                        action_push_pick = true;
-                    }
-                    if ui.button("📸 Chụp").clicked() {
-                        action_screenshot = true;
+                    if !watch_only {
+                        if ui
+                            .button(if m.sidebar_open {
+                                "Đóng VM ▸"
+                            } else {
+                                "🔧 Quản lý VM"
+                            })
+                            .clicked()
+                        {
+                            m.sidebar_open = !m.sidebar_open;
+                            let delta = if m.sidebar_open { 320.0 } else { -320.0 };
+                            let cur = ctx.screen_rect().size();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                                (cur.x + delta).max(460.0),
+                                cur.y,
+                            )));
+                        }
+                        if ui.button("📁 Gửi/Cài").clicked() {
+                            action_push_pick = true;
+                        }
+                        if ui.button("📸 Chụp").clicked() {
+                            action_screenshot = true;
+                        }
                     }
                     if let Some(ap) = &m.audio_player {
                         let muted = ap.is_muted();
@@ -1943,7 +2434,7 @@ impl PixelMirrorApp {
                             "🔇"
                         } else if m.audio_status.in_call {
                             "📞"
-                        } else if self.prefs.media_audio_mode > 0 || self.prefs.call_audio_mode > 0 {
+                        } else if watch_only || self.prefs.media_audio_mode > 0 || self.prefs.call_audio_mode > 0 {
                             "🔊"
                         } else {
                             "🔈"
@@ -1956,17 +2447,18 @@ impl PixelMirrorApp {
                             ap.set_muted(!muted);
                         }
                     }
-                    if ui
-                        .button(if m.pixel_screen_on { "🔆" } else { "🌙" })
-                        .on_hover_text("Tắt/Bật màn hình Android")
-                        .clicked()
+                    if !watch_only
+                        && ui
+                            .button(if m.pixel_screen_on { "🔆" } else { "🌙" })
+                            .on_hover_text("Tắt/Bật màn hình Android")
+                            .clicked()
                     {
                         m.pixel_screen_on = !m.pixel_screen_on;
                         if let Some(cc) = &m.ctrl {
                             cc.send_screen_power(m.pixel_screen_on);
                         }
                     }
-                    if self.prefs.orientation_mode as i32 == ORIENT_INDEPENDENT_REMOTE {
+                    if watch_only || self.prefs.orientation_mode as i32 == ORIENT_INDEPENDENT_REMOTE {
                         if ui.button("↻").on_hover_text("Xoay cửa sổ +90° CW").clicked() {
                             self.prefs.remote_local_rot = (self.prefs.remote_local_rot + 1) & 3;
                             prefs_dirty = true;
@@ -1980,32 +2472,160 @@ impl PixelMirrorApp {
                             cc.send_rotate();
                         }
                     }
-                    if ui.button("▢").on_hover_text("Đa nhiệm").clicked() {
-                        if let Some(cc) = &m.ctrl {
-                            cc.send_key_tap(187);
+                    if !watch_only {
+                        if ui.button("▢").on_hover_text("Đa nhiệm").clicked() {
+                            if let Some(cc) = &m.ctrl {
+                                cc.send_key_tap(187);
+                            }
                         }
-                    }
-                    if ui.button("●").on_hover_text("Home").clicked() {
-                        if let Some(cc) = &m.ctrl {
-                            cc.send_key_tap(3);
+                        if ui.button("●").on_hover_text("Home").clicked() {
+                            if let Some(cc) = &m.ctrl {
+                                cc.send_key_tap(3);
+                            }
                         }
-                    }
-                    if ui.button("◀").on_hover_text("Back").clicked() {
-                        if let Some(cc) = &m.ctrl {
-                            cc.send_key_tap(4);
+                        if ui.button("◀").on_hover_text("Back").clicked() {
+                            if let Some(cc) = &m.ctrl {
+                                cc.send_key_tap(4);
+                            }
                         }
                     }
                 });
             });
+
+            if m.mode == ConnectionMode::WifiSmooth || watch_only {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    let mcast_on = watch_only
+                        || m.multicast_active_local
+                        || m.transport_stats.multicast_active;
+                    if watch_only {
+                        let (grp, vp, ap) = normalized_multicast_endpoint(&self.prefs);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "📡 MCAST {grp}:{vp}/{ap} • FEC +{} • NAK +{} • Jitter {:.0}ms",
+                                m.telemetry.fec_recovered,
+                                m.telemetry.nack_recovered,
+                                m.telemetry.jitter_ms
+                            ))
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(56, 189, 248)),
+                        );
+                    } else {
+                        let abr_mbps = if m.transport_stats.applied_bitrate_kbps > 0 {
+                            m.transport_stats.applied_bitrate_kbps as f32 / 1000.0
+                        } else {
+                            self.prefs.bitrate_bps as f32 / 1_000_000.0
+                        };
+                        let fec_lbl = m.transport_stats.fec_label();
+                        let mcast_tag = if mcast_on { " • 📡 MCAST" } else { "" };
+                        let rtt_tag = if m.rtt_ms > 0 {
+                            format!(" • RTT {}ms", m.rtt_ms)
+                        } else {
+                            String::new()
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "🚀 ABR {abr_mbps:.1}M • FEC {fec_lbl} • NAK +{} • Jitter {:.0}ms{rtt_tag}{mcast_tag}",
+                                m.telemetry.nack_recovered,
+                                m.telemetry.jitter_ms
+                            ))
+                            .size(11.5)
+                            .color(if mcast_on {
+                                egui::Color32::from_rgb(56, 189, 248)
+                            } else {
+                                egui::Color32::from_rgb(134, 239, 172)
+                            }),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .selectable_label(mcast_on, "📡 Multicast 1→N")
+                                .on_hover_text("Bật/tắt phát UDP Multicast 1→N trên LAN")
+                                .clicked()
+                            {
+                                action_toggle_mcast = Some(!mcast_on);
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.prefs.adaptive_bitrate,
+                                    "🚀 Aeron ABR/FEC Tự động",
+                                )
+                                .on_hover_text("Tự điều chỉnh bitrate & mức FEC theo Receiver Status")
+                                .clicked()
+                            {
+                                self.prefs.adaptive_bitrate = !self.prefs.adaptive_bitrate;
+                                m.abr_enabled_atomic
+                                    .store(self.prefs.adaptive_bitrate, Ordering::Relaxed);
+                                abr_dirty = true;
+                                prefs_dirty = true;
+                            }
+                        });
+                    }
+                });
+            }
         });
 
-        if m.sidebar_open {
+        if m.sidebar_open && !watch_only {
             egui::SidePanel::right("vm_sidebar")
                 .exact_width(310.0)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.heading("Trình quản lý VM");
                         ui.separator();
+
+                        if m.mode == ConnectionMode::WifiSmooth {
+                            let mcast_on = m.multicast_active_local || m.transport_stats.multicast_active;
+                            egui::Frame::none()
+                                .fill(egui::Color32::from_rgb(20, 28, 40))
+                                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 189, 248).linear_multiply(0.35)))
+                                .rounding(8.0)
+                                .inner_margin(8.0)
+                                .show(ui, |ui| {
+                                    ui.label(egui::RichText::new("🚀 Aeron Transport v5.0").strong());
+                                    if ui
+                                        .checkbox(&mut self.prefs.adaptive_bitrate, "🚀 Aeron ABR/FEC Tự động")
+                                        .changed()
+                                    {
+                                        m.abr_enabled_atomic
+                                            .store(self.prefs.adaptive_bitrate, Ordering::Relaxed);
+                                        abr_dirty = true;
+                                        prefs_dirty = true;
+                                    }
+                                    let mut mcast_chk = mcast_on;
+                                    if ui
+                                        .checkbox(&mut mcast_chk, "📡 Multicast 1→N (LAN)")
+                                        .changed()
+                                    {
+                                        action_toggle_mcast = Some(mcast_chk);
+                                    }
+                                    let abr_mbps = if m.transport_stats.applied_bitrate_kbps > 0 {
+                                        m.transport_stats.applied_bitrate_kbps as f32 / 1000.0
+                                    } else {
+                                        self.prefs.bitrate_bps as f32 / 1_000_000.0
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "ABR: {abr_mbps:.2} Mbps • FEC: {} • Pacing: {} µs/pkt",
+                                            m.transport_stats.fec_label(),
+                                            m.transport_stats.pacing_us_per_pkt
+                                        ))
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "NAK gửi: {} • NAK cứu: {} (Retx: {}) • Jitter: {:.1} ms • RTT: {} ms",
+                                            m.telemetry.nack_sent,
+                                            m.telemetry.nack_recovered,
+                                            m.transport_stats.nack_retransmits_total,
+                                            m.telemetry.jitter_ms,
+                                            m.rtt_ms
+                                        ))
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(134, 239, 172)),
+                                    );
+                                });
+                            ui.add_space(6.0);
+                        }
 
                         // 1. Media Audio
                         egui::Frame::none()
@@ -2212,7 +2832,10 @@ impl PixelMirrorApp {
                         ui.horizontal(|ui| {
                             if ui.button("🏓 Ping").clicked() {
                                 if let Some(cc) = &m.ctrl {
-                                    cc.send_ping();
+                                    let seq = cc.send_ping();
+                                    if seq > 0 {
+                                        m.ping_tracker.lock().unwrap().record(seq, true);
+                                    }
                                 }
                             }
                             if ui.button("📋 Dán Clip").clicked() {
@@ -2583,6 +3206,23 @@ impl PixelMirrorApp {
                 }
             }
         }
+        if abr_dirty {
+            if let Some(m) = &self.active {
+                if let Some(cc) = &m.ctrl {
+                    cc.send_receiver_status(
+                        m.telemetry.loss_permille,
+                        m.telemetry.fec_permille,
+                        m.telemetry.jitter_ms.round().clamp(0.0, 65535.0) as u16,
+                        m.rtt_ms,
+                        0,
+                        self.prefs.adaptive_bitrate,
+                    );
+                }
+            }
+        }
+        if let Some(enable) = action_toggle_mcast {
+            self.toggle_session_multicast(enable);
+        }
 
         // Post-UI async dispatches outside borrow of m
         if !dropped.is_empty() {
@@ -2821,4 +3461,29 @@ fn find_scrcpy_executable() -> Option<PathBuf> {
         candidates.push(PathBuf::from("/usr/bin/scrcpy"));
     }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+fn normalized_multicast_endpoint(prefs: &StreamPrefs) -> (String, u16, u16) {
+    let group = if prefs.multicast_group.trim().is_empty() {
+        DEFAULT_MULTICAST_GROUP.to_string()
+    } else {
+        prefs.multicast_group.trim().to_string()
+    };
+    let vport = if prefs.multicast_video_port == 0 {
+        DEFAULT_MULTICAST_VIDEO_PORT
+    } else {
+        prefs.multicast_video_port
+    };
+    let aport = if prefs.multicast_audio_port == 0 {
+        DEFAULT_MULTICAST_AUDIO_PORT
+    } else {
+        prefs.multicast_audio_port
+    };
+    (group, vport, aport)
+}
+
+fn probe_ephemeral_udp_port() -> Result<u16, String> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0")
+        .map_err(|e| format!("UDP port probe failed: {e}"))?;
+    Ok(s.local_addr().map(|a| a.port()).unwrap_or(0))
 }

@@ -373,6 +373,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
     private var prefsRow2: NSStackView!
     private var audioCheck: NSButton!
     private var smoothCheck: NSButton!
+    private var abrCheck: NSButton!
+    private var multicastCheck: NSButton!
     private var scrcpyFallbackCheck: NSButton!
     private var awdlRow: NSStackView!
     private var awdlStatusLabel: NSTextField!
@@ -516,6 +518,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         qrItem.target = self
         menu.addItem(qrItem)
 
+        let mcastItem = NSMenuItem(title: "📡 Xem Multicast (1→N)", action: #selector(onWatchMulticastClicked), keyEquivalent: "")
+        mcastItem.target = self
+        menu.addItem(mcastItem)
+
         menu.addItem(NSMenuItem.separator())
         for mode in [ConnectionMode.usb, ConnectionMode.udp, ConnectionMode.scrcpy] {
             let mItem = NSMenuItem(title: mode.displayName, action: #selector(onStatusMenuModeClicked(_:)), keyEquivalent: "")
@@ -549,7 +555,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func buildMainWindow() {
-        let winSize = NSSize(width: 580, height: 590)
+        let winSize = NSSize(width: 630, height: 610)
         window = NSWindow(
             contentRect: NSRect(origin: .zero, size: winSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -558,7 +564,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         )
         window.title = "Android Mirroring + Continuity"
         window.titlebarAppearsTransparent = true
-        window.minSize = NSSize(width: 500, height: 480)
+        window.minSize = NSSize(width: 560, height: 500)
         window.isReleasedWhenClosed = false
         window.center()
 
@@ -593,6 +599,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         headerLeft.alignment = .centerY
         headerLeft.spacing = 10
 
+        let watchMulticastBtn = NSButton(title: "📡 Xem Multicast (1→N)", target: self, action: #selector(onWatchMulticastClicked))
+        watchMulticastBtn.bezelStyle = .rounded
+        watchMulticastBtn.toolTip = "Xem & nghe luồng LAN UDP Multicast (239.255.42.1:5600/5601) không cần ADB"
+
         let addQRBtn = NSButton(title: "+ Quét QR", target: self, action: #selector(onAddQRClicked))
         addQRBtn.bezelStyle = .rounded
         addQRBtn.bezelColor = .controlAccentColor
@@ -604,7 +614,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         refreshBtn.target = self
         refreshBtn.action = #selector(onRefreshClicked)
 
-        let headerRight = NSStackView(views: [addQRBtn, refreshBtn])
+        let headerRight = NSStackView(views: [watchMulticastBtn, addQRBtn, refreshBtn])
         headerRight.orientation = .horizontal
         headerRight.spacing = 8
 
@@ -714,6 +724,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         syncClipCheck = NSButton(checkboxWithTitle: "Đồng bộ Clipboard", target: self, action: #selector(onPrefChanged))
         audioCheck = NSButton(checkboxWithTitle: "Âm thanh", target: self, action: #selector(onPrefChanged))
         smoothCheck = NSButton(checkboxWithTitle: "Chống rung 30ms", target: self, action: #selector(onPrefChanged))
+        abrCheck = NSButton(checkboxWithTitle: "🚀 ABR/FEC", target: self, action: #selector(onPrefChanged))
+        multicastCheck = NSButton(checkboxWithTitle: "📡 Multicast 1→N", target: self, action: #selector(onPrefChanged))
         scrcpyFallbackCheck = NSButton(checkboxWithTitle: "Dùng scrcpy Pro (dự phòng)", target: self, action: #selector(onPrefChanged))
 
         let prefsRow1 = NSStackView(views: [screenOffCheck, floatCheck, syncClipCheck])
@@ -721,10 +733,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         prefsRow1.alignment = .centerY
         prefsRow1.spacing = 14
 
-        prefsRow2 = NSStackView(views: [audioCheck, smoothCheck, scrcpyFallbackCheck])
+        prefsRow2 = NSStackView(views: [audioCheck, smoothCheck, abrCheck, multicastCheck, scrcpyFallbackCheck])
         prefsRow2.orientation = .horizontal
         prefsRow2.alignment = .centerY
-        prefsRow2.spacing = 14
+        prefsRow2.spacing = 12
 
         awdlStatusLabel = NSTextField(labelWithString: "Wi-Fi Mac đang chia sẻ kênh AirDrop")
         awdlStatusLabel.font = NSFont.systemFont(ofSize: 11)
@@ -827,6 +839,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         syncClipCheck.state = prefs.autoSyncClipboard ? .on : .off
         audioCheck.state = prefs.enableAudio ? .on : .off
         smoothCheck.state = prefs.smoothMode ? .on : .off
+        abrCheck.state = prefs.adaptiveBitrate ? .on : .off
+        multicastCheck.state = prefs.multicastEnabled ? .on : .off
         applyModeUI(mode, prefs: prefs)
     }
 
@@ -838,14 +852,20 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
             prefsRow2.isHidden = false
             audioCheck.isHidden = false
             smoothCheck.isHidden = true
+            abrCheck.isHidden = true
+            multicastCheck.isHidden = true
             scrcpyFallbackCheck.isHidden = false
             scrcpyFallbackCheck.state = curPrefs.usbUseScrcpyFallback ? .on : .off
             awdlRow.isHidden = true
         case .udp:
-            modeDescLabel.stringValue = "Không dây mượt nhất (UDP + FEC + Âm thanh) — toàn màn hình (⌘F), xoay độc lập, kéo thả & tải file 2 chiều."
+            modeDescLabel.stringValue = "Không dây Aeron v5.0 (ABR/FEC + IDR NAK + Multicast 1→N + Âm thanh) — toàn màn hình (⌘F), xoay độc lập, kéo thả 2 chiều."
             prefsRow2.isHidden = false
             audioCheck.isHidden = false
             smoothCheck.isHidden = false
+            abrCheck.isHidden = false
+            multicastCheck.isHidden = false
+            abrCheck.state = curPrefs.adaptiveBitrate ? .on : .off
+            multicastCheck.state = curPrefs.multicastEnabled ? .on : .off
             scrcpyFallbackCheck.isHidden = true
             awdlRow.isHidden = false
         case .scrcpy:
@@ -853,6 +873,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
             prefsRow2.isHidden = false
             audioCheck.isHidden = false
             smoothCheck.isHidden = !curPrefs.wifiFullUseScrcpy
+            abrCheck.isHidden = true
+            multicastCheck.isHidden = true
             scrcpyFallbackCheck.isHidden = false
             scrcpyFallbackCheck.state = curPrefs.wifiFullUseScrcpy ? .on : .off
             awdlRow.isHidden = false
@@ -899,7 +921,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
                 prefs.mediaAudioMode = AudioRoutingMode.remoteOnly.rawValue
             }
             prefs.smoothMode = (smoothCheck.state == .on)
-            if mode == .usb {
+            if mode == .udp {
+                prefs.adaptiveBitrate = (abrCheck.state == .on)
+                prefs.multicastEnabled = (multicastCheck.state == .on)
+            } else if mode == .usb {
                 prefs.usbUseScrcpyFallback = (scrcpyFallbackCheck.state == .on)
             } else if mode == .scrcpy {
                 prefs.wifiFullUseScrcpy = (scrcpyFallbackCheck.state == .on)
@@ -914,6 +939,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         screenOffCheck?.state = updated.turnScreenOff ? .on : .off
         floatCheck?.state = updated.alwaysOnTop ? .on : .off
         syncClipCheck?.state = updated.autoSyncClipboard ? .on : .off
+        abrCheck?.state = updated.adaptiveBitrate ? .on : .off
+        multicastCheck?.state = updated.multicastEnabled ? .on : .off
     }
 
     // MARK: - Continuity (AirDrop / Universal Clipboard :5567)
@@ -1201,6 +1228,57 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func onAddQRClicked() {
         openQRWindow(exitOnFinish: false)
+    }
+
+    @objc private func onWatchMulticastClicked() {
+        procLock.lock()
+        let existingWatch = activeUDP.values.first(where: { $0.watchOnlyMulticast })
+        procLock.unlock()
+        if let existingWatch {
+            existingWatch.bringToFront()
+            setFooterStatus("Cửa sổ Xem Multicast (1→N) đang mở sẵn.", isError: false)
+            return
+        }
+
+        let prefs = store.load().preferences
+        let group = isValidMulticastIPv4(prefs.multicastGroup) ? prefs.multicastGroup : defaultMulticastGroup
+        let vPort = prefs.multicastVideoPort > 0 ? prefs.multicastVideoPort : Int(defaultMulticastVideoPort)
+        let aPort = prefs.multicastAudioPort > 0 ? prefs.multicastAudioPort : Int(defaultMulticastAudioPort)
+        let watchKey = "mcast-\(group)-\(vPort)"
+
+        let ctrl = UDPMirrorWindowController(
+            multicastGroup: group,
+            videoPort: vPort,
+            audioPort: aPort,
+            prefs: prefs,
+            store: store
+        )
+        ctrl.onClosed = { [weak self] serial in
+            self?.procLock.lock()
+            self?.activeUDP.removeValue(forKey: serial)
+            self?.procLock.unlock()
+            self?.setFooterStatus("Đã đóng Xem Multicast (\(group):\(vPort)).", isError: false)
+        }
+        ctrl.onError = { [weak self] msg in
+            self?.setFooterStatus(msg, isError: true)
+        }
+        ctrl.onPreferencesUpdated = { [weak self] updated in
+            DispatchQueue.main.async {
+                self?.syncPreferencesFromMirror(updated)
+            }
+        }
+
+        procLock.lock()
+        activeUDP[watchKey] = ctrl
+        procLock.unlock()
+
+        if ctrl.start() {
+            setFooterStatus("📡 Đang xem Multicast \(group):\(vPort)/\(aPort) (không cần ADB).", isError: false)
+        } else {
+            procLock.lock()
+            activeUDP.removeValue(forKey: watchKey)
+            procLock.unlock()
+        }
     }
 
     @objc private func onToggleAWDLClicked() {
@@ -2105,13 +2183,17 @@ struct MirrorHubEntry {
                 fputs("ERROR: v4.0 wire protocol / prefs compatibility check failed\n", stderr)
                 exit(1)
             }
+            guard runAeronV5SelfCheck() else {
+                fputs("ERROR: Aeron v5.0 transport / NAK / multicast check failed\n", stderr)
+                exit(1)
+            }
             guard runContinuityLoopbackCheck() else {
                 fputs("ERROR: Continuity PXDR loopback check failed\n", stderr)
                 exit(1)
             }
             let store = HistoryStore()
             let history = store.load()
-            print("OK: mirror-hub v4.0 verified (QR 280x280, LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0 UDPV/UDPE/UDPC OK, Continuity PXDR loopback OK, \(history.devices.count) saved device(s))")
+            print("OK: mirror-hub v5.0 verified (QR 280x280, LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0 UDPV/UDPE/UDPC OK, Aeron v5.0 ABR/NAK/Multicast OK, Continuity PXDR loopback OK, \(history.devices.count) saved device(s))")
             exit(0)
         }
 

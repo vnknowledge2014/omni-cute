@@ -33,6 +33,9 @@ public final class VideoReassemblySlot {
     public int videoHeight = 0;
     public long createdAtNs = 0L;
     public int dataReceivedCount = 0;
+    public long lastNackNs = 0L;
+    public int nackRetries = 0;
+    public boolean retransmitRecovered = false;
 
     private boolean lastComplete = false;
     private boolean lastFecRecovered = false;
@@ -62,6 +65,9 @@ public final class VideoReassemblySlot {
         createdAtNs = 0L;
         dataReceivedCount = 0;
         fecPresentMask = 0;
+        lastNackNs = 0L;
+        nackRetries = 0;
+        retransmitRecovered = false;
     }
 
     public void begin(
@@ -87,19 +93,24 @@ public final class VideoReassemblySlot {
         this.createdAtNs = createdAtNs;
         this.dataReceivedCount = 0;
         this.fecPresentMask = 0;
+        this.lastNackNs = 0L;
+        this.nackRetries = 0;
+        this.retransmitRecovered = false;
         this.state = STATE_ASSEMBLING;
     }
 
-    public void storeDataChunk(int fragIdx, byte[] packetBuf, int offset, int length) {
-        if (fragIdx < 0 || fragIdx >= dataCount || length <= 0 || length > MAX_CHUNK_SIZE) return;
-        if (offset < 0 || offset + length > packetBuf.length) return;
+    public boolean storeDataChunk(int fragIdx, byte[] packetBuf, int offset, int length) {
+        if (fragIdx < 0 || fragIdx >= dataCount || length <= 0 || length > MAX_CHUNK_SIZE) return false;
+        if (offset < 0 || offset + length > packetBuf.length) return false;
         int dstOff = fragIdx * MAX_CHUNK_SIZE;
         System.arraycopy(packetBuf, offset, dataBuf, dstOff, length);
         chunkLens[fragIdx] = (short) length;
         if (chunkPresent[fragIdx] == 0) {
             chunkPresent[fragIdx] = 1;
             dataReceivedCount++;
+            return true;
         }
+        return false;
     }
 
     public void storeFecChunk(int groupIdx, int lenXor, byte[] packetBuf, int offset, int length) {

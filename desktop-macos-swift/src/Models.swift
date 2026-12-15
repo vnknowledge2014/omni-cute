@@ -170,6 +170,13 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
     var usbUseScrcpyFallback: Bool
     var wifiFullUseScrcpy: Bool
 
+    // v5.0 Aeron transport & LAN Multicast preferences
+    var adaptiveBitrate: Bool
+    var multicastEnabled: Bool
+    var multicastGroup: String
+    var multicastVideoPort: Int
+    var multicastAudioPort: Int
+
     static let `default` = MirrorPreferences(
         engine: "udp",
         turnScreenOff: true,
@@ -186,7 +193,12 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         forceIgnoreAppOrient: false,
         remoteLocalRot: 0,
         usbUseScrcpyFallback: false,
-        wifiFullUseScrcpy: false
+        wifiFullUseScrcpy: false,
+        adaptiveBitrate: true,
+        multicastEnabled: false,
+        multicastGroup: "239.255.42.1",
+        multicastVideoPort: 5600,
+        multicastAudioPort: 5601
     )
 
     init(
@@ -205,7 +217,12 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         forceIgnoreAppOrient: Bool = false,
         remoteLocalRot: Int = 0,
         usbUseScrcpyFallback: Bool = false,
-        wifiFullUseScrcpy: Bool = false
+        wifiFullUseScrcpy: Bool = false,
+        adaptiveBitrate: Bool = true,
+        multicastEnabled: Bool = false,
+        multicastGroup: String = "239.255.42.1",
+        multicastVideoPort: Int = 5600,
+        multicastAudioPort: Int = 5601
     ) {
         self.engine = engine
         self.turnScreenOff = turnScreenOff
@@ -223,6 +240,12 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.remoteLocalRot = remoteLocalRot & 3
         self.usbUseScrcpyFallback = usbUseScrcpyFallback
         self.wifiFullUseScrcpy = wifiFullUseScrcpy
+        self.adaptiveBitrate = adaptiveBitrate
+        self.multicastEnabled = multicastEnabled
+        let trimmedGroup = multicastGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.multicastGroup = isValidMulticastIPv4(trimmedGroup) ? trimmedGroup : defaultMulticastGroup
+        self.multicastVideoPort = (multicastVideoPort > 0 && multicastVideoPort <= 65535) ? multicastVideoPort : Int(defaultMulticastVideoPort)
+        self.multicastAudioPort = (multicastAudioPort > 0 && multicastAudioPort <= 65535) ? multicastAudioPort : Int(defaultMulticastAudioPort)
     }
 
     init(from decoder: Decoder) throws {
@@ -252,6 +275,15 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.remoteLocalRot = rawLocalRot & 3
         self.usbUseScrcpyFallback = try c.decodeIfPresent(Bool.self, forKey: .usbUseScrcpyFallback) ?? false
         self.wifiFullUseScrcpy = try c.decodeIfPresent(Bool.self, forKey: .wifiFullUseScrcpy) ?? false
+        self.adaptiveBitrate = try c.decodeIfPresent(Bool.self, forKey: .adaptiveBitrate) ?? true
+        self.multicastEnabled = try c.decodeIfPresent(Bool.self, forKey: .multicastEnabled) ?? false
+        let rawGroup = (try c.decodeIfPresent(String.self, forKey: .multicastGroup) ?? defaultMulticastGroup)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.multicastGroup = isValidMulticastIPv4(rawGroup) ? rawGroup : defaultMulticastGroup
+        let rawVidPort = try c.decodeIfPresent(Int.self, forKey: .multicastVideoPort) ?? Int(defaultMulticastVideoPort)
+        let rawAudPort = try c.decodeIfPresent(Int.self, forKey: .multicastAudioPort) ?? Int(defaultMulticastAudioPort)
+        self.multicastVideoPort = (rawVidPort > 0 && rawVidPort <= 65535) ? rawVidPort : Int(defaultMulticastVideoPort)
+        self.multicastAudioPort = (rawAudPort > 0 && rawAudPort <= 65535) ? rawAudPort : Int(defaultMulticastAudioPort)
     }
 
     var resolvedMode: ConnectionMode {

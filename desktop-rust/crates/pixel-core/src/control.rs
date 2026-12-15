@@ -1,4 +1,5 @@
 use crate::adb_usb::AdbByteStream;
+use std::net::Ipv4Addr;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -6,6 +7,7 @@ pub const CTRL_MAGIC: u32 = 0x55445043; // "UDPC"
 pub const REPLY_CLIPBOARD: u32 = 0x55445052; // "UDPR"
 pub const REPLY_PONG: u32 = 0x55445050; // "UDPP"
 pub const REPLY_AUDIO_STATUS: u32 = 0x55445045; // "UDPE"
+pub const REPLY_TRANSPORT_STATS: u32 = 0x55445054; // "UDPT"
 
 pub const CMD_DOWN: i32 = 1;
 pub const CMD_MOVE: i32 = 2;
@@ -29,6 +31,13 @@ pub const CMD_SET_VM_DISPLAY: i32 = 19;
 pub const CMD_SET_AUDIO_CONFIG: i32 = 20;
 pub const CMD_SET_AUDIO_SYNC_OFFSET: i32 = 21;
 pub const CMD_SET_ORIENTATION: i32 = 22;
+pub const CMD_RECEIVER_STATUS: i32 = 23;
+pub const CMD_NACK_IDR: i32 = 24;
+pub const CMD_SET_MULTICAST: i32 = 25;
+
+pub const FEC_LEVEL_LEAN: u8 = 0;
+pub const FEC_LEVEL_NORMAL: u8 = 1;
+pub const FEC_LEVEL_HIGH: u8 = 2;
 
 pub const AUDIO_MODE_SOURCE_ONLY: u8 = 0;
 pub const AUDIO_MODE_SYNC_BOTH: u8 = 1;
@@ -87,6 +96,54 @@ impl AudioStatus {
             _ => "Chưa kích hoạt",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransportStats {
+    pub applied_bitrate_kbps: u32,
+    pub fec_level: u8,
+    pub nack_retransmits_total: u32,
+    pub multicast_active: bool,
+    pub multicast_video_port: u16,
+    pub pacing_us_per_pkt: u8,
+    pub multicast_group_ipv4_be: u32,
+}
+
+impl TransportStats {
+    pub fn from_words(w0: u32, w1: u32, w2: u32, w3: u32) -> Self {
+        Self {
+            applied_bitrate_kbps: w0,
+            fec_level: (w1 & 0xFF) as u8,
+            nack_retransmits_total: (w1 >> 8) & 0x00FF_FFFF,
+            multicast_active: (w2 & 0x01) != 0,
+            multicast_video_port: ((w2 >> 8) & 0xFFFF) as u16,
+            pacing_us_per_pkt: ((w2 >> 24) & 0xFF) as u8,
+            multicast_group_ipv4_be: w3,
+        }
+    }
+
+    pub fn fec_label(&self) -> &'static str {
+        match self.fec_level {
+            FEC_LEVEL_LEAN => "Lean",
+            FEC_LEVEL_HIGH => "High",
+            _ => "Norm",
+        }
+    }
+
+    pub fn multicast_group_str(&self) -> String {
+        if self.multicast_group_ipv4_be == 0 {
+            String::new()
+        } else {
+            Ipv4Addr::from(self.multicast_group_ipv4_be).to_string()
+        }
+    }
+}
+
+pub fn parse_ipv4_be(ip: &str) -> u32 {
+    ip.trim()
+        .parse::<Ipv4Addr>()
+        .map(u32::from)
+        .unwrap_or(0)
 }
 
 const RING_SIZE: usize = 256;
@@ -192,6 +249,7 @@ pub trait ControlListener: Send + Sync {
     fn on_pong(&self, seq: i32);
     fn on_disconnected(&self);
     fn on_audio_status(&self, _status: AudioStatus) {}
+    fn on_transport_stats(&self, _stats: TransportStats) {}
 }
 
 struct SharedState {
@@ -320,6 +378,19 @@ impl ControlClient {
                         let status = AudioStatus::from_words(w0, w1, w2, w3);
                         if let Some(l) = &listener {
                             l.on_audio_status(status);
+                        }
+                    } else if magic == REPLY_TRANSPORT_STATS {
+                        let mut words = [0u8; 16];
+                        if r_stream.read_exact(&mut words).is_err() {
+                            break;
+                        }
+                        let w0 = u32::from_be_bytes(words[0..4].try_into().unwrap());
+                        let w1 = u32::from_be_bytes(words[4..8].try_into().unwrap());
+                        let w2 = u32::from_be_bytes(words[8..12].try_into().unwrap());
+                        let w3 = u32::from_be_bytes(words[12..16].try_into().unwrap());
+                        let stats = TransportStats::from_words(w0, w1, w2, w3);
+                        if let Some(l) = &listener {
+                            l.on_transport_stats(stats);
                         }
                     } else {
                         break;
@@ -469,6 +540,51 @@ impl ControlClient {
         );
     }
 
+    pub fn send_receiver_status(
+        &self,
+        loss_permille: u16,
+        fec_permille: u16,
+        jitter_ms: u16,
+        rtt_ms: u16,
+        nack_delta: u16,
+        adaptive_enabled: bool,
+    ) {
+        let p1 = ((loss_permille as u32) & 0xFFFF) | (((fec_permille as u32) & 0xFFFF) << 16);
+        let p2 = ((jitter_ms as u32) & 0xFFFF) | (((rtt_ms as u32) & 0xFFFF) << 16);
+        let receiver_flags: u32 = if adaptive_enabled { 1 } else { 0 };
+        let p3 = ((nack_delta as u32) & 0xFFFF) | ((receiver_flags & 0xFFFF) << 16);
+        self.enqueue(
+            CMD_RECEIVER_STATUS,
+            p1 as i32,
+            p2 as i32,
+            p3 as i32,
+            None,
+        );
+    }
+
+    pub fn send_nack_idr(&self, frame_seq: u32, base_frag_idx: u16, missing_mask32: u32) {
+        self.enqueue(
+            CMD_NACK_IDR,
+            frame_seq as i32,
+            base_frag_idx as i32,
+            missing_mask32 as i32,
+            None,
+        );
+    }
+
+    pub fn send_set_multicast(
+        &self,
+        enable: bool,
+        group_ipv4_be: u32,
+        video_port: u16,
+        audio_port: u16,
+    ) {
+        let p1 = if enable { 1 } else { 0 };
+        let p2 = group_ipv4_be as i32;
+        let p3 = ((video_port as u32) & 0xFFFF) | (((audio_port as u32) & 0xFFFF) << 16);
+        self.enqueue(CMD_SET_MULTICAST, p1, p2, p3 as i32, None);
+    }
+
     fn send_text_cmd(&self, cmd: i32, text: &str) {
         if text.is_empty() {
             return;
@@ -585,5 +701,86 @@ mod tests {
         assert_eq!(st.capture_backend, 2);
         assert_eq!(st.sync_delay_ms, 65);
         assert_eq!(st.source_rotation, 2);
+    }
+
+    #[test]
+    fn v5_aeron_commands_and_transport_stats_roundtrip() {
+        let loss_pm = 15u16;
+        let fec_pm = 120u16;
+        let jitter_ms = 22u16;
+        let rtt_ms = 48u16;
+        let nack_delta = 3u16;
+        let p1_sm = ((loss_pm as u32) & 0xFFFF) | (((fec_pm as u32) & 0xFFFF) << 16);
+        let p2_sm = ((jitter_ms as u32) & 0xFFFF) | (((rtt_ms as u32) & 0xFFFF) << 16);
+        let p3_sm = ((nack_delta as u32) & 0xFFFF) | (1u32 << 16);
+
+        let group_be = parse_ipv4_be("239.255.42.1");
+        assert_eq!(group_be, 0xEFFF_2A01);
+        let p3_mcast = (5600u32 & 0xFFFF) | ((5601u32 & 0xFFFF) << 16);
+
+        let events = vec![
+            ControlEvent { seq: 1, cmd: CMD_RECEIVER_STATUS, p1: p1_sm as i32, p2: p2_sm as i32, p3: p3_sm as i32, text: None },
+            ControlEvent { seq: 2, cmd: CMD_NACK_IDR, p1: 77, p2: 4, p3: 0b1011, text: None },
+            ControlEvent { seq: 3, cmd: CMD_SET_MULTICAST, p1: 1, p2: group_be as i32, p3: p3_mcast as i32, text: None },
+        ];
+        let mut wire = Vec::new();
+        ControlEventRing::serialize(&events, &mut wire);
+        assert_eq!(wire.len(), 72);
+        assert_eq!(i32::from_be_bytes(wire[8..12].try_into().unwrap()), CMD_RECEIVER_STATUS);
+        assert_eq!(i32::from_be_bytes(wire[12..16].try_into().unwrap()), p1_sm as i32);
+        assert_eq!(i32::from_be_bytes(wire[32..36].try_into().unwrap()), CMD_NACK_IDR);
+        assert_eq!(i32::from_be_bytes(wire[44..48].try_into().unwrap()), 0b1011);
+        assert_eq!(i32::from_be_bytes(wire[56..60].try_into().unwrap()), CMD_SET_MULTICAST);
+        assert_eq!(u32::from_be_bytes(wire[64..68].try_into().unwrap()), 0xEFFF_2A01);
+
+        let w0 = 6400u32;
+        let w1 = (FEC_LEVEL_HIGH as u32) | ((42u32 & 0xFF_FFFF) << 8);
+        let w2 = 1u32 | ((5600u32 & 0xFFFF) << 8) | ((140u32 & 0xFF) << 24);
+        let w3 = 0xEFFF_2A01u32;
+        let ts = TransportStats::from_words(w0, w1, w2, w3);
+        assert_eq!(ts.applied_bitrate_kbps, 6400);
+        assert_eq!(ts.fec_level, FEC_LEVEL_HIGH);
+        assert_eq!(ts.fec_label(), "High");
+        assert_eq!(ts.nack_retransmits_total, 42);
+        assert!(ts.multicast_active);
+        assert_eq!(ts.multicast_video_port, 5600);
+        assert_eq!(ts.pacing_us_per_pkt, 140);
+        assert_eq!(ts.multicast_group_ipv4_be, 0xEFFF_2A01);
+        assert_eq!(ts.multicast_group_str(), "239.255.42.1");
+
+        // Also test Stream reader decoding REPLY_TRANSPORT_STATS
+        let (c_sock, mut s_sock) = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = l.local_addr().unwrap();
+            let c = std::net::TcpStream::connect(a).unwrap();
+            let (s, _) = l.accept().unwrap();
+            (c, s)
+        };
+        use std::io::Write;
+        let mut reply = Vec::with_capacity(20);
+        reply.extend_from_slice(&REPLY_TRANSPORT_STATS.to_be_bytes());
+        reply.extend_from_slice(&w0.to_be_bytes());
+        reply.extend_from_slice(&w1.to_be_bytes());
+        reply.extend_from_slice(&w2.to_be_bytes());
+        reply.extend_from_slice(&w3.to_be_bytes());
+        s_sock.write_all(&reply).unwrap();
+        s_sock.flush().unwrap();
+
+        struct L { tx: std::sync::mpsc::Sender<TransportStats> }
+        impl ControlListener for L {
+            fn on_clipboard(&self, _text: String) {}
+            fn on_pong(&self, _seq: i32) {}
+            fn on_disconnected(&self) {}
+            fn on_transport_stats(&self, stats: TransportStats) {
+                let _ = self.tx.send(stats);
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stream = crate::adb_usb::HostAdbStream::from_tcp(c_sock).unwrap();
+        let client = ControlClient::start(AdbByteStream::Host(stream), Some(Arc::new(L { tx })));
+        let got = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(got, ts);
+        drop(s_sock);
+        client.send_stop_and_close();
     }
 }

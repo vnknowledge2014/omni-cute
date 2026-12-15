@@ -8,7 +8,10 @@ use pixel_core::audio_proto::{
     AudioHeader, AudioListener, ImaAdpcm, StreamAudioReceiver, UdpAudioReceiver,
 };
 use pixel_core::continuity::{ContinuityPeer, CONTINUITY_DEFAULT_PORT};
-use pixel_core::control::{AudioStatus, ControlClient, ControlListener};
+use pixel_core::control::{
+    parse_ipv4_be, AudioStatus, ControlClient, ControlEvent, ControlEventRing, ControlListener,
+    TransportStats, CMD_NACK_IDR, CMD_RECEIVER_STATUS, CMD_SET_MULTICAST, FEC_LEVEL_HIGH,
+};
 use pixel_core::coord::{
     compute_video_rect, map_touch_rotated, rotate_scroll_delta, DEFAULT_VM_SNAP_TOLERANCE,
 };
@@ -16,7 +19,11 @@ use pixel_core::discovery::{
     local_ipv4_for_target, probe_tcp_port, scan_local_subnet_5555, start_mdns_discovery, DeviceStore,
 };
 use pixel_core::qr::{build_adb_qr_payload, generate_qr_matrix};
-use pixel_core::video::{StreamVideoReceiver, UdpVideoReceiver, VideoListener, VideoTelemetry};
+use pixel_core::video::{
+    StreamVideoReceiver, UdpVideoReceiver, VideoListener, VideoTelemetry,
+    DEFAULT_MULTICAST_GROUP, FLAG_CONFIG, FLAG_KEYFRAME, FLAG_RETRANSMIT, HEADER_SIZE,
+    MAGIC_VIDEO,
+};
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,10 +57,10 @@ pub fn try_run_cli(args: &[String]) -> Option<i32> {
 
 fn print_help() {
     println!(
-        "Pixel Mirror + Continuity v0.3.0 (Rust Multi-GPU HW + Pure-Rust USB/Wi-Fi ADB + Audio + Continuity)\n\
+        "Pixel Mirror + Continuity v0.4.0 (Rust Multi-GPU HW + Pure-Rust USB/Wi-Fi ADB + Aeron v5.0 + Continuity)\n\
          Usage:\n\
          \tpixel-mirror                             Launch GUI dashboard & mirror (wgpu)\n\
-         \tpixel-mirror --check                     Verify HW/SW decoder, crypto, FEC, ADPCM, QR & coord\n\
+         \tpixel-mirror --check                     Verify HW/SW decoder, crypto, Aeron v5.0 (SM/NAK/MCAST), ADPCM, QR & coord\n\
          \tpixel-mirror gpu-info                    List onboard iGPU, discrete dGPU & video decoder\n\
          \tpixel-mirror scan                        Scan USB ADB + LAN :5555 + mDNS for Android devices\n\
          \tpixel-mirror ls <ip[:port]> [dir]        List files over ADB sync LIST\n\
@@ -129,10 +136,145 @@ fn cmd_check() -> i32 {
         eprintln!("FAIL IMA-ADPCM check");
         return 1;
     }
+
+    // Aeron v5.0 Transport check: CMD 23/24/25 wire, UDPT decode, Selective IDR NAK + FLAG_RETRANSMIT, Multicast bind
+    let group_be = parse_ipv4_be(DEFAULT_MULTICAST_GROUP);
+    if group_be != 0xEFFF_2A01 {
+        eprintln!("FAIL Aeron multicast group BE parse");
+        return 1;
+    }
+    let mut wire = Vec::new();
+    ControlEventRing::serialize(
+        &[
+            ControlEvent {
+                seq: 1,
+                cmd: CMD_RECEIVER_STATUS,
+                p1: 0,
+                p2: 12,
+                p3: 1 << 16,
+                text: None,
+            },
+            ControlEvent {
+                seq: 2,
+                cmd: CMD_NACK_IDR,
+                p1: 10,
+                p2: 1,
+                p3: 0b10,
+                text: None,
+            },
+            ControlEvent {
+                seq: 3,
+                cmd: CMD_SET_MULTICAST,
+                p1: 1,
+                p2: group_be as i32,
+                p3: (5600u32 | (5601u32 << 16)) as i32,
+                text: None,
+            },
+        ],
+        &mut wire,
+    );
+    if wire.len() != 72 {
+        eprintln!("FAIL Aeron UDPC command serialization len={}", wire.len());
+        return 1;
+    }
+    let udpt = TransportStats::from_words(
+        6400,
+        (FEC_LEVEL_HIGH as u32) | (7u32 << 8),
+        1u32 | (5600u32 << 8) | (120u32 << 24),
+        group_be,
+    );
+    if udpt.applied_bitrate_kbps != 6400
+        || udpt.fec_level != FEC_LEVEL_HIGH
+        || udpt.nack_retransmits_total != 7
+        || !udpt.multicast_active
+        || udpt.multicast_video_port != 5600
+        || udpt.pacing_us_per_pkt != 120
+    {
+        eprintln!("FAIL Aeron UDPT TransportStats decode");
+        return 1;
+    }
+
+    struct CheckVidListener {
+        nack_hits: AtomicU64,
+        status_hits: AtomicU64,
+        emitted: AtomicU64,
+    }
+    impl VideoListener for CheckVidListener {
+        fn on_annexb_frame(&self, _d: &[u8], _w: i32, _h: i32, _c: bool, _k: bool) {
+            self.emitted.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_request_idr(&self) {}
+        fn on_telemetry(&self, _t: VideoTelemetry) {}
+        fn on_nack_idr(&self, frame_seq: u32, base_frag_idx: u16, missing_mask32: u32) {
+            if frame_seq == 1 && base_frag_idx == 1 && missing_mask32 == 0b1 {
+                self.nack_hits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn on_status_report(&self, _l: u16, _f: u16, _j: u16, _n: u16) {
+            self.status_hits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let cvl = Arc::new(CheckVidListener {
+        nack_hits: AtomicU64::new(0),
+        status_hits: AtomicU64::new(0),
+        emitted: AtomicU64::new(0),
+    });
+    let make_pkt = |frag: u16, flags: u8| -> Vec<u8> {
+        let mut p = Vec::with_capacity(HEADER_SIZE + 16);
+        p.extend_from_slice(&MAGIC_VIDEO.to_be_bytes());
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&frag.to_be_bytes());
+        p.extend_from_slice(&3u16.to_be_bytes());
+        p.push(flags);
+        p.push(1u8 << 4);
+        p.extend_from_slice(&16u16.to_be_bytes());
+        p.extend_from_slice(&928u16.to_be_bytes());
+        p.extend_from_slice(&1920u16.to_be_bytes());
+        p.extend_from_slice(&[0x55u8; 16]);
+        p
+    };
+    let mut vtest = UdpVideoReceiver::new_for_test(cvl.clone());
+    vtest.feed_raw_for_test(&make_pkt(0, FLAG_CONFIG | FLAG_KEYFRAME), 1_000_000_000);
+    vtest.feed_raw_for_test(&make_pkt(2, FLAG_CONFIG | FLAG_KEYFRAME), 1_001_000_000);
+    vtest.feed_raw_for_test(
+        &make_pkt(1, FLAG_CONFIG | FLAG_KEYFRAME | FLAG_RETRANSMIT),
+        1_005_000_000,
+    );
+    vtest.feed_raw_for_test(&[], 1_220_000_000);
+    if cvl.nack_hits.load(Ordering::Relaxed) != 1
+        || cvl.emitted.load(Ordering::Relaxed) != 1
+        || vtest.nack_recovered_total() != 1
+        || cvl.status_hits.load(Ordering::Relaxed) == 0
+    {
+        eprintln!("FAIL Aeron Selective IDR NAK / Status report self-check");
+        return 1;
+    }
+
+    struct DummyAud;
+    impl AudioListener for DummyAud {
+        fn on_audio_frame(&self, _h: AudioHeader, _p: &[i16]) {}
+    }
+    let mv = match UdpVideoReceiver::bind_multicast(DEFAULT_MULTICAST_GROUP, 0, "127.0.0.1", cvl) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("FAIL Multicast video bind: {e}");
+            return 1;
+        }
+    };
+    let ma = match UdpAudioReceiver::bind_multicast(DEFAULT_MULTICAST_GROUP, 0, "127.0.0.1", Arc::new(DummyAud)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("FAIL Multicast audio bind: {e}");
+            return 1;
+        }
+    };
+    mv.stop();
+    ma.stop();
+
     let store = DeviceStore::open_default();
     let saved = store.load_devices();
     println!(
-        "OK: pixel-mirror v0.3.0 verified (Decoder={}, hw={}, wgpuGPUs={}, ADB key={}, server.jar={} B, QR/ADPCM/RotCoord OK, {} saved device(s))",
+        "OK: pixel-mirror v0.4.0 verified (Decoder={}, hw={}, wgpuGPUs={}, ADB key={}, server.jar={} B, Aeron v5.0 NAK/SM/UDPT/MCAST + QR/ADPCM/RotCoord OK, {} saved device(s))",
         dec.backend_label(),
         dec.is_hardware_accelerated(),
         gpus.len(),
@@ -603,7 +745,7 @@ fn cmd_live_probe(args: &[String]) -> i32 {
     let _ = session.exec_shell(&format!("rm -f {probe_path}"), Duration::from_secs(2));
     println!("      PASS sync SEND/LIST/RECV verified.");
 
-    println!("[3/7] Pushing embedded udp-mirror-server.jar v4.0 & starting stream...");
+    println!("[3/7] Pushing embedded udp-mirror-server.jar v5.0 & starting stream...");
     let _ = session.exec_shell("pkill -f local.mike.udpmirror.Server || true", Duration::from_secs(3));
     if let Err(e) = session.push_file_sync(EMBEDDED_SERVER_JAR, "/data/local/tmp/udp-mirror-server.jar", 0o644) {
         eprintln!("FAIL push server jar: {e}");
@@ -655,6 +797,22 @@ fn cmd_live_probe(args: &[String]) -> i32 {
             }
         }
         fn on_telemetry(&self, _t: VideoTelemetry) {}
+        fn on_nack_idr(&self, frame_seq: u32, base_frag_idx: u16, missing_mask32: u32) {
+            if let Some(cc) = self.ctrl_ref.lock().unwrap().as_ref() {
+                cc.send_nack_idr(frame_seq, base_frag_idx, missing_mask32);
+            }
+        }
+        fn on_status_report(
+            &self,
+            loss_permille: u16,
+            fec_permille: u16,
+            jitter_ms: u16,
+            nack_delta: u16,
+        ) {
+            if let Some(cc) = self.ctrl_ref.lock().unwrap().as_ref() {
+                cc.send_receiver_status(loss_permille, fec_permille, jitter_ms, 0, nack_delta, true);
+            }
+        }
     }
 
     struct AL {
@@ -712,7 +870,7 @@ fn cmd_live_probe(args: &[String]) -> i32 {
         let local_ip = local_ipv4_for_target(target_ip_opt.as_deref().unwrap_or(""));
         println!("      Target UDP stream: {local_ip} video={vid_port} audio={aud_port}");
         format!(
-            "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server {local_ip} {vid_port} localabstract:{sock_name} 1440 4000000 60 0 audio_port={aud_port} audio_mode={audio_mode},0,25,4"
+            "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server {local_ip} {vid_port} localabstract:{sock_name} 1440 4000000 60 0 audio_port={aud_port} audio_mode={audio_mode},0,25,4 abr=1"
         )
     };
 

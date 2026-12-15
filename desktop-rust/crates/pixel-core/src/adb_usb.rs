@@ -48,7 +48,7 @@ pub struct HostAdbStream {
 }
 
 impl HostAdbStream {
-    fn from_tcp(sock: TcpStream) -> io::Result<Arc<Self>> {
+    pub(crate) fn from_tcp(sock: TcpStream) -> io::Result<Arc<Self>> {
         let _ = sock.set_nodelay(true);
         let _ = sock.set_read_timeout(None);
         let _ = sock.set_write_timeout(Some(Duration::from_secs(10)));

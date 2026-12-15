@@ -7,20 +7,20 @@ import QuartzCore
 
 // MARK: - Protocol Constants
 
-private let udpMagicVideo: UInt32 = 0x5544504D // "UDPM"
+let udpMagicVideo: UInt32 = 0x5544504D // "UDPM"
 private let udpStreamMagicVideo: UInt32 = 0x55445056 // "UDPV"
-private let udpMagicCtrl: UInt32 = 0x55445043  // "UDPC"
+let udpMagicCtrl: UInt32 = 0x55445043  // "UDPC"
 private let replyMagicHello: UInt32 = 0x55445041     // "UDPA"
 private let replyMagicClipboard: UInt32 = 0x55445052 // "UDPR"
 private let replyMagicPong: UInt32 = 0x55445050      // "UDPP"
 private let replyMagicAudioStatus: UInt32 = 0x55445045 // "UDPE"
 
-private let headerSize = 20
+let headerSize = 20
 private let streamVideoHeaderSize = 18
-private let maxChunkSize = 1340
-private let flagConfig: UInt8 = 0x01
-private let flagKeyFrame: UInt8 = 0x02
-private let flagFEC: UInt8 = 0x04
+let maxChunkSize = 1340
+let flagConfig: UInt8 = 0x01
+let flagKeyFrame: UInt8 = 0x02
+let flagFEC: UInt8 = 0x04
 
 let cmdDown: UInt32 = 1
 let cmdMove: UInt32 = 2
@@ -228,6 +228,9 @@ final class VideoReassemblySlot {
     var videoHeight: Int = 0
     var createdAt: UInt64 = 0
     var dataReceivedCount: Int = 0
+    var nackCount: Int = 0
+    var lastNackNs: UInt64 = 0
+    var hadRetransmit: Bool = false
 
     private func ensureCapacity(chunks: Int) {
         guard chunks > maxChunks else { return }
@@ -262,6 +265,9 @@ final class VideoReassemblySlot {
         createdAt = 0
         dataReceivedCount = 0
         fecPresentMask = 0
+        nackCount = 0
+        lastNackNs = 0
+        hadRetransmit = false
     }
 
     func begin(
@@ -295,10 +301,13 @@ final class VideoReassemblySlot {
         self.createdAt = createdAt
         self.dataReceivedCount = 0
         self.fecPresentMask = 0
+        self.nackCount = 0
+        self.lastNackNs = 0
+        self.hadRetransmit = false
         self.state = .assembling
     }
 
-    func storeDataChunk(fragIdx: Int, from packetBuf: [UInt8], offset: Int, length: Int) {
+    func storeDataChunk(fragIdx: Int, from packetBuf: [UInt8], offset: Int, length: Int, isRetransmit: Bool = false) {
         guard fragIdx >= 0, fragIdx < dataCount, length > 0, length <= maxChunkSize else { return }
         guard offset >= 0, offset + length <= packetBuf.count else { return }
         let dstOff = fragIdx * maxChunkSize
@@ -312,7 +321,51 @@ final class VideoReassemblySlot {
         if chunkPresent[fragIdx] == 0 {
             chunkPresent[fragIdx] = 1
             dataReceivedCount += 1
+            if isRetransmit {
+                hadRetransmit = true
+            }
         }
+    }
+
+    func canFinishViaXorFec() -> Bool {
+        let missingTotal = dataCount - dataReceivedCount
+        if missingTotal <= 0 { return true }
+        let groups = max(1, min(4, fecCount))
+        if missingTotal > groups { return false }
+        for g in 0..<groups {
+            var missingInGroup = 0
+            var idx = g
+            while idx < dataCount {
+                if chunkPresent[idx] == 0 {
+                    missingInGroup += 1
+                    if missingInGroup > 1 { return false }
+                }
+                idx += groups
+            }
+        }
+        return true
+    }
+
+    func firstMissingBitmap32() -> (baseFragIdx: UInt32, mask: UInt32, missingCount: Int)? {
+        let missingTotal = dataCount - dataReceivedCount
+        guard missingTotal >= 1 && missingTotal <= 32 else { return nil }
+        var firstMissing = -1
+        for i in 0..<dataCount {
+            if chunkPresent[i] == 0 {
+                firstMissing = i
+                break
+            }
+        }
+        guard firstMissing >= 0 else { return nil }
+        var mask: UInt32 = 0
+        let limit = min(32, dataCount - firstMissing)
+        for k in 0..<limit {
+            if chunkPresent[firstMissing + k] == 0 {
+                mask |= (UInt32(1) << k)
+            }
+        }
+        guard mask != 0 else { return nil }
+        return (UInt32(firstMissing), mask, missingTotal)
     }
 
     func storeFecChunk(groupIdx: Int, lenXor: Int, from packetBuf: [UInt8], offset: Int, length: Int) {
@@ -700,11 +753,13 @@ struct UDPTelemetry: Sendable {
     let fps: Int
     let mbps: Double
     let fecRecovered: UInt64
+    let nackRecovered: UInt64
     let droppedFrames: UInt64
     let corruptGaps: UInt64
     let deliveredFrames: UInt64
     let videoWidth: Int
     let videoHeight: Int
+    let jitterMs: Int
 }
 
 protocol VideoReceiverProtocol: AnyObject {
@@ -913,8 +968,12 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
     private static let ringMask: UInt32 = 15
 
     let localPort: UInt16
+    let isMulticast: Bool
     private let sockFD: Int32
+    private let stateLock = NSLock()
     private var running = true
+    private var loopStarted = false
+    private let loopDoneSem = DispatchSemaphore(value: 0)
     private let assembler = H264SampleAssembler()
 
     // Pre-allocated 16-slot ring buffer + zero-alloc scratch buffers
@@ -923,16 +982,28 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
 
     private var lastDeliveredSeq: UInt32 = 0
 
-    // Telemetry
+    // Telemetry & Aeron Status SM
     private var framesInWindow = 0
     private var bytesInWindow = 0
     private var deliveredTotal: UInt64 = 0
     private var fecTotal: UInt64 = 0
     private var droppedTotal: UInt64 = 0
+    private(set) var nackRecoveredTotal: UInt64 = 0
     private(set) var corruptGapsPrevented: UInt64 = 0
     private var lastStatsNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     private var lastVidW = 0
     private var lastVidH = 0
+
+    // 200ms Receiver Status Metrics + EWMA Jitter
+    private var deliveredInStatusWin: UInt64 = 0
+    private var droppedInStatusWin: UInt64 = 0
+    private var fecInStatusWin: UInt64 = 0
+    private var nackSentInStatusWin: Int = 0
+    private var lastStatusReportNs: UInt64 = 0
+    private var highestSeenFrameSeq: UInt32 = 0
+    private var lastFrameFirstSeenNs: UInt64 = 0
+    private var lastFrameIntervalNs: UInt64 = 0
+    private var ewmaJitterNs: Double = 0.0
 
     var onSampleBuffer: ((CMSampleBuffer, Int, Int) -> Void)? {
         didSet { assembler.onSampleBuffer = onSampleBuffer }
@@ -941,27 +1012,33 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
         didSet { assembler.onRequestIDR = onRequestIDR }
     }
     var onTelemetry: ((UDPTelemetry) -> Void)?
+    var onNackIDR: ((_ frameSeq: UInt32, _ baseFragIdx: UInt32, _ missingMask32: UInt32) -> Void)?
+    var onStatusReport: ((_ lossPermille: Int, _ fecPermille: Int, _ jitterMs: Int, _ nackDelta: Int) -> Void)?
 
-    init?(bindSocket: Bool = true) {
+    init?(bindSocket: Bool = true, port: UInt16 = 0) {
         if !bindSocket {
             self.sockFD = -1
             self.localPort = 0
+            self.isMulticast = false
             return
         }
 
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
 
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
         var rcvBuf: Int32 = 4 * 1024 * 1024
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
 
-        var tv = timeval(tv_sec: 0, tv_usec: 15_000)
+        var tv = timeval(tv_sec: 0, tv_usec: 10_000)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
+        addr.sin_port = port.bigEndian
         addr.sin_addr = in_addr(s_addr: INADDR_ANY)
 
         let bindRes = withUnsafePointer(to: &addr) { ptr in
@@ -988,17 +1065,59 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
 
         self.sockFD = fd
         self.localPort = UInt16(bigEndian: boundAddr.sin_port)
+        self.isMulticast = false
+    }
+
+    init?(multicastGroup: String, port: UInt16 = defaultMulticastVideoPort, ifaceIP: String = "") {
+        guard let fd = MulticastSocketHelper.bindMulticastUDP(
+            groupIP: multicastGroup,
+            port: port,
+            ifaceIP: ifaceIP,
+            rcvBufBytes: 4 * 1024 * 1024
+        ) else {
+            return nil
+        }
+
+        var tv = timeval(tv_sec: 0, tv_usec: 10_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gsRes = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                getsockname(fd, sockPtr, &boundLen)
+            }
+        }
+
+        self.sockFD = fd
+        self.localPort = (gsRes == 0 && boundAddr.sin_port != 0) ? UInt16(bigEndian: boundAddr.sin_port) : port
+        self.isMulticast = true
     }
 
     func start() {
+        stateLock.lock()
+        loopStarted = true
+        stateLock.unlock()
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             self?.receiveLoop()
         }
     }
 
     func stop() {
+        stateLock.lock()
+        if !running {
+            stateLock.unlock()
+            return
+        }
         running = false
+        let started = loopStarted
+        stateLock.unlock()
+
         if sockFD >= 0 {
+            Darwin.shutdown(sockFD, SHUT_RDWR)
+            if started {
+                _ = loopDoneSem.wait(timeout: .now() + .milliseconds(120))
+            }
             close(sockFD)
         }
     }
@@ -1009,74 +1128,97 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
 
     func feedRawPacketForTest(_ packet: [UInt8], nowNs: UInt64) {
         if packet.count > headerSize {
-            let magic = readUInt32BE(packet, 0)
-            if magic == udpMagicVideo {
-                let frameSeq = readUInt32BE(packet, 4)
-                let fragIdx = Int(readUInt16BE(packet, 8))
-                let dataCount = Int(readUInt16BE(packet, 10))
-                let flags = packet[12]
-                let fecCount = max(1, min(4, Int((packet[13] >> 4) & 0x0F)))
-                let payloadLen = Int(readUInt16BE(packet, 14))
-                let vidW = Int(readUInt16BE(packet, 16))
-                let vidH = Int(readUInt16BE(packet, 18))
-
-                handlePacket(
-                    frameSeq: frameSeq,
-                    fragIdx: fragIdx,
-                    dataCount: dataCount,
-                    fecCount: fecCount,
-                    flags: flags,
-                    payloadLen: payloadLen,
-                    vidW: vidW,
-                    vidH: vidH,
-                    packetBuf: packet,
-                    packetLen: packet.count,
-                    nowNs: nowNs
-                )
-            }
+            processDatagramPacket(packet, length: packet.count, nowNs: nowNs)
         }
         pruneStaleBuckets(nowNs: nowNs)
+        emitStatusReportIfDue(nowNs: nowNs)
+    }
+
+    private func isRunning() -> Bool {
+        stateLock.lock()
+        let r = running
+        stateLock.unlock()
+        return r
+    }
+
+    private func processDatagramPacket(_ packet: [UInt8], length n: Int, nowNs: UInt64) {
+        guard n > headerSize else { return }
+        let magic = readUInt32BE(packet, 0)
+        guard magic == udpMagicVideo else { return }
+
+        let frameSeq = readUInt32BE(packet, 4)
+        let fragIdx = Int(readUInt16BE(packet, 8))
+        let dataCount = Int(readUInt16BE(packet, 10))
+        let flags = packet[12]
+        let fecCount = max(1, min(4, Int((packet[13] >> 4) & 0x0F)))
+        let payloadLen = Int(readUInt16BE(packet, 14))
+        let vidW = Int(readUInt16BE(packet, 16))
+        let vidH = Int(readUInt16BE(packet, 18))
+
+        bytesInWindow += n
+        handlePacket(
+            frameSeq: frameSeq,
+            fragIdx: fragIdx,
+            dataCount: dataCount,
+            fecCount: fecCount,
+            flags: flags,
+            payloadLen: payloadLen,
+            vidW: vidW,
+            vidH: vidH,
+            packetBuf: packet,
+            packetLen: n,
+            nowNs: nowNs
+        )
     }
 
     private func receiveLoop() {
+        defer { loopDoneSem.signal() }
         var buf = [UInt8](repeating: 0, count: 2048)
 
-        while running {
+        while isRunning() {
             let n = recv(sockFD, &buf, buf.count, 0)
             let nowNs = DispatchTime.now().uptimeNanoseconds
 
-            if n > headerSize {
-                let magic = readUInt32BE(buf, 0)
-                if magic == udpMagicVideo {
-                    let frameSeq = readUInt32BE(buf, 4)
-                    let fragIdx = Int(readUInt16BE(buf, 8))
-                    let dataCount = Int(readUInt16BE(buf, 10))
-                    let flags = buf[12]
-                    let fecCount = max(1, min(4, Int((buf[13] >> 4) & 0x0F)))
-                    let payloadLen = Int(readUInt16BE(buf, 14))
-                    let vidW = Int(readUInt16BE(buf, 16))
-                    let vidH = Int(readUInt16BE(buf, 18))
+            if n > 0 {
+                processDatagramPacket(buf, length: n, nowNs: nowNs)
 
-                    bytesInWindow += n
-                    handlePacket(
-                        frameSeq: frameSeq,
-                        fragIdx: fragIdx,
-                        dataCount: dataCount,
-                        fecCount: fecCount,
-                        flags: flags,
-                        payloadLen: payloadLen,
-                        vidW: vidW,
-                        vidH: vidH,
-                        packetBuf: buf,
-                        packetLen: n,
-                        nowNs: nowNs
-                    )
+                var burst = 1
+                while isRunning() && burst < aeronBurstDrainMax {
+                    let bn = recv(sockFD, &buf, buf.count, MSG_DONTWAIT)
+                    if bn > 0 {
+                        burst += 1
+                        let bNowNs = DispatchTime.now().uptimeNanoseconds
+                        processDatagramPacket(buf, length: bn, nowNs: bNowNs)
+                    } else {
+                        if bn < 0 && errno == EINTR { continue }
+                        break
+                    }
                 }
             }
 
-            pruneStaleBuckets(nowNs: nowNs)
-            emitTelemetryIfDue(nowNs: nowNs)
+            let tickNowNs = DispatchTime.now().uptimeNanoseconds
+            pruneStaleBuckets(nowNs: tickNowNs)
+            emitStatusReportIfDue(nowNs: tickNowNs)
+            emitTelemetryIfDue(nowNs: tickNowNs)
         }
+    }
+
+    private func recordFrameArrivalJitter(frameSeq: UInt32, nowNs: UInt64) {
+        guard frameSeq > highestSeenFrameSeq else { return }
+        if highestSeenFrameSeq != 0 && frameSeq == highestSeenFrameSeq &+ 1 && nowNs >= lastFrameFirstSeenNs {
+            let intervalNs = nowNs &- lastFrameFirstSeenNs
+            if intervalNs > 0 && intervalNs < 80_000_000 {
+                if lastFrameIntervalNs != 0 {
+                    let diffNs = intervalNs >= lastFrameIntervalNs
+                        ? (intervalNs &- lastFrameIntervalNs)
+                        : (lastFrameIntervalNs &- intervalNs)
+                    ewmaJitterNs += (Double(diffNs) - ewmaJitterNs) * 0.25
+                }
+                lastFrameIntervalNs = intervalNs
+            }
+        }
+        lastFrameFirstSeenNs = nowNs
+        highestSeenFrameSeq = frameSeq
     }
 
     private func handlePacket(
@@ -1105,6 +1247,8 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
         }
         guard dataCount > 0, dataCount <= 1024 else { return }
 
+        recordFrameArrivalJitter(frameSeq: frameSeq, nowNs: nowNs)
+
         if slot.state == .empty {
             slot.begin(
                 frameSeq: frameSeq,
@@ -1121,6 +1265,7 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
             }
             if (flags & flagKeyFrame) != 0 {
                 droppedTotal += 1
+                droppedInStatusWin += 1
                 slot.begin(
                     frameSeq: frameSeq,
                     dataCount: dataCount,
@@ -1143,7 +1288,9 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
         }
 
         let bodyAvailable = packetLen - headerSize
-        if (flags & flagFEC) != 0 {
+        let isFecPacket = (flags & flagFEC) != 0
+        let isRetransmit = (flags & flagRetransmit) != 0
+        if isFecPacket {
             let groupIdx = fragIdx - dataCount
             if groupIdx >= 0 && groupIdx < slot.fecCount && bodyAvailable > 0 {
                 slot.storeFecChunk(
@@ -1157,7 +1304,13 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
         } else if fragIdx >= 0 && fragIdx < dataCount {
             let takeLen = min(payloadLen, bodyAvailable)
             if takeLen > 0 {
-                slot.storeDataChunk(fragIdx: fragIdx, from: packetBuf, offset: headerSize, length: takeLen)
+                slot.storeDataChunk(
+                    fragIdx: fragIdx,
+                    from: packetBuf,
+                    offset: headerSize,
+                    length: takeLen,
+                    isRetransmit: isRetransmit
+                )
             }
         }
 
@@ -1165,6 +1318,10 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
         if res.complete {
             if res.fecRecovered {
                 fecTotal += 1
+                fecInStatusWin += 1
+            }
+            if slot.hadRetransmit {
+                nackRecoveredTotal += 1
             }
 
             let isKey = (slot.flags & flagKeyFrame) != 0
@@ -1184,6 +1341,7 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
                     }
                     if clearedOlder > 0 {
                         droppedTotal += UInt64(clearedOlder)
+                        droppedInStatusWin += UInt64(clearedOlder)
                     }
                 }
 
@@ -1200,7 +1358,34 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
                     slot.createdAt = nowNs
                 }
             }
+        } else if (slot.flags & flagKeyFrame) != 0 {
+            let triggerOnFecOrLast: Bool
+            if isFecPacket {
+                let isLastFec = (fragIdx == dataCount + slot.fecCount - 1)
+                triggerOnFecOrLast = isLastFec || !slot.canFinishViaXorFec()
+            } else if fragIdx == dataCount - 1 {
+                triggerOnFecOrLast = !slot.canFinishViaXorFec()
+            } else {
+                triggerOnFecOrLast = false
+            }
+            maybeSendSelectiveIdrNak(for: slot, nowNs: nowNs, triggerOnFecOrLast: triggerOnFecOrLast)
         }
+    }
+
+    private func maybeSendSelectiveIdrNak(for slot: VideoReassemblySlot, nowNs: UInt64, triggerOnFecOrLast: Bool) {
+        guard slot.state == .assembling, (slot.flags & flagKeyFrame) != 0 else { return }
+        guard slot.nackCount < aeronIdrNakMaxRetries else { return }
+        if slot.lastNackNs != 0 && (nowNs < slot.lastNackNs || (nowNs &- slot.lastNackNs) < aeronIdrNakCooldownNs) {
+            return
+        }
+        let ageTrigger = (nowNs >= slot.createdAt) && ((nowNs &- slot.createdAt) >= aeronIdrNakDelayNs)
+        guard ageTrigger || triggerOnFecOrLast else { return }
+        guard let info = slot.firstMissingBitmap32() else { return }
+
+        slot.nackCount += 1
+        slot.lastNackNs = nowNs
+        nackSentInStatusWin += 1
+        onNackIDR?(slot.frameSeq, info.baseFragIdx, info.mask)
     }
 
     private func deliverAssembledFrame(totalLen: Int, vidW: Int, vidH: Int, isKeyHint: Bool) {
@@ -1212,6 +1397,7 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
         if assembler.processAnnexBFrame(frameScratch, length: totalLen, vidW: vidW, vidH: vidH, isKeyHint: isKeyHint) {
             framesInWindow += 1
             deliveredTotal += 1
+            deliveredInStatusWin += 1
         }
     }
 
@@ -1242,7 +1428,9 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
                 clearedCount += 1
             }
         }
-        droppedTotal += UInt64(max(1, clearedCount))
+        let d = UInt64(max(1, clearedCount))
+        droppedTotal += d
+        droppedInStatusWin += d
         corruptGapsPrevented += 1
         assembler.hasSyncedFirstIDR = false
         assembler.requestIDRLimited(nowNs: nowNs)
@@ -1253,6 +1441,9 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
         var hasStale = false
         var readyCount = 0
         for s in slots where s.state != .empty {
+            if (s.flags & flagKeyFrame) != 0 && s.state == .assembling && (nowNs &- s.createdAt) < staleCutoffNs {
+                maybeSendSelectiveIdrNak(for: s, nowNs: nowNs, triggerOnFecOrLast: false)
+            }
             if nowNs &- s.createdAt > staleCutoffNs {
                 hasStale = true
             }
@@ -1264,12 +1455,43 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
         triggerGapRecovery(nowNs: nowNs, preserveFreshIDRs: true)
     }
 
+    private func emitStatusReportIfDue(nowNs: UInt64) {
+        if lastStatusReportNs == 0 || nowNs < lastStatusReportNs {
+            lastStatusReportNs = nowNs
+            return
+        }
+        let elapsed = nowNs &- lastStatusReportNs
+        guard elapsed >= aeronStatusIntervalNs else { return }
+        lastStatusReportNs = nowNs
+
+        let total = deliveredInStatusWin + droppedInStatusWin
+        let lossPermille = total > 0 ? min(1000, Int((droppedInStatusWin * 1000) / total)) : 0
+        let fecPermille = total > 0 ? min(1000, Int((fecInStatusWin * 1000) / total)) : 0
+        let jitterMs = max(0, min(65535, Int((ewmaJitterNs / 1_000_000.0).rounded())))
+        let nackDelta = max(0, min(65535, nackSentInStatusWin))
+        if total == 0 {
+            ewmaJitterNs *= 0.8
+        }
+
+        deliveredInStatusWin = 0
+        droppedInStatusWin = 0
+        fecInStatusWin = 0
+        nackSentInStatusWin = 0
+
+        onStatusReport?(lossPermille, fecPermille, jitterMs, nackDelta)
+    }
+
     private func emitTelemetryIfDue(nowNs: UInt64) {
+        if lastStatsNs == 0 || nowNs < lastStatsNs {
+            lastStatsNs = nowNs
+            return
+        }
         let elapsed = nowNs &- lastStatsNs
         guard elapsed >= 1_000_000_000 else { return }
         let secs = Double(elapsed) / 1_000_000_000.0
         let fps = Int((Double(framesInWindow) / secs).rounded())
         let mbps = (Double(bytesInWindow) * 8.0) / (secs * 1_000_000.0)
+        let jitterMs = max(0, min(65535, Int((ewmaJitterNs / 1_000_000.0).rounded())))
         framesInWindow = 0
         bytesInWindow = 0
         lastStatsNs = nowNs
@@ -1278,11 +1500,13 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
             fps: fps,
             mbps: mbps,
             fecRecovered: fecTotal,
+            nackRecovered: nackRecoveredTotal,
             droppedFrames: droppedTotal,
             corruptGaps: corruptGapsPrevented,
             deliveredFrames: deliveredTotal,
             videoWidth: lastVidW,
-            videoHeight: lastVidH
+            videoHeight: lastVidH,
+            jitterMs: jitterMs
         )
         onTelemetry?(telem)
     }
@@ -1516,11 +1740,13 @@ final class StreamVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
                         fps: fps,
                         mbps: mbps,
                         fecRecovered: 0,
+                        nackRecovered: 0,
                         droppedFrames: 0,
                         corruptGaps: 0,
                         deliveredFrames: deliveredTotal,
                         videoWidth: lastVidW,
-                        videoHeight: lastVidH
+                        videoHeight: lastVidH,
+                        jitterMs: 0
                     ))
                 }
             }
@@ -1629,8 +1855,8 @@ final class ControlEventRing {
                     out[idx].p3 = UInt32(bitPattern: hClamped)
                     continue
                 }
-                if (ev.cmd == cmdKeepalive || ev.cmd == cmdRequestIDR) && last.cmd == ev.cmd {
-                    out[out.count - 1].seq = ev.seq
+                if (ev.cmd == cmdKeepalive || ev.cmd == cmdRequestIDR || ev.cmd == cmdReceiverStatus) && last.cmd == ev.cmd {
+                    out[out.count - 1] = ev
                     continue
                 }
             }
@@ -1876,6 +2102,7 @@ final class ADBControlClient: @unchecked Sendable {
     var onClipboardReceived: ((String) -> Void)?
     var onPongReceived: ((UInt32) -> Void)?
     var onAudioStatusReceived: ((RemoteAudioStatus) -> Void)?
+    var onTransportStatsReceived: ((AeronTransportStats) -> Void)?
 
     private init(sockFD: Int32) {
         self.sockFD = sockFD
@@ -2011,6 +2238,10 @@ final class ADBControlClient: @unchecked Sendable {
                 guard let payload = readExact(count: 16),
                       let status = parseUDPEAudioStatus(payload16: payload) else { break }
                 onAudioStatusReceived?(status)
+            } else if magic == replyMagicTransportStats {
+                guard let payload = readExact(count: 16),
+                      let stats = AeronTransportStats.parse(payload16: payload) else { break }
+                onTransportStatsReceived?(stats)
             } else {
                 break
             }
@@ -2194,6 +2425,40 @@ final class ADBControlClient: @unchecked Sendable {
         let m = UInt32(max(0, min(5, mode)))
         let p2: UInt32 = forceIgnoreApp ? 1 : 0
         sendPacket(cmd: cmdSetOrientation, p1: m, p2: p2, p3: 0)
+    }
+
+    func sendReceiverStatus(
+        lossPermille: Int,
+        fecPermille: Int,
+        jitterMs: Int,
+        rttMs: Int,
+        nackDelta: Int,
+        adaptiveEnabled: Bool
+    ) {
+        let loss = UInt32(max(0, min(65535, lossPermille)))
+        let fec = UInt32(max(0, min(65535, fecPermille)))
+        let jit = UInt32(max(0, min(65535, jitterMs)))
+        let rtt = UInt32(max(0, min(65535, rttMs)))
+        let nack = UInt32(max(0, min(65535, nackDelta)))
+        let abr: UInt32 = adaptiveEnabled ? 1 : 0
+        let p1 = loss | (fec << 16)
+        let p2 = jit | (rtt << 16)
+        let p3 = nack | (abr << 16)
+        sendPacket(cmd: cmdReceiverStatus, p1: p1, p2: p2, p3: p3)
+    }
+
+    func sendNackIDR(frameSeq: UInt32, baseFragIdx: UInt32, missingMask32: UInt32) {
+        guard missingMask32 != 0 else { return }
+        sendPacket(cmd: cmdNackIDR, p1: frameSeq, p2: baseFragIdx, p3: missingMask32)
+    }
+
+    func sendSetMulticast(enabled: Bool, groupIPv4BE: UInt32 = 0, videoPort: Int = 0, audioPort: Int = 0) {
+        let p1: UInt32 = enabled ? 1 : 0
+        let p2: UInt32 = groupIPv4BE
+        let vp = UInt32(max(0, min(65535, videoPort)))
+        let ap = UInt32(max(0, min(65535, audioPort)))
+        let p3: UInt32 = vp | (ap << 16)
+        sendPacket(cmd: cmdSetMulticast, p1: p1, p2: p2, p3: p3)
     }
 
     private func sendTextPacket(cmd: UInt32, text: String) {
@@ -2843,6 +3108,7 @@ private final class AudioControlPopoverController: NSViewController {
 private final class OrientationControlPopoverController: NSViewController {
     private var prefs: MirrorPreferences
     private var sourceRotation: Int
+    private let watchOnly: Bool
 
     var onModeSelected: ((Int, Bool) -> Void)?
     var onLocalRotateDelta: ((Int) -> Void)?
@@ -2855,9 +3121,10 @@ private final class OrientationControlPopoverController: NSViewController {
     private var localAngleLabel: NSTextField!
     private var forceIgnoreCheck: NSButton!
 
-    init(prefs: MirrorPreferences, sourceRotation: Int) {
+    init(prefs: MirrorPreferences, sourceRotation: Int, watchOnly: Bool = false) {
         self.prefs = prefs
         self.sourceRotation = sourceRotation
+        self.watchOnly = watchOnly
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -2968,19 +3235,24 @@ private final class OrientationControlPopoverController: NSViewController {
     }
 
     private func syncUI() {
-        let mode = prefs.orientationMode
+        let mode = watchOnly ? OrientationMode.independentRemote.rawValue : prefs.orientationMode
         if mode >= 0 && mode <= 3 {
             mainSegment.selectedSegment = mode
         } else {
             mainSegment.selectedSegment = -1
         }
+        mainSegment.isEnabled = !watchOnly
+        revPortraitBtn.isEnabled = !watchOnly
+        revLandscapeBtn.isEnabled = !watchOnly
+        forceIgnoreCheck.isEnabled = !watchOnly
+
         revPortraitBtn.bezelColor = (mode == OrientationMode.forceReversePortrait.rawValue) ? .controlAccentColor : nil
         revLandscapeBtn.bezelColor = (mode == OrientationMode.forceReverseLandscape.rawValue) ? .controlAccentColor : nil
 
         let srcDeg = (sourceRotation & 3) * 90
-        sourceLabel.stringValue = "Gốc máy: \(srcDeg)°"
+        sourceLabel.stringValue = watchOnly ? "Xem Multicast (cục bộ)" : "Gốc máy: \(srcDeg)°"
 
-        let localDeg = prefs.effectiveLocalRot * 90
+        let localDeg = (watchOnly ? (prefs.remoteLocalRot & 3) : prefs.effectiveLocalRot) * 90
         localAngleLabel.stringValue = "\(localDeg)°"
         forceIgnoreCheck.state = prefs.forceIgnoreAppOrient ? .on : .off
     }
@@ -3008,13 +3280,230 @@ private final class OrientationControlPopoverController: NSViewController {
     }
 }
 
-// MARK: - Mirror Window Controller (UDP Wi-Fi + USB Native LMAX + Wi-Fi TCP)
+private final class AeronTransportPopoverController: NSViewController {
+    private var prefs: MirrorPreferences
+    private var stats: AeronTransportStats
+    private var jitterMs: Int
+    private var rttMs: Int
+    private var nackRecovered: UInt64
+    private var fecRecovered: UInt64
+    private var multicastActive: Bool
+    private let watchOnly: Bool
+    private let isUdpMode: Bool
+
+    var onAbrToggled: ((Bool) -> Void)?
+    var onMulticastApply: ((Bool, String, Int, Int) -> Void)?
+
+    private var badgeLabel: NSTextField!
+    private var metricsLabel: NSTextField!
+    private var abrCheck: NSButton!
+    private var multicastCheck: NSButton!
+    private var groupField: NSTextField!
+    private var vidPortField: NSTextField!
+    private var audPortField: NSTextField!
+    private var applyBtn: NSButton!
+
+    init(
+        prefs: MirrorPreferences,
+        stats: AeronTransportStats,
+        jitterMs: Int,
+        rttMs: Int,
+        nackRecovered: UInt64,
+        fecRecovered: UInt64,
+        multicastActive: Bool,
+        watchOnly: Bool,
+        isUdpMode: Bool
+    ) {
+        self.prefs = prefs
+        self.stats = stats
+        self.jitterMs = jitterMs
+        self.rttMs = rttMs
+        self.nackRecovered = nackRecovered
+        self.fecRecovered = fecRecovered
+        self.multicastActive = multicastActive
+        self.watchOnly = watchOnly
+        self.isUdpMode = isUdpMode
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 344, height: 256))
+        self.view = root
+
+        let titleLabel = NSTextField(labelWithString: "🚀 Aeron Transport & 📡 Multicast")
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .bold)
+
+        badgeLabel = NSTextField(labelWithString: "")
+        badgeLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        badgeLabel.alignment = .right
+
+        let hdrRow = NSStackView(views: [titleLabel, badgeLabel])
+        hdrRow.orientation = .horizontal
+        hdrRow.alignment = .centerY
+        hdrRow.distribution = .equalSpacing
+
+        metricsLabel = NSTextField(wrappingLabelWithString: "")
+        metricsLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        metricsLabel.textColor = .secondaryLabelColor
+
+        abrCheck = NSButton(checkboxWithTitle: "🚀 ABR/FEC Tự động (AIMD + Dynamic FEC)", target: self, action: #selector(onAbrChanged))
+        abrCheck.controlSize = .small
+
+        multicastCheck = NSButton(checkboxWithTitle: "📡 Multicast 1→N (Phát LAN không cần thêm ADB)", target: self, action: #selector(onMulticastToggled))
+        multicastCheck.controlSize = .small
+
+        let groupLbl = NSTextField(labelWithString: "Group:")
+        groupLbl.font = NSFont.systemFont(ofSize: 11)
+        groupLbl.textColor = .secondaryLabelColor
+        groupField = NSTextField(string: prefs.multicastGroup)
+        groupField.controlSize = .small
+        groupField.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        groupField.widthAnchor.constraint(equalToConstant: 110).isActive = true
+
+        let vLbl = NSTextField(labelWithString: "V:")
+        vLbl.font = NSFont.systemFont(ofSize: 11)
+        vLbl.textColor = .secondaryLabelColor
+        vidPortField = NSTextField(string: "\(prefs.multicastVideoPort)")
+        vidPortField.controlSize = .small
+        vidPortField.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        vidPortField.widthAnchor.constraint(equalToConstant: 52).isActive = true
+
+        let aLbl = NSTextField(labelWithString: "A:")
+        aLbl.font = NSFont.systemFont(ofSize: 11)
+        aLbl.textColor = .secondaryLabelColor
+        audPortField = NSTextField(string: "\(prefs.multicastAudioPort)")
+        audPortField.controlSize = .small
+        audPortField.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        audPortField.widthAnchor.constraint(equalToConstant: 52).isActive = true
+
+        let cfgRow = NSStackView(views: [groupLbl, groupField, vLbl, vidPortField, aLbl, audPortField])
+        cfgRow.orientation = .horizontal
+        cfgRow.alignment = .centerY
+        cfgRow.spacing = 5
+
+        applyBtn = NSButton(title: "Áp dụng địa chỉ Multicast", target: self, action: #selector(onApplyMulticastClicked))
+        applyBtn.bezelStyle = .rounded
+        applyBtn.controlSize = .small
+
+        let sep1 = NSBox(); sep1.boxType = .separator
+        let sep2 = NSBox(); sep2.boxType = .separator
+
+        let stack = NSStackView(views: [
+            hdrRow, sep1,
+            metricsLabel,
+            sep2,
+            abrCheck, multicastCheck, cfgRow, applyBtn
+        ])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            stack.widthAnchor.constraint(equalToConstant: 316),
+            hdrRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            metricsLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep1.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep2.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+
+        syncUI()
+    }
+
+    func updateState(
+        prefs: MirrorPreferences,
+        stats: AeronTransportStats,
+        jitterMs: Int,
+        rttMs: Int,
+        nackRecovered: UInt64,
+        fecRecovered: UInt64,
+        multicastActive: Bool
+    ) {
+        self.prefs = prefs
+        self.stats = stats
+        self.jitterMs = jitterMs
+        self.rttMs = rttMs
+        self.nackRecovered = nackRecovered
+        self.fecRecovered = fecRecovered
+        self.multicastActive = multicastActive
+        if isViewLoaded {
+            syncUI()
+        }
+    }
+
+    private func syncUI() {
+        let mActive = watchOnly || multicastActive || stats.multicastActive
+        if watchOnly {
+            badgeLabel.stringValue = "📡 Watch-Only"
+            badgeLabel.textColor = .systemCyan
+        } else if mActive {
+            badgeLabel.stringValue = "📡 MCAST 1→N"
+            badgeLabel.textColor = .systemCyan
+        } else if prefs.adaptiveBitrate && isUdpMode {
+            badgeLabel.stringValue = "🚀 ABR Bật"
+            badgeLabel.textColor = .systemGreen
+        } else {
+            badgeLabel.stringValue = isUdpMode ? "Cố định" : "Local Stream"
+            badgeLabel.textColor = .secondaryLabelColor
+        }
+
+        let abrText = stats.appliedBitrateKbps > 0 ? String(format: "%.2f Mbps", stats.mbps) : "--"
+        let pacingText = stats.pacingUsPerPkt > 0 ? "\(stats.pacingUsPerPkt) µs/pkt" : "--"
+        let mcastText = mActive ? "\(stats.multicastGroupString):\(stats.mcastVPort > 0 ? stats.mcastVPort : prefs.multicastVideoPort)" : "Tắt"
+        metricsLabel.stringValue = [
+            "ABR: \(abrText)  •  FEC: \(stats.fecLabel) (+\(fecRecovered))  •  Pacing: \(pacingText)",
+            "NAK Retx/Rec: \(stats.nackRetransmits)/\(nackRecovered)  •  Jitter: \(jitterMs) ms  •  RTT: \(rttMs) ms",
+            "Multicast: \(mcastText)"
+        ].joined(separator: "\n")
+
+        abrCheck.state = prefs.adaptiveBitrate ? .on : .off
+        abrCheck.isEnabled = !watchOnly && isUdpMode
+
+        multicastCheck.state = mActive ? .on : .off
+        multicastCheck.isEnabled = !watchOnly && isUdpMode
+        groupField.isEnabled = isUdpMode
+        vidPortField.isEnabled = isUdpMode
+        audPortField.isEnabled = isUdpMode
+        applyBtn.isEnabled = isUdpMode
+    }
+
+    @objc private func onAbrChanged() {
+        onAbrToggled?(abrCheck.state == .on)
+    }
+
+    @objc private func onMulticastToggled() {
+        triggerMulticastApply(enable: multicastCheck.state == .on)
+    }
+
+    @objc private func onApplyMulticastClicked() {
+        triggerMulticastApply(enable: watchOnly ? true : (multicastCheck.state == .on))
+    }
+
+    private func triggerMulticastApply(enable: Bool) {
+        let g = groupField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let vp = Int(vidPortField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? prefs.multicastVideoPort
+        let ap = Int(audPortField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? prefs.multicastAudioPort
+        onMulticastApply?(enable, g.isEmpty ? defaultMulticastGroup : g, vp, ap)
+    }
+}
+
+// MARK: - Mirror Window Controller (UDP Wi-Fi + USB Native LMAX + Wi-Fi TCP + Multicast 1->N)
 
 final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     private let device: DisplayDevice
     private let adbTarget: String
     private var prefs: MirrorPreferences
     let transportMode: MirrorTransportMode
+    let watchOnlyMulticast: Bool
     private let store: HistoryStore?
     private let macIP: String
     private let controlSocketName: String
@@ -3029,16 +3518,25 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     private var toastView: ToastView!
     private var toastHideWorkItem: DispatchWorkItem?
     private var telemetryLabel: NSTextField!
+    private var backBtn: NSButton!
+    private var homeBtn: NSButton!
+    private var recentBtn: NSButton!
     private var audioBtn: NSButton!
     private var rotateBtn: NSButton!
+    private var transportBtn: NSButton!
     private var screenPowerBtn: NSButton!
     private var floatBtn: NSButton!
     private var fullScreenBtn: NSButton!
+    private var pasteBtn: NSButton!
+    private var filesBtn: NSButton!
+    private var shotBtn: NSButton!
 
     private var audioPopover: NSPopover?
     private var audioPopoverVC: AudioControlPopoverController?
     private var orientPopover: NSPopover?
     private var orientPopoverVC: OrientationControlPopoverController?
+    private var transportPopover: NSPopover?
+    private var transportPopoverVC: AeronTransportPopoverController?
 
     private var toolbarHeightConstraint: NSLayoutConstraint!
     private var canvasBottomConstraint: NSLayoutConstraint!
@@ -3054,9 +3552,27 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     private var forwardedCtrlPort: UInt16 = 0
     private var forwardedVidPort: UInt16 = 0
     private var forwardedAudPort: UInt16 = 0
+    private var savedUnicastVidPort: UInt16 = 0
+    private var savedUnicastAudPort: UInt16 = 0
+
+    private let statsLock = NSLock()
+    private var adaptiveAbrFlag: Bool
+    private var latestRttMs: Int = 0
+    private var latestJitterMs: Int = 0
+    private var pendingPingNs: [UInt32: UInt64] = [:]
+
+    private var activeMulticastGroup: String
+    private var activeMulticastVideoPort: UInt16
+    private var activeMulticastAudioPort: UInt16
+    private var isMulticastActiveLocal: Bool = false
+    private var localAudioMuted: Bool = false
+
+    private var latestTransportStats = AeronTransportStats()
+    private var lastTelemetry: UDPTelemetry?
 
     private var serverProcess: Process?
     private var keepaliveTimer: Timer?
+    private var rttPingTimer: Timer?
     private var fileExplorer: VMFileExplorerController?
     private var rawVideoAspect: CGFloat = 1440.0 / 2960.0
     private var currentVideoAspect: CGFloat = 1440.0 / 2960.0
@@ -3071,6 +3587,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     private(set) var lastMeasuredFPS = 0
     private(set) var peakMeasuredFPS = 0
     private(set) var currentFECRecovered: UInt64 = 0
+    private(set) var currentNackRecovered: UInt64 = 0
     private(set) var currentDroppedFrames: UInt64 = 0
     private(set) var currentCorruptGaps: UInt64 = 0
     private(set) var currentDeliveredFrames: UInt64 = 0
@@ -3142,30 +3659,133 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         self.adbTarget = adbTarget
         self.prefs = prefs
         self.transportMode = transportMode
+        self.watchOnlyMulticast = false
         self.store = store
         self.macIP = transportMode.isLocalStream ? "127.0.0.1" : localIPv4ForTarget(device.ip)
         self.controlSocketName = "udpmirror_\(UInt32.random(in: 100000...999999))"
+        self.adaptiveAbrFlag = prefs.adaptiveBitrate
+        self.activeMulticastGroup = isValidMulticastIPv4(prefs.multicastGroup) ? prefs.multicastGroup : defaultMulticastGroup
+        self.activeMulticastVideoPort = UInt16(max(1, min(65535, prefs.multicastVideoPort)))
+        self.activeMulticastAudioPort = UInt16(max(1, min(65535, prefs.multicastAudioPort)))
         self.isScreenOn = !prefs.turnScreenOff
         self.isFloating = prefs.alwaysOnTop
         self.currentVideoAspect = displayedVideoAspect(rawAspect: rawVideoAspect, rotQuarter: prefs.effectiveLocalRot)
         super.init()
     }
 
+    init(
+        multicastGroup: String,
+        videoPort: Int,
+        audioPort: Int,
+        prefs: MirrorPreferences,
+        store: HistoryStore? = nil
+    ) {
+        let validGroup = isValidMulticastIPv4(multicastGroup) ? multicastGroup : defaultMulticastGroup
+        let vPort = UInt16(max(1, min(65535, videoPort)))
+        let aPort = UInt16(max(1, min(65535, audioPort)))
+        self.device = DisplayDevice(
+            serial: "mcast-\(validGroup)-\(vPort)",
+            model: "📡 Multicast \(validGroup):\(vPort)",
+            androidVersion: "",
+            hardware: "",
+            ip: validGroup,
+            port: Int(vPort),
+            usbTarget: nil,
+            wifiTarget: nil,
+            wifiNeedsConnect: false,
+            wifiTransport: .offline,
+            lastSeen: "",
+            pairedVia: "multicast",
+            isSaved: false,
+            activeMode: .udp
+        )
+        self.adbTarget = ""
+        self.prefs = prefs
+        self.transportMode = .udpWifi
+        self.watchOnlyMulticast = true
+        self.store = store
+        self.macIP = MulticastSocketHelper.preferredLanIPv4()
+        self.controlSocketName = "mcast_watch_\(UInt32.random(in: 100000...999999))"
+        self.adaptiveAbrFlag = false
+        self.activeMulticastGroup = validGroup
+        self.activeMulticastVideoPort = vPort
+        self.activeMulticastAudioPort = aPort
+        self.isMulticastActiveLocal = true
+        self.localAudioMuted = !prefs.enableAudio
+        self.isScreenOn = false
+        self.isFloating = prefs.alwaysOnTop
+        self.currentVideoAspect = displayedVideoAspect(rawAspect: rawVideoAspect, rotQuarter: prefs.remoteLocalRot & 3)
+        super.init()
+    }
+
     func start() -> Bool {
+        if watchOnlyMulticast {
+            guard let mcastVid = UDPVideoReceiver(
+                multicastGroup: activeMulticastGroup,
+                port: activeMulticastVideoPort,
+                ifaceIP: macIP
+            ) else {
+                onError?("Không mở được cổng Multicast video \(activeMulticastGroup):\(activeMulticastVideoPort) trên Mac.")
+                return false
+            }
+            self.receiver = mcastVid
+            self.isMulticastActiveLocal = true
+
+            if let mcastAud = UDPAudioReceiver(
+                multicastGroup: activeMulticastGroup,
+                port: activeMulticastAudioPort,
+                ifaceIP: macIP,
+                smoothMode: prefs.smoothMode
+            ) {
+                mcastAud.setLocalMuted(localAudioMuted)
+                self.audioReceiver = mcastAud
+            }
+
+            buildWindow()
+            wireVideoReceiver(mcastVid)
+            mcastVid.start()
+            audioReceiver?.start()
+            refreshTelemetryLabel()
+            return true
+        }
+
         var udpVidPort: UInt16 = 0
         var udpAudPort: UInt16 = 0
 
         if transportMode == .udpWifi {
-            guard let vidRx = UDPVideoReceiver() else {
+            guard let uniVid = UDPVideoReceiver() else {
                 onError?("Không mở được cổng video UDP trên Mac.")
                 return false
             }
-            self.receiver = vidRx
-            udpVidPort = vidRx.localPort
+            udpVidPort = uniVid.localPort
+            self.savedUnicastVidPort = udpVidPort
 
-            if let audRx = UDPAudioReceiver(smoothMode: prefs.smoothMode) {
-                self.audioReceiver = audRx
-                udpAudPort = audRx.localPort
+            let uniAud = UDPAudioReceiver(smoothMode: prefs.smoothMode)
+            udpAudPort = uniAud?.localPort ?? 0
+            self.savedUnicastAudPort = udpAudPort
+
+            if prefs.multicastEnabled,
+               let mcastVid = UDPVideoReceiver(
+                   multicastGroup: activeMulticastGroup,
+                   port: activeMulticastVideoPort,
+                   ifaceIP: macIP
+               ) {
+                uniVid.stop()
+                uniAud?.stop()
+                self.receiver = mcastVid
+                self.isMulticastActiveLocal = true
+                if let mcastAud = UDPAudioReceiver(
+                    multicastGroup: activeMulticastGroup,
+                    port: activeMulticastAudioPort,
+                    ifaceIP: macIP,
+                    smoothMode: prefs.smoothMode
+                ) {
+                    self.audioReceiver = mcastAud
+                }
+            } else {
+                self.receiver = uniVid
+                self.audioReceiver = uniAud
+                self.isMulticastActiveLocal = false
             }
         }
 
@@ -3185,12 +3805,40 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         keepaliveTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.ctrlClient?.sendKeepalive()
         }
+        if transportMode == .udpWifi {
+            rttPingTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                self?.sendRttPing()
+            }
+        }
         return true
+    }
+
+    private func sendRttPing() {
+        guard !watchOnlyMulticast, let client = ctrlClient else { return }
+        let seq = client.sendPing()
+        guard seq != 0 else { return }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        statsLock.lock()
+        if pendingPingNs.count > 16 {
+            pendingPingNs.removeAll(keepingCapacity: true)
+        }
+        pendingPingNs[seq] = nowNs
+        statsLock.unlock()
+    }
+
+    private func handlePongRTT(seq: UInt32) {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        statsLock.lock()
+        if let sentNs = pendingPingNs.removeValue(forKey: seq), nowNs >= sentNs {
+            latestRttMs = Int(min(65535, (nowNs &- sentNs) / 1_000_000))
+        }
+        statsLock.unlock()
     }
 
     private func wireVideoReceiver(_ rx: VideoReceiverProtocol) {
         rx.onRequestIDR = { [weak self] in
-            self?.ctrlClient?.sendRequestIDR()
+            guard let self, !self.watchOnlyMulticast else { return }
+            self.ctrlClient?.sendRequestIDR()
         }
         rx.onTelemetry = { [weak self] telem in
             DispatchQueue.main.async {
@@ -3202,11 +3850,40 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                 self?.enqueueSample(sample, width: w, height: h)
             }
         }
+        if let udpRx = rx as? UDPVideoReceiver {
+            udpRx.onNackIDR = { [weak self] frameSeq, baseFragIdx, missingMask32 in
+                guard let self, !self.watchOnlyMulticast else { return }
+                self.ctrlClient?.sendNackIDR(frameSeq: frameSeq, baseFragIdx: baseFragIdx, missingMask32: missingMask32)
+            }
+            udpRx.onStatusReport = { [weak self] lossPermille, fecPermille, jitterMs, nackDelta in
+                guard let self else { return }
+                self.statsLock.lock()
+                self.latestJitterMs = jitterMs
+                let rttMs = self.latestRttMs
+                let abr = self.adaptiveAbrFlag
+                self.statsLock.unlock()
+                if !self.watchOnlyMulticast {
+                    self.ctrlClient?.sendReceiverStatus(
+                        lossPermille: lossPermille,
+                        fecPermille: fecPermille,
+                        jitterMs: jitterMs,
+                        rttMs: rttMs,
+                        nackDelta: nackDelta,
+                        adaptiveEnabled: abr
+                    )
+                }
+            }
+        }
     }
 
     func closeMirror() {
         shutdown()
         window?.close()
+    }
+
+    func bringToFront() {
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -3249,6 +3926,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     func windowWillEnterFullScreen(_ notification: Notification) {
         audioPopover?.performClose(nil)
         orientPopover?.performClose(nil)
+        transportPopover?.performClose(nil)
         isFullScreen = true
         toolbarView?.isHidden = true
         toolbarHeightConstraint?.constant = 0
@@ -3360,17 +4038,21 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         toolbar.translatesAutoresizingMaskIntoConstraints = false
         self.toolbarView = toolbar
 
-        telemetryLabel = NSTextField(labelWithString: "\(transportMode.shortBadge) Đang kết nối...")
-        telemetryLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-        telemetryLabel.textColor = NSColor.white.withAlphaComponent(0.75)
+        let badgeInit = watchOnlyMulticast
+            ? "📡 MCAST Chờ \(activeMulticastGroup):\(activeMulticastVideoPort)..."
+            : "\(transportMode.shortBadge) Đang kết nối..."
+        telemetryLabel = NSTextField(labelWithString: badgeInit)
+        telemetryLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        telemetryLabel.textColor = NSColor.white.withAlphaComponent(0.78)
         telemetryLabel.lineBreakMode = .byTruncatingTail
         telemetryLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let backBtn = makeHUDIconButton("chevron.left", tooltip: "Back (Chuột phải / ⌘B)", action: #selector(onBackClicked))
-        let homeBtn = makeHUDIconButton("circle", tooltip: "Home (⌘H)", action: #selector(onHomeClicked))
-        let recentBtn = makeHUDIconButton("square.on.square", tooltip: "Đa nhiệm (⌘S)", action: #selector(onRecentsClicked))
-        audioBtn = makeHUDIconButton("speaker.wave.2", tooltip: "Âm thanh 3 chế độ & Mic Uplink", action: #selector(onAudioPopoverClicked))
+        backBtn = makeHUDIconButton("chevron.left", tooltip: "Back (Chuột phải / ⌘B)", action: #selector(onBackClicked))
+        homeBtn = makeHUDIconButton("circle", tooltip: "Home (⌘H)", action: #selector(onHomeClicked))
+        recentBtn = makeHUDIconButton("square.on.square", tooltip: "Đa nhiệm (⌘S)", action: #selector(onRecentsClicked))
+        audioBtn = makeHUDIconButton("speaker.wave.2", tooltip: watchOnlyMulticast ? "Bật/tắt tiếng Multicast" : "Âm thanh 3 chế độ & Mic Uplink", action: #selector(onAudioPopoverClicked))
         rotateBtn = makeHUDIconButton("rotate.right", tooltip: "Chế độ xoay & Xoay độc lập (⌘R xoay nhanh)", action: #selector(onRotatePopoverClicked))
+        transportBtn = makeHUDIconButton("antenna.radiowaves.left.and.right", tooltip: "🚀 ABR/FEC & 📡 Multicast 1→N", action: #selector(onTransportPopoverClicked))
         screenPowerBtn = makeHUDIconButton(
             isScreenOn ? "iphone" : "iphone.slash",
             tooltip: "Bật/tắt màn hình vật lý (⌘O)",
@@ -3386,23 +4068,29 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             tooltip: "Toàn màn hình (⌘F)",
             action: #selector(onToggleFullScreenClicked)
         )
-        let pasteBtn = makeHUDIconButton("doc.on.clipboard", tooltip: "Dán Clipboard từ Mac (⌘V)", action: #selector(onPasteClicked))
-        let filesBtn = makeHUDIconButton("folder", tooltip: "Duyệt tệp 2 chiều (Lấy tệp VM về Mac)", action: #selector(onFilesClicked))
-        let shotBtn = makeHUDIconButton("camera", tooltip: "Chụp ảnh màn hình Pixel về Mac", action: #selector(onScreenshotClicked))
+        pasteBtn = makeHUDIconButton("doc.on.clipboard", tooltip: "Dán Clipboard từ Mac (⌘V)", action: #selector(onPasteClicked))
+        filesBtn = makeHUDIconButton("folder", tooltip: "Duyệt tệp 2 chiều (Lấy tệp VM về Mac)", action: #selector(onFilesClicked))
+        shotBtn = makeHUDIconButton("camera", tooltip: "Chụp ảnh màn hình Pixel về Mac", action: #selector(onScreenshotClicked))
+
+        if watchOnlyMulticast {
+            for b in [backBtn, homeBtn, recentBtn, screenPowerBtn, pasteBtn, filesBtn, shotBtn] {
+                b?.isHidden = true
+            }
+        }
 
         let btnStack = NSStackView(views: [
-            backBtn, homeBtn, recentBtn, audioBtn, rotateBtn, screenPowerBtn, floatBtn, fullScreenBtn, pasteBtn, filesBtn, shotBtn
+            backBtn, homeBtn, recentBtn, audioBtn, rotateBtn, transportBtn, screenPowerBtn, floatBtn, fullScreenBtn, pasteBtn, filesBtn, shotBtn
         ])
         btnStack.orientation = .horizontal
         btnStack.alignment = .centerY
-        btnStack.spacing = 2
+        btnStack.spacing = 1
         btnStack.translatesAutoresizingMaskIntoConstraints = false
 
         toolbar.addSubview(telemetryLabel)
         toolbar.addSubview(btnStack)
 
         canvas = VideoCanvasView(frame: .zero)
-        canvas.rotQuarter = prefs.effectiveLocalRot
+        canvas.rotQuarter = watchOnlyMulticast ? (prefs.remoteLocalRot & 3) : prefs.effectiveLocalRot
         canvas.videoAspect = currentVideoAspect
         canvas.translatesAutoresizingMaskIntoConstraints = false
 
@@ -3424,11 +4112,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             toolbar.trailingAnchor.constraint(equalTo: chassis.trailingAnchor),
             toolbarHeightConstraint,
 
-            telemetryLabel.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 72),
+            telemetryLabel.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 68),
             telemetryLabel.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-            telemetryLabel.trailingAnchor.constraint(lessThanOrEqualTo: btnStack.leadingAnchor, constant: -6),
+            telemetryLabel.trailingAnchor.constraint(lessThanOrEqualTo: btnStack.leadingAnchor, constant: -4),
 
-            btnStack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -8),
+            btnStack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -6),
             btnStack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
 
             canvas.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
@@ -3454,16 +4142,33 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         btn.isBordered = false
         btn.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip)
         btn.contentTintColor = NSColor.white.withAlphaComponent(0.85)
-        btn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        btn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
         btn.toolTip = tooltip
         btn.target = self
         btn.action = action
-        btn.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        btn.widthAnchor.constraint(equalToConstant: 18).isActive = true
         btn.heightAnchor.constraint(equalToConstant: 22).isActive = true
         return btn
     }
 
     private func refreshToolbarIcons() {
+        if watchOnlyMulticast {
+            if localAudioMuted {
+                audioBtn?.image = NSImage(systemSymbolName: "speaker.slash", accessibilityDescription: "Đã tắt tiếng")
+                audioBtn?.contentTintColor = NSColor.white.withAlphaComponent(0.70)
+            } else {
+                audioBtn?.image = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: "Đang phát âm thanh Multicast")
+                audioBtn?.contentTintColor = .systemGreen
+            }
+            if (prefs.remoteLocalRot & 3) != 0 {
+                rotateBtn?.contentTintColor = .systemCyan
+            } else {
+                rotateBtn?.contentTintColor = NSColor.white.withAlphaComponent(0.85)
+            }
+            transportBtn?.contentTintColor = .systemCyan
+            return
+        }
+
         let effMedia = prefs.enableAudio ? prefs.mediaAudioMode : 0
         let effCall = prefs.enableAudio ? prefs.callAudioMode : 0
         if remoteAudioStatus.feedbackTripped {
@@ -3484,9 +4189,22 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         } else {
             rotateBtn?.contentTintColor = NSColor.white.withAlphaComponent(0.85)
         }
+
+        if isMulticastActiveLocal || latestTransportStats.multicastActive {
+            transportBtn?.contentTintColor = .systemCyan
+        } else if transportMode == .udpWifi && prefs.adaptiveBitrate {
+            transportBtn?.contentTintColor = .systemGreen
+        } else {
+            transportBtn?.contentTintColor = NSColor.white.withAlphaComponent(0.75)
+        }
     }
 
     private func wireCanvasEvents() {
+        canvas.onKeyEquivalent = { [weak self] event in
+            self?.handleKeyEquivalent(event) ?? false
+        }
+        guard !watchOnlyMulticast else { return }
+
         canvas.onPointerEvent = { [weak self] cmd, nx, ny in
             let dup = (cmd == cmdDown || cmd == cmdUp) ? 2 : 1
             self?.ctrlClient?.sendTouch(cmd: cmd, normX: nx, normY: ny, duplicate: dup)
@@ -3503,9 +4221,6 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         }
         canvas.onMiddleClick = { [weak self] in
             self?.ctrlClient?.sendKey(keyCode: 3) // KEYCODE_HOME
-        }
-        canvas.onKeyEquivalent = { [weak self] event in
-            self?.handleKeyEquivalent(event) ?? false
         }
         canvas.onKeyEvent = { [weak self] event in
             self?.handleKeyEvent(event)
@@ -3524,6 +4239,26 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         case "f":
             toggleFullScreenAction()
             return true
+        case "r":
+            onQuickRotateShortcut()
+            return true
+        case "g", "0":
+            resetWindowToDefaultSize()
+            return true
+        case "w":
+            closeMirror()
+            return true
+        case "q", "m":
+            return false // Allow macOS Quit / Minimize
+        default:
+            break
+        }
+
+        if watchOnlyMulticast {
+            return false
+        }
+
+        switch ch {
         case "h":
             ctrlClient?.sendKey(keyCode: 3) // HOME
             return true
@@ -3561,17 +4296,6 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         case "p":
             ctrlClient?.sendKey(keyCode: 26) // POWER
             return true
-        case "r":
-            onQuickRotateShortcut()
-            return true
-        case "g", "0":
-            resetWindowToDefaultSize()
-            return true
-        case "w":
-            closeMirror()
-            return true
-        case "q", "m":
-            return false // Allow macOS Quit / Minimize
         default:
             switch event.keyCode {
             case 51: // Cmd+Backspace -> BACK
@@ -3673,7 +4397,15 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     // MARK: - Audio & Rotation Popover Actions
 
     @objc private func onAudioPopoverClicked() {
+        if watchOnlyMulticast {
+            localAudioMuted.toggle()
+            audioReceiver?.setLocalMuted(localAudioMuted)
+            refreshToolbarIcons()
+            showToast(localAudioMuted ? "Đã tắt tiếng Multicast" : "Đã bật âm thanh Multicast", duration: 1.3)
+            return
+        }
         orientPopover?.performClose(nil)
+        transportPopover?.performClose(nil)
         if let pop = audioPopover, pop.isShown {
             pop.performClose(nil)
             return
@@ -3708,11 +4440,12 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
 
     @objc private func onRotatePopoverClicked() {
         audioPopover?.performClose(nil)
+        transportPopover?.performClose(nil)
         if let pop = orientPopover, pop.isShown {
             pop.performClose(nil)
             return
         }
-        let vc = OrientationControlPopoverController(prefs: prefs, sourceRotation: remoteAudioStatus.sourceRotation)
+        let vc = OrientationControlPopoverController(prefs: prefs, sourceRotation: remoteAudioStatus.sourceRotation, watchOnly: watchOnlyMulticast)
         vc.onModeSelected = { [weak self] mode, forceIgnore in
             self?.applyOrientationChange(mode: mode, forceIgnoreApp: forceIgnore, localRot: nil)
         }
@@ -3733,6 +4466,182 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         pop.show(relativeTo: rotateBtn.bounds, of: rotateBtn, preferredEdge: .minY)
         self.orientPopoverVC = vc
         self.orientPopover = pop
+    }
+
+    @objc private func onTransportPopoverClicked() {
+        audioPopover?.performClose(nil)
+        orientPopover?.performClose(nil)
+        if let pop = transportPopover, pop.isShown {
+            pop.performClose(nil)
+            return
+        }
+        statsLock.lock()
+        let jit = latestJitterMs
+        let rtt = latestRttMs
+        statsLock.unlock()
+
+        let vc = AeronTransportPopoverController(
+            prefs: prefs,
+            stats: latestTransportStats,
+            jitterMs: jit,
+            rttMs: rtt,
+            nackRecovered: currentNackRecovered,
+            fecRecovered: currentFECRecovered,
+            multicastActive: isMulticastActiveLocal,
+            watchOnly: watchOnlyMulticast,
+            isUdpMode: transportMode == .udpWifi
+        )
+        vc.onAbrToggled = { [weak self] enabled in
+            self?.applyAbrEnabled(enabled)
+        }
+        vc.onMulticastApply = { [weak self] enable, group, vidPort, audPort in
+            self?.applyMulticastConfig(enable: enable, group: group, videoPort: vidPort, audioPort: audPort)
+        }
+
+        let pop = NSPopover()
+        pop.contentViewController = vc
+        pop.behavior = .transient
+        pop.animates = true
+        pop.show(relativeTo: transportBtn.bounds, of: transportBtn, preferredEdge: .minY)
+        self.transportPopoverVC = vc
+        self.transportPopover = pop
+    }
+
+    private func applyAbrEnabled(_ enabled: Bool) {
+        guard !watchOnlyMulticast, transportMode == .udpWifi else { return }
+        prefs.adaptiveBitrate = enabled
+        statsLock.lock()
+        adaptiveAbrFlag = enabled
+        let jit = latestJitterMs
+        let rtt = latestRttMs
+        statsLock.unlock()
+        persistPrefs()
+
+        ctrlClient?.sendReceiverStatus(
+            lossPermille: 0,
+            fecPermille: 0,
+            jitterMs: jit,
+            rttMs: rtt,
+            nackDelta: 0,
+            adaptiveEnabled: enabled
+        )
+        refreshTransportPopover()
+        refreshToolbarIcons()
+        refreshTelemetryLabel()
+        showToast(enabled ? "🚀 Đã bật ABR/FEC tự động (Aeron)" : "🚀 Đã tắt ABR/FEC tự động", duration: 1.5)
+    }
+
+    private func applyMulticastConfig(enable: Bool, group: String, videoPort: Int, audioPort: Int) {
+        guard transportMode == .udpWifi else { return }
+        let trimmedGroup = group.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidMulticastIPv4(trimmedGroup), let groupBE = parseIPv4BE(trimmedGroup) else {
+            showToast("Địa chỉ Multicast không hợp lệ (224.0.0.0 - 239.255.255.255)", duration: 2.4)
+            refreshTransportPopover()
+            return
+        }
+        let vPort = UInt16(max(1, min(65535, videoPort)))
+        let aPort = UInt16(max(1, min(65535, audioPort)))
+
+        if watchOnlyMulticast || enable {
+            guard let newVid = UDPVideoReceiver(multicastGroup: trimmedGroup, port: vPort, ifaceIP: macIP) else {
+                showToast("Không mở được cổng Multicast \(trimmedGroup):\(vPort)", duration: 2.5)
+                refreshTransportPopover()
+                return
+            }
+            let newAud = UDPAudioReceiver(
+                multicastGroup: trimmedGroup,
+                port: aPort,
+                ifaceIP: macIP,
+                smoothMode: prefs.smoothMode
+            )
+            if watchOnlyMulticast {
+                newAud?.setLocalMuted(localAudioMuted)
+            }
+
+            let oldVid = self.receiver
+            let oldAud = self.audioReceiver
+            oldVid?.stop()
+            oldAud?.stop()
+
+            self.activeMulticastGroup = trimmedGroup
+            self.activeMulticastVideoPort = vPort
+            self.activeMulticastAudioPort = aPort
+            self.isMulticastActiveLocal = true
+            self.receiver = newVid
+            self.audioReceiver = newAud
+            wireVideoReceiver(newVid)
+            newVid.start()
+            newAud?.start()
+
+            prefs.multicastGroup = trimmedGroup
+            prefs.multicastVideoPort = Int(vPort)
+            prefs.multicastAudioPort = Int(aPort)
+            if !watchOnlyMulticast {
+                prefs.multicastEnabled = true
+                ctrlClient?.sendSetMulticast(enabled: true, groupIPv4BE: groupBE, videoPort: Int(vPort), audioPort: Int(aPort))
+            }
+            persistPrefs()
+            refreshTransportPopover()
+            refreshToolbarIcons()
+            refreshTelemetryLabel()
+            showToast("📡 Đang nhận Multicast \(trimmedGroup):\(vPort)/\(aPort)", duration: 1.8)
+            return
+        }
+
+        // Disable multicast -> switch back to unicast receiver
+        let newUniVid = UDPVideoReceiver(bindSocket: true, port: savedUnicastVidPort) ?? UDPVideoReceiver()
+        guard let uniVid = newUniVid else {
+            showToast("Không mở lại được cổng UDP unicast.", duration: 2.4)
+            refreshTransportPopover()
+            return
+        }
+        let uniAud = UDPAudioReceiver(smoothMode: prefs.smoothMode, port: savedUnicastAudPort) ?? UDPAudioReceiver(smoothMode: prefs.smoothMode)
+
+        let oldVid = self.receiver
+        let oldAud = self.audioReceiver
+        oldVid?.stop()
+        oldAud?.stop()
+
+        self.savedUnicastVidPort = uniVid.localPort
+        self.savedUnicastAudPort = uniAud?.localPort ?? 0
+        self.isMulticastActiveLocal = false
+        self.receiver = uniVid
+        self.audioReceiver = uniAud
+        wireVideoReceiver(uniVid)
+        uniVid.start()
+        uniAud?.start()
+
+        prefs.multicastEnabled = false
+        persistPrefs()
+        ctrlClient?.sendSetMulticast(enabled: false, groupIPv4BE: 0, videoPort: 0, audioPort: 0)
+        ctrlClient?.sendRequestIDR()
+        refreshTransportPopover()
+        refreshToolbarIcons()
+        refreshTelemetryLabel()
+        showToast("📡 Đã tắt Multicast, quay về Unicast", duration: 1.6)
+    }
+
+    private func refreshTransportPopover() {
+        statsLock.lock()
+        let jit = latestJitterMs
+        let rtt = latestRttMs
+        statsLock.unlock()
+        transportPopoverVC?.updateState(
+            prefs: prefs,
+            stats: latestTransportStats,
+            jitterMs: jit,
+            rttMs: rtt,
+            nackRecovered: currentNackRecovered,
+            fecRecovered: currentFECRecovered,
+            multicastActive: isMulticastActiveLocal
+        )
+    }
+
+    private func handleTransportStats(_ stats: AeronTransportStats) {
+        latestTransportStats = stats
+        refreshTransportPopover()
+        refreshToolbarIcons()
+        refreshTelemetryLabel()
     }
 
     private func applyAudioConfig(mediaMode: Int, callMode: Int, syncDelayMs: Int, micUplink: Bool, preferBtHfp: Bool) {
@@ -3802,17 +4711,21 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     }
 
     private func applyOrientationChange(mode: Int, forceIgnoreApp: Bool, localRot: Int?) {
-        let clampedMode = max(0, min(5, mode))
-        prefs.orientationMode = clampedMode
-        prefs.forceIgnoreAppOrient = forceIgnoreApp
+        let clampedMode = watchOnlyMulticast ? OrientationMode.independentRemote.rawValue : max(0, min(5, mode))
+        if !watchOnlyMulticast {
+            prefs.orientationMode = clampedMode
+            prefs.forceIgnoreAppOrient = forceIgnoreApp
+        }
         if let lr = localRot {
             prefs.remoteLocalRot = lr & 3
         }
         persistPrefs()
 
-        ctrlClient?.sendOrientationMode(mode: clampedMode, forceIgnoreApp: forceIgnoreApp)
+        if !watchOnlyMulticast {
+            ctrlClient?.sendOrientationMode(mode: clampedMode, forceIgnoreApp: forceIgnoreApp)
+        }
 
-        let effRot = prefs.effectiveLocalRot
+        let effRot = watchOnlyMulticast ? (prefs.remoteLocalRot & 3) : prefs.effectiveLocalRot
         canvas.rotQuarter = effRot
         updateAspectForCurrentRotation()
         orientPopoverVC?.updateState(prefs: prefs, sourceRotation: remoteAudioStatus.sourceRotation)
@@ -3838,6 +4751,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                 p.orientationMode = snapshot.orientationMode
                 p.forceIgnoreAppOrient = snapshot.forceIgnoreAppOrient
                 p.remoteLocalRot = snapshot.remoteLocalRot
+                p.adaptiveBitrate = snapshot.adaptiveBitrate
+                p.multicastEnabled = snapshot.multicastEnabled
+                p.multicastGroup = snapshot.multicastGroup
+                p.multicastVideoPort = snapshot.multicastVideoPort
+                p.multicastAudioPort = snapshot.multicastAudioPort
             }
         }
         onPreferencesUpdated?(snapshot)
@@ -3882,7 +4800,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     @objc private func onRecentsClicked() { ctrlClient?.sendKey(keyCode: 187) }
 
     private func onQuickRotateShortcut() {
-        if prefs.resolvedOrientationMode == .independentRemote {
+        if watchOnlyMulticast || prefs.resolvedOrientationMode == .independentRemote {
             let nextRot = (prefs.remoteLocalRot + 1) & 3
             applyOrientationChange(mode: OrientationMode.independentRemote.rawValue, forceIgnoreApp: prefs.forceIgnoreAppOrient, localRot: nextRot)
         } else {
@@ -4081,18 +4999,60 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     }
 
     private func updateTelemetry(_ telem: UDPTelemetry) {
+        lastTelemetry = telem
         lastMeasuredFPS = telem.fps
         if telem.fps > peakMeasuredFPS {
             peakMeasuredFPS = telem.fps
         }
         currentFECRecovered = telem.fecRecovered
+        currentNackRecovered = telem.nackRecovered
         currentDroppedFrames = telem.droppedFrames
         currentCorruptGaps = telem.corruptGaps
         currentDeliveredFrames = telem.deliveredFrames
-        if telem.fecRecovered > 0 {
-            telemetryLabel?.stringValue = "\(transportMode.shortBadge) \(telem.fps) fps • FEC +\(telem.fecRecovered)"
+        statsLock.lock()
+        latestJitterMs = telem.jitterMs
+        statsLock.unlock()
+
+        refreshTelemetryLabel()
+        refreshTransportPopover()
+    }
+
+    private func refreshTelemetryLabel() {
+        statsLock.lock()
+        let jit = latestJitterMs
+        let rtt = latestRttMs
+        statsLock.unlock()
+
+        if watchOnlyMulticast {
+            if let telem = lastTelemetry {
+                let mbpsStr = String(format: "%.1fM", telem.mbps)
+                telemetryLabel?.stringValue = "📡 MCAST \(telem.fps)fps • \(mbpsStr) • FEC +\(telem.fecRecovered) • NAK \(telem.nackRecovered) • J\(jit)ms"
+                telemetryLabel?.toolTip = "Watch-Only Multicast \(activeMulticastGroup):\(activeMulticastVideoPort)/\(activeMulticastAudioPort)\nFPS: \(telem.fps) | Rx: \(mbpsStr) | FEC: +\(telem.fecRecovered) | NAK: \(telem.nackRecovered) | Jitter: \(jit)ms"
+            } else {
+                telemetryLabel?.stringValue = "📡 MCAST Chờ \(activeMulticastGroup):\(activeMulticastVideoPort)..."
+                telemetryLabel?.toolTip = "Đang lắng nghe Multicast \(activeMulticastGroup):\(activeMulticastVideoPort)/\(activeMulticastAudioPort)"
+            }
+            return
+        }
+
+        if transportMode == .udpWifi {
+            let mActive = isMulticastActiveLocal || latestTransportStats.multicastActive
+            let prefix = mActive ? "📡 MCAST" : "⚡"
+            let abrMbps = latestTransportStats.appliedBitrateKbps > 0
+                ? latestTransportStats.mbps
+                : (lastTelemetry?.mbps ?? 5.0)
+            let abrStr = String(format: "%.1fM", abrMbps)
+            let fecStr = "\(latestTransportStats.fecLabel)\(currentFECRecovered > 0 ? "+\(currentFECRecovered)" : "")"
+            let nakVal = max(Int(currentNackRecovered), latestTransportStats.nackRetransmits)
+            telemetryLabel?.stringValue = "\(prefix) \(lastMeasuredFPS)fps • ABR \(abrStr) • FEC \(fecStr) • NAK \(nakVal) • J\(jit)ms"
+            telemetryLabel?.toolTip = "ABR: \(abrStr) | FEC: \(latestTransportStats.fecLabel) (+\(currentFECRecovered)) | Pacing: \(latestTransportStats.pacingUsPerPkt) µs\nNAK retx/rec: \(latestTransportStats.nackRetransmits)/\(currentNackRecovered) | Jitter: \(jit)ms | RTT: \(rtt)ms | MCAST: \(mActive ? "\(activeMulticastGroup):\(activeMulticastVideoPort)" : "Tắt")"
+            return
+        }
+
+        if currentFECRecovered > 0 {
+            telemetryLabel?.stringValue = "\(transportMode.shortBadge) \(lastMeasuredFPS) fps • FEC +\(currentFECRecovered)"
         } else {
-            telemetryLabel?.stringValue = "\(transportMode.shortBadge) \(telem.fps) fps"
+            telemetryLabel?.stringValue = "\(transportMode.shortBadge) \(lastMeasuredFPS) fps"
         }
     }
 
@@ -4137,7 +5097,16 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         let audioModeArg = "audio_mode=\(initMedia),\(initCall),\(prefs.audioSyncDelayMs),\(audioFlags)"
         let orientArg = "orient=\(prefs.orientationMode),\(prefs.forceIgnoreAppOrient ? 1 : 0)"
 
-        let serverCmd = "CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server \(ipArg) \(vidPortArg) localabstract:\(sockName) \(maxSizeArg) \(bitrateArg) 60 \(turnOffArg) \(audioTransportArg) \(audioModeArg) \(orientArg)"
+        var extraArgs: [String] = []
+        if mode == .udpWifi {
+            extraArgs.append("abr=\(prefs.adaptiveBitrate ? 1 : 0)")
+            if isMulticastActiveLocal {
+                extraArgs.append("mcast=\(activeMulticastGroup):\(activeMulticastVideoPort):\(activeMulticastAudioPort)")
+            }
+        }
+        let extraSuffix = extraArgs.isEmpty ? "" : " " + extraArgs.joined(separator: " ")
+
+        let serverCmd = "CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server \(ipArg) \(vidPortArg) localabstract:\(sockName) \(maxSizeArg) \(bitrateArg) 60 \(turnOffArg) \(audioTransportArg) \(audioModeArg) \(orientArg)\(extraSuffix)"
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -4240,6 +5209,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                 }
             }
             client.onPongReceived = { [weak self] pongSeq in
+                self?.handlePongRTT(seq: pongSeq)
                 DispatchQueue.main.async {
                     self?.onPong?(pongSeq)
                 }
@@ -4247,6 +5217,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             client.onAudioStatusReceived = { [weak self] status in
                 DispatchQueue.main.async {
                     self?.handleAudioStatus(status)
+                }
+            }
+            client.onTransportStatsReceived = { [weak self] stats in
+                DispatchQueue.main.async {
+                    self?.handleTransportStats(stats)
                 }
             }
 
@@ -4279,6 +5254,9 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                 if !self.isScreenOn {
                     client.sendScreenPower(on: false)
                 }
+                if mode == .udpWifi {
+                    self.sendRttPing()
+                }
                 self.onControlReady?()
             }
         }
@@ -4289,16 +5267,21 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         didNotifyClose = true
         keepaliveTimer?.invalidate()
         keepaliveTimer = nil
+        rttPingTimer?.invalidate()
+        rttPingTimer = nil
         audioPopover?.performClose(nil)
         orientPopover?.performClose(nil)
+        transportPopover?.performClose(nil)
 
         micRecorder?.stop()
         micRecorder = nil
         audioReceiver?.stop()
         audioReceiver = nil
 
-        ctrlClient?.sendStop()
-        ctrlClient?.closeSocket()
+        if !watchOnlyMulticast {
+            ctrlClient?.sendStop()
+            ctrlClient?.closeSocket()
+        }
         ctrlClient = nil
         receiver?.stop()
         receiver = nil
@@ -4312,9 +5295,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         forwardedAudPort = 0
         portLock.unlock()
 
-        let target = self.adbTarget
-        for p in [pCtrl, pVid, pAud] where p > 0 {
-            _ = runCommand(adbPath, ["-s", target, "forward", "--remove", "tcp:\(p)"])
+        if !watchOnlyMulticast && !adbTarget.isEmpty {
+            let target = self.adbTarget
+            for p in [pCtrl, pVid, pAud] where p > 0 {
+                _ = runCommand(adbPath, ["-s", target, "forward", "--remove", "tcp:\(p)"])
+            }
         }
 
         if let proc = serverProcess, proc.isRunning {

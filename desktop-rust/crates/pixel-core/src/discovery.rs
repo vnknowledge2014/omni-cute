@@ -57,6 +57,16 @@ pub struct StreamPrefs {
     pub remote_local_rot: u8,
     #[serde(default)]
     pub use_scrcpy_fallback: bool,
+    #[serde(default = "default_true")]
+    pub adaptive_bitrate: bool,
+    #[serde(default)]
+    pub multicast_enabled: bool,
+    #[serde(default = "default_multicast_group")]
+    pub multicast_group: String,
+    #[serde(default = "default_multicast_video_port")]
+    pub multicast_video_port: u16,
+    #[serde(default = "default_multicast_audio_port")]
+    pub multicast_audio_port: u16,
 }
 
 fn default_true() -> bool {
@@ -76,6 +86,15 @@ fn default_connection_mode() -> String {
 }
 fn default_sync_delay_ms() -> i32 {
     25
+}
+fn default_multicast_group() -> String {
+    crate::video::DEFAULT_MULTICAST_GROUP.to_string()
+}
+fn default_multicast_video_port() -> u16 {
+    crate::video::DEFAULT_MULTICAST_VIDEO_PORT
+}
+fn default_multicast_audio_port() -> u16 {
+    crate::video::DEFAULT_MULTICAST_AUDIO_PORT
 }
 
 impl Default for StreamPrefs {
@@ -97,6 +116,11 @@ impl Default for StreamPrefs {
             force_ignore_app_orient: false,
             remote_local_rot: 0,
             use_scrcpy_fallback: false,
+            adaptive_bitrate: true,
+            multicast_enabled: false,
+            multicast_group: default_multicast_group(),
+            multicast_video_port: default_multicast_video_port(),
+            multicast_audio_port: default_multicast_audio_port(),
         }
     }
 }
@@ -389,5 +413,23 @@ fn prefix24(ip: &str) -> &str {
     match ip.rfind('.') {
         Some(idx) if idx > 0 => &ip[..=idx],
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_prefs_v4_json_deserializes_with_v5_defaults() {
+        let old_json = r#"{"turn_screen_off":false,"max_size":1440}"#;
+        let prefs: StreamPrefs = serde_json::from_str(old_json).unwrap();
+        assert!(!prefs.turn_screen_off);
+        assert_eq!(prefs.max_size, 1440);
+        assert!(prefs.adaptive_bitrate);
+        assert!(!prefs.multicast_enabled);
+        assert_eq!(prefs.multicast_group, "239.255.42.1");
+        assert_eq!(prefs.multicast_video_port, 5600);
+        assert_eq!(prefs.multicast_audio_port, 5601);
     }
 }

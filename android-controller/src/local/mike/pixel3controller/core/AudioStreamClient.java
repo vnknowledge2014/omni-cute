@@ -3,6 +3,10 @@ package local.mike.pixel3controller.core;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.MulticastSocket;
+import java.net.NetworkInterface;
 import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -28,6 +32,7 @@ public final class AudioStreamClient {
 
     public static final int JITTER_TARGET_MS = 20;
     public static final int JITTER_MAX_MS = 60;
+    public static final int DEFAULT_MULTICAST_AUDIO_PORT = 5601;
 
     public static final class AudioHeader {
         public final int magic;
@@ -439,6 +444,8 @@ public final class AudioStreamClient {
 
     private final DatagramSocket socket;
     public final int localPort;
+    public final boolean isMulticast;
+    private final boolean allowUplink;
     private final AudioOutputSink sink;
     private final AudioJitterBuffer jitterBuffer = new AudioJitterBuffer();
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -456,20 +463,85 @@ public final class AudioStreamClient {
     private Thread playThread;
 
     public AudioStreamClient(boolean bindSocket, AudioOutputSink sink, NetworkSocketBinder binder) throws IOException {
+        this(bindSocket ? 0 : -1, sink, binder);
+    }
+
+    public AudioStreamClient(int bindPort, AudioOutputSink sink, NetworkSocketBinder binder) throws IOException {
         this.sink = sink;
-        if (bindSocket) {
-            DatagramSocket sock = new DatagramSocket(0);
-            if (binder != null) {
-                binder.bindDatagramSocket(sock);
+        this.isMulticast = false;
+        this.allowUplink = true;
+        if (bindPort >= 0) {
+            DatagramSocket sock = new DatagramSocket((SocketAddress) null);
+            try {
+                if (bindPort > 0) {
+                    sock.setReuseAddress(true);
+                }
+                sock.bind(new InetSocketAddress(bindPort));
+                if (binder != null) {
+                    binder.bindDatagramSocket(sock);
+                }
+                sock.setReceiveBufferSize(512 * 1024);
+                sock.setSendBufferSize(128 * 1024);
+                sock.setSoTimeout(50);
+            } catch (IOException | RuntimeException e) {
+                sock.close();
+                throw e;
             }
-            sock.setReceiveBufferSize(512 * 1024);
-            sock.setSendBufferSize(128 * 1024);
-            sock.setSoTimeout(50);
             this.socket = sock;
             this.localPort = sock.getLocalPort();
         } else {
             this.socket = null;
             this.localPort = 0;
+        }
+    }
+
+    private AudioStreamClient(MulticastSocket sock, AudioOutputSink sink) {
+        this.sink = sink;
+        this.isMulticast = true;
+        this.allowUplink = false;
+        this.socket = sock;
+        this.localPort = sock.getLocalPort();
+    }
+
+    public static AudioStreamClient forMulticast(
+            String groupIp,
+            int port,
+            NetworkSocketBinder binder,
+            AudioOutputSink sink
+    ) throws IOException {
+        String grp = (groupIp != null && !groupIp.trim().isEmpty())
+                ? groupIp.trim()
+                : UdpVideoReceiver.DEFAULT_MULTICAST_GROUP;
+        int p = (port > 0 && port <= 65535) ? port : DEFAULT_MULTICAST_AUDIO_PORT;
+        InetAddress groupAddr = InetAddress.getByName(grp);
+        MulticastSocket ms = new MulticastSocket((SocketAddress) null);
+        try {
+            ms.setReuseAddress(true);
+            ms.bind(new InetSocketAddress(p));
+            if (binder != null) {
+                binder.bindDatagramSocket(ms);
+            }
+            ms.setReceiveBufferSize(512 * 1024);
+            ms.setSoTimeout(50);
+            NetworkInterface ni = UdpVideoReceiver.findMulticastInterface();
+            if (ni != null) {
+                try {
+                    ms.setNetworkInterface(ni);
+                } catch (Throwable ignored) {}
+                try {
+                    ms.joinGroup(new InetSocketAddress(groupAddr, p), ni);
+                } catch (Throwable fallbackErr) {
+                    ms.joinGroup(groupAddr);
+                }
+            } else {
+                ms.joinGroup(groupAddr);
+            }
+            return new AudioStreamClient(ms, sink);
+        } catch (IOException | RuntimeException e) {
+            try {
+                ms.close();
+            } catch (Throwable ignored) {}
+            throw e;
         }
     }
 
@@ -524,7 +596,7 @@ public final class AudioStreamClient {
     public boolean sendUplinkPcm16(short[] pcm, int sampleFrames, int channels, int sampleRateHz, boolean useAdpcm) {
         DatagramSocket sock = socket;
         SocketAddress peer = peerAudioAddress;
-        if (sock == null || peer == null || !running.get() || pcm == null || sampleFrames <= 0) {
+        if (!allowUplink || sock == null || peer == null || !running.get() || pcm == null || sampleFrames <= 0) {
             return false;
         }
         int ch = (channels == 2) ? 2 : 1;
@@ -585,7 +657,7 @@ public final class AudioStreamClient {
     private void handleRawPacket(byte[] buf, int len, SocketAddress sender) {
         AudioHeader hdr = parseHeader(buf, 0, len);
         if (hdr == null || hdr.magic != MAGIC_AUDS) return;
-        if (sender != null) {
+        if (allowUplink && sender != null) {
             peerAudioAddress = sender;
         }
         packetsReceived.incrementAndGet();

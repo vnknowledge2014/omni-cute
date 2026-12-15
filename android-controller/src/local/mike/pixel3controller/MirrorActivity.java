@@ -53,6 +53,7 @@ import java.util.concurrent.Executors;
 import local.mike.pixel3controller.core.AdbTcpClient;
 import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
+import local.mike.pixel3controller.core.UdpVideoReceiver;
 
 /**
  * Zero-chrome fullscreen Android VM Activity for Pixel Fold (folded & unfolded).
@@ -63,6 +64,10 @@ public final class MirrorActivity extends Activity {
     public static final String EXTRA_NAME = "device_name";
     public static final String EXTRA_IP = "device_ip";
     public static final String EXTRA_PORT = "device_port";
+    public static final String EXTRA_MULTICAST_WATCH = "multicast_watch";
+    public static final String EXTRA_MCAST_GROUP = "mcast_group";
+    public static final String EXTRA_MCAST_VPORT = "mcast_vport";
+    public static final String EXTRA_MCAST_APORT = "mcast_aport";
 
     private static final int REQ_PICK_APK = 2001;
     private static final int REQ_PICK_FILE = 2002;
@@ -79,11 +84,17 @@ public final class MirrorActivity extends Activity {
     private String deviceName;
     private String deviceIp;
     private int devicePort;
+    private boolean watchOnlyMulticast = false;
+    private String mcastGroup = ControlClient.DEFAULT_MCAST_GROUP;
+    private int mcastVideoPort = ControlClient.DEFAULT_MCAST_VIDEO_PORT;
+    private int mcastAudioPort = ControlClient.DEFAULT_MCAST_AUDIO_PORT;
     private DeviceStore store;
     private DeviceStore.Prefs prefs;
     private boolean pixelScreenOn;
     private boolean autoFitEnabled;
     private boolean autoClipboardEnabled;
+    private boolean adaptiveBitrateEnabled = true;
+    private boolean multicastEnabled = false;
     private int mediaAudioMode;
     private int callAudioMode;
     private int audioSyncDelayMs;
@@ -94,6 +105,9 @@ public final class MirrorActivity extends Activity {
     private int remoteLocalRot;
     private int lockFoldRotation;
     private ControlClient.AudioStatus lastAudioStatus;
+    private UdpVideoReceiver.Telemetry lastTelemetry;
+    private ControlClient.TransportStats lastTransportStats;
+    private int lastRttMs = 0;
 
     private FrameLayout rootLayout;
     private MirrorSurfaceView surfaceView;
@@ -110,6 +124,9 @@ public final class MirrorActivity extends Activity {
     private FrameLayout sheetOverlay;
     private TextView sheetStatsHeader;
     private TextView sheetHealthText;
+    private TextView aeronStatsLabel;
+    private Button abrToggleBtn;
+    private Button mcastToggleBtn;
     private Button sheetScreenBtn;
     private Button sheetFitBtn;
     private Button sheetAutoClipBtn;
@@ -249,6 +266,33 @@ public final class MirrorActivity extends Activity {
             lastFEC = fecRecovered;
             if (sheetOverlay != null && sheetOverlay.getVisibility() == View.VISIBLE) {
                 refreshSheetHeaders();
+                refreshAeronControls();
+            }
+        }
+
+        @Override
+        public void onAeronTelemetryUpdated(UdpVideoReceiver.Telemetry telemetry, int rttMs) {
+            lastTelemetry = telemetry;
+            lastRttMs = rttMs;
+            if (telemetry != null) {
+                lastFPS = telemetry.fps;
+                lastFEC = telemetry.fecRecovered;
+            }
+            if (sheetOverlay != null && sheetOverlay.getVisibility() == View.VISIBLE) {
+                refreshSheetHeaders();
+                refreshAeronControls();
+            }
+        }
+
+        @Override
+        public void onTransportStatsUpdated(ControlClient.TransportStats stats) {
+            lastTransportStats = stats;
+            if (stats != null && !watchOnlyMulticast) {
+                multicastEnabled = stats.multicastActive;
+            }
+            if (sheetOverlay != null && sheetOverlay.getVisibility() == View.VISIBLE) {
+                refreshSheetHeaders();
+                refreshAeronControls();
             }
         }
 
@@ -285,6 +329,10 @@ public final class MirrorActivity extends Activity {
                 lastAudioStatus = boundService.getLastAudioStatus();
                 refreshAudioAndOrientControls();
             }
+            lastTelemetry = boundService.getLastTelemetry();
+            lastTransportStats = boundService.getLastTransportStats();
+            lastRttMs = boundService.getLastRttMs();
+            refreshAeronControls();
             if (boundService.getCurrentState() == VmSessionService.State.ERROR) {
                 boundService.reconnectNow();
             }
@@ -309,14 +357,19 @@ public final class MirrorActivity extends Activity {
 
         store = new DeviceStore(this);
         prefs = store.loadPrefs();
+        mcastGroup = prefs.multicastGroup;
+        mcastVideoPort = prefs.multicastVideoPort;
+        mcastAudioPort = prefs.multicastAudioPort;
         readIntentExtras(getIntent());
-        if (deviceIp == null || deviceIp.isEmpty()) {
+        if (!watchOnlyMulticast && (deviceIp == null || deviceIp.isEmpty())) {
             finish();
             return;
         }
         pixelScreenOn = !prefs.turnScreenOff;
         autoFitEnabled = prefs.autoFitVmDisplay;
         autoClipboardEnabled = prefs.autoSyncClipboard;
+        adaptiveBitrateEnabled = prefs.adaptiveBitrate;
+        multicastEnabled = prefs.multicastEnabled;
         mediaAudioMode = prefs.mediaAudioMode;
         callAudioMode = prefs.callAudioMode;
         audioSyncDelayMs = prefs.audioSyncDelayMs;
@@ -343,11 +396,23 @@ public final class MirrorActivity extends Activity {
 
     private void readIntentExtras(Intent it) {
         if (it == null) return;
+        watchOnlyMulticast = it.getBooleanExtra(EXTRA_MULTICAST_WATCH, false);
+        String g = it.getStringExtra(EXTRA_MCAST_GROUP);
+        if (g != null && ControlClient.parseIpv4BE(g) != 0) {
+            mcastGroup = g.trim();
+        }
+        int vp = it.getIntExtra(EXTRA_MCAST_VPORT, 0);
+        if (vp > 0 && vp <= 65535) mcastVideoPort = vp;
+        int ap = it.getIntExtra(EXTRA_MCAST_APORT, 0);
+        if (ap > 0 && ap <= 65535) mcastAudioPort = ap;
+
         String n = it.getStringExtra(EXTRA_NAME);
         String ip = it.getStringExtra(EXTRA_IP);
         int p = it.getIntExtra(EXTRA_PORT, 5555);
         if (n != null && !n.isEmpty()) deviceName = n;
-        if (deviceName == null || deviceName.isEmpty()) deviceName = "Pixel 3 XL";
+        if (deviceName == null || deviceName.isEmpty()) {
+            deviceName = watchOnlyMulticast ? "Multicast 1→N" : "Pixel 3 XL";
+        }
         if (ip != null && !ip.isEmpty()) {
             deviceIp = ip;
             devicePort = p;
@@ -361,23 +426,31 @@ public final class MirrorActivity extends Activity {
     }
 
     private void startAndBindVmService() {
-        if (deviceIp == null || deviceIp.isEmpty()) return;
-        int[] m = getRealScreenMetrics();
-        if (autoFitEnabled) {
-            lastSentVmW = m[0];
-            lastSentVmH = m[1];
-            lastSentVmDpi = m[2];
-        }
+        if (!watchOnlyMulticast && (deviceIp == null || deviceIp.isEmpty())) return;
         Intent svc = new Intent(this, VmSessionService.class);
-        svc.setAction(VmSessionService.ACTION_START_SESSION);
-        svc.putExtra(VmSessionService.EXTRA_NAME, deviceName);
-        svc.putExtra(VmSessionService.EXTRA_IP, deviceIp);
-        svc.putExtra(VmSessionService.EXTRA_PORT, devicePort);
-        svc.putExtra(VmSessionService.EXTRA_VM_W, m[0]);
-        svc.putExtra(VmSessionService.EXTRA_VM_H, m[1]);
-        svc.putExtra(VmSessionService.EXTRA_VM_DPI, m[2]);
-        svc.putExtra(VmSessionService.EXTRA_AUTO_FIT, autoFitEnabled);
-        svc.putExtra(VmSessionService.EXTRA_SCREEN_OFF, !pixelScreenOn);
+        if (watchOnlyMulticast) {
+            svc.setAction(VmSessionService.ACTION_START_MULTICAST_WATCH);
+            svc.putExtra(VmSessionService.EXTRA_NAME, deviceName);
+            svc.putExtra(VmSessionService.EXTRA_MCAST_GROUP, mcastGroup);
+            svc.putExtra(VmSessionService.EXTRA_MCAST_VPORT, mcastVideoPort);
+            svc.putExtra(VmSessionService.EXTRA_MCAST_APORT, mcastAudioPort);
+        } else {
+            int[] m = getRealScreenMetrics();
+            if (autoFitEnabled) {
+                lastSentVmW = m[0];
+                lastSentVmH = m[1];
+                lastSentVmDpi = m[2];
+            }
+            svc.setAction(VmSessionService.ACTION_START_SESSION);
+            svc.putExtra(VmSessionService.EXTRA_NAME, deviceName);
+            svc.putExtra(VmSessionService.EXTRA_IP, deviceIp);
+            svc.putExtra(VmSessionService.EXTRA_PORT, devicePort);
+            svc.putExtra(VmSessionService.EXTRA_VM_W, m[0]);
+            svc.putExtra(VmSessionService.EXTRA_VM_H, m[1]);
+            svc.putExtra(VmSessionService.EXTRA_VM_DPI, m[2]);
+            svc.putExtra(VmSessionService.EXTRA_AUTO_FIT, autoFitEnabled);
+            svc.putExtra(VmSessionService.EXTRA_SCREEN_OFF, !pixelScreenOn);
+        }
 
         if (Build.VERSION.SDK_INT >= 26) {
             startForegroundService(svc);
@@ -387,7 +460,10 @@ public final class MirrorActivity extends Activity {
         if (!isBound) {
             bindService(new Intent(this, VmSessionService.class), serviceConn, Context.BIND_AUTO_CREATE);
         } else if (boundService != null) {
-            if (!boundService.matchesTarget(deviceIp, devicePort)) {
+            boolean matches = watchOnlyMulticast
+                    ? boundService.isWatchOnlyMulticast()
+                    : boundService.matchesTarget(deviceIp, devicePort);
+            if (!matches) {
                 boundService.setUiCallback(serviceCallback);
             }
             if (currentSurface != null) {
@@ -483,7 +559,7 @@ public final class MirrorActivity extends Activity {
     }
 
     private void applyFoldResizeIfNeeded() {
-        if (!autoFitEnabled || boundService == null) return;
+        if (watchOnlyMulticast || !autoFitEnabled || boundService == null) return;
         int[] m = getRealScreenMetrics();
         if (Math.abs(m[0] - lastSentVmW) > 20
                 || Math.abs(m[1] - lastSentVmH) > 20
@@ -590,7 +666,9 @@ public final class MirrorActivity extends Activity {
         overlayBox.setPadding(dp(24), dp(24), dp(24), dp(24));
 
         overlayStatusText = new TextView(this);
-        overlayStatusText.setText("Đang khởi động máy ảo " + deviceName + " (" + deviceIp + ":" + devicePort + ")...");
+        overlayStatusText.setText(watchOnlyMulticast
+                ? ("Đang lắng nghe Multicast " + mcastGroup + ":" + mcastVideoPort + " / " + mcastAudioPort + "...")
+                : ("Đang khởi động máy ảo " + deviceName + " (" + deviceIp + ":" + devicePort + ")..."));
         overlayStatusText.setTextColor(Color.WHITE);
         overlayStatusText.setTextSize(15);
         overlayStatusText.setGravity(Gravity.CENTER);
@@ -761,6 +839,25 @@ public final class MirrorActivity extends Activity {
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(0, dp(10), 0, 0);
 
+        body.addView(makeSectionTitle("🚀 Aeron Transport v5.0"));
+        aeronStatsLabel = new TextView(this);
+        aeronStatsLabel.setTextColor(0xFFBFDBFE);
+        aeronStatsLabel.setTextSize(11.5f);
+        aeronStatsLabel.setPadding(dp(10), dp(7), dp(10), dp(7));
+        GradientDrawable aeronBg = new GradientDrawable();
+        aeronBg.setColor(0xFF101726);
+        aeronBg.setCornerRadius(dp(8));
+        aeronBg.setStroke(dp(1), 0x443B82F6);
+        aeronStatsLabel.setBackground(aeronBg);
+        LinearLayout.LayoutParams lpAeron = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpAeron.bottomMargin = dp(6);
+        body.addView(aeronStatsLabel, lpAeron);
+
+        abrToggleBtn = makeSheetButton("🚀 ABR/FEC Tự động: Bật", COLOR_ACTIVE_BTN, v -> toggleAdaptiveBitrate());
+        mcastToggleBtn = makeSheetButton("📡 Multicast 1→N: Tắt", COLOR_IDLE_BTN, v -> toggleMulticast());
+        body.addView(makeButtonRow(abrToggleBtn, mcastToggleBtn));
+
         body.addView(makeSectionTitle("Điều hướng Android VM"));
         body.addView(makeButtonRow(
                 makeSheetButton("◀ Back", 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_BACK); closeVmSheet(); }),
@@ -916,16 +1013,23 @@ public final class MirrorActivity extends Activity {
         FrameLayout.LayoutParams lpCard = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         sheetOverlay.addView(sheetCard, lpCard);
+        refreshAeronControls();
         refreshAudioAndOrientControls();
     }
 
     private void openVmSheet() {
         mainHandler.removeCallbacks(dimOrbRunnable);
         if (vmOrb != null) vmOrb.setAlpha(1.0f);
-        if (boundService != null && boundService.getLastAudioStatus() != null) {
-            lastAudioStatus = boundService.getLastAudioStatus();
+        if (boundService != null) {
+            if (boundService.getLastAudioStatus() != null) {
+                lastAudioStatus = boundService.getLastAudioStatus();
+            }
+            lastTelemetry = boundService.getLastTelemetry();
+            lastTransportStats = boundService.getLastTransportStats();
+            lastRttMs = boundService.getLastRttMs();
         }
         refreshSheetHeaders();
+        refreshAeronControls();
         refreshAudioAndOrientControls();
         sheetOverlay.setVisibility(View.VISIBLE);
         mainHandler.removeCallbacks(healthPollRunnable);
@@ -941,12 +1045,121 @@ public final class MirrorActivity extends Activity {
 
     private void refreshSheetHeaders() {
         if (sheetStatsHeader == null) return;
-        String dimPart = (lastSentVmW > 0 && autoFitEnabled)
-                ? (lastSentVmW + "×" + lastSentVmH)
-                : "1440×2960";
+        String dimPart;
+        if (watchOnlyMulticast) {
+            dimPart = (lastTelemetry != null && lastTelemetry.videoWidth > 0 && lastTelemetry.videoHeight > 0)
+                    ? (lastTelemetry.videoWidth + "×" + lastTelemetry.videoHeight)
+                    : (mcastGroup + ":" + mcastVideoPort);
+        } else {
+            dimPart = (lastSentVmW > 0 && autoFitEnabled)
+                    ? (lastSentVmW + "×" + lastSentVmH)
+                    : "1440×2960";
+        }
         String fecPart = lastFEC > 0 ? (" • FEC +" + lastFEC) : "";
-        sheetStatsHeader.setText(deviceName + " VM • ⚡ " + lastFPS + " fps" + fecPart + " • " + dimPart);
-        sheetHealthText.setText(lastHealthSummary);
+        sheetStatsHeader.setText(deviceName + " • ⚡ " + lastFPS + " fps" + fecPart + " • " + dimPart);
+        sheetHealthText.setText(watchOnlyMulticast
+                ? "📡 Watch-Only Multicast (Chỉ xem/nghe, không chiếm ADB)"
+                : lastHealthSummary);
+    }
+
+    private void toggleAdaptiveBitrate() {
+        if (watchOnlyMulticast) {
+            Toast.makeText(this, "Chế độ Xem Multicast (không điều khiển ADB)", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        adaptiveBitrateEnabled = !adaptiveBitrateEnabled;
+        if (boundService != null) {
+            boundService.setAdaptiveBitrateEnabled(adaptiveBitrateEnabled);
+        } else {
+            DeviceStore.Prefs p = store.loadPrefs();
+            p.adaptiveBitrate = adaptiveBitrateEnabled;
+            store.savePrefs(p);
+        }
+        refreshAeronControls();
+    }
+
+    private void toggleMulticast() {
+        if (watchOnlyMulticast) {
+            Toast.makeText(this, "Đang xem Multicast 1→N tại " + mcastGroup + ":" + mcastVideoPort, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        multicastEnabled = !multicastEnabled;
+        if (boundService != null) {
+            boundService.setMulticastEnabled(multicastEnabled);
+        } else {
+            DeviceStore.Prefs p = store.loadPrefs();
+            p.multicastEnabled = multicastEnabled;
+            store.savePrefs(p);
+        }
+        refreshAeronControls();
+    }
+
+    private void refreshAeronControls() {
+        if (aeronStatsLabel == null) return;
+        UdpVideoReceiver.Telemetry tel = lastTelemetry;
+        ControlClient.TransportStats ts = lastTransportStats;
+
+        String mbpsStr;
+        if (ts != null && ts.appliedBitrateKbps > 0) {
+            mbpsStr = String.format(Locale.US, "%.1f Mbps", ts.appliedBitrateKbps / 1000.0);
+        } else if (tel != null) {
+            mbpsStr = String.format(Locale.US, "%.1f Mbps", tel.mbps);
+        } else {
+            mbpsStr = "-- Mbps";
+        }
+
+        String fecStr = (ts != null) ? ("FEC " + formatFecLevel(ts.fecLevel)) : "FEC Norm";
+        long nackRx = (tel != null) ? tel.nackRecovered : 0L;
+        int nackSrv = (ts != null) ? ts.nackRetransmits : 0;
+        String nakStr = nackSrv > 0 ? ("NAK +" + nackRx + "/" + nackSrv) : ("NAK +" + nackRx);
+        String jitterStr = (tel != null)
+                ? String.format(Locale.US, "Jitter %.1fms", tel.jitterMs)
+                : "Jitter --ms";
+        String rttStr = (!watchOnlyMulticast && lastRttMs > 0) ? (" • RTT " + lastRttMs + "ms") : "";
+
+        String mcastStr;
+        if (watchOnlyMulticast) {
+            mcastStr = "MCAST Xem " + mcastGroup + ":" + mcastVideoPort;
+        } else if (ts != null && ts.multicastActive) {
+            mcastStr = "MCAST " + ts.multicastGroupString() + ":" + ts.multicastVideoPort;
+        } else if (multicastEnabled) {
+            mcastStr = "MCAST " + mcastGroup + ":" + mcastVideoPort;
+        } else {
+            mcastStr = "MCAST Tắt";
+        }
+
+        aeronStatsLabel.setText("ABR: " + mbpsStr + " (" + fecStr + ") • " + nakStr + " • " + jitterStr + rttStr + "\n" + mcastStr);
+
+        if (abrToggleBtn != null) {
+            if (watchOnlyMulticast) {
+                abrToggleBtn.setText("🚀 ABR: Theo máy phát");
+                setButtonFill(abrToggleBtn, COLOR_IDLE_BTN);
+            } else {
+                abrToggleBtn.setText(adaptiveBitrateEnabled ? "🚀 ABR/FEC Tự động: Bật" : "🚀 ABR/FEC Tự động: Tắt");
+                setButtonFill(abrToggleBtn, adaptiveBitrateEnabled ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+            }
+        }
+        if (mcastToggleBtn != null) {
+            if (watchOnlyMulticast) {
+                mcastToggleBtn.setText("📡 Đang xem Multicast");
+                setButtonFill(mcastToggleBtn, 0xFF0F766E);
+            } else {
+                mcastToggleBtn.setText(multicastEnabled ? "📡 Multicast 1→N: Bật" : "📡 Multicast 1→N: Tắt");
+                setButtonFill(mcastToggleBtn, multicastEnabled ? 0xFF0F766E : COLOR_IDLE_BTN);
+            }
+        }
+    }
+
+    private static String formatFecLevel(int fecLevel) {
+        switch (fecLevel) {
+            case ControlClient.FEC_LEAN:
+                return "Lean";
+            case ControlClient.FEC_HIGH:
+                return "High";
+            case ControlClient.FEC_NORMAL:
+            default:
+                return "Norm";
+        }
     }
 
     private ControlClient currentControl() {

@@ -3,9 +3,22 @@ package local.mike.udpmirror;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.MulticastSocket;
+import java.net.NetworkInterface;
 import java.util.Arrays;
+import java.util.Enumeration;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 
+/**
+ * Aeron-style UDP Video Packetizer:
+ * - Adaptive 4-group interleaved XOR FEC (Lean / Normal / High)
+ * - Token-bucket burst pacer eliminating Wi-Fi router bufferbloat
+ * - Zero-GC 2-slot Keyframe/Config retransmit buffer for selective NACK recovery (FLAG_RETRANSMIT)
+ * - Runtime Unicast <-> Multicast 1->N publication switching (TTL=1, WLAN-pinned)
+ */
 public final class UdpPacketizer {
     public static final int MAGIC = 0x5544504D; // "UDPM"
     public static final int HEADER_SIZE = 20;
@@ -14,12 +27,34 @@ public final class UdpPacketizer {
     public static final int FLAG_CONFIG = 0x01;
     public static final int FLAG_KEYFRAME = 0x02;
     public static final int FLAG_FEC = 0x04;
+    public static final int FLAG_RETRANSMIT = 0x08;
 
     private static final int MAX_FEC_GROUPS = 4;
 
-    private final DatagramSocket socket;
-    private final InetAddress destAddr;
-    private final int destPort;
+    private static final class IdrSlot {
+        byte[] payload = new byte[256 * 1024];
+        int frameSeq = 0;
+        int totalLen = 0;
+        int dataCount = 0;
+        int flags = 0;
+        int rotAndFec = 0;
+        int vidW = 0;
+        int vidH = 0;
+
+        void ensureCapacity(int needed) {
+            if (needed > payload.length) {
+                payload = new byte[Math.max(needed, payload.length * 2)];
+            }
+        }
+    }
+
+    private final DatagramSocket unicastSocket;
+    private final InetAddress unicastAddr;
+    private final int unicastPort;
+
+    private volatile MulticastSocket multicastSocket = null;
+    private volatile InetAddress multicastAddr = null;
+    private volatile int multicastPort = 0;
 
     private final byte[] packetBuf = new byte[HEADER_SIZE + MAX_CHUNK_SIZE];
     private final DatagramPacket reusablePkt;
@@ -30,11 +65,101 @@ public final class UdpPacketizer {
     private byte[] cachedConfig = null;
     private int frameSeq = 0;
 
+    // Aeron Adaptive FEC + Token-bucket pacer
+    private volatile int fecProfile = AeronRateController.FEC_NORMAL;
+    private volatile long pacingRateBps = 8_000_000L;
+    private long nextSendNs = 0L;
+
+    // Selective IDR Retransmit ring (2 rotating slots, lock separated from tx loop)
+    private final Object idrLock = new Object();
+    private final IdrSlot[] idrSlots = {new IdrSlot(), new IdrSlot()};
+    private int idrWriteIdx = 0;
+    private final byte[] retxBuf = new byte[HEADER_SIZE + MAX_CHUNK_SIZE];
+    private final AtomicInteger nackRetransmitsTotal = new AtomicInteger(0);
+
     public UdpPacketizer(DatagramSocket socket, InetAddress destAddr, int destPort) {
-        this.socket = socket;
-        this.destAddr = destAddr;
-        this.destPort = destPort;
+        this.unicastSocket = socket;
+        this.unicastAddr = destAddr;
+        this.unicastPort = destPort;
         this.reusablePkt = new DatagramPacket(packetBuf, HEADER_SIZE, destAddr, destPort);
+    }
+
+    public void setFecProfile(int level) {
+        this.fecProfile = Math.max(0, Math.min(2, level));
+    }
+
+    public void setPacingBitrateBps(int bitrateBps) {
+        long target = (long) Math.max(2_000_000, bitrateBps);
+        this.pacingRateBps = Math.max(4_000_000L, (target * 145L) / 100L);
+    }
+
+    public int getPacingUsPerPacket() {
+        long rate = Math.max(1_000_000L, pacingRateBps);
+        long us = ((long) (HEADER_SIZE + MAX_CHUNK_SIZE) * 8_000_000L) / rate;
+        return (int) Math.max(1L, Math.min(255L, us));
+    }
+
+    public int getNackRetransmitsTotal() {
+        return nackRetransmitsTotal.get();
+    }
+
+    public synchronized boolean setMulticastTarget(InetAddress group, int port) {
+        clearMulticastTarget();
+        if (group == null || port <= 0) return false;
+        try {
+            MulticastSocket ms = new MulticastSocket();
+            ms.setTimeToLive(1);
+            ms.setSendBufferSize(2 * 1024 * 1024);
+            try { ms.setTrafficClass(0x80); } catch (Throwable ignored) {}
+            NetworkInterface wlan = findWlanInterface();
+            if (wlan != null) {
+                try { ms.setNetworkInterface(wlan); } catch (Throwable ignored) {}
+            }
+            this.multicastSocket = ms;
+            this.multicastAddr = group;
+            this.multicastPort = port;
+            return true;
+        } catch (IOException io) {
+            System.err.println("UdpPacketizer multicast init error: " + io.getMessage());
+            clearMulticastTarget();
+            return false;
+        }
+    }
+
+    public synchronized void clearMulticastTarget() {
+        MulticastSocket old = this.multicastSocket;
+        this.multicastSocket = null;
+        this.multicastAddr = null;
+        this.multicastPort = 0;
+        if (old != null) {
+            try { old.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    public boolean isMulticastActive() {
+        return multicastSocket != null && multicastAddr != null && multicastPort > 0;
+    }
+
+    public static NetworkInterface findWlanInterface() {
+        try {
+            NetworkInterface wlan0 = NetworkInterface.getByName("wlan0");
+            if (wlan0 != null && wlan0.isUp() && !wlan0.isLoopback()) {
+                return wlan0;
+            }
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface ni = ifaces.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress a = addrs.nextElement();
+                    if (a instanceof Inet4Address && a.isSiteLocalAddress()) {
+                        return ni;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     public synchronized void updateConfig(byte[] configBytes) {
@@ -86,15 +211,31 @@ public final class UdpPacketizer {
         if (totalLen <= 0) return;
 
         int dataCount = (totalLen + MAX_CHUNK_SIZE - 1) / MAX_CHUNK_SIZE;
-        int fecCount = (dataCount <= 1) ? 1 : (dataCount <= 6 ? 2 : 4);
+        int fecCount = selectFecCount(dataCount, fecProfile);
         int rotAndFec = ((fecCount & 0x0F) << 4) | (rotation & 0x0F);
         int seq = ++frameSeq;
+
+        if (isKeyFrame || isConfig) {
+            recordIdrSlot(seq, payloadToSend, totalLen, dataCount, flags, rotAndFec, videoWidth, videoHeight);
+        }
 
         for (int g = 0; g < fecCount; g++) {
             Arrays.fill(fecPayloads[g], 0, MAX_CHUNK_SIZE, (byte) 0);
             fecLenXors[g] = 0;
             fecMaxLens[g] = 0;
         }
+
+        DatagramSocket activeSock = unicastSocket;
+        InetAddress activeAddr = unicastAddr;
+        int activePort = unicastPort;
+        MulticastSocket ms = multicastSocket;
+        if (ms != null && multicastAddr != null && multicastPort > 0) {
+            activeSock = ms;
+            activeAddr = multicastAddr;
+            activePort = multicastPort;
+        }
+        reusablePkt.setAddress(activeAddr);
+        reusablePkt.setPort(activePort);
 
         for (int idx = 0; idx < dataCount; idx++) {
             int offset = idx * MAX_CHUNK_SIZE;
@@ -103,8 +244,9 @@ public final class UdpPacketizer {
             writeHeader(packetBuf, seq, idx, dataCount, flags, rotAndFec, chunkLen, videoWidth, videoHeight);
             System.arraycopy(payloadToSend, offset, packetBuf, HEADER_SIZE, chunkLen);
 
+            paceBeforeSend(HEADER_SIZE + chunkLen);
             reusablePkt.setData(packetBuf, 0, HEADER_SIZE + chunkLen);
-            socket.send(reusablePkt);
+            activeSock.send(reusablePkt);
 
             int g = idx % fecCount;
             for (int b = 0; b < chunkLen; b++) {
@@ -114,34 +256,151 @@ public final class UdpPacketizer {
             if (chunkLen > fecMaxLens[g]) {
                 fecMaxLens[g] = chunkLen;
             }
-
-            if (dataCount >= 6 && idx + 1 < dataCount) {
-                spinWaitNanos(180_000L);
-            }
-        }
-
-        if (dataCount >= 6) {
-            spinWaitNanos(250_000L);
         }
 
         int fecFlags = flags | FLAG_FEC;
+        boolean doubleFec = (fecProfile == AeronRateController.FEC_HIGH) && isKeyFrame;
         for (int g = 0; g < fecCount; g++) {
             int sendLen = fecMaxLens[g];
             if (sendLen <= 0) continue;
             writeHeader(packetBuf, seq, dataCount + g, dataCount, fecFlags, rotAndFec, fecLenXors[g], videoWidth, videoHeight);
             System.arraycopy(fecPayloads[g], 0, packetBuf, HEADER_SIZE, sendLen);
+            paceBeforeSend(HEADER_SIZE + sendLen);
             reusablePkt.setData(packetBuf, 0, HEADER_SIZE + sendLen);
-            socket.send(reusablePkt);
-            if (dataCount >= 6 && g + 1 < fecCount) {
-                spinWaitNanos(180_000L);
+            activeSock.send(reusablePkt);
+            if (doubleFec) {
+                paceBeforeSend(HEADER_SIZE + sendLen);
+                activeSock.send(reusablePkt);
             }
         }
     }
 
-    private static void spinWaitNanos(long nanos) {
-        final long deadline = System.nanoTime() + nanos;
+    private int selectFecCount(int dataCount, int profile) {
+        if (profile == AeronRateController.FEC_LEAN) {
+            return (dataCount <= 4) ? 1 : (dataCount <= 12 ? 2 : 4);
+        }
+        if (profile == AeronRateController.FEC_HIGH) {
+            return (dataCount <= 1) ? 1 : (dataCount <= 4 ? 2 : 4);
+        }
+        return (dataCount <= 1) ? 1 : (dataCount <= 6 ? 2 : 4);
+    }
+
+    private void recordIdrSlot(
+            int seq,
+            byte[] payload,
+            int totalLen,
+            int dataCount,
+            int flags,
+            int rotAndFec,
+            int vidW,
+            int vidH
+    ) {
+        synchronized (idrLock) {
+            IdrSlot slot = idrSlots[idrWriteIdx];
+            idrWriteIdx = (idrWriteIdx + 1) & 1;
+            slot.ensureCapacity(totalLen);
+            System.arraycopy(payload, 0, slot.payload, 0, totalLen);
+            slot.frameSeq = seq;
+            slot.totalLen = totalLen;
+            slot.dataCount = dataCount;
+            slot.flags = flags;
+            slot.rotAndFec = rotAndFec;
+            slot.vidW = vidW;
+            slot.vidH = vidH;
+        }
+    }
+
+    /**
+     * Aeron Selective IDR NAK handler: resends only requested missing chunks
+     * marked with FLAG_RETRANSMIT (0x08). Safe to call from control thread.
+     */
+    public int retransmitChunks(int targetSeq, int baseFragIdx, int missingMask32) {
+        if (baseFragIdx < 0 || missingMask32 == 0) return 0;
+
+        byte[] copyPayload = null;
+        int totalLen = 0;
+        int dataCount = 0;
+        int flags = 0;
+        int rotAndFec = 0;
+        int vidW = 0;
+        int vidH = 0;
+
+        synchronized (idrLock) {
+            IdrSlot matched = null;
+            for (IdrSlot s : idrSlots) {
+                if (s.frameSeq == targetSeq && s.totalLen > 0) {
+                    matched = s;
+                    break;
+                }
+            }
+            if (matched == null) return 0;
+            totalLen = matched.totalLen;
+            dataCount = matched.dataCount;
+            flags = matched.flags | FLAG_RETRANSMIT;
+            rotAndFec = matched.rotAndFec;
+            vidW = matched.vidW;
+            vidH = matched.vidH;
+            copyPayload = new byte[totalLen];
+            System.arraycopy(matched.payload, 0, copyPayload, 0, totalLen);
+        }
+
+        DatagramSocket activeSock = unicastSocket;
+        InetAddress activeAddr = unicastAddr;
+        int activePort = unicastPort;
+        MulticastSocket ms = multicastSocket;
+        if (ms != null && multicastAddr != null && multicastPort > 0) {
+            activeSock = ms;
+            activeAddr = multicastAddr;
+            activePort = multicastPort;
+        }
+
+        int sent = 0;
+        DatagramPacket pkt = new DatagramPacket(retxBuf, HEADER_SIZE, activeAddr, activePort);
+        for (int k = 0; k < 32; k++) {
+            if (((missingMask32 >>> k) & 1) == 0) continue;
+            int idx = baseFragIdx + k;
+            if (idx >= dataCount) break;
+            int offset = idx * MAX_CHUNK_SIZE;
+            int chunkLen = Math.min(MAX_CHUNK_SIZE, totalLen - offset);
+            if (chunkLen <= 0) continue;
+
+            synchronized (retxBuf) {
+                writeHeader(retxBuf, targetSeq, idx, dataCount, flags, rotAndFec, chunkLen, vidW, vidH);
+                System.arraycopy(copyPayload, offset, retxBuf, HEADER_SIZE, chunkLen);
+                pkt.setData(retxBuf, 0, HEADER_SIZE + chunkLen);
+                try {
+                    activeSock.send(pkt);
+                    sent++;
+                } catch (IOException ignored) {}
+            }
+        }
+        if (sent > 0) {
+            nackRetransmitsTotal.addAndGet(sent);
+        }
+        return sent;
+    }
+
+    private void paceBeforeSend(int pktBytes) {
+        long rate = Math.max(2_000_000L, pacingRateBps);
+        long pktNs = Math.max(15_000L, ((long) pktBytes * 8_000_000_000L) / rate);
+        long now = System.nanoTime();
+        long minAllowed = now - pktNs * 3L;
+        if (nextSendNs < minAllowed) {
+            nextSendNs = minAllowed;
+        }
+        long waitNs = nextSendNs - now;
+        if (waitNs > 0L) {
+            if (waitNs > 600_000L) {
+                LockSupport.parkNanos(waitNs - 300_000L);
+            }
+            spinUntilNanos(nextSendNs);
+        }
+        nextSendNs = Math.max(System.nanoTime(), nextSendNs) + pktNs;
+    }
+
+    private static void spinUntilNanos(long deadline) {
         while (System.nanoTime() < deadline) {
-            // Sub-ms busy-spin avoids ART Thread.sleep multi-ms jiffy rounding
+            // Sub-ms busy spin avoids ART multi-ms sleep rounding
         }
     }
 

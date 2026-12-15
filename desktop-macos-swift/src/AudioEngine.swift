@@ -906,10 +906,12 @@ protocol AudioReceiverProtocol: AnyObject {
     func start()
     func stop()
     func sendUplinkPacket(_ data: [UInt8], length: Int)
+    func setLocalMuted(_ muted: Bool)
 }
 
 final class UDPAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
     let localPort: UInt16
+    let isMulticast: Bool
     private let sockFD: Int32
     private let ring: AudioJitterRing
     private let player: AudioToolboxPlayer
@@ -917,15 +919,20 @@ final class UDPAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
 
     private let stateLock = NSLock()
     private var running = true
+    private var loopStarted = false
+    private var localMuted = false
     private var peerAddr: sockaddr_in?
     private let loopDoneSem = DispatchSemaphore(value: 0)
 
     var onStreamKindChanged: ((UInt8) -> Void)?
     private var lastStreamKind: UInt8 = 255
 
-    init?(smoothMode: Bool = false) {
+    init?(smoothMode: Bool = false, port: UInt16 = 0) {
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
+
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
 
         var rcvBuf: Int32 = 512 * 1024
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
@@ -936,7 +943,7 @@ final class UDPAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
+        addr.sin_port = port.bigEndian
         addr.sin_addr = in_addr(s_addr: INADDR_ANY)
 
         let bindRes = withUnsafePointer(to: &addr) { ptr in
@@ -963,11 +970,57 @@ final class UDPAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
 
         self.sockFD = fd
         self.localPort = UInt16(bigEndian: bound.sin_port)
+        self.isMulticast = false
         self.ring = AudioJitterRing(targetFillMs: smoothMode ? 30 : 20, maxBufferMs: 80)
         self.player = AudioToolboxPlayer(ring: self.ring)
     }
 
+    init?(
+        multicastGroup: String,
+        port: UInt16 = defaultMulticastAudioPort,
+        ifaceIP: String = "",
+        smoothMode: Bool = false
+    ) {
+        guard let fd = MulticastSocketHelper.bindMulticastUDP(
+            groupIP: multicastGroup,
+            port: port,
+            ifaceIP: ifaceIP,
+            rcvBufBytes: 512 * 1024
+        ) else {
+            return nil
+        }
+
+        var tv = timeval(tv_sec: 0, tv_usec: 30_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var bound = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gsRes = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                getsockname(fd, sockPtr, &boundLen)
+            }
+        }
+
+        self.sockFD = fd
+        self.localPort = (gsRes == 0 && bound.sin_port != 0) ? UInt16(bigEndian: bound.sin_port) : port
+        self.isMulticast = true
+        self.ring = AudioJitterRing(targetFillMs: smoothMode ? 30 : 20, maxBufferMs: 80)
+        self.player = AudioToolboxPlayer(ring: self.ring)
+    }
+
+    func setLocalMuted(_ muted: Bool) {
+        stateLock.lock()
+        localMuted = muted
+        stateLock.unlock()
+        if muted {
+            ring.reset()
+        }
+    }
+
     func start() {
+        stateLock.lock()
+        loopStarted = true
+        stateLock.unlock()
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             self?.receiveLoop()
         }
@@ -980,10 +1033,13 @@ final class UDPAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
             return
         }
         running = false
+        let started = loopStarted
         stateLock.unlock()
 
         Darwin.shutdown(sockFD, SHUT_RDWR)
-        _ = loopDoneSem.wait(timeout: .now() + .milliseconds(120))
+        if started {
+            _ = loopDoneSem.wait(timeout: .now() + .milliseconds(120))
+        }
         Darwin.close(sockFD)
         player.stop()
     }
@@ -991,7 +1047,7 @@ final class UDPAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
     func sendUplinkPacket(_ data: [UInt8], length: Int) {
         guard length > 0, length <= data.count else { return }
         stateLock.lock()
-        let active = running
+        let active = running && !isMulticast
         var dest = peerAddr
         stateLock.unlock()
         guard active, dest != nil else { return }
@@ -1013,6 +1069,37 @@ final class UDPAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
         return r
     }
 
+    private func processAudioDatagram(_ buf: [UInt8], length n: Int, sender: sockaddr_in) {
+        guard n >= audioHeaderSize else { return }
+        guard let hdr = AudioPacketHeader.parse(from: buf, offset: 0),
+              hdr.magic == audioMagicAUDS else { return }
+
+        stateLock.lock()
+        if !isMulticast {
+            peerAddr = sender
+        }
+        let muted = localMuted
+        stateLock.unlock()
+
+        if hdr.streamKind != lastStreamKind {
+            lastStreamKind = hdr.streamKind
+            onStreamKindChanged?(hdr.streamKind)
+        }
+        guard !muted else { return }
+
+        let plen = Int(hdr.payloadLen)
+        if plen > 0 && audioHeaderSize + plen <= n {
+            decoder.decodeAndPush(
+                header: hdr,
+                payload: buf,
+                payloadOffset: audioHeaderSize,
+                payloadLen: plen,
+                into: ring,
+                player: player
+            )
+        }
+    }
+
     private func receiveLoop() {
         defer { loopDoneSem.signal() }
         var buf = [UInt8](repeating: 0, count: 4096)
@@ -1030,29 +1117,28 @@ final class UDPAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
                     }
                 }
             }
-            guard n >= audioHeaderSize else { continue }
-            guard let hdr = AudioPacketHeader.parse(from: buf, offset: 0),
-                  hdr.magic == audioMagicAUDS else { continue }
+            if n <= 0 { continue }
+            processAudioDatagram(buf, length: n, sender: sender)
 
-            stateLock.lock()
-            peerAddr = sender
-            stateLock.unlock()
-
-            if hdr.streamKind != lastStreamKind {
-                lastStreamKind = hdr.streamKind
-                onStreamKindChanged?(hdr.streamKind)
-            }
-
-            let plen = Int(hdr.payloadLen)
-            if plen > 0 && audioHeaderSize + plen <= n {
-                decoder.decodeAndPush(
-                    header: hdr,
-                    payload: buf,
-                    payloadOffset: audioHeaderSize,
-                    payloadLen: plen,
-                    into: ring,
-                    player: player
-                )
+            var burst = 1
+            while isRunning() && burst < 8 {
+                senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let bn = buf.withUnsafeMutableBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return -1 }
+                    let cap = raw.count
+                    return withUnsafeMutablePointer(to: &sender) { sPtr in
+                        sPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                            Darwin.recvfrom(sockFD, base, cap, MSG_DONTWAIT, sockPtr, &senderLen)
+                        }
+                    }
+                }
+                if bn > 0 {
+                    burst += 1
+                    processAudioDatagram(buf, length: bn, sender: sender)
+                } else {
+                    if bn < 0 && errno == EINTR { continue }
+                    break
+                }
             }
         }
     }
@@ -1070,6 +1156,7 @@ final class StreamAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
     private let sendLock = NSLock()
     private var sockFD: Int32 = -1
     private var running = true
+    private var localMuted = false
     private let loopDoneSem = DispatchSemaphore(value: 0)
 
     var onStreamKindChanged: ((UInt8) -> Void)?
@@ -1079,6 +1166,15 @@ final class StreamAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
         self.port = port
         self.ring = AudioJitterRing(targetFillMs: 15, maxBufferMs: 65)
         self.player = AudioToolboxPlayer(ring: self.ring)
+    }
+
+    func setLocalMuted(_ muted: Bool) {
+        stateLock.lock()
+        localMuted = muted
+        stateLock.unlock()
+        if muted {
+            ring.reset()
+        }
     }
 
     func start() {
@@ -1241,14 +1337,19 @@ final class StreamAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
                 guard plen <= 32768 else { break }
                 if plen > 0 {
                     guard readExact(fd: fd, into: &payloadBuf, count: plen) else { break }
-                    decoder.decodeAndPush(
-                        header: hdr,
-                        payload: payloadBuf,
-                        payloadOffset: 0,
-                        payloadLen: plen,
-                        into: ring,
-                        player: player
-                    )
+                    stateLock.lock()
+                    let muted = localMuted
+                    stateLock.unlock()
+                    if !muted {
+                        decoder.decodeAndPush(
+                            header: hdr,
+                            payload: payloadBuf,
+                            payloadOffset: 0,
+                            payloadLen: plen,
+                            into: ring,
+                            player: player
+                        )
+                    }
                 }
             }
 

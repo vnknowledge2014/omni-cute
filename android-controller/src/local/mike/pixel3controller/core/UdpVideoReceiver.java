@@ -3,12 +3,19 @@ package local.mike.pixel3controller.core;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.MulticastSocket;
+import java.net.NetworkInterface;
+import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
+import java.util.Enumeration;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Zero-alloc 16-slot UDP video receiver & zero-corruption H.264 sequence gate
- * ported directly from Mac UDPMirrorWindow v3.7.
+ * upgraded for Aeron v5.0 (Burst UDP Drain, Selective IDR NAK, 200ms Status Reports, Multicast).
  */
 public final class UdpVideoReceiver {
     public static final int MAGIC_VIDEO = 0x5544504D; // "UDPM"
@@ -16,11 +23,22 @@ public final class UdpVideoReceiver {
     public static final int FLAG_CONFIG = 0x01;
     public static final int FLAG_KEYFRAME = 0x02;
     public static final int FLAG_FEC = 0x04;
+    public static final int FLAG_RETRANSMIT = 0x08;
+
+    public static final String DEFAULT_MULTICAST_GROUP = "239.255.42.1";
+    public static final int DEFAULT_MULTICAST_VIDEO_PORT = 5600;
+    public static final int DEFAULT_MULTICAST_AUDIO_PORT = 5601;
 
     private static final int RING_SIZE = 16;
     private static final int RING_MASK = 15;
+    private static final int MAX_BURST_DRAIN = 32;
+    private static final int RECV_SO_TIMEOUT_MS = 10;
     private static final long STALE_CUTOFF_NS = 100_000_000L; // 100ms
     private static final long IDR_COOLDOWN_NS = 250_000_000L; // 250ms
+    private static final long IDR_NACK_MIN_AGE_NS = 12_000_000L; // 12ms
+    private static final long IDR_NACK_COOLDOWN_NS = 18_000_000L; // 18ms
+    private static final int IDR_NACK_MAX_RETRIES = 2;
+    private static final long STATUS_REPORT_INTERVAL_NS = 200_000_000L; // 200ms
 
     public static final class Telemetry {
         public final int fps;
@@ -31,6 +49,11 @@ public final class UdpVideoReceiver {
         public final long deliveredFrames;
         public final int videoWidth;
         public final int videoHeight;
+        public final long nackRecovered;
+        public final long nackSent;
+        public final double jitterMs;
+        public final int lossPermille;
+        public final int fecPermille;
 
         public Telemetry(
                 int fps,
@@ -42,6 +65,25 @@ public final class UdpVideoReceiver {
                 int videoWidth,
                 int videoHeight
         ) {
+            this(fps, mbps, fecRecovered, droppedFrames, corruptGaps, deliveredFrames, videoWidth, videoHeight,
+                    0L, 0L, 0.0, 0, 0);
+        }
+
+        public Telemetry(
+                int fps,
+                double mbps,
+                long fecRecovered,
+                long droppedFrames,
+                long corruptGaps,
+                long deliveredFrames,
+                int videoWidth,
+                int videoHeight,
+                long nackRecovered,
+                long nackSent,
+                double jitterMs,
+                int lossPermille,
+                int fecPermille
+        ) {
             this.fps = fps;
             this.mbps = mbps;
             this.fecRecovered = fecRecovered;
@@ -50,6 +92,11 @@ public final class UdpVideoReceiver {
             this.deliveredFrames = deliveredFrames;
             this.videoWidth = videoWidth;
             this.videoHeight = videoHeight;
+            this.nackRecovered = nackRecovered;
+            this.nackSent = nackSent;
+            this.jitterMs = jitterMs;
+            this.lossPermille = lossPermille;
+            this.fecPermille = fecPermille;
         }
     }
 
@@ -57,10 +104,13 @@ public final class UdpVideoReceiver {
         void onAnnexBFrame(byte[] data, int length, int vidW, int vidH, boolean isConfig, boolean isKey);
         void onRequestIDR();
         void onTelemetry(Telemetry telemetry);
+        default void onNackIDR(long frameSeq, int baseFragIdx, int missingMask32) {}
+        default void onStatusReport(int lossPermille, int fecPermille, int jitterMs, int nackDelta) {}
     }
 
     private final DatagramSocket socket;
     public final int localPort;
+    public final boolean isMulticast;
     private final Listener listener;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile boolean syncedFirstIDR = false;
@@ -71,14 +121,29 @@ public final class UdpVideoReceiver {
     private long lastDeliveredSeq = 0L;
     private long lastPLIRequestNs = 0L;
 
-    // Telemetry
+    // Telemetry & Aeron Receiver Status
     private int framesInWindow = 0;
     private long bytesInWindow = 0L;
     private long deliveredTotal = 0L;
     private long fecTotal = 0L;
     private long droppedTotal = 0L;
     private long corruptGapsPrevented = 0L;
-    private long lastStatsNs = System.nanoTime();
+    private long nackRecoveredTotal = 0L;
+    private long nackSentTotal = 0L;
+
+    private long deliveredInStatusWindow = 0L;
+    private long droppedInStatusWindow = 0L;
+    private long fecInStatusWindow = 0L;
+    private long nackSentInStatusWindow = 0L;
+    private int lastLossPermille = 0;
+    private int lastFecPermille = 0;
+
+    private long lastFrameArrivalNs = 0L;
+    private double lastFrameDeltaMs = 0.0;
+    private double ewmaJitterMs = 0.0;
+
+    private long lastStatsNs = 0L;
+    private long lastStatusReportNs = 0L;
     private int lastVidW = 0;
     private int lastVidH = 0;
     private Thread rxThread;
@@ -88,17 +153,31 @@ public final class UdpVideoReceiver {
     }
 
     public UdpVideoReceiver(boolean bindSocket, Listener listener, NetworkSocketBinder binder) throws IOException {
+        this(bindSocket ? 0 : -1, listener, binder);
+    }
+
+    public UdpVideoReceiver(int bindPort, Listener listener, NetworkSocketBinder binder) throws IOException {
         this.listener = listener;
+        this.isMulticast = false;
         for (int i = 0; i < RING_SIZE; i++) {
             slots[i] = new VideoReassemblySlot();
         }
-        if (bindSocket) {
-            DatagramSocket sock = new DatagramSocket(0);
-            if (binder != null) {
-                binder.bindDatagramSocket(sock);
+        if (bindPort >= 0) {
+            DatagramSocket sock = new DatagramSocket((SocketAddress) null);
+            try {
+                if (bindPort > 0) {
+                    sock.setReuseAddress(true);
+                }
+                sock.bind(new InetSocketAddress(bindPort));
+                if (binder != null) {
+                    binder.bindDatagramSocket(sock);
+                }
+                sock.setReceiveBufferSize(4 * 1024 * 1024);
+                sock.setSoTimeout(RECV_SO_TIMEOUT_MS);
+            } catch (IOException | RuntimeException e) {
+                sock.close();
+                throw e;
             }
-            sock.setReceiveBufferSize(4 * 1024 * 1024);
-            sock.setSoTimeout(15);
             this.socket = sock;
             this.localPort = sock.getLocalPort();
         } else {
@@ -107,9 +186,111 @@ public final class UdpVideoReceiver {
         }
     }
 
+    private UdpVideoReceiver(MulticastSocket sock, Listener listener) {
+        this.listener = listener;
+        this.isMulticast = true;
+        for (int i = 0; i < RING_SIZE; i++) {
+            slots[i] = new VideoReassemblySlot();
+        }
+        this.socket = sock;
+        this.localPort = sock.getLocalPort();
+    }
+
+    public static UdpVideoReceiver forMulticast(
+            String groupIp,
+            int port,
+            NetworkSocketBinder binder,
+            Listener listener
+    ) throws IOException {
+        String grp = (groupIp != null && !groupIp.trim().isEmpty()) ? groupIp.trim() : DEFAULT_MULTICAST_GROUP;
+        int p = (port > 0 && port <= 65535) ? port : DEFAULT_MULTICAST_VIDEO_PORT;
+        InetAddress groupAddr = InetAddress.getByName(grp);
+        MulticastSocket ms = new MulticastSocket((SocketAddress) null);
+        try {
+            ms.setReuseAddress(true);
+            ms.bind(new InetSocketAddress(p));
+            if (binder != null) {
+                binder.bindDatagramSocket(ms);
+            }
+            ms.setReceiveBufferSize(4 * 1024 * 1024);
+            ms.setSoTimeout(RECV_SO_TIMEOUT_MS);
+            NetworkInterface ni = findMulticastInterface();
+            if (ni != null) {
+                try {
+                    ms.setNetworkInterface(ni);
+                } catch (Throwable ignored) {}
+                try {
+                    ms.joinGroup(new InetSocketAddress(groupAddr, p), ni);
+                } catch (Throwable fallbackErr) {
+                    ms.joinGroup(groupAddr);
+                }
+            } else {
+                ms.joinGroup(groupAddr);
+            }
+            return new UdpVideoReceiver(ms, listener);
+        } catch (IOException | RuntimeException e) {
+            try {
+                ms.close();
+            } catch (Throwable ignored) {}
+            throw e;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    public static NetworkInterface findMulticastInterface() {
+        try {
+            NetworkInterface wlan0 = NetworkInterface.getByName("wlan0");
+            if (wlan0 != null && wlan0.isUp() && !wlan0.isLoopback() && wlan0.supportsMulticast()) {
+                return wlan0;
+            }
+            NetworkInterface preferred = null;
+            NetworkInterface fallback = null;
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface ni = ifaces.nextElement();
+                if (!ni.isUp() || ni.isLoopback() || !ni.supportsMulticast()) continue;
+                String name = ni.getName();
+                if (name != null && (name.startsWith("tun") || name.startsWith("tap")
+                        || name.startsWith("ppp") || name.startsWith("rmnet")
+                        || name.startsWith("utun") || name.startsWith("v4")
+                        || name.startsWith("clat") || name.startsWith("awdl")
+                        || name.startsWith("llw"))) {
+                    continue;
+                }
+                boolean hasSiteLocalV4 = false;
+                boolean hasAnyV4 = false;
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress a = addrs.nextElement();
+                    if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
+                        hasAnyV4 = true;
+                        if (a.isSiteLocalAddress()) {
+                            hasSiteLocalV4 = true;
+                        }
+                    }
+                }
+                if (!hasAnyV4) continue;
+                if (hasSiteLocalV4 && name != null && (name.startsWith("wlan") || name.startsWith("en"))) {
+                    return ni;
+                }
+                if (hasSiteLocalV4 && preferred == null) {
+                    preferred = ni;
+                }
+                if (fallback == null) {
+                    fallback = ni;
+                }
+            }
+            if (preferred != null) return preferred;
+            if (fallback != null) return fallback;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     public void start() {
         if (socket == null || !running.compareAndSet(false, true)) return;
-        lastStatsNs = System.nanoTime();
+        long now = System.nanoTime();
+        lastStatsNs = now;
+        lastStatusReportNs = now;
         rxThread = new Thread(this::receiveLoop, "udp-rx");
         rxThread.setPriority(Thread.MAX_PRIORITY);
         rxThread.setDaemon(true);
@@ -139,26 +320,44 @@ public final class UdpVideoReceiver {
         return fecTotal;
     }
 
-    public void feedRawPacketForTest(byte[] packet, long nowNs) {
-        if (packet != null && packet.length > HEADER_SIZE) {
-            int magic = readIntBE(packet, 0);
-            if (magic == MAGIC_VIDEO) {
-                long frameSeq = readIntBE(packet, 4) & 0xFFFFFFFFL;
-                int fragIdx = readUShortBE(packet, 8);
-                int dataCount = readUShortBE(packet, 10);
-                int flags = packet[12] & 0xFF;
-                int fecCount = Math.max(1, Math.min(4, (packet[13] >>> 4) & 0x0F));
-                int payloadLen = readUShortBE(packet, 14);
-                int vidW = readUShortBE(packet, 16);
-                int vidH = readUShortBE(packet, 18);
+    public long getNackRecoveredTotal() {
+        return nackRecoveredTotal;
+    }
 
-                handlePacket(
-                        frameSeq, fragIdx, dataCount, fecCount, flags, payloadLen,
-                        vidW, vidH, packet, packet.length, nowNs
-                );
-            }
-        }
+    public long getNackSentTotal() {
+        return nackSentTotal;
+    }
+
+    public double getEwmaJitterMs() {
+        return ewmaJitterMs;
+    }
+
+    public void feedRawPacketForTest(byte[] packet, long nowNs) {
+        processDatagram(packet, packet != null ? packet.length : 0, nowNs, false);
         pruneStaleBuckets(nowNs);
+        emitStatusReportIfDue(nowNs);
+        emitTelemetryIfDue(nowNs);
+    }
+
+    private void processDatagram(byte[] buf, int n, long nowNs, boolean countBytes) {
+        if (buf != null && n > HEADER_SIZE && readIntBE(buf, 0) == MAGIC_VIDEO) {
+            long frameSeq = readIntBE(buf, 4) & 0xFFFFFFFFL;
+            int fragIdx = readUShortBE(buf, 8);
+            int dataCount = readUShortBE(buf, 10);
+            int flags = buf[12] & 0xFF;
+            int fecCount = Math.max(1, Math.min(4, (buf[13] >>> 4) & 0x0F));
+            int payloadLen = readUShortBE(buf, 14);
+            int vidW = readUShortBE(buf, 16);
+            int vidH = readUShortBE(buf, 18);
+
+            if (countBytes) {
+                bytesInWindow += n;
+            }
+            handlePacket(
+                    frameSeq, fragIdx, dataCount, fecCount, flags, payloadLen,
+                    vidW, vidH, buf, n, nowNs
+            );
+        }
     }
 
     private void receiveLoop() {
@@ -169,31 +368,37 @@ public final class UdpVideoReceiver {
             try {
                 pkt.setLength(buf.length);
                 socket.receive(pkt);
-                int n = pkt.getLength();
                 long nowNs = System.nanoTime();
+                processDatagram(buf, pkt.getLength(), nowNs, true);
 
-                if (n > HEADER_SIZE && readIntBE(buf, 0) == MAGIC_VIDEO) {
-                    long frameSeq = readIntBE(buf, 4) & 0xFFFFFFFFL;
-                    int fragIdx = readUShortBE(buf, 8);
-                    int dataCount = readUShortBE(buf, 10);
-                    int flags = buf[12] & 0xFF;
-                    int fecCount = Math.max(1, Math.min(4, (buf[13] >>> 4) & 0x0F));
-                    int payloadLen = readUShortBE(buf, 14);
-                    int vidW = readUShortBE(buf, 16);
-                    int vidH = readUShortBE(buf, 18);
-
-                    bytesInWindow += n;
-                    handlePacket(
-                            frameSeq, fragIdx, dataCount, fecCount, flags, payloadLen,
-                            vidW, vidH, buf, n, nowNs
-                    );
+                // Burst drain up to 31 more queued datagrams (32 per wake)
+                int drained = 1;
+                try {
+                    socket.setSoTimeout(1);
+                    while (drained < MAX_BURST_DRAIN && running.get()) {
+                        pkt.setLength(buf.length);
+                        socket.receive(pkt);
+                        nowNs = System.nanoTime();
+                        processDatagram(buf, pkt.getLength(), nowNs, true);
+                        drained++;
+                    }
+                } catch (SocketTimeoutException burstDone) {
+                    nowNs = System.nanoTime();
+                } finally {
+                    if (running.get()) {
+                        try {
+                            socket.setSoTimeout(RECV_SO_TIMEOUT_MS);
+                        } catch (IOException ignored) {}
+                    }
                 }
 
                 pruneStaleBuckets(nowNs);
+                emitStatusReportIfDue(nowNs);
                 emitTelemetryIfDue(nowNs);
             } catch (SocketTimeoutException timeout) {
                 long nowNs = System.nanoTime();
                 pruneStaleBuckets(nowNs);
+                emitStatusReportIfDue(nowNs);
                 emitTelemetryIfDue(nowNs);
             } catch (IOException io) {
                 if (!running.get()) break;
@@ -230,6 +435,7 @@ public final class UdpVideoReceiver {
         }
 
         if (slot.state == VideoReassemblySlot.STATE_EMPTY) {
+            recordFrameArrivalJitter(nowNs);
             slot.begin(frameSeq, dataCount, fecCount, flags & (FLAG_CONFIG | FLAG_KEYFRAME), vidW, vidH, nowNs);
         } else if (slot.frameSeq != frameSeq) {
             if (frameSeq < slot.frameSeq) {
@@ -237,6 +443,8 @@ public final class UdpVideoReceiver {
             }
             if ((flags & FLAG_KEYFRAME) != 0) {
                 droppedTotal++;
+                droppedInStatusWindow++;
+                recordFrameArrivalJitter(nowNs);
                 slot.begin(frameSeq, dataCount, fecCount, flags & (FLAG_CONFIG | FLAG_KEYFRAME), vidW, vidH, nowNs);
             } else {
                 triggerGapRecovery(nowNs, true);
@@ -259,13 +467,20 @@ public final class UdpVideoReceiver {
         } else if (fragIdx >= 0 && fragIdx < dataCount) {
             int takeLen = Math.min(payloadLen, bodyAvailable);
             if (takeLen > 0) {
-                slot.storeDataChunk(fragIdx, packetBuf, HEADER_SIZE, takeLen);
+                boolean newlyStored = slot.storeDataChunk(fragIdx, packetBuf, HEADER_SIZE, takeLen);
+                if (newlyStored && (flags & FLAG_RETRANSMIT) != 0) {
+                    slot.retransmitRecovered = true;
+                }
             }
         }
 
         if (slot.tryCompleteInPlace()) {
             if (slot.wasLastFecRecovered()) {
                 fecTotal++;
+                fecInStatusWindow++;
+            }
+            if (slot.retransmitRecovered) {
+                nackRecoveredTotal++;
             }
 
             boolean isConfig = (slot.flags & FLAG_CONFIG) != 0;
@@ -288,6 +503,7 @@ public final class UdpVideoReceiver {
                     }
                     if (clearedOlder > 0) {
                         droppedTotal += clearedOlder;
+                        droppedInStatusWindow += clearedOlder;
                     }
                 }
 
@@ -303,6 +519,62 @@ public final class UdpVideoReceiver {
                     slot.createdAtNs = nowNs;
                 }
             }
+        } else {
+            boolean fecOrTailIncomplete = ((flags & FLAG_FEC) != 0) || (fragIdx + 1 == dataCount);
+            maybeEmitIdrNack(slot, nowNs, fecOrTailIncomplete);
+        }
+    }
+
+    private void recordFrameArrivalJitter(long nowNs) {
+        if (lastFrameArrivalNs > 0L && nowNs >= lastFrameArrivalNs) {
+            double dtMs = (nowNs - lastFrameArrivalNs) / 1_000_000.0;
+            if (lastFrameDeltaMs > 0.0 && dtMs < 150.0) {
+                double diff = Math.abs(dtMs - lastFrameDeltaMs);
+                ewmaJitterMs = ewmaJitterMs + (diff - ewmaJitterMs) / 16.0;
+            }
+            lastFrameDeltaMs = dtMs;
+        } else if (nowNs < lastFrameArrivalNs) {
+            lastFrameDeltaMs = 0.0;
+        }
+        lastFrameArrivalNs = nowNs;
+    }
+
+    private void maybeEmitIdrNack(VideoReassemblySlot slot, long nowNs, boolean fecOrTailIncomplete) {
+        if (slot.state != VideoReassemblySlot.STATE_ASSEMBLING) return;
+        if ((slot.flags & FLAG_KEYFRAME) == 0) return;
+        if (slot.nackRetries >= IDR_NACK_MAX_RETRIES) return;
+
+        int missing = slot.dataCount - slot.dataReceivedCount;
+        if (missing <= 0 || missing > 32) return;
+
+        long ageNs = nowNs - slot.createdAtNs;
+        if (ageNs < IDR_NACK_MIN_AGE_NS && !fecOrTailIncomplete) return;
+
+        if (slot.lastNackNs != 0L && (nowNs - slot.lastNackNs) < IDR_NACK_COOLDOWN_NS) {
+            return;
+        }
+
+        int baseFragIdx = -1;
+        int mask32 = 0;
+        for (int idx = 0; idx < slot.dataCount; idx++) {
+            if (slot.chunkPresent[idx] == 0) {
+                if (baseFragIdx < 0) {
+                    baseFragIdx = idx;
+                }
+                int bit = idx - baseFragIdx;
+                if (bit >= 0 && bit < 32) {
+                    mask32 |= (1 << bit);
+                }
+            }
+        }
+        if (baseFragIdx < 0 || mask32 == 0) return;
+
+        slot.lastNackNs = nowNs;
+        slot.nackRetries++;
+        nackSentTotal++;
+        nackSentInStatusWindow++;
+        if (listener != null) {
+            listener.onNackIDR(slot.frameSeq, baseFragIdx, mask32);
         }
     }
 
@@ -329,6 +601,7 @@ public final class UdpVideoReceiver {
         if (!isConfig) {
             framesInWindow++;
             deliveredTotal++;
+            deliveredInStatusWindow++;
         }
         if (listener != null) {
             listener.onAnnexBFrame(frameScratchRef[0], totalLen, vidW, vidH, isConfig, isKey);
@@ -366,7 +639,9 @@ public final class UdpVideoReceiver {
                 clearedCount++;
             }
         }
-        droppedTotal += Math.max(1, clearedCount);
+        int dropDelta = Math.max(1, clearedCount);
+        droppedTotal += dropDelta;
+        droppedInStatusWindow += dropDelta;
         corruptGapsPrevented++;
         syncedFirstIDR = false;
         requestIDRLimited(nowNs);
@@ -377,7 +652,13 @@ public final class UdpVideoReceiver {
         int readyCount = 0;
         for (VideoReassemblySlot s : slots) {
             if (s.state == VideoReassemblySlot.STATE_EMPTY) continue;
-            if ((nowNs - s.createdAtNs) > STALE_CUTOFF_NS) {
+            long ageNs = nowNs - s.createdAtNs;
+            if (s.state == VideoReassemblySlot.STATE_ASSEMBLING
+                    && (s.flags & FLAG_KEYFRAME) != 0
+                    && ageNs <= STALE_CUTOFF_NS) {
+                maybeEmitIdrNack(s, nowNs, false);
+            }
+            if (ageNs > STALE_CUTOFF_NS) {
                 hasStale = true;
             }
             if (s.state == VideoReassemblySlot.STATE_READY_WAITING_ORDER) {
@@ -389,7 +670,7 @@ public final class UdpVideoReceiver {
     }
 
     private void requestIDRLimited(long nowNs) {
-        if ((nowNs - lastPLIRequestNs) > IDR_COOLDOWN_NS) {
+        if (lastPLIRequestNs == 0L || nowNs < lastPLIRequestNs || (nowNs - lastPLIRequestNs) > IDR_COOLDOWN_NS) {
             lastPLIRequestNs = nowNs;
             if (listener != null) {
                 listener.onRequestIDR();
@@ -397,7 +678,39 @@ public final class UdpVideoReceiver {
         }
     }
 
+    private void emitStatusReportIfDue(long nowNs) {
+        if (lastStatusReportNs == 0L || nowNs < lastStatusReportNs) {
+            lastStatusReportNs = nowNs;
+            return;
+        }
+        long elapsed = nowNs - lastStatusReportNs;
+        if (elapsed < STATUS_REPORT_INTERVAL_NS) return;
+        lastStatusReportNs = nowNs;
+
+        long denom = deliveredInStatusWindow + droppedInStatusWindow;
+        int lossPermille = denom > 0L ? (int) Math.min(1000L, (droppedInStatusWindow * 1000L) / denom) : 0;
+        int fecPermille = denom > 0L ? (int) Math.min(1000L, (fecInStatusWindow * 1000L) / denom) : 0;
+        int jitterMs = (int) Math.max(0L, Math.min(65535L, Math.round(ewmaJitterMs)));
+        int nackDelta = (int) Math.min(65535L, nackSentInStatusWindow);
+
+        lastLossPermille = lossPermille;
+        lastFecPermille = fecPermille;
+
+        deliveredInStatusWindow = 0L;
+        droppedInStatusWindow = 0L;
+        fecInStatusWindow = 0L;
+        nackSentInStatusWindow = 0L;
+
+        if (listener != null) {
+            listener.onStatusReport(lossPermille, fecPermille, jitterMs, nackDelta);
+        }
+    }
+
     private void emitTelemetryIfDue(long nowNs) {
+        if (lastStatsNs == 0L || nowNs < lastStatsNs) {
+            lastStatsNs = nowNs;
+            return;
+        }
         long elapsed = nowNs - lastStatsNs;
         if (elapsed < 1_000_000_000L) return;
         double secs = elapsed / 1_000_000_000.0;
@@ -409,7 +722,8 @@ public final class UdpVideoReceiver {
 
         if (listener != null) {
             listener.onTelemetry(new Telemetry(
-                    fps, mbps, fecTotal, droppedTotal, corruptGapsPrevented, deliveredTotal, lastVidW, lastVidH
+                    fps, mbps, fecTotal, droppedTotal, corruptGapsPrevented, deliveredTotal, lastVidW, lastVidH,
+                    nackRecoveredTotal, nackSentTotal, ewmaJitterMs, lastLossPermille, lastFecPermille
             ));
         }
     }

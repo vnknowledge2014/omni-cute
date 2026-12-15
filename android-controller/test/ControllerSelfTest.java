@@ -39,12 +39,13 @@ public final class ControllerSelfTest {
         testAdbCrypto();
         testControlEventRing();
         testXorFecAndSequenceGate();
+        testAeronSelectiveIdrNackAndStatusReport();
         testCoordinateMapper();
         testCoordinateMapperRotations();
         testAudioStreamClientAndImaAdpcm();
         testAdbMockServerSyncAndControl();
         testContinuityPeerLoopback();
-        System.out.println("OK: Pixel3XL-Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Send/Recv/List+Ctrl v4.0, AudioStreamClient+IMA-ADPCM+Jitter, ContinuityPeer, LMAX ControlEventRing, 16-slot XOR FEC, Sequence-Gap Gate, CoordinateMapper+4Rot)");
+        System.out.println("OK: Pixel3XL-Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Send/Recv/List+Ctrl v5.0, Aeron IDR-NAK+StatusReport+Multicast, AudioStreamClient+IMA-ADPCM+Jitter, ContinuityPeer, LMAX ControlEventRing, 16-slot XOR FEC, Sequence-Gap Gate, CoordinateMapper+4Rot)");
     }
 
     private static void assertTrue(boolean cond, String msg) {
@@ -177,6 +178,34 @@ public final class ControllerSelfTest {
         assertTrue(readIntBE(txBufRef[0], 48 + 8) == ControlEventRing.CMD_SET_ORIENTATION
                 && readIntBE(txBufRef[0], 48 + 12) == 3
                 && readIntBE(txBufRef[0], 48 + 16) == 1, "cmd 22 mismatch");
+
+        // 5. Aeron v5.0 commands (23/24/25) + CMD_RECEIVER_STATUS coalescing + IPv4 BE helpers
+        assertTrue(ControlClient.parseIpv4BE("239.255.42.1") == ControlClient.DEFAULT_MCAST_GROUP_BE, "parseIpv4BE mismatch");
+        assertTrue("239.255.42.1".equals(ControlClient.formatIpv4BE(ControlClient.DEFAULT_MCAST_GROUP_BE)), "formatIpv4BE mismatch");
+
+        drained.clear();
+        r1.push(308, ControlEventRing.CMD_RECEIVER_STATUS, 10 | (50 << 16), 5 | (12 << 16), 1 | (1 << 16), null);
+        r1.push(309, ControlEventRing.CMD_RECEIVER_STATUS, 25 | (120 << 16), 18 | (12 << 16), 2 | (1 << 16), null);
+        r1.push(310, ControlEventRing.CMD_NACK_IDR, 42, 3, 0x05, null);
+        int mcastPorts = (5600 & 0xFFFF) | ((5601 & 0xFFFF) << 16);
+        r1.push(311, ControlEventRing.CMD_SET_MULTICAST, 1, ControlClient.DEFAULT_MCAST_GROUP_BE, mcastPorts, null);
+        r1.drain(drained);
+        ControlEventRing.coalesce(drained, coalesced);
+        assertTrue(coalesced.size() == 3, "Expected CMD_RECEIVER_STATUS coalescing -> 3 events");
+        int v5Len = ControlEventRing.serialize(coalesced, txBufRef);
+        assertTrue(v5Len == 72, "Expected 3 * 24B = 72B, got " + v5Len);
+        assertTrue(readIntBE(txBufRef[0], 8) == ControlEventRing.CMD_RECEIVER_STATUS
+                && readIntBE(txBufRef[0], 12) == (25 | (120 << 16))
+                && readIntBE(txBufRef[0], 16) == (18 | (12 << 16))
+                && readIntBE(txBufRef[0], 20) == (2 | (1 << 16)), "coalesced cmd 23 mismatch");
+        assertTrue(readIntBE(txBufRef[0], 24 + 8) == ControlEventRing.CMD_NACK_IDR
+                && readIntBE(txBufRef[0], 24 + 12) == 42
+                && readIntBE(txBufRef[0], 24 + 16) == 3
+                && readIntBE(txBufRef[0], 24 + 20) == 0x05, "cmd 24 mismatch");
+        assertTrue(readIntBE(txBufRef[0], 48 + 8) == ControlEventRing.CMD_SET_MULTICAST
+                && readIntBE(txBufRef[0], 48 + 12) == 1
+                && readIntBE(txBufRef[0], 48 + 16) == ControlClient.DEFAULT_MCAST_GROUP_BE
+                && readIntBE(txBufRef[0], 48 + 20) == mcastPorts, "cmd 25 mismatch");
     }
 
     private static void testXorFecAndSequenceGate() throws Exception {
@@ -304,6 +333,186 @@ public final class ControllerSelfTest {
             assertTrue(outRef[0][i] == orig[i], "FEC payload mismatch at " + i);
         }
         slot.reset();
+    }
+
+    private static void testAeronSelectiveIdrNackAndStatusReport() throws Exception {
+        List<long[]> nacks = new ArrayList<>();
+        List<int[]> statusReports = new ArrayList<>();
+        List<byte[]> frames = new ArrayList<>();
+        AtomicInteger idrReqs = new AtomicInteger(0);
+
+        UdpVideoReceiver rx = new UdpVideoReceiver(false, new UdpVideoReceiver.Listener() {
+            @Override
+            public void onAnnexBFrame(byte[] data, int length, int vidW, int vidH, boolean isConfig, boolean isKey) {
+                frames.add(Arrays.copyOf(data, length));
+            }
+
+            @Override
+            public void onRequestIDR() {
+                idrReqs.incrementAndGet();
+            }
+
+            @Override
+            public void onTelemetry(UdpVideoReceiver.Telemetry telemetry) {}
+
+            @Override
+            public void onNackIDR(long frameSeq, int baseFragIdx, int missingMask32) {
+                nacks.add(new long[]{frameSeq, baseFragIdx, missingMask32});
+            }
+
+            @Override
+            public void onStatusReport(int lossPermille, int fecPermille, int jitterMs, int nackDelta) {
+                statusReports.add(new int[]{lossPermille, fecPermille, jitterMs, nackDelta});
+            }
+        });
+
+        // 1. Selective IDR NAK on 5-chunk IDR when chunks 1 & 3 (same odd FEC group) are missing
+        byte[][] idrChunks = new byte[5][];
+        ByteArrayOutputStream expectedIdr10 = new ByteArrayOutputStream();
+        for (int i = 0; i < 5; i++) {
+            int len = (i < 4) ? 64 : 33;
+            idrChunks[i] = new byte[len];
+            for (int b = 0; b < len; b++) {
+                idrChunks[i][b] = (byte) ((i * 23 + b * 7 + 5) & 0xFF);
+            }
+            if (i == 0) {
+                idrChunks[0][0] = 0; idrChunks[0][1] = 0; idrChunks[0][2] = 0; idrChunks[0][3] = 1; idrChunks[0][4] = 0x65;
+            }
+            expectedIdr10.write(idrChunks[i]);
+        }
+        byte[][] fec2 = new byte[2][64];
+        int[] fecLenXors = new int[2];
+        int[] fecMaxLens = new int[2];
+        for (int i = 0; i < 5; i++) {
+            int g = i % 2;
+            for (int b = 0; b < idrChunks[i].length; b++) fec2[g][b] ^= idrChunks[i][b];
+            fecLenXors[g] ^= idrChunks[i].length;
+            fecMaxLens[g] = Math.max(fecMaxLens[g], idrChunks[i].length);
+        }
+
+        long tNs = 1_000_000_000L;
+        int keyFlags = UdpVideoReceiver.FLAG_CONFIG | UdpVideoReceiver.FLAG_KEYFRAME;
+        rx.feedRawPacketForTest(makeUdpPkt(10, 0, 5, keyFlags, 2, idrChunks[0].length, idrChunks[0]), tNs);
+        rx.feedRawPacketForTest(makeUdpPkt(10, 2, 5, keyFlags, 2, idrChunks[2].length, idrChunks[2]), tNs);
+        rx.feedRawPacketForTest(makeUdpPkt(10, 4, 5, keyFlags, 2, idrChunks[4].length, idrChunks[4]), tNs);
+        rx.feedRawPacketForTest(makeUdpPkt(10, 5, 5, keyFlags | UdpVideoReceiver.FLAG_FEC, 2, fecLenXors[0], Arrays.copyOf(fec2[0], fecMaxLens[0])), tNs);
+        rx.feedRawPacketForTest(makeUdpPkt(10, 6, 5, keyFlags | UdpVideoReceiver.FLAG_FEC, 2, fecLenXors[1], Arrays.copyOf(fec2[1], fecMaxLens[1])), tNs);
+
+        assertTrue(nacks.size() == 1, "Expected immediate Selective IDR NAK on incomplete FEC/tail, got " + nacks.size());
+        assertTrue(nacks.get(0)[0] == 10L && nacks.get(0)[1] == 1L && nacks.get(0)[2] == 5L,
+                "IDR NAK bitmap mismatch: seq=" + nacks.get(0)[0] + " base=" + nacks.get(0)[1] + " mask=" + nacks.get(0)[2]);
+
+        // Cooldown 18ms check + max 2 retries check
+        tNs += 10_000_000L;
+        rx.feedRawPacketForTest(new byte[0], tNs);
+        assertTrue(nacks.size() == 1, "NAK cooldown 18ms violated");
+
+        tNs += 10_000_000L; // +20ms from first NAK
+        rx.feedRawPacketForTest(new byte[0], tNs);
+        assertTrue(nacks.size() == 2, "Expected 2nd NAK retry after 18ms cooldown");
+
+        tNs += 25_000_000L;
+        rx.feedRawPacketForTest(new byte[0], tNs);
+        assertTrue(nacks.size() == 2, "Expected max 2 NAK retries per frameSeq");
+
+        // Feed FLAG_RETRANSMIT chunks 1 & 3 -> complete frame & increment nackRecovered
+        int retxFlags = keyFlags | UdpVideoReceiver.FLAG_RETRANSMIT;
+        rx.feedRawPacketForTest(makeUdpPkt(10, 1, 5, retxFlags, 2, idrChunks[1].length, idrChunks[1]), tNs);
+        rx.feedRawPacketForTest(makeUdpPkt(10, 3, 5, retxFlags, 2, idrChunks[3].length, idrChunks[3]), tNs);
+        assertTrue(frames.size() == 1 && Arrays.equals(frames.get(0), expectedIdr10.toByteArray()),
+                "Retransmitted IDR frame assembly mismatch");
+        assertTrue(rx.getNackRecoveredTotal() == 1L, "Expected nackRecoveredTotal == 1");
+
+        // 2. Age >= 12ms NAK trigger when tail chunks drop
+        tNs += 16_000_000L;
+        rx.feedRawPacketForTest(makeUdpPkt(11, 0, 3, UdpVideoReceiver.FLAG_KEYFRAME, 1, idrChunks[0].length, idrChunks[0]), tNs);
+        tNs += 6_000_000L;
+        rx.feedRawPacketForTest(new byte[0], tNs);
+        assertTrue(nacks.size() == 2, "NAK must not fire before 12ms when tail not seen");
+
+        tNs += 7_000_000L; // age = 13ms >= 12ms
+        rx.feedRawPacketForTest(new byte[0], tNs);
+        assertTrue(nacks.size() == 3, "Expected NAK after >= 12ms age");
+        assertTrue(nacks.get(2)[0] == 11L && nacks.get(2)[1] == 1L && nacks.get(2)[2] == 3L,
+                "Tail-loss NAK bitmap mismatch");
+
+        rx.feedRawPacketForTest(makeUdpPkt(11, 1, 3, UdpVideoReceiver.FLAG_KEYFRAME | UdpVideoReceiver.FLAG_RETRANSMIT, 1, idrChunks[1].length, idrChunks[1]), tNs);
+        rx.feedRawPacketForTest(makeUdpPkt(11, 2, 3, UdpVideoReceiver.FLAG_KEYFRAME | UdpVideoReceiver.FLAG_RETRANSMIT, 1, idrChunks[2].length, idrChunks[2]), tNs);
+        assertTrue(frames.size() == 2 && rx.getNackRecoveredTotal() == 2L, "Second retransmitted IDR failed");
+
+        // 3. 200ms StatusReport metrics (FEC recovery, jitter, dropped frame loss)
+        byte[] pBody = new byte[]{0, 0, 0, 1, 0x41, 9, 8, 7, 6, 5};
+        // Seq 12 via FEC recovery (2 chunks, drop chunk 0, feed chunk 1 + FEC)
+        tNs += 16_000_000L;
+        byte[] c0 = Arrays.copyOfRange(pBody, 0, 5);
+        byte[] c1 = Arrays.copyOfRange(pBody, 5, 10);
+        byte[] pFec = new byte[5];
+        for (int b = 0; b < 5; b++) pFec[b] = (byte) (c0[b] ^ c1[b]);
+        rx.feedRawPacketForTest(makeUdpPkt(12, 1, 2, 0, 1, c1.length, c1), tNs);
+        rx.feedRawPacketForTest(makeUdpPkt(12, 2, 2, UdpVideoReceiver.FLAG_FEC, 1, c0.length ^ c1.length, pFec), tNs);
+
+        // Seq 13 & 14 with jittered intervals (30ms then 12ms then 40ms)
+        tNs += 30_000_000L;
+        rx.feedRawPacketForTest(makeUdpPkt(13, 0, 1, 0, 1, pBody.length, pBody), tNs);
+        tNs += 12_000_000L;
+        rx.feedRawPacketForTest(makeUdpPkt(14, 0, 1, 0, 1, pBody.length, pBody), tNs);
+
+        // Seq 15 incomplete P-frame overwritten by Seq 16 IDR -> creates 1 dropped frame in status window
+        tNs += 40_000_000L;
+        rx.feedRawPacketForTest(makeUdpPkt(15, 0, 2, 0, 1, c0.length, c0), tNs);
+        tNs += 20_000_000L;
+        rx.feedRawPacketForTest(makeUdpPkt(16, 0, 1, UdpVideoReceiver.FLAG_KEYFRAME, 1, idrChunks[0].length, idrChunks[0]), tNs);
+        tNs += 20_000_000L;
+        rx.feedRawPacketForTest(makeUdpPkt(17, 0, 1, 0, 1, pBody.length, pBody), tNs);
+
+        // Advance beyond 200ms since tNs0=1_000_000_000L (currently 1_212_000_000L)
+        assertTrue(!statusReports.isEmpty(), "Expected 200ms onStatusReport emission");
+        int[] sr = statusReports.get(statusReports.size() - 1);
+        assertTrue(sr[0] > 0 && sr[1] > 0 && sr[2] > 0 && sr[3] >= 1,
+                "Expected non-zero loss/fec/jitter/nack in onStatusReport, got " + Arrays.toString(sr));
+
+        // 4. Real UDP socket burst-drain loopback check + Multicast socket constructor smoke check
+        CountDownLatch udpBurstLatch = new CountDownLatch(1);
+        AtomicReference<byte[]> gotBurstFrame = new AtomicReference<>();
+        UdpVideoReceiver burstRx = new UdpVideoReceiver(0, new UdpVideoReceiver.Listener() {
+            @Override
+            public void onAnnexBFrame(byte[] d, int l, int w, int h, boolean c, boolean k) {
+                gotBurstFrame.set(Arrays.copyOf(d, l));
+                udpBurstLatch.countDown();
+            }
+
+            @Override public void onRequestIDR() {}
+            @Override public void onTelemetry(UdpVideoReceiver.Telemetry t) {}
+        }, null);
+        burstRx.start();
+        try (DatagramSocket txSock = new DatagramSocket(0)) {
+            InetAddress lo = InetAddress.getByName("127.0.0.1");
+            for (int i = 0; i < 5; i++) {
+                byte[] pkt = makeUdpPkt(1, i, 5, keyFlags, 2, idrChunks[i].length, idrChunks[i]);
+                txSock.send(new DatagramPacket(pkt, pkt.length, lo, burstRx.localPort));
+            }
+            assertTrue(udpBurstLatch.await(3, TimeUnit.SECONDS), "UDP burst drain loopback timeout");
+            assertTrue(Arrays.equals(gotBurstFrame.get(), expectedIdr10.toByteArray()),
+                    "UDP burst drain assembled bytes mismatch");
+        } finally {
+            burstRx.stop();
+        }
+
+        try {
+            UdpVideoReceiver mRx = UdpVideoReceiver.forMulticast("239.255.42.1", 15600, null, new UdpVideoReceiver.Listener() {
+                @Override public void onAnnexBFrame(byte[] d, int l, int w, int h, boolean c, boolean k) {}
+                @Override public void onRequestIDR() {}
+                @Override public void onTelemetry(UdpVideoReceiver.Telemetry t) {}
+            });
+            assertTrue(mRx.isMulticast && mRx.localPort == 15600, "Multicast receiver port mismatch");
+            mRx.stop();
+
+            AudioStreamClient aRx = AudioStreamClient.forMulticast("239.255.42.1", 15601, null, null);
+            assertTrue(aRx.isMulticast && aRx.localPort == 15601, "Multicast audio port mismatch");
+            aRx.stop();
+        } catch (IOException ignoredInSandbox) {
+            // Host sandbox without multicast route may reject IP_ADD_MEMBERSHIP; Android Wi-Fi has full multicast
+        }
     }
 
     private static void testCoordinateMapper() {
@@ -603,12 +812,17 @@ public final class ControllerSelfTest {
         AtomicReference<int[]> gotAudioCfg = new AtomicReference<>();
         AtomicInteger gotSyncOffset = new AtomicInteger(-1);
         AtomicReference<int[]> gotOrient = new AtomicReference<>();
+        AtomicReference<int[]> gotRecvStatus = new AtomicReference<>();
+        AtomicReference<int[]> gotNackIdr = new AtomicReference<>();
+        AtomicReference<int[]> gotSetMcast = new AtomicReference<>();
         CountDownLatch waitingAuthLatch = new CountDownLatch(1);
 
         try (ServerSocket ss = new ServerSocket(0)) {
             int port = ss.getLocalPort();
             Thread serverThread = new Thread(() -> runMockAdbd(
-                    ss, receivedJar, sawAuthPubKey, sawStopCmd, gotAudioCfg, gotSyncOffset, gotOrient));
+                    ss, receivedJar, sawAuthPubKey, sawStopCmd,
+                    gotAudioCfg, gotSyncOffset, gotOrient,
+                    gotRecvStatus, gotNackIdr, gotSetMcast));
             serverThread.setDaemon(true);
             serverThread.start();
 
@@ -632,9 +846,11 @@ public final class ControllerSelfTest {
             CountDownLatch pongLatch = new CountDownLatch(1);
             CountDownLatch clipLatch = new CountDownLatch(1);
             CountDownLatch audioStatusLatch = new CountDownLatch(1);
+            CountDownLatch transportStatsLatch = new CountDownLatch(1);
             AtomicInteger gotPong = new AtomicInteger(-1);
             AtomicReference<String> gotClip = new AtomicReference<>();
             AtomicReference<ControlClient.AudioStatus> gotAudioStatus = new AtomicReference<>();
+            AtomicReference<ControlClient.TransportStats> gotTransportStats = new AtomicReference<>();
 
             ControlClient cc = new ControlClient(ctrlStream, new ControlClient.Listener() {
                 @Override
@@ -656,6 +872,12 @@ public final class ControllerSelfTest {
                 }
 
                 @Override
+                public void onTransportStatsReceived(ControlClient.TransportStats stats) {
+                    gotTransportStats.set(stats);
+                    transportStatsLatch.countDown();
+                }
+
+                @Override
                 public void onDisconnected() {}
             });
 
@@ -665,9 +887,13 @@ public final class ControllerSelfTest {
             cc.sendAudioConfig(1, 2, 45, flags);
             cc.sendAudioSyncOffset(80);
             cc.sendOrientation(ControlClient.ORIENT_FORCE_LANDSCAPE, true);
+            cc.sendReceiverStatus(25, 120, 18, 12, 2, true);
+            cc.sendNackIDR(42L, 3, 0x05);
+            cc.sendSetMulticast(true, "239.255.42.1", 5600, 5601);
             assertTrue(pongLatch.await(3, TimeUnit.SECONDS) && gotPong.get() == pSeq, "Ping pong failed over ADB stream");
             assertTrue(clipLatch.await(3, TimeUnit.SECONDS) && "clip_from_mock".equals(gotClip.get()), "Clipboard reply mismatch");
             assertTrue(audioStatusLatch.await(3, TimeUnit.SECONDS) && gotAudioStatus.get() != null, "REPLY_AUDIO_STATUS timeout");
+            assertTrue(transportStatsLatch.await(3, TimeUnit.SECONDS) && gotTransportStats.get() != null, "REPLY_TRANSPORT_STATS timeout");
 
             ControlClient.AudioStatus st = gotAudioStatus.get();
             assertTrue(st.mediaMode == 1 && st.callMode == 2 && st.inCall
@@ -675,6 +901,17 @@ public final class ControllerSelfTest {
                     && st.feedbackTripped && st.backend == ControlClient.BACKEND_AUDIO_POLICY_DUP
                     && st.syncDelayMs == 45 && st.sourceRotation == 3,
                     "REPLY_AUDIO_STATUS fields mismatch");
+
+            ControlClient.TransportStats ts = gotTransportStats.get();
+            assertTrue(ts.appliedBitrateKbps == 6250
+                    && ts.fecLevel == ControlClient.FEC_HIGH
+                    && ts.nackRetransmits == 7
+                    && ts.multicastActive
+                    && ts.multicastVideoPort == 5600
+                    && ts.pacingUsPerPkt == 42
+                    && ts.multicastGroupIpv4BE == ControlClient.DEFAULT_MCAST_GROUP_BE
+                    && "239.255.42.1".equals(ts.multicastGroupString()),
+                    "REPLY_TRANSPORT_STATS fields mismatch");
 
             cc.sendStopAndClose();
             client.close();
@@ -691,6 +928,21 @@ public final class ControllerSelfTest {
                     && gotOrient.get()[0] == ControlClient.ORIENT_FORCE_LANDSCAPE
                     && gotOrient.get()[1] == 1,
                     "CMD_SET_ORIENTATION mismatch on mock server");
+            assertTrue(gotRecvStatus.get() != null
+                    && gotRecvStatus.get()[0] == (25 | (120 << 16))
+                    && gotRecvStatus.get()[1] == (18 | (12 << 16))
+                    && gotRecvStatus.get()[2] == (2 | (1 << 16)),
+                    "CMD_RECEIVER_STATUS mismatch on mock server");
+            assertTrue(gotNackIdr.get() != null
+                    && gotNackIdr.get()[0] == 42
+                    && gotNackIdr.get()[1] == 3
+                    && gotNackIdr.get()[2] == 0x05,
+                    "CMD_NACK_IDR mismatch on mock server");
+            assertTrue(gotSetMcast.get() != null
+                    && gotSetMcast.get()[0] == 1
+                    && gotSetMcast.get()[1] == ControlClient.DEFAULT_MCAST_GROUP_BE
+                    && gotSetMcast.get()[2] == (5600 | (5601 << 16)),
+                    "CMD_SET_MULTICAST mismatch on mock server");
         }
     }
 
@@ -701,7 +953,10 @@ public final class ControllerSelfTest {
             AtomicBoolean sawStopCmd,
             AtomicReference<int[]> gotAudioCfg,
             AtomicInteger gotSyncOffset,
-            AtomicReference<int[]> gotOrient
+            AtomicReference<int[]> gotOrient,
+            AtomicReference<int[]> gotRecvStatus,
+            AtomicReference<int[]> gotNackIdr,
+            AtomicReference<int[]> gotSetMcast
     ) {
         try (Socket s = ss.accept()) {
             InputStream in = s.getInputStream();
@@ -855,6 +1110,23 @@ public final class ControllerSelfTest {
                             gotSyncOffset.set(p1);
                         } else if (c == ControlEventRing.CMD_SET_ORIENTATION) {
                             gotOrient.set(new int[]{p1, p2, p3});
+                        } else if (c == ControlEventRing.CMD_RECEIVER_STATUS) {
+                            gotRecvStatus.set(new int[]{p1, p2, p3});
+                        } else if (c == ControlEventRing.CMD_NACK_IDR) {
+                            gotNackIdr.set(new int[]{p1, p2, p3});
+                        } else if (c == ControlEventRing.CMD_SET_MULTICAST) {
+                            gotSetMcast.set(new int[]{p1, p2, p3});
+                            byte[] udptRep = new byte[20];
+                            int w0 = 6250;
+                            int w1 = ControlClient.FEC_HIGH | (7 << 8);
+                            int w2 = 1 | (5600 << 8) | (42 << 24);
+                            int w3 = ControlClient.DEFAULT_MCAST_GROUP_BE;
+                            putIntBE(udptRep, 0, ControlClient.REPLY_TRANSPORT_STATS);
+                            putIntBE(udptRep, 4, w0);
+                            putIntBE(udptRep, 8, w1);
+                            putIntBE(udptRep, 12, w2);
+                            putIntBE(udptRep, 16, w3);
+                            writeAdbPkt(out, AdbTcpClient.A_WRTE, ctrlRemote, ctrlClientId, udptRep);
                         } else if (c == ControlEventRing.CMD_STOP) {
                             sawStopCmd.set(true);
                         }

@@ -3,6 +3,8 @@ package local.mike.pixel3controller;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import local.mike.pixel3controller.core.ControlClient;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -56,6 +58,11 @@ public final class DeviceStore {
         public boolean forceIgnoreAppOrient = false;
         public int remoteLocalRot = 0;
         public int lockFoldRotation = 0; // 0=UNSPECIFIED, 1=LOCKED, 2=PORTRAIT, 3=LANDSCAPE
+        public boolean adaptiveBitrate = true;
+        public boolean multicastEnabled = false;
+        public String multicastGroup = ControlClient.DEFAULT_MCAST_GROUP;
+        public int multicastVideoPort = ControlClient.DEFAULT_MCAST_VIDEO_PORT;
+        public int multicastAudioPort = ControlClient.DEFAULT_MCAST_AUDIO_PORT;
     }
 
     private final SharedPreferences prefs;
@@ -200,6 +207,16 @@ public final class DeviceStore {
             } else {
                 p.lockFoldRotation = clampRange(o.optInt("lockFoldRotation", 0), 0, 3);
             }
+            p.adaptiveBitrate = o.optBoolean("adaptiveBitrate", true);
+            p.multicastEnabled = o.optBoolean("multicastEnabled", false);
+            String mGroup = o.optString("multicastGroup", ControlClient.DEFAULT_MCAST_GROUP);
+            p.multicastGroup = (ControlClient.parseIpv4BE(mGroup) != 0)
+                    ? mGroup.trim()
+                    : ControlClient.DEFAULT_MCAST_GROUP;
+            int mVPort = o.optInt("multicastVideoPort", ControlClient.DEFAULT_MCAST_VIDEO_PORT);
+            p.multicastVideoPort = (mVPort > 0 && mVPort <= 65535) ? mVPort : ControlClient.DEFAULT_MCAST_VIDEO_PORT;
+            int mAPort = o.optInt("multicastAudioPort", ControlClient.DEFAULT_MCAST_AUDIO_PORT);
+            p.multicastAudioPort = (mAPort > 0 && mAPort <= 65535) ? mAPort : ControlClient.DEFAULT_MCAST_AUDIO_PORT;
         } catch (Throwable ignored) {}
         return p;
     }
@@ -221,6 +238,20 @@ public final class DeviceStore {
             o.put("forceIgnoreAppOrient", p.forceIgnoreAppOrient);
             o.put("remoteLocalRot", ((p.remoteLocalRot % 4) + 4) % 4);
             o.put("lockFoldRotation", clampRange(p.lockFoldRotation, 0, 3));
+            o.put("adaptiveBitrate", p.adaptiveBitrate);
+            o.put("multicastEnabled", p.multicastEnabled);
+            String safeGroup = (ControlClient.parseIpv4BE(p.multicastGroup) != 0)
+                    ? p.multicastGroup.trim()
+                    : ControlClient.DEFAULT_MCAST_GROUP;
+            o.put("multicastGroup", safeGroup);
+            int safeVPort = (p.multicastVideoPort > 0 && p.multicastVideoPort <= 65535)
+                    ? p.multicastVideoPort
+                    : ControlClient.DEFAULT_MCAST_VIDEO_PORT;
+            int safeAPort = (p.multicastAudioPort > 0 && p.multicastAudioPort <= 65535)
+                    ? p.multicastAudioPort
+                    : ControlClient.DEFAULT_MCAST_AUDIO_PORT;
+            o.put("multicastVideoPort", safeVPort);
+            o.put("multicastAudioPort", safeAPort);
             prefs.edit().putString(KEY_SETTINGS, o.toString()).apply();
         } catch (Throwable ignored) {}
     }

@@ -1,9 +1,11 @@
 use crate::adb_usb::AdbByteStream;
+use crate::video::bind_multicast_udp_socket;
 use std::collections::VecDeque;
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub const MAGIC_AUDS: u32 = 0x4155_4453; // "AUDS" (server -> host)
@@ -514,22 +516,63 @@ pub struct UdpAudioReceiver {
     peer_addr: Arc<Mutex<Option<SocketAddr>>>,
     running: Arc<AtomicBool>,
     listener: Option<Arc<dyn AudioListener>>,
+    join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl UdpAudioReceiver {
     pub fn bind(listener: Arc<dyn AudioListener>) -> Result<Self, String> {
-        let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("Audio UDP bind failed: {e}"))?;
-        let s2 = socket2::SockRef::from(&sock);
-        let _ = s2.set_recv_buffer_size(512 * 1024);
-        let _ = s2.set_send_buffer_size(256 * 1024);
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(25)));
-        let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+        Self::bind_on_port(0, listener)
+    }
+
+    pub fn bind_on_port(port: u16, listener: Arc<dyn AudioListener>) -> Result<Self, String> {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .map_err(|e| format!("Audio UDP socket failed: {e}"))?;
+        let _ = sock.set_reuse_address(true);
+        let _ = sock.set_recv_buffer_size(512 * 1024);
+        let _ = sock.set_send_buffer_size(256 * 1024);
+        sock.bind(&socket2::SockAddr::from(SocketAddrV4::new(
+            Ipv4Addr::UNSPECIFIED,
+            port,
+        )))
+        .map_err(|e| format!("Audio UDP bind 0.0.0.0:{port} failed: {e}"))?;
+        let std_sock: UdpSocket = sock.into();
+        let _ = std_sock.set_read_timeout(Some(Duration::from_millis(25)));
+        let local_port = std_sock.local_addr().map(|a| a.port()).unwrap_or(port);
         Ok(Self {
             local_port,
-            socket: Arc::new(sock),
+            socket: Arc::new(std_sock),
             peer_addr: Arc::new(Mutex::new(None)),
             running: Arc::new(AtomicBool::new(false)),
             listener: Some(listener),
+            join_handle: Mutex::new(None),
+        })
+    }
+
+    pub fn bind_multicast(
+        group_ip: &str,
+        port: u16,
+        iface_ip: &str,
+        listener: Arc<dyn AudioListener>,
+    ) -> Result<Self, String> {
+        let std_sock = bind_multicast_udp_socket(
+            group_ip,
+            port,
+            iface_ip,
+            512 * 1024,
+            Duration::from_millis(25),
+        )?;
+        let local_port = std_sock.local_addr().map(|a| a.port()).unwrap_or(port);
+        Ok(Self {
+            local_port,
+            socket: Arc::new(std_sock),
+            peer_addr: Arc::new(Mutex::new(None)),
+            running: Arc::new(AtomicBool::new(false)),
+            listener: Some(listener),
+            join_handle: Mutex::new(None),
         })
     }
 
@@ -548,7 +591,7 @@ impl UdpAudioReceiver {
         let peer_slot = Arc::clone(&self.peer_addr);
         let running = Arc::clone(&self.running);
 
-        std::thread::Builder::new()
+        if let Ok(jh) = std::thread::Builder::new()
             .name("udp-audio-rx".into())
             .spawn(move || {
                 let mut pkt = [0u8; 8192];
@@ -589,7 +632,9 @@ impl UdpAudioReceiver {
                     }
                 }
             })
-            .ok();
+        {
+            *self.join_handle.lock().unwrap() = Some(jh);
+        }
     }
 
     pub fn send_uplink(
@@ -610,6 +655,11 @@ impl UdpAudioReceiver {
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        if let Some(jh) = self.join_handle.lock().unwrap().take() {
+            if std::thread::current().id() != jh.thread().id() {
+                let _ = jh.join();
+            }
+        }
     }
 }
 
@@ -884,6 +934,24 @@ mod tests {
         assert_eq!(uh.magic, MAGIC_AUDU);
         assert_eq!(uh.seq, 7);
         assert_eq!(uh.payload_len as usize, 320);
+        aud.stop();
+    }
+
+    #[test]
+    fn multicast_audio_bind_works() {
+        struct AL;
+        impl AudioListener for AL {
+            fn on_audio_frame(&self, _hdr: AudioHeader, _pcm_i16: &[i16]) {}
+        }
+        let mut aud = UdpAudioReceiver::bind_multicast(
+            "239.255.42.99",
+            0,
+            "127.0.0.1",
+            Arc::new(AL),
+        )
+        .unwrap();
+        assert_ne!(aud.local_port, 0);
+        aud.start();
         aud.stop();
     }
 }

@@ -36,6 +36,7 @@ public final class Server {
     private static final int REPLY_CLIPBOARD = 0x55445052; // "UDPR"
     private static final int REPLY_PONG = 0x55445050; // "UDPP"
     private static final int REPLY_AUDIO_STATUS = 0x55445045; // "UDPE"
+    private static final int REPLY_TRANSPORT_STATS = 0x55445054; // "UDPT"
 
     private static final int CMD_DOWN = 1;
     private static final int CMD_MOVE = 2;
@@ -59,19 +60,31 @@ public final class Server {
     private static final int CMD_SET_AUDIO_CONFIG = 20;
     private static final int CMD_SET_AUDIO_SYNC_OFFSET = 21;
     private static final int CMD_SET_ORIENTATION = 22;
+    private static final int CMD_RECEIVER_STATUS = 23;
+    private static final int CMD_NACK_IDR = 24;
+    private static final int CMD_SET_MULTICAST = 25;
+
+    private static final int DEFAULT_MCAST_GROUP_BE = 0xEFFF2A01; // 239.255.42.1
+    private static final int DEFAULT_MCAST_VIDEO_PORT = 5600;
+    private static final int DEFAULT_MCAST_AUDIO_PORT = 5601;
 
     private static final AtomicBoolean running = new AtomicBoolean(true);
     private static final AtomicBoolean vmDisplayModified = new AtomicBoolean(false);
     private static final AtomicBoolean requestIdr = new AtomicBoolean(false);
     private static final AtomicBoolean reconfigNeeded = new AtomicBoolean(false);
     private static final AtomicBoolean localMode = new AtomicBoolean(false);
+    private static final AtomicBoolean localVideoModeFlag = new AtomicBoolean(false);
     private static final AtomicBoolean ctrlConnected = new AtomicBoolean(false);
+    private static final AtomicBoolean multicastActive = new AtomicBoolean(false);
+    private static final AtomicInteger multicastGroupBE = new AtomicInteger(0);
+    private static final AtomicInteger multicastVidPort = new AtomicInteger(0);
     private static final AtomicLong lastHeartbeatMs = new AtomicLong(System.currentTimeMillis());
 
     private static final AtomicInteger dispW = new AtomicInteger(1440);
     private static final AtomicInteger dispH = new AtomicInteger(2960);
     private static final AtomicInteger dispRot = new AtomicInteger(0);
     private static final AtomicInteger dispLayerStack = new AtomicInteger(0);
+    private static final AtomicInteger currentBitrateBps = new AtomicInteger(5_000_000);
     private static final Object codecLock = new Object();
     private static volatile MediaCodec activeCodec = null;
     private static final FrameRingBuffer frameRing = new FrameRingBuffer();
@@ -80,6 +93,8 @@ public final class Server {
     private static volatile DataOutputStream activeLocalVideoOut = null;
     private static volatile InputInjector activeInputInjector = null;
     private static volatile AudioEngine activeAudioEngine = null;
+    private static volatile UdpPacketizer activePacketizer = null;
+    private static volatile AeronRateController activeRateController = null;
 
     private static void stopServer() {
         running.set(false);
@@ -119,6 +134,13 @@ public final class Server {
         final boolean initialScreenOff = "1".equals(args[6]);
 
         final boolean localVideoStreamMode = "local".equalsIgnoreCase(macIp) || macVideoPort == 0;
+        localVideoModeFlag.set(localVideoStreamMode);
+        currentBitrateBps.set(bitrateBps);
+        AeronRateController rateCtrl = new AeronRateController(bitrateBps);
+        rateCtrl.markInitialApplied(System.currentTimeMillis());
+        rateCtrl.setAbrEnabled(!localVideoStreamMode);
+        activeRateController = rateCtrl;
+
         int audioUdpPort = 0;
         String audioSockName = null;
         int initMediaMode = AudioEngine.MODE_SOURCE_ONLY;
@@ -127,6 +149,10 @@ public final class Server {
         int initAudioFlags = 0x04 | (localVideoStreamMode ? 0x02 : 0x00);
         int initOrientMode = -1;
         boolean initOrientIgnore = false;
+        boolean initMcastEnable = false;
+        int initMcastGroup = DEFAULT_MCAST_GROUP_BE;
+        int initMcastVidPort = DEFAULT_MCAST_VIDEO_PORT;
+        int initMcastAudPort = DEFAULT_MCAST_AUDIO_PORT;
 
         for (int i = 7; i < args.length; i++) {
             String a = args[i];
@@ -146,6 +172,24 @@ public final class Server {
                 String[] parts = a.substring("orient=".length()).split(",");
                 if (parts.length >= 1) initOrientMode = parseIntSafe(parts[0], -1);
                 if (parts.length >= 2) initOrientIgnore = "1".equals(parts[1]) || "true".equalsIgnoreCase(parts[1]);
+            } else if (a.startsWith("abr=")) {
+                rateCtrl.setAbrEnabled(!"0".equals(a.substring("abr=".length()).trim()));
+            } else if (a.startsWith("mcast=")) {
+                String[] parts = a.substring("mcast=".length()).split(":");
+                if (parts.length >= 1 && !parts[0].isEmpty()) {
+                    try {
+                        byte[] ab = InetAddress.getByName(parts[0]).getAddress();
+                        if (ab.length == 4) {
+                            initMcastGroup = ((ab[0] & 0xFF) << 24)
+                                    | ((ab[1] & 0xFF) << 16)
+                                    | ((ab[2] & 0xFF) << 8)
+                                    | (ab[3] & 0xFF);
+                            initMcastEnable = true;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                if (parts.length >= 2) initMcastVidPort = parseIntSafe(parts[1], DEFAULT_MCAST_VIDEO_PORT);
+                if (parts.length >= 3) initMcastAudPort = parseIntSafe(parts[2], DEFAULT_MCAST_AUDIO_PORT);
             } else if (a.contains("x") && i + 1 < args.length) {
                 String[] wh = a.split("x");
                 if (wh.length == 2) {
@@ -197,7 +241,9 @@ public final class Server {
                 videoSocket.setTrafficClass(0x80);
             } catch (Throwable ignored) {}
             packetizer = new UdpPacketizer(videoSocket, macAddr, macVideoPort);
+            packetizer.setPacingBitrateBps(bitrateBps);
         }
+        activePacketizer = packetizer;
 
         final InputInjector inputInjector = new InputInjector();
         activeInputInjector = inputInjector;
@@ -255,6 +301,9 @@ public final class Server {
         if (audioEngine != null) {
             audioEngine.start();
         }
+        if (initMcastEnable && !localVideoStreamMode) {
+            applyMulticastConfig(true, initMcastGroup, initMcastVidPort, initMcastAudPort);
+        }
 
         Thread ctrlThread = new Thread(() -> {
             if (localServer != null) {
@@ -284,6 +333,10 @@ public final class Server {
             if (activeAudioEngine != null) {
                 activeAudioEngine.stopAndRestore();
                 activeAudioEngine = null;
+            }
+            if (activePacketizer != null) {
+                activePacketizer.clearMulticastTarget();
+                activePacketizer = null;
             }
             SurfaceControlCompat.restoreOriginalOrientation();
             if (vmDisplayModified.getAndSet(false)) {
@@ -474,6 +527,12 @@ public final class Server {
                     pushAudioStatusNow();
                 }
             }
+            if ((tickCount % 5) == 0 && ctrlConnected.get()) {
+                pushTransportStatsNow();
+            }
+            if ((tickCount % 10) == 0 && multicastActive.get()) {
+                requestSyncFrameNow();
+            }
         }
     }
 
@@ -493,6 +552,7 @@ public final class Server {
             }
             activeCtrlOut = out;
             pushAudioStatusNow();
+            pushTransportStatsNow();
 
             while (running.get()) {
                 int magic = in.readInt();
@@ -703,12 +763,130 @@ public final class Server {
                     SurfaceControlCompat.applyOrientationMode(p1, (p2 & 0x01) != 0);
                     pushAudioStatusNow();
                     break;
+                case CMD_RECEIVER_STATUS:
+                    handleReceiverStatus(p1, p2, p3);
+                    break;
+                case CMD_NACK_IDR:
+                    if (activePacketizer != null) {
+                        activePacketizer.retransmitChunks(p1, p2, p3);
+                    }
+                    break;
+                case CMD_SET_MULTICAST:
+                    if (!localVideoModeFlag.get()) {
+                        int g = (p2 != 0) ? p2 : DEFAULT_MCAST_GROUP_BE;
+                        int vp = (p3 & 0xFFFF) != 0 ? (p3 & 0xFFFF) : DEFAULT_MCAST_VIDEO_PORT;
+                        int ap = ((p3 >>> 16) & 0xFFFF) != 0 ? ((p3 >>> 16) & 0xFFFF) : DEFAULT_MCAST_AUDIO_PORT;
+                        applyMulticastConfig(p1 != 0, g, vp, ap);
+                    }
+                    break;
                 default:
                     break;
             }
         } catch (Throwable t) {
             System.err.println("UDPMirror ctrl error cmd=" + cmd + ": " + t);
         }
+    }
+
+    private static void handleReceiverStatus(int p1, int p2, int p3) {
+        AeronRateController rc = activeRateController;
+        if (rc == null || localVideoModeFlag.get()) return;
+        int lossPermille = p1 & 0xFFFF;
+        int fecPermille = (p1 >>> 16) & 0xFFFF;
+        int jitterMs = p2 & 0xFFFF;
+        int rttMs = (p2 >>> 16) & 0xFFFF;
+        int nackDelta = p3 & 0xFFFF;
+        boolean abrEnabled = ((p3 >>> 16) & 0x01) != 0;
+
+        rc.onReceiverStatus(lossPermille, fecPermille, jitterMs, rttMs, nackDelta, abrEnabled);
+        UdpPacketizer p = activePacketizer;
+        if (p != null) {
+            p.setFecProfile(rc.getFecLevel());
+        }
+        int newBps = rc.pollPendingBitrateUpdate(System.currentTimeMillis());
+        if (newBps > 0) {
+            applyVideoBitrateNow(newBps);
+            if (p != null) {
+                p.setPacingBitrateBps(newBps);
+            }
+            pushTransportStatsNow();
+        }
+    }
+
+    private static void applyVideoBitrateNow(int newBitrateBps) {
+        currentBitrateBps.set(newBitrateBps);
+        synchronized (codecLock) {
+            MediaCodec c = activeCodec;
+            if (c != null) {
+                Bundle params = new Bundle();
+                params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, newBitrateBps);
+                try {
+                    c.setParameters(params);
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static void applyMulticastConfig(boolean enable, int groupBE, int vidPort, int audPort) {
+        UdpPacketizer p = activePacketizer;
+        AudioEngine ae = activeAudioEngine;
+        if (enable) {
+            byte[] ab = {
+                    (byte) ((groupBE >>> 24) & 0xFF),
+                    (byte) ((groupBE >>> 16) & 0xFF),
+                    (byte) ((groupBE >>> 8) & 0xFF),
+                    (byte) (groupBE & 0xFF)
+            };
+            try {
+                InetAddress groupAddr = InetAddress.getByAddress(ab);
+                boolean okV = (p == null) || p.setMulticastTarget(groupAddr, vidPort);
+                if (ae != null) {
+                    ae.setMulticastTarget(groupAddr, audPort);
+                }
+                multicastActive.set(okV);
+                multicastGroupBE.set(okV ? groupBE : 0);
+                multicastVidPort.set(okV ? vidPort : 0);
+                requestSyncFrameNow();
+            } catch (Throwable t) {
+                multicastActive.set(false);
+                multicastGroupBE.set(0);
+                multicastVidPort.set(0);
+            }
+        } else {
+            if (p != null) p.clearMulticastTarget();
+            if (ae != null) ae.clearMulticastTarget();
+            multicastActive.set(false);
+            multicastGroupBE.set(0);
+            multicastVidPort.set(0);
+            requestSyncFrameNow();
+        }
+        pushTransportStatsNow();
+    }
+
+    private static void pushTransportStatsNow() {
+        DataOutputStream out = activeCtrlOut;
+        if (out == null) return;
+        AeronRateController rc = activeRateController;
+        UdpPacketizer p = activePacketizer;
+        int kbps = (rc != null ? rc.getAppliedBitrateBps() : currentBitrateBps.get()) / 1000;
+        int fecLvl = rc != null ? rc.getFecLevel() : 1;
+        int nackTotal = p != null ? p.getNackRetransmitsTotal() : 0;
+        int pacingUs = p != null ? p.getPacingUsPerPacket() : 0;
+        boolean mActive = multicastActive.get();
+        int mPort = mActive ? multicastVidPort.get() : 0;
+        int mGroup = mActive ? multicastGroupBE.get() : 0;
+
+        int w1 = (fecLvl & 0xFF) | ((nackTotal & 0xFFFFFF) << 8);
+        int w2 = (mActive ? 1 : 0) | ((mPort & 0xFFFF) << 8) | ((pacingUs & 0xFF) << 24);
+        try {
+            synchronized (out) {
+                out.writeInt(REPLY_TRANSPORT_STATS);
+                out.writeInt(kbps);
+                out.writeInt(w1);
+                out.writeInt(w2);
+                out.writeInt(mGroup);
+                out.flush();
+            }
+        } catch (IOException ignored) {}
     }
 
     private static void pushAudioStatusNow() {
@@ -781,7 +959,7 @@ public final class Server {
             IBinder virtualDisplay = null;
 
             try {
-                configureVideoCodec(codec, vidW, vidH, bitrateBps, fps);
+                configureVideoCodec(codec, vidW, vidH, currentBitrateBps.get(), fps);
                 inputSurface = codec.createInputSurface();
                 codec.start();
                 synchronized (codecLock) {

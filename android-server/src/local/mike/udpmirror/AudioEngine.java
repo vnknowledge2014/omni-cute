@@ -24,6 +24,8 @@ import java.lang.reflect.Method;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.MulticastSocket;
+import java.net.NetworkInterface;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -65,6 +67,9 @@ public final class AudioEngine {
     private final InetAddress udpDestAddr;
     private final int udpDestPort;
     private final DatagramSocket udpSocket;
+    private volatile MulticastSocket multicastSocket;
+    private volatile InetAddress multicastGroupAddr;
+    private volatile int multicastPort;
     private final LocalServerSocket localAudioServer;
     private volatile LocalSocket localAudioClient;
     private volatile DataOutputStream localAudioOut;
@@ -240,6 +245,40 @@ public final class AudioEngine {
         }
         if (udpSocket != null) {
             try { udpSocket.close(); } catch (Throwable ignored) {}
+        }
+        clearMulticastTarget();
+    }
+
+    public synchronized boolean setMulticastTarget(InetAddress group, int port) {
+        clearMulticastTarget();
+        if (group == null || port <= 0) return false;
+        try {
+            MulticastSocket ms = new MulticastSocket();
+            ms.setTimeToLive(1);
+            ms.setSendBufferSize(256 * 1024);
+            try { ms.setTrafficClass(0xB8); } catch (Throwable ignored) {}
+            NetworkInterface wlan = UdpPacketizer.findWlanInterface();
+            if (wlan != null) {
+                try { ms.setNetworkInterface(wlan); } catch (Throwable ignored) {}
+            }
+            this.multicastSocket = ms;
+            this.multicastGroupAddr = group;
+            this.multicastPort = port;
+            return true;
+        } catch (IOException io) {
+            System.err.println("AudioEngine multicast init error: " + io.getMessage());
+            clearMulticastTarget();
+            return false;
+        }
+    }
+
+    public synchronized void clearMulticastTarget() {
+        MulticastSocket old = this.multicastSocket;
+        this.multicastSocket = null;
+        this.multicastGroupAddr = null;
+        this.multicastPort = 0;
+        if (old != null) {
+            try { old.close(); } catch (Throwable ignored) {}
         }
     }
 
@@ -881,6 +920,15 @@ public final class AudioEngine {
             } catch (IOException ignored) {
                 localAudioOut = null;
             }
+            return;
+        }
+        MulticastSocket ms = multicastSocket;
+        InetAddress mAddr = multicastGroupAddr;
+        int mPort = multicastPort;
+        if (ms != null && mAddr != null && mPort > 0) {
+            try {
+                ms.send(new DatagramPacket(buf, totalLen, mAddr, mPort));
+            } catch (IOException ignored) {}
             return;
         }
         if (udpSocket != null && udpDestAddr != null && udpDestPort > 0) {
