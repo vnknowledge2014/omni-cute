@@ -1,0 +1,3018 @@
+import AppKit
+import AVFoundation
+import CoreMedia
+import Darwin
+import Foundation
+import QuartzCore
+
+// MARK: - Protocol Constants
+
+private let udpMagicVideo: UInt32 = 0x5544504D // "UDPM"
+private let udpMagicCtrl: UInt32 = 0x55445043  // "UDPC"
+private let replyMagicHello: UInt32 = 0x55445041     // "UDPA"
+private let replyMagicClipboard: UInt32 = 0x55445052 // "UDPR"
+private let replyMagicPong: UInt32 = 0x55445050      // "UDPP"
+
+private let headerSize = 20
+private let maxChunkSize = 1340
+private let flagConfig: UInt8 = 0x01
+private let flagKeyFrame: UInt8 = 0x02
+private let flagFEC: UInt8 = 0x04
+
+let cmdDown: UInt32 = 1
+let cmdMove: UInt32 = 2
+let cmdUp: UInt32 = 3
+let cmdScroll: UInt32 = 4
+let cmdKey: UInt32 = 5
+private let cmdRequestIDR: UInt32 = 6
+private let cmdScreenPower: UInt32 = 7
+private let cmdKeepalive: UInt32 = 8
+private let cmdPaste: UInt32 = 9
+private let cmdStop: UInt32 = 10
+let cmdPinchDown: UInt32 = 11
+let cmdPinchMove: UInt32 = 12
+let cmdPinchUp: UInt32 = 13
+private let cmdRotate: UInt32 = 14
+private let cmdCopySync: UInt32 = 15
+private let cmdGetClipboard: UInt32 = 16
+private let cmdPing: UInt32 = 17
+private let cmdSetClipboard: UInt32 = 18
+
+// MARK: - Video-Rect Coordinate Mapping + Check
+
+func computeVideoRect(in bounds: CGRect, videoAspect: CGFloat) -> CGRect {
+    let w = bounds.width
+    let h = bounds.height
+    guard w > 0, h > 0, videoAspect > 0 else { return bounds }
+    let boundsAspect = w / h
+    if boundsAspect > videoAspect {
+        let vidW = h * videoAspect
+        let x = bounds.minX + (w - vidW) * 0.5
+        return CGRect(x: x, y: bounds.minY, width: vidW, height: h)
+    } else {
+        let vidH = w / videoAspect
+        let y = bounds.minY + (h - vidH) * 0.5
+        return CGRect(x: bounds.minX, y: y, width: w, height: vidH)
+    }
+}
+
+func mapViewPointToNormalized(_ pt: CGPoint, in bounds: CGRect, videoAspect: CGFloat) -> (nx: Int, ny: Int, inside: Bool) {
+    let vRect = computeVideoRect(in: bounds, videoAspect: videoAspect)
+    let inside = vRect.width > 0
+        && vRect.height > 0
+        && pt.x >= vRect.minX
+        && pt.x <= vRect.maxX
+        && pt.y >= vRect.minY
+        && pt.y <= vRect.maxY
+    let vw = max(1.0, vRect.width)
+    let vh = max(1.0, vRect.height)
+    let relX = min(max((pt.x - vRect.minX) / vw, 0.0), 1.0)
+    let relY = min(max((vRect.maxY - pt.y) / vh, 0.0), 1.0)
+    let nx = Int((relX * 65535.0).rounded())
+    let ny = Int((relY * 65535.0).rounded())
+    return (nx, ny, inside)
+}
+
+func runCoordinateMappingCheck() -> Bool {
+    let portraitBounds = CGRect(x: 0, y: 0, width: 1536, height: 960)
+    let portraitAspect: CGFloat = 1440.0 / 2960.0
+    let pRect = computeVideoRect(in: portraitBounds, videoAspect: portraitAspect)
+
+    let center = mapViewPointToNormalized(CGPoint(x: 768, y: 480), in: portraitBounds, videoAspect: portraitAspect)
+    guard center.inside, abs(center.nx - 32768) <= 1, abs(center.ny - 32768) <= 1 else { return false }
+
+    let leftBar = mapViewPointToNormalized(CGPoint(x: 100, y: 480), in: portraitBounds, videoAspect: portraitAspect)
+    guard !leftBar.inside else { return false }
+
+    let topLeft = mapViewPointToNormalized(CGPoint(x: pRect.minX, y: pRect.maxY), in: portraitBounds, videoAspect: portraitAspect)
+    guard topLeft.inside, topLeft.nx == 0, topLeft.ny == 0 else { return false }
+
+    let bottomRight = mapViewPointToNormalized(CGPoint(x: pRect.maxX, y: pRect.minY), in: portraitBounds, videoAspect: portraitAspect)
+    guard bottomRight.inside, bottomRight.nx == 65535, bottomRight.ny == 65535 else { return false }
+
+    let landscapeBounds = CGRect(x: 0, y: 0, width: 1000, height: 800)
+    let landscapeAspect: CGFloat = 2960.0 / 1440.0
+    let lCenter = mapViewPointToNormalized(CGPoint(x: 500, y: 400), in: landscapeBounds, videoAspect: landscapeAspect)
+    guard lCenter.inside, abs(lCenter.nx - 32768) <= 1, abs(lCenter.ny - 32768) <= 1 else { return false }
+
+    let topBar = mapViewPointToNormalized(CGPoint(x: 500, y: 750), in: landscapeBounds, videoAspect: landscapeAspect)
+    guard !topBar.inside else { return false }
+
+    return true
+}
+
+// MARK: - LMAX Pre-Allocated Video Reassembly Slot & Ring Buffer + Unit Check
+
+enum SlotState: UInt8 {
+    case empty = 0
+    case assembling = 1
+    case readyWaitingOrder = 2
+}
+
+final class VideoReassemblySlot {
+    static let initialMaxChunks = 64
+
+    private var maxChunks: Int = initialMaxChunks
+    var dataBuf: [UInt8] = [UInt8](repeating: 0, count: initialMaxChunks * maxChunkSize)
+    var chunkLens: [UInt16] = [UInt16](repeating: 0, count: initialMaxChunks)
+    var chunkPresent: [UInt8] = [UInt8](repeating: 0, count: initialMaxChunks)
+
+    var fecBuf: [UInt8] = [UInt8](repeating: 0, count: 4 * maxChunkSize)
+    var fecRawLens: [UInt16] = [UInt16](repeating: 0, count: 4)
+    var fecLenXors: [UInt16] = [UInt16](repeating: 0, count: 4)
+    var fecPresentMask: UInt8 = 0
+
+    var state: SlotState = .empty
+    var frameSeq: UInt32 = 0
+    var dataCount: Int = 0
+    var fecCount: Int = 1
+    var flags: UInt8 = 0
+    var videoWidth: Int = 0
+    var videoHeight: Int = 0
+    var createdAt: UInt64 = 0
+    var dataReceivedCount: Int = 0
+
+    private func ensureCapacity(chunks: Int) {
+        guard chunks > maxChunks else { return }
+        let newCap = max(chunks, maxChunks * 2)
+        chunkLens = [UInt16](repeating: 0, count: newCap)
+        chunkPresent = [UInt8](repeating: 0, count: newCap)
+        dataBuf = [UInt8](repeating: 0, count: newCap * maxChunkSize)
+        maxChunks = newCap
+    }
+
+    func reset() {
+        let limit = min(dataCount, maxChunks)
+        if limit > 0 {
+            chunkPresent.withUnsafeMutableBufferPointer { ptr in
+                if let base = ptr.baseAddress {
+                    memset(base, 0, limit)
+                }
+            }
+            chunkLens.withUnsafeMutableBufferPointer { ptr in
+                if let base = ptr.baseAddress {
+                    memset(base, 0, limit * MemoryLayout<UInt16>.stride)
+                }
+            }
+        }
+        state = .empty
+        frameSeq = 0
+        dataCount = 0
+        fecCount = 1
+        flags = 0
+        videoWidth = 0
+        videoHeight = 0
+        createdAt = 0
+        dataReceivedCount = 0
+        fecPresentMask = 0
+    }
+
+    func begin(
+        frameSeq: UInt32,
+        dataCount: Int,
+        fecCount: Int,
+        flags: UInt8,
+        videoWidth: Int,
+        videoHeight: Int,
+        createdAt: UInt64
+    ) {
+        ensureCapacity(chunks: dataCount)
+        if dataCount > 0 {
+            chunkPresent.withUnsafeMutableBufferPointer { ptr in
+                if let base = ptr.baseAddress {
+                    memset(base, 0, dataCount)
+                }
+            }
+            chunkLens.withUnsafeMutableBufferPointer { ptr in
+                if let base = ptr.baseAddress {
+                    memset(base, 0, dataCount * MemoryLayout<UInt16>.stride)
+                }
+            }
+        }
+        self.frameSeq = frameSeq
+        self.dataCount = dataCount
+        self.fecCount = max(1, min(4, fecCount))
+        self.flags = flags
+        self.videoWidth = videoWidth
+        self.videoHeight = videoHeight
+        self.createdAt = createdAt
+        self.dataReceivedCount = 0
+        self.fecPresentMask = 0
+        self.state = .assembling
+    }
+
+    func storeDataChunk(fragIdx: Int, from packetBuf: [UInt8], offset: Int, length: Int) {
+        guard fragIdx >= 0, fragIdx < dataCount, length > 0, length <= maxChunkSize else { return }
+        guard offset >= 0, offset + length <= packetBuf.count else { return }
+        let dstOff = fragIdx * maxChunkSize
+        dataBuf.withUnsafeMutableBufferPointer { dstRaw in
+            packetBuf.withUnsafeBufferPointer { srcRaw in
+                guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
+                memcpy(dstBase + dstOff, srcBase + offset, length)
+            }
+        }
+        chunkLens[fragIdx] = UInt16(length)
+        if chunkPresent[fragIdx] == 0 {
+            chunkPresent[fragIdx] = 1
+            dataReceivedCount += 1
+        }
+    }
+
+    func storeFecChunk(groupIdx: Int, lenXor: Int, from packetBuf: [UInt8], offset: Int, length: Int) {
+        guard groupIdx >= 0, groupIdx < fecCount, length > 0, length <= maxChunkSize else { return }
+        guard offset >= 0, offset + length <= packetBuf.count else { return }
+        let dstOff = groupIdx * maxChunkSize
+        fecBuf.withUnsafeMutableBufferPointer { dstRaw in
+            packetBuf.withUnsafeBufferPointer { srcRaw in
+                guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
+                memcpy(dstBase + dstOff, srcBase + offset, length)
+            }
+        }
+        fecRawLens[groupIdx] = UInt16(length)
+        fecLenXors[groupIdx] = UInt16(max(0, min(65535, lenXor)))
+        fecPresentMask |= UInt8(1 << groupIdx)
+    }
+
+    func tryCompleteInPlace() -> (complete: Bool, fecRecovered: Bool) {
+        guard dataCount > 0 else { return (false, false) }
+        if dataReceivedCount == dataCount {
+            return (true, false)
+        }
+
+        let groups = max(1, min(4, fecCount))
+        if dataCount - dataReceivedCount > groups {
+            return (false, false)
+        }
+
+        // Stack-only pre-check for all interleaved FEC groups before mutating dataBuf
+        var m0 = -1, m1 = -1, m2 = -1, m3 = -1
+        var rLen0 = 0, rLen1 = 0, rLen2 = 0, rLen3 = 0
+        var c0 = 0, c1 = 0, c2 = 0, c3 = 0
+
+        for g in 0..<groups {
+            var members = 0
+            var missingIdx = -1
+            var lenXorAcc = 0
+            var idx = g
+            while idx < dataCount {
+                members += 1
+                if chunkPresent[idx] == 0 {
+                    if missingIdx != -1 {
+                        return (false, false)
+                    }
+                    missingIdx = idx
+                } else {
+                    lenXorAcc ^= Int(chunkLens[idx])
+                }
+                idx += groups
+            }
+
+            if missingIdx == -1 { continue }
+            guard (fecPresentMask & UInt8(1 << g)) != 0 else { return (false, false) }
+
+            let fLenXor = Int(fecLenXors[g])
+            let recoveredLen = (members == 1) ? fLenXor : (fLenXor ^ lenXorAcc)
+            guard recoveredLen > 0, recoveredLen <= maxChunkSize else { return (false, false) }
+            if members == 1 && recoveredLen > Int(fecRawLens[g]) {
+                return (false, false)
+            }
+
+            switch g {
+            case 0: m0 = missingIdx; rLen0 = recoveredLen; c0 = members
+            case 1: m1 = missingIdx; rLen1 = recoveredLen; c1 = members
+            case 2: m2 = missingIdx; rLen2 = recoveredLen; c2 = members
+            default: m3 = missingIdx; rLen3 = recoveredLen; c3 = members
+            }
+        }
+
+        // All missing chunks are recoverable: reconstruct in-place with zero heap allocations
+        for g in 0..<groups {
+            let missingIdx: Int
+            let recoveredLen: Int
+            let members: Int
+            switch g {
+            case 0: missingIdx = m0; recoveredLen = rLen0; members = c0
+            case 1: missingIdx = m1; recoveredLen = rLen1; members = c1
+            case 2: missingIdx = m2; recoveredLen = rLen2; members = c2
+            default: missingIdx = m3; recoveredLen = rLen3; members = c3
+            }
+            if missingIdx < 0 { continue }
+
+            let dstOff = missingIdx * maxChunkSize
+            let fecOff = g * maxChunkSize
+            let fecCopyCap = min(recoveredLen, Int(fecRawLens[g]))
+
+            dataBuf.withUnsafeMutableBufferPointer { dstRaw in
+                fecBuf.withUnsafeBufferPointer { fecRaw in
+                    guard let dstBase = dstRaw.baseAddress, let fecBase = fecRaw.baseAddress else { return }
+                    let dstPtr = dstBase + dstOff
+                    if fecCopyCap < recoveredLen {
+                        memset(dstPtr + fecCopyCap, 0, recoveredLen - fecCopyCap)
+                    }
+                    if fecCopyCap > 0 {
+                        memcpy(dstPtr, fecBase + fecOff, fecCopyCap)
+                    }
+                    if members > 1 {
+                        var idx = g
+                        while idx < dataCount {
+                            if idx != missingIdx {
+                                let mOff = idx * maxChunkSize
+                                let limit = min(recoveredLen, Int(chunkLens[idx]))
+                                let mPtr = dstBase + mOff
+                                for b in 0..<limit {
+                                    dstPtr[b] ^= mPtr[b]
+                                }
+                            }
+                            idx += groups
+                        }
+                    }
+                }
+            }
+
+            chunkLens[missingIdx] = UInt16(recoveredLen)
+            chunkPresent[missingIdx] = 1
+            dataReceivedCount += 1
+        }
+
+        return (true, true)
+    }
+
+    func copyAssembledBytes(into dest: inout [UInt8]) -> Int {
+        var totalLen = 0
+        for idx in 0..<dataCount {
+            totalLen += Int(chunkLens[idx])
+        }
+        guard totalLen > 0 else { return 0 }
+        if dest.count < totalLen {
+            dest = [UInt8](repeating: 0, count: max(totalLen, dest.count * 2))
+        }
+        var writePos = 0
+        dest.withUnsafeMutableBufferPointer { dstRaw in
+            dataBuf.withUnsafeBufferPointer { srcRaw in
+                guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
+                for idx in 0..<dataCount {
+                    let len = Int(chunkLens[idx])
+                    if len > 0 {
+                        memcpy(dstBase + writePos, srcBase + (idx * maxChunkSize), len)
+                        writePos += len
+                    }
+                }
+            }
+        }
+        return totalLen
+    }
+}
+
+private func makeSyntheticUDPPacket(
+    seq: UInt32,
+    fragIdx: UInt16,
+    dataCount: UInt16,
+    flags: UInt8,
+    fecCount: UInt8,
+    payloadLen: UInt16,
+    vidW: UInt16 = 928,
+    vidH: UInt16 = 1920,
+    body: [UInt8]
+) -> [UInt8] {
+    var pkt = [UInt8](repeating: 0, count: headerSize + body.count)
+    func putU32(_ val: UInt32, at off: Int) {
+        pkt[off] = UInt8((val >> 24) & 0xFF)
+        pkt[off + 1] = UInt8((val >> 16) & 0xFF)
+        pkt[off + 2] = UInt8((val >> 8) & 0xFF)
+        pkt[off + 3] = UInt8(val & 0xFF)
+    }
+    func putU16(_ val: UInt16, at off: Int) {
+        pkt[off] = UInt8((val >> 8) & 0xFF)
+        pkt[off + 1] = UInt8(val & 0xFF)
+    }
+    putU32(udpMagicVideo, at: 0)
+    putU32(seq, at: 4)
+    putU16(fragIdx, at: 8)
+    putU16(dataCount, at: 10)
+    pkt[12] = flags
+    pkt[13] = (fecCount & 0x0F) << 4
+    putU16(payloadLen, at: 14)
+    putU16(vidW, at: 16)
+    putU16(vidH, at: 18)
+    for i in 0..<body.count {
+        pkt[headerSize + i] = body[i]
+    }
+    return pkt
+}
+
+func runXORFECCheck() -> Bool {
+    let slot = VideoReassemblySlot()
+    var outScratch = [UInt8](repeating: 0, count: 64 * maxChunkSize)
+
+    func verifyBurstCase(seq: UInt32, lengths: [Int], fecCount: Int, dropIndices: [Int]) -> Bool {
+        var orig: [UInt8] = []
+        orig.reserveCapacity(lengths.reduce(0, +))
+        var chunkSlices: [[UInt8]] = []
+        for (cIdx, len) in lengths.enumerated() {
+            var c = [UInt8](repeating: 0, count: len)
+            for b in 0..<len {
+                c[b] = UInt8((b * 31 + cIdx * 17 + 7) & 0xFF)
+            }
+            orig.append(contentsOf: c)
+            chunkSlices.append(c)
+        }
+
+        var fecBufs = [[UInt8]](repeating: [UInt8](repeating: 0, count: maxChunkSize), count: fecCount)
+        var fecLenXors = [Int](repeating: 0, count: fecCount)
+        var fecMaxLens = [Int](repeating: 0, count: fecCount)
+        for (idx, c) in chunkSlices.enumerated() {
+            let g = idx % fecCount
+            for b in 0..<c.count { fecBufs[g][b] ^= c[b] }
+            fecLenXors[g] ^= c.count
+            fecMaxLens[g] = max(fecMaxLens[g], c.count)
+        }
+
+        slot.begin(
+            frameSeq: seq,
+            dataCount: lengths.count,
+            fecCount: fecCount,
+            flags: 0,
+            videoWidth: 928,
+            videoHeight: 1920,
+            createdAt: 0
+        )
+        let dropSet = Set(dropIndices)
+        for idx in 0..<chunkSlices.count where !dropSet.contains(idx) {
+            slot.storeDataChunk(fragIdx: idx, from: chunkSlices[idx], offset: 0, length: chunkSlices[idx].count)
+        }
+        for g in 0..<fecCount where fecMaxLens[g] > 0 {
+            slot.storeFecChunk(groupIdx: g, lenXor: fecLenXors[g], from: fecBufs[g], offset: 0, length: fecMaxLens[g])
+        }
+
+        let res = slot.tryCompleteInPlace()
+        guard res.complete, res.fecRecovered else { return false }
+        let outLen = slot.copyAssembledBytes(into: &outScratch)
+        guard outLen == orig.count else { return false }
+        for i in 0..<outLen {
+            if outScratch[i] != orig[i] { return false }
+        }
+        slot.reset()
+        return true
+    }
+
+    // 1. Single-chunk duplicate FEC
+    guard verifyBurstCase(seq: 42, lengths: [777], fecCount: 1, dropIndices: [0]) else { return false }
+    // 2. 4-chunk 2-group FEC: drop 2 consecutive chunks & short tail (reusing same slot!)
+    guard verifyBurstCase(seq: 43, lengths: [1340, 1340, 1340, 517], fecCount: 2, dropIndices: [1, 2]) else { return false }
+    guard verifyBurstCase(seq: 44, lengths: [1340, 1340, 1340, 517], fecCount: 2, dropIndices: [2, 3]) else { return false }
+    // 3. 16-chunk 4-group burst FEC: drop 4 consecutive chunks in middle and at tail
+    let bigLens = [Int](repeating: 1340, count: 15) + [433]
+    guard verifyBurstCase(seq: 45, lengths: bigLens, fecCount: 4, dropIndices: [5, 6, 7, 8]) else { return false }
+    guard verifyBurstCase(seq: 46, lengths: bigLens, fecCount: 4, dropIndices: [12, 13, 14, 15]) else { return false }
+    return true
+}
+
+func runSequenceIntegrityCheck() -> Bool {
+    guard let rx = UDPVideoReceiver(bindSocket: false) else { return false }
+    var emittedCount = 0
+    var idrRequests = 0
+    rx.onSampleBuffer = { _, _, _ in
+        emittedCount += 1
+    }
+    rx.onRequestIDR = {
+        idrRequests += 1
+    }
+
+    let sps: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x80, 0x0A, 0xDA, 0x03, 0xA0, 0x3C, 0x68, 0x06, 0xD0, 0xA1, 0x35]
+    let pps: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x06, 0xE2]
+    let idrSlice: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xA0]
+    let pSlice: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x11]
+
+    var tNs: UInt64 = 1_000_000_000
+    // seq 1: IDR + config -> emitted #1
+    let p1 = makeSyntheticUDPPacket(seq: 1, fragIdx: 0, dataCount: 1, flags: flagConfig | flagKeyFrame, fecCount: 1, payloadLen: UInt16(sps.count + pps.count + idrSlice.count), body: sps + pps + idrSlice)
+    rx.feedRawPacketForTest(p1, nowNs: tNs)
+    guard emittedCount == 1 else { return false }
+
+    // seq 2: consecutive P-frame -> emitted #2
+    tNs += 16_000_000
+    let p2 = makeSyntheticUDPPacket(seq: 2, fragIdx: 0, dataCount: 1, flags: 0, fecCount: 1, payloadLen: UInt16(pSlice.count), body: pSlice)
+    rx.feedRawPacketForTest(p2, nowNs: tNs)
+    guard emittedCount == 2 else { return false }
+
+    // seq 3 LOST (only 1 of 4 chunks arrives)
+    tNs += 16_000_000
+    let p3Partial = makeSyntheticUDPPacket(seq: 3, fragIdx: 0, dataCount: 4, flags: 0, fecCount: 2, payloadLen: 10, body: [UInt8](repeating: 1, count: 10))
+    rx.feedRawPacketForTest(p3Partial, nowNs: tNs)
+
+    // seq 4: P-frame after gap MUST NOT be emitted into VideoToolbox!
+    tNs += 5_000_000
+    let p4 = makeSyntheticUDPPacket(seq: 4, fragIdx: 0, dataCount: 1, flags: 0, fecCount: 1, payloadLen: UInt16(pSlice.count), body: pSlice)
+    rx.feedRawPacketForTest(p4, nowNs: tNs)
+    guard emittedCount == 2 else { return false }
+
+    // Feed trailing FEC packet for buffered seq 4 first -> MUST NOT create zombie slot!
+    let p4Fec = makeSyntheticUDPPacket(seq: 4, fragIdx: 1, dataCount: 1, flags: flagFEC, fecCount: 1, payloadLen: UInt16(pSlice.count), body: pSlice)
+    rx.feedRawPacketForTest(p4Fec, nowNs: tNs)
+    // Advance 110ms (> 100ms prune cutoff) -> pruneStaleBuckets triggers IDR request & prevents corruption
+    tNs += 110_000_000
+    rx.feedRawPacketForTest([], nowNs: tNs)
+    guard emittedCount == 2, idrRequests >= 1, rx.corruptGapsPrevented >= 1 else { return false }
+
+    // seq 5: another P-frame (+ trailing FEC) while unsynced MUST NOT be emitted or create zombie slot
+    tNs += 16_000_000
+    let p5 = makeSyntheticUDPPacket(seq: 5, fragIdx: 0, dataCount: 1, flags: 0, fecCount: 1, payloadLen: UInt16(pSlice.count), body: pSlice)
+    let p5Fec = makeSyntheticUDPPacket(seq: 5, fragIdx: 1, dataCount: 1, flags: flagFEC, fecCount: 1, payloadLen: UInt16(pSlice.count), body: pSlice)
+    rx.feedRawPacketForTest(p5, nowNs: tNs)
+    rx.feedRawPacketForTest(p5Fec, nowNs: tNs)
+    guard emittedCount == 2 else { return false }
+
+    // seq 6: 2-chunk fresh IDR starting at tNs; prune at +30ms MUST preserve fresh IDR!
+    tNs += 20_000_000
+    let half1 = Array(idrSlice.prefix(4))
+    let half2 = Array(idrSlice.dropFirst(4))
+    let p6Chunk0 = makeSyntheticUDPPacket(seq: 6, fragIdx: 0, dataCount: 2, flags: flagKeyFrame, fecCount: 1, payloadLen: UInt16(half1.count), body: half1)
+    rx.feedRawPacketForTest(p6Chunk0, nowNs: tNs)
+    tNs += 30_000_000
+    rx.feedRawPacketForTest([], nowNs: tNs) // runs prune at 30ms < 100ms
+    tNs += 5_000_000
+    let p6Chunk1 = makeSyntheticUDPPacket(seq: 6, fragIdx: 1, dataCount: 2, flags: flagKeyFrame, fecCount: 1, payloadLen: UInt16(half2.count), body: half2)
+    rx.feedRawPacketForTest(p6Chunk1, nowNs: tNs)
+    guard emittedCount == 3 else { return false }
+
+    // seq 7...26: 20 consecutive P-frames wrapping across the 16-slot ring buffer
+    for seq in UInt32(7)...UInt32(26) {
+        tNs += 16_000_000
+        let pkt = makeSyntheticUDPPacket(seq: seq, fragIdx: 0, dataCount: 1, flags: 0, fecCount: 1, payloadLen: UInt16(pSlice.count), body: pSlice)
+        rx.feedRawPacketForTest(pkt, nowNs: tNs)
+    }
+    guard emittedCount == 23 else { return false }
+
+    return true
+}
+
+// MARK: - H.264 Annex-B -> AVCC + AVSampleBufferDisplayLayer Decoder
+
+private func parseAnnexBNALURanges(_ buf: [UInt8], count: Int, into ranges: inout [(start: Int, length: Int)]) {
+    ranges.removeAll(keepingCapacity: true)
+    if count < 4 { return }
+
+    buf.withUnsafeBufferPointer { raw in
+        guard let bytes = raw.baseAddress else { return }
+        var i = 0
+        var naluStart = -1
+
+        while i < count {
+            var scLen = 0
+            if i + 3 < count && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
+                scLen = 4
+            } else if i + 2 < count && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
+                scLen = 3
+            }
+
+            if scLen > 0 {
+                if naluStart >= 0 && i > naluStart {
+                    ranges.append((start: naluStart, length: i - naluStart))
+                }
+                i += scLen
+                naluStart = i
+            } else {
+                i += 1
+            }
+        }
+        if naluStart >= 0 && count > naluStart {
+            ranges.append((start: naluStart, length: count - naluStart))
+        }
+    }
+}
+
+private func byteRangeEqualsArray(_ buf: [UInt8], start: Int, len: Int, to existing: [UInt8]) -> Bool {
+    guard len == existing.count else { return false }
+    for i in 0..<len {
+        if buf[start + i] != existing[i] { return false }
+    }
+    return true
+}
+
+private func copyByteRange(_ buf: [UInt8], start: Int, len: Int, into dst: inout [UInt8]) {
+    dst.removeAll(keepingCapacity: true)
+    dst.reserveCapacity(len)
+    for i in 0..<len {
+        dst.append(buf[start + i])
+    }
+}
+
+// MARK: - UDP Video Receiver
+
+struct UDPTelemetry: Sendable {
+    let fps: Int
+    let mbps: Double
+    let fecRecovered: UInt64
+    let droppedFrames: UInt64
+    let corruptGaps: UInt64
+    let deliveredFrames: UInt64
+    let videoWidth: Int
+    let videoHeight: Int
+}
+
+final class UDPVideoReceiver: @unchecked Sendable {
+    private static let ringSize = 16
+    private static let ringMask: UInt32 = 15
+
+    let localPort: UInt16
+    private let sockFD: Int32
+    private var running = true
+
+    private var cachedSPS: [UInt8] = []
+    private var cachedPPS: [UInt8] = []
+    private var formatDesc: CMVideoFormatDescription?
+    private var hasSyncedFirstIDR = false
+    private var lastPTS: CMTime = .invalid
+
+    // Pre-allocated 16-slot ring buffer + zero-alloc scratch buffers
+    private let slots: [VideoReassemblySlot] = (0..<ringSize).map { _ in VideoReassemblySlot() }
+    private var frameScratch = [UInt8](repeating: 0, count: 256 * 1024)
+    private var avccScratch = [UInt8](repeating: 0, count: 256 * 1024)
+    private var naluRanges: [(start: Int, length: Int)] = {
+        var r: [(start: Int, length: Int)] = []
+        r.reserveCapacity(16)
+        return r
+    }()
+    private var sliceNaluRanges: [(start: Int, length: Int)] = {
+        var r: [(start: Int, length: Int)] = []
+        r.reserveCapacity(16)
+        return r
+    }()
+
+    private var lastDeliveredSeq: UInt32 = 0
+    private var lastPLIRequestNs: UInt64 = 0
+
+    // Telemetry
+    private var framesInWindow = 0
+    private var bytesInWindow = 0
+    private var deliveredTotal: UInt64 = 0
+    private var fecTotal: UInt64 = 0
+    private var droppedTotal: UInt64 = 0
+    private(set) var corruptGapsPrevented: UInt64 = 0
+    private var lastStatsNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    private var lastVidW = 0
+    private var lastVidH = 0
+
+    var onSampleBuffer: ((CMSampleBuffer, Int, Int) -> Void)?
+    var onRequestIDR: (() -> Void)?
+    var onTelemetry: ((UDPTelemetry) -> Void)?
+
+    init?(bindSocket: Bool = true) {
+        if !bindSocket {
+            self.sockFD = -1
+            self.localPort = 0
+            return
+        }
+
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return nil }
+
+        var rcvBuf: Int32 = 4 * 1024 * 1024
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+
+        var tv = timeval(tv_sec: 0, tv_usec: 15_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: INADDR_ANY)
+
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else {
+            close(fd)
+            return nil
+        }
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gsRes = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                getsockname(fd, sockPtr, &boundLen)
+            }
+        }
+        guard gsRes == 0 else {
+            close(fd)
+            return nil
+        }
+
+        self.sockFD = fd
+        self.localPort = UInt16(bigEndian: boundAddr.sin_port)
+    }
+
+    func start() {
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            self?.receiveLoop()
+        }
+    }
+
+    func stop() {
+        running = false
+        if sockFD >= 0 {
+            close(sockFD)
+        }
+    }
+
+    func invalidateSync() {
+        hasSyncedFirstIDR = false
+    }
+
+    func feedRawPacketForTest(_ packet: [UInt8], nowNs: UInt64) {
+        if packet.count > headerSize {
+            let magic = readUInt32BE(packet, 0)
+            if magic == udpMagicVideo {
+                let frameSeq = readUInt32BE(packet, 4)
+                let fragIdx = Int(readUInt16BE(packet, 8))
+                let dataCount = Int(readUInt16BE(packet, 10))
+                let flags = packet[12]
+                let fecCount = max(1, min(4, Int((packet[13] >> 4) & 0x0F)))
+                let payloadLen = Int(readUInt16BE(packet, 14))
+                let vidW = Int(readUInt16BE(packet, 16))
+                let vidH = Int(readUInt16BE(packet, 18))
+
+                handlePacket(
+                    frameSeq: frameSeq,
+                    fragIdx: fragIdx,
+                    dataCount: dataCount,
+                    fecCount: fecCount,
+                    flags: flags,
+                    payloadLen: payloadLen,
+                    vidW: vidW,
+                    vidH: vidH,
+                    packetBuf: packet,
+                    packetLen: packet.count,
+                    nowNs: nowNs
+                )
+            }
+        }
+        pruneStaleBuckets(nowNs: nowNs)
+    }
+
+    private func receiveLoop() {
+        var buf = [UInt8](repeating: 0, count: 2048)
+
+        while running {
+            let n = recv(sockFD, &buf, buf.count, 0)
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+
+            if n > headerSize {
+                let magic = readUInt32BE(buf, 0)
+                if magic == udpMagicVideo {
+                    let frameSeq = readUInt32BE(buf, 4)
+                    let fragIdx = Int(readUInt16BE(buf, 8))
+                    let dataCount = Int(readUInt16BE(buf, 10))
+                    let flags = buf[12]
+                    let fecCount = max(1, min(4, Int((buf[13] >> 4) & 0x0F)))
+                    let payloadLen = Int(readUInt16BE(buf, 14))
+                    let vidW = Int(readUInt16BE(buf, 16))
+                    let vidH = Int(readUInt16BE(buf, 18))
+
+                    bytesInWindow += n
+                    handlePacket(
+                        frameSeq: frameSeq,
+                        fragIdx: fragIdx,
+                        dataCount: dataCount,
+                        fecCount: fecCount,
+                        flags: flags,
+                        payloadLen: payloadLen,
+                        vidW: vidW,
+                        vidH: vidH,
+                        packetBuf: buf,
+                        packetLen: n,
+                        nowNs: nowNs
+                    )
+                }
+            }
+
+            pruneStaleBuckets(nowNs: nowNs)
+            emitTelemetryIfDue(nowNs: nowNs)
+        }
+    }
+
+    private func handlePacket(
+        frameSeq: UInt32,
+        fragIdx: Int,
+        dataCount: Int,
+        fecCount: Int,
+        flags: UInt8,
+        payloadLen: Int,
+        vidW: Int,
+        vidH: Int,
+        packetBuf: [UInt8],
+        packetLen: Int,
+        nowNs: UInt64
+    ) {
+        if frameSeq <= lastDeliveredSeq && lastDeliveredSeq != 0 {
+            return
+        }
+        let slot = slots[Int(frameSeq & Self.ringMask)]
+        if slot.state == .readyWaitingOrder && slot.frameSeq == frameSeq {
+            return
+        }
+        if !hasSyncedFirstIDR && (flags & flagKeyFrame) == 0 && (flags & flagConfig) == 0 {
+            requestIDRLimited(nowNs: nowNs)
+            return
+        }
+        guard dataCount > 0, dataCount <= 1024 else { return }
+
+        if slot.state == .empty {
+            slot.begin(
+                frameSeq: frameSeq,
+                dataCount: dataCount,
+                fecCount: fecCount,
+                flags: flags & (flagConfig | flagKeyFrame),
+                videoWidth: vidW,
+                videoHeight: vidH,
+                createdAt: nowNs
+            )
+        } else if slot.frameSeq != frameSeq {
+            if frameSeq < slot.frameSeq {
+                return
+            }
+            if (flags & flagKeyFrame) != 0 {
+                droppedTotal += 1
+                slot.begin(
+                    frameSeq: frameSeq,
+                    dataCount: dataCount,
+                    fecCount: fecCount,
+                    flags: flags & (flagConfig | flagKeyFrame),
+                    videoWidth: vidW,
+                    videoHeight: vidH,
+                    createdAt: nowNs
+                )
+            } else {
+                triggerGapRecovery(nowNs: nowNs, preserveFreshIDRs: true)
+                return
+            }
+        } else {
+            slot.flags |= (flags & (flagConfig | flagKeyFrame))
+            if vidW > 0 && vidH > 0 {
+                slot.videoWidth = vidW
+                slot.videoHeight = vidH
+            }
+        }
+
+        let bodyAvailable = packetLen - headerSize
+        if (flags & flagFEC) != 0 {
+            let groupIdx = fragIdx - dataCount
+            if groupIdx >= 0 && groupIdx < slot.fecCount && bodyAvailable > 0 {
+                slot.storeFecChunk(
+                    groupIdx: groupIdx,
+                    lenXor: payloadLen,
+                    from: packetBuf,
+                    offset: headerSize,
+                    length: min(bodyAvailable, maxChunkSize)
+                )
+            }
+        } else if fragIdx >= 0 && fragIdx < dataCount {
+            let takeLen = min(payloadLen, bodyAvailable)
+            if takeLen > 0 {
+                slot.storeDataChunk(fragIdx: fragIdx, from: packetBuf, offset: headerSize, length: takeLen)
+            }
+        }
+
+        let res = slot.tryCompleteInPlace()
+        if res.complete {
+            if res.fecRecovered {
+                fecTotal += 1
+            }
+
+            let isKey = (slot.flags & flagKeyFrame) != 0
+            let isStrictlyNext = (lastDeliveredSeq == 0) || (frameSeq == lastDeliveredSeq &+ 1)
+
+            if isKey || isStrictlyNext {
+                let totalLen = slot.copyAssembledBytes(into: &frameScratch)
+                let frameW = slot.videoWidth
+                let frameH = slot.videoHeight
+                slot.reset()
+
+                if isKey {
+                    var clearedOlder = 0
+                    for s in slots where s.state != .empty && s.frameSeq < frameSeq {
+                        s.reset()
+                        clearedOlder += 1
+                    }
+                    if clearedOlder > 0 {
+                        droppedTotal += UInt64(clearedOlder)
+                    }
+                }
+
+                deliverAssembledFrame(totalLen: totalLen, vidW: frameW, vidH: frameH, isKeyHint: isKey)
+                lastDeliveredSeq = frameSeq
+                drainConsecutiveReadyFrames()
+            } else {
+                // Out-of-order P-frame: NEVER skip across a missing reference frame!
+                if !hasSyncedFirstIDR {
+                    slot.reset()
+                    requestIDRLimited(nowNs: nowNs)
+                } else {
+                    slot.state = .readyWaitingOrder
+                    slot.createdAt = nowNs
+                }
+            }
+        }
+    }
+
+    private func deliverAssembledFrame(totalLen: Int, vidW: Int, vidH: Int, isKeyHint: Bool) {
+        guard totalLen > 0 else { return }
+        if vidW > 0 && vidH > 0 {
+            lastVidW = vidW
+            lastVidH = vidH
+        }
+        processAnnexBFrame(length: totalLen, vidW: vidW, vidH: vidH, isKeyHint: isKeyHint)
+    }
+
+    private func drainConsecutiveReadyFrames() {
+        while true {
+            let nextSeq = lastDeliveredSeq &+ 1
+            let nextSlot = slots[Int(nextSeq & Self.ringMask)]
+            guard nextSlot.state == .readyWaitingOrder, nextSlot.frameSeq == nextSeq else {
+                break
+            }
+            let totalLen = nextSlot.copyAssembledBytes(into: &frameScratch)
+            let isKey = (nextSlot.flags & flagKeyFrame) != 0
+            let frameW = nextSlot.videoWidth
+            let frameH = nextSlot.videoHeight
+            nextSlot.reset()
+            deliverAssembledFrame(totalLen: totalLen, vidW: frameW, vidH: frameH, isKeyHint: isKey)
+            lastDeliveredSeq = nextSeq
+        }
+    }
+
+    private func triggerGapRecovery(nowNs: UInt64, preserveFreshIDRs: Bool) {
+        let staleCutoffNs: UInt64 = 100_000_000
+        var clearedCount = 0
+        for s in slots where s.state != .empty {
+            let isStale = (nowNs &- s.createdAt) > staleCutoffNs
+            if s.state == .readyWaitingOrder || isStale || !preserveFreshIDRs || (s.flags & flagKeyFrame) == 0 {
+                s.reset()
+                clearedCount += 1
+            }
+        }
+        droppedTotal += UInt64(max(1, clearedCount))
+        corruptGapsPrevented += 1
+        hasSyncedFirstIDR = false
+        requestIDRLimited(nowNs: nowNs)
+    }
+
+    private func pruneStaleBuckets(nowNs: UInt64) {
+        let staleCutoffNs: UInt64 = 100_000_000 // 100ms max wait before halting P-frames & requesting fresh IDR
+        var hasStale = false
+        var readyCount = 0
+        for s in slots where s.state != .empty {
+            if nowNs &- s.createdAt > staleCutoffNs {
+                hasStale = true
+            }
+            if s.state == .readyWaitingOrder {
+                readyCount += 1
+            }
+        }
+        guard hasStale || readyCount > 8 else { return }
+        triggerGapRecovery(nowNs: nowNs, preserveFreshIDRs: true)
+    }
+
+    private func requestIDRLimited(nowNs: UInt64) {
+        if nowNs &- lastPLIRequestNs > 250_000_000 { // max once per 250ms to avoid IDR storms on slow links
+            lastPLIRequestNs = nowNs
+            onRequestIDR?()
+        }
+    }
+
+    private func emitTelemetryIfDue(nowNs: UInt64) {
+        let elapsed = nowNs &- lastStatsNs
+        guard elapsed >= 1_000_000_000 else { return }
+        let secs = Double(elapsed) / 1_000_000_000.0
+        let fps = Int((Double(framesInWindow) / secs).rounded())
+        let mbps = (Double(bytesInWindow) * 8.0) / (secs * 1_000_000.0)
+        framesInWindow = 0
+        bytesInWindow = 0
+        lastStatsNs = nowNs
+
+        let telem = UDPTelemetry(
+            fps: fps,
+            mbps: mbps,
+            fecRecovered: fecTotal,
+            droppedFrames: droppedTotal,
+            corruptGaps: corruptGapsPrevented,
+            deliveredFrames: deliveredTotal,
+            videoWidth: lastVidW,
+            videoHeight: lastVidH
+        )
+        onTelemetry?(telem)
+    }
+
+    private func processAnnexBFrame(length: Int, vidW: Int, vidH: Int, isKeyHint: Bool) {
+        parseAnnexBNALURanges(frameScratch, count: length, into: &naluRanges)
+        guard !naluRanges.isEmpty else { return }
+
+        var newParamSets = false
+        sliceNaluRanges.removeAll(keepingCapacity: true)
+        var containsIDR = isKeyHint
+
+        for range in naluRanges where range.length > 0 {
+            let naluType = frameScratch[range.start] & 0x1F
+            if naluType == 7 { // SPS
+                if !byteRangeEqualsArray(frameScratch, start: range.start, len: range.length, to: cachedSPS) {
+                    copyByteRange(frameScratch, start: range.start, len: range.length, into: &cachedSPS)
+                    newParamSets = true
+                }
+            } else if naluType == 8 { // PPS
+                if !byteRangeEqualsArray(frameScratch, start: range.start, len: range.length, to: cachedPPS) {
+                    copyByteRange(frameScratch, start: range.start, len: range.length, into: &cachedPPS)
+                    newParamSets = true
+                }
+            } else {
+                if naluType == 5 { containsIDR = true }
+                sliceNaluRanges.append(range)
+            }
+        }
+
+        if (newParamSets || formatDesc == nil), !cachedSPS.isEmpty, !cachedPPS.isEmpty {
+            var newDesc: CMVideoFormatDescription?
+            let spsCount = cachedSPS.count
+            let ppsCount = cachedPPS.count
+            let st = cachedSPS.withUnsafeBufferPointer { spsRaw in
+                cachedPPS.withUnsafeBufferPointer { ppsRaw -> OSStatus in
+                    guard let spsPtr = spsRaw.baseAddress, let ppsPtr = ppsRaw.baseAddress else {
+                        return kCMFormatDescriptionError_InvalidParameter
+                    }
+                    var ptrs: [UnsafePointer<UInt8>] = [spsPtr, ppsPtr]
+                    var sizes: [Int] = [spsCount, ppsCount]
+                    return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                        allocator: kCFAllocatorDefault,
+                        parameterSetCount: 2,
+                        parameterSetPointers: &ptrs,
+                        parameterSetSizes: &sizes,
+                        nalUnitHeaderLength: 4,
+                        formatDescriptionOut: &newDesc
+                    )
+                }
+            }
+            if st == noErr, let desc = newDesc {
+                formatDesc = desc
+                if newParamSets {
+                    hasSyncedFirstIDR = false
+                }
+            }
+        }
+
+        guard !sliceNaluRanges.isEmpty, let desc = formatDesc else { return }
+
+        if !hasSyncedFirstIDR {
+            if !containsIDR {
+                requestIDRLimited(nowNs: DispatchTime.now().uptimeNanoseconds)
+                return
+            }
+            hasSyncedFirstIDR = true
+        }
+
+        var totalBytes = 0
+        for r in sliceNaluRanges {
+            totalBytes += 4 + r.length
+        }
+        if avccScratch.count < totalBytes {
+            avccScratch = [UInt8](repeating: 0, count: max(totalBytes, avccScratch.count * 2))
+        }
+
+        var writePos = 0
+        avccScratch.withUnsafeMutableBufferPointer { dstRaw in
+            frameScratch.withUnsafeBufferPointer { srcRaw in
+                guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
+                for r in sliceNaluRanges {
+                    let uLen = UInt32(r.length)
+                    dstBase[writePos] = UInt8((uLen >> 24) & 0xFF)
+                    dstBase[writePos + 1] = UInt8((uLen >> 16) & 0xFF)
+                    dstBase[writePos + 2] = UInt8((uLen >> 8) & 0xFF)
+                    dstBase[writePos + 3] = UInt8(uLen & 0xFF)
+                    writePos += 4
+                    memcpy(dstBase + writePos, srcBase + r.start, r.length)
+                    writePos += r.length
+                }
+            }
+        }
+
+        var blockBuf: CMBlockBuffer?
+        let bStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: totalBytes,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: totalBytes,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &blockBuf
+        )
+        guard bStatus == kCMBlockBufferNoErr, let blockBuf else { return }
+
+        let copyStatus = avccScratch.withUnsafeBufferPointer { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: blockBuf, offsetIntoDestination: 0, dataLength: totalBytes)
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return }
+
+        var pts = CMClockGetTime(CMClockGetHostTimeClock())
+        if lastPTS.isValid && CMTimeCompare(pts, lastPTS) <= 0 {
+            pts = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 1_000_000))
+        }
+        lastPTS = pts
+        var timing = CMSampleTimingInfo(
+            duration: .invalid,
+            presentationTimeStamp: pts,
+            decodeTimeStamp: .invalid
+        )
+
+        var sampleBuf: CMSampleBuffer?
+        var sampleSize = totalBytes
+        let sStatus = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuf,
+            formatDescription: desc,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuf
+        )
+        guard sStatus == noErr, let sampleBuf else { return }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuf, createIfNecessary: true) {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+            if !containsIDR {
+                CFDictionarySetValue(
+                    dict,
+                    Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
+                    Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                )
+            }
+        }
+
+        framesInWindow += 1
+        deliveredTotal += 1
+        onSampleBuffer?(sampleBuf, vidW, vidH)
+    }
+}
+
+private func readUInt32BE(_ b: [UInt8], _ off: Int) -> UInt32 {
+    (UInt32(b[off]) << 24) | (UInt32(b[off + 1]) << 16) | (UInt32(b[off + 2]) << 8) | UInt32(b[off + 3])
+}
+
+private func readUInt16BE(_ b: [UInt8], _ off: Int) -> UInt16 {
+    (UInt16(b[off]) << 8) | UInt16(b[off + 1])
+}
+
+// MARK: - LMAX Pre-Allocated Control Ring Buffer + Smart Conflation
+
+struct ControlEvent: Sendable {
+    var seq: UInt32 = 0
+    var cmd: UInt32 = 0
+    var p1: UInt32 = 0
+    var p2: UInt32 = 0
+    var p3: UInt32 = 0
+    var textBytes: [UInt8]? = nil
+}
+
+final class ControlEventRing {
+    static let capacity = 256
+    private static let mask = capacity - 1
+
+    private var slots = ContiguousArray<ControlEvent>(repeating: ControlEvent(), count: capacity)
+    private var readIdx: Int = 0
+    private var writeIdx: Int = 0
+
+    var isEmpty: Bool { readIdx == writeIdx }
+    var count: Int { writeIdx - readIdx }
+
+    func push(_ ev: ControlEvent) {
+        if writeIdx - readIdx >= Self.capacity {
+            if (ev.cmd == cmdMove || ev.cmd == cmdPinchMove) && writeIdx > readIdx {
+                let lastPos = (writeIdx - 1) & Self.mask
+                if slots[lastPos].cmd == ev.cmd {
+                    slots[lastPos] = ev
+                    return
+                }
+            }
+            if ev.cmd == cmdKeepalive {
+                return
+            }
+            // Drop oldest queued event so newer touch/key events always enter immediately
+            slots[readIdx & Self.mask].textBytes = nil
+            readIdx += 1
+        }
+        slots[writeIdx & Self.mask] = ev
+        writeIdx += 1
+    }
+
+    func drain(into out: inout ContiguousArray<ControlEvent>) {
+        while readIdx < writeIdx {
+            let pos = readIdx & Self.mask
+            out.append(slots[pos])
+            slots[pos].textBytes = nil
+            readIdx += 1
+        }
+    }
+
+    static func coalesce(_ input: ContiguousArray<ControlEvent>, into out: inout ContiguousArray<ControlEvent>) {
+        out.removeAll(keepingCapacity: true)
+        for ev in input {
+            if let last = out.last {
+                if ev.cmd == cmdMove && last.cmd == cmdMove {
+                    let idx = out.count - 1
+                    out[idx].seq = ev.seq
+                    out[idx].p1 = ev.p1
+                    out[idx].p2 = ev.p2
+                    continue
+                }
+                if ev.cmd == cmdPinchMove && last.cmd == cmdPinchMove {
+                    let idx = out.count - 1
+                    out[idx].seq = ev.seq
+                    out[idx].p1 = ev.p1
+                    out[idx].p2 = ev.p2
+                    continue
+                }
+                if ev.cmd == cmdScroll && last.cmd == cmdScroll {
+                    let idx = out.count - 1
+                    let vSum = Int64(Int32(bitPattern: last.p2)) + Int64(Int32(bitPattern: ev.p2))
+                    let hSum = Int64(Int32(bitPattern: last.p3)) + Int64(Int32(bitPattern: ev.p3))
+                    let vClamped = Int32(max(Int64(Int32.min), min(Int64(Int32.max), vSum)))
+                    let hClamped = Int32(max(Int64(Int32.min), min(Int64(Int32.max), hSum)))
+                    out[idx].seq = ev.seq
+                    out[idx].p1 = ev.p1
+                    out[idx].p2 = UInt32(bitPattern: vClamped)
+                    out[idx].p3 = UInt32(bitPattern: hClamped)
+                    continue
+                }
+                if (ev.cmd == cmdKeepalive || ev.cmd == cmdRequestIDR) && last.cmd == ev.cmd {
+                    out[out.count - 1].seq = ev.seq
+                    continue
+                }
+            }
+            out.append(ev)
+        }
+    }
+
+    static func serialize(_ events: ContiguousArray<ControlEvent>, into txBuf: inout [UInt8]) -> Int {
+        var needed = 0
+        for ev in events {
+            if (ev.cmd == cmdPaste || ev.cmd == cmdSetClipboard), let tb = ev.textBytes {
+                needed += 16 + min(tb.count, 16384)
+            } else {
+                needed += 24
+            }
+        }
+        guard needed > 0 else { return 0 }
+        if txBuf.count < needed {
+            txBuf = [UInt8](repeating: 0, count: max(needed, txBuf.count * 2))
+        }
+
+        var pos = 0
+        @inline(__always)
+        func putU32(_ val: UInt32) {
+            txBuf[pos] = UInt8((val >> 24) & 0xFF)
+            txBuf[pos + 1] = UInt8((val >> 16) & 0xFF)
+            txBuf[pos + 2] = UInt8((val >> 8) & 0xFF)
+            txBuf[pos + 3] = UInt8(val & 0xFF)
+            pos += 4
+        }
+
+        for ev in events {
+            putU32(udpMagicCtrl)
+            putU32(ev.seq)
+            putU32(ev.cmd)
+            if (ev.cmd == cmdPaste || ev.cmd == cmdSetClipboard), let tb = ev.textBytes {
+                let takeLen = min(tb.count, 16384)
+                putU32(UInt32(takeLen))
+                if takeLen > 0 {
+                    txBuf.withUnsafeMutableBufferPointer { dstRaw in
+                        tb.withUnsafeBufferPointer { srcRaw in
+                            guard let dst = dstRaw.baseAddress, let src = srcRaw.baseAddress else { return }
+                            memcpy(dst + pos, src, takeLen)
+                        }
+                    }
+                    pos += takeLen
+                }
+            } else {
+                putU32(ev.p1)
+                putU32(ev.p2)
+                putU32(ev.p3)
+            }
+        }
+        return pos
+    }
+}
+
+func runInputCoalescingCheck() -> Bool {
+    var drained = ContiguousArray<ControlEvent>()
+    var coalesced = ContiguousArray<ControlEvent>()
+    var txBuf = [UInt8](repeating: 0, count: 4096)
+
+    // 1. Touch drag conflation: [DOWN, MOVE(1), MOVE(2), MOVE(3), UP] -> [DOWN, MOVE(3), UP]
+    let seq1 = ContiguousArray<ControlEvent>([
+        ControlEvent(seq: 1, cmd: cmdDown, p1: 1000, p2: 2000, p3: 0),
+        ControlEvent(seq: 2, cmd: cmdMove, p1: 1100, p2: 2100, p3: 0),
+        ControlEvent(seq: 3, cmd: cmdMove, p1: 1200, p2: 2200, p3: 0),
+        ControlEvent(seq: 4, cmd: cmdMove, p1: 1300, p2: 2300, p3: 0),
+        ControlEvent(seq: 5, cmd: cmdUp, p1: 1300, p2: 2300, p3: 0),
+    ])
+    ControlEventRing.coalesce(seq1, into: &coalesced)
+    guard coalesced.count == 3,
+          coalesced[0].cmd == cmdDown,
+          coalesced[1].cmd == cmdMove, coalesced[1].p1 == 1300, coalesced[1].p2 == 2300, coalesced[1].seq == 4,
+          coalesced[2].cmd == cmdUp else { return false }
+
+    // 2. Scroll delta summation around discrete KEY barrier
+    let seq2 = ContiguousArray<ControlEvent>([
+        ControlEvent(seq: 10, cmd: cmdScroll, p1: 0x1000_1000, p2: UInt32(bitPattern: Int32(100)), p3: UInt32(bitPattern: Int32(-50))),
+        ControlEvent(seq: 11, cmd: cmdScroll, p1: 0x2000_2000, p2: UInt32(bitPattern: Int32(250)), p3: UInt32(bitPattern: Int32(20))),
+        ControlEvent(seq: 12, cmd: cmdKey, p1: 4, p2: 2, p3: 0),
+        ControlEvent(seq: 13, cmd: cmdScroll, p1: 0x3000_3000, p2: UInt32(bitPattern: Int32(-40)), p3: 0),
+    ])
+    ControlEventRing.coalesce(seq2, into: &coalesced)
+    guard coalesced.count == 3,
+          coalesced[0].cmd == cmdScroll,
+          coalesced[0].p1 == 0x2000_2000,
+          Int32(bitPattern: coalesced[0].p2) == 350,
+          Int32(bitPattern: coalesced[0].p3) == -30,
+          coalesced[1].cmd == cmdKey, coalesced[1].p1 == 4,
+          coalesced[2].cmd == cmdScroll, Int32(bitPattern: coalesced[2].p2) == -40 else { return false }
+
+    // 3. Pinch conflation: [PINCH_DOWN, PINCH_MOVE(a), PINCH_MOVE(b), PINCH_UP] -> [PINCH_DOWN, PINCH_MOVE(b), PINCH_UP]
+    let seq3 = ContiguousArray<ControlEvent>([
+        ControlEvent(seq: 20, cmd: cmdPinchDown, p1: 1, p2: 2, p3: 0),
+        ControlEvent(seq: 21, cmd: cmdPinchMove, p1: 3, p2: 4, p3: 0),
+        ControlEvent(seq: 22, cmd: cmdPinchMove, p1: 5, p2: 6, p3: 0),
+        ControlEvent(seq: 23, cmd: cmdPinchUp, p1: 5, p2: 6, p3: 0),
+    ])
+    ControlEventRing.coalesce(seq3, into: &coalesced)
+    guard coalesced.count == 3,
+          coalesced[0].cmd == cmdPinchDown,
+          coalesced[1].cmd == cmdPinchMove, coalesced[1].p1 == 5, coalesced[1].p2 == 6,
+          coalesced[2].cmd == cmdPinchUp else { return false }
+
+    // 4. Ring buffer 300-event wrap-around + wire serialization sizes
+    let ring = ControlEventRing()
+    for i in 1...150 {
+        ring.push(ControlEvent(seq: UInt32(i), cmd: cmdMove, p1: UInt32(i), p2: UInt32(i), p3: 0))
+    }
+    ring.drain(into: &drained)
+    guard drained.count == 150 else { return false }
+    ControlEventRing.coalesce(drained, into: &coalesced)
+    guard coalesced.count == 1, coalesced[0].p1 == 150 else { return false }
+
+    drained.removeAll(keepingCapacity: true)
+    for i in 151...300 {
+        ring.push(ControlEvent(seq: UInt32(i), cmd: cmdKey, p1: UInt32(i), p2: 2, p3: 0))
+    }
+    ring.drain(into: &drained)
+    guard drained.count == 150, drained[0].seq == 151, drained[149].seq == 300 else { return false }
+
+    let mixed = ContiguousArray<ControlEvent>([
+        ControlEvent(seq: 301, cmd: cmdKey, p1: 3, p2: 2, p3: 0),
+        ControlEvent(seq: 302, cmd: cmdSetClipboard, p1: 3, p2: 0, p3: 0, textBytes: [0x61, 0x62, 0x63]),
+    ])
+    let wireLen = ControlEventRing.serialize(mixed, into: &txBuf)
+    guard wireLen == 24 + 16 + 3 else { return false }
+
+    return true
+}
+
+// MARK: - Loopback TCP Control Client (via adb forward)
+
+final class ADBControlClient: @unchecked Sendable {
+    private let sockFD: Int32
+    private let ringLock: UnsafeMutablePointer<os_unfair_lock>
+    private let ring = ControlEventRing()
+    private let wakeSem = DispatchSemaphore(value: 0)
+    private let writerDoneSem = DispatchSemaphore(value: 0)
+    private var writerWakePending = false
+    private var seq: UInt32 = 0
+    private var closed = false
+
+    var onClipboardReceived: ((String) -> Void)?
+    var onPongReceived: ((UInt32) -> Void)?
+
+    private init(sockFD: Int32) {
+        self.sockFD = sockFD
+        let lp = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        lp.initialize(to: os_unfair_lock())
+        self.ringLock = lp
+
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            self?.writerLoop()
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.readLoop()
+        }
+    }
+
+    deinit {
+        ringLock.deinitialize(count: 1)
+        ringLock.deallocate()
+    }
+
+    static func connectWithHandshake(port: UInt16, timeoutSeconds: Double = 5.0) -> ADBControlClient? {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            if fd < 0 {
+                Thread.sleep(forTimeInterval: 0.08)
+                continue
+            }
+
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            var tv = timeval(tv_sec: 0, tv_usec: 600_000)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            _ = "127.0.0.1".withCString { inet_pton(AF_INET, $0, &addr.sin_addr) }
+
+            let connRes = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+
+            if connRes == 0,
+               let magicBuf = readExactHandshake(fd: fd, count: 4),
+               readUInt32BE(magicBuf, 0) == replyMagicHello {
+                var loopTV = timeval(tv_sec: 0, tv_usec: 500_000)
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &loopTV, socklen_t(MemoryLayout<timeval>.size))
+                return ADBControlClient(sockFD: fd)
+            }
+
+            Darwin.close(fd)
+            Thread.sleep(forTimeInterval: 0.08)
+        }
+        return nil
+    }
+
+    private static func readExactHandshake(fd: Int32, count: Int) -> [UInt8]? {
+        var buf = [UInt8](repeating: 0, count: count)
+        var got = 0
+        while got < count {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.recv(fd, base + got, count - got, 0)
+            }
+            if n > 0 {
+                got += n
+            } else {
+                return nil
+            }
+        }
+        return buf
+    }
+
+    private func isClosed() -> Bool {
+        os_unfair_lock_lock(ringLock)
+        let c = closed
+        os_unfair_lock_unlock(ringLock)
+        return c
+    }
+
+    private func readExact(count: Int) -> [UInt8]? {
+        var buf = [UInt8](repeating: 0, count: count)
+        var got = 0
+        while got < count {
+            if isClosed() { return nil }
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.recv(sockFD, base + got, count - got, 0)
+            }
+            if n > 0 {
+                got += n
+            } else if n == 0 {
+                return nil
+            } else {
+                let err = errno
+                if err == EAGAIN || err == EWOULDBLOCK || err == EINTR {
+                    continue
+                }
+                return nil
+            }
+        }
+        return buf
+    }
+
+    private func readLoop() {
+        while !isClosed() {
+            guard let magicBuf = readExact(count: 4) else { break }
+            let magic = readUInt32BE(magicBuf, 0)
+            if magic == replyMagicClipboard {
+                guard let lenBuf = readExact(count: 4) else { break }
+                let len = Int(readUInt32BE(lenBuf, 0))
+                guard len >= 0, len <= 65536 else { break }
+                if len == 0 {
+                    onClipboardReceived?("")
+                } else {
+                    guard let payload = readExact(count: len) else { break }
+                    if let text = String(data: Data(payload), encoding: .utf8) {
+                        onClipboardReceived?(text)
+                    }
+                }
+            } else if magic == replyMagicPong {
+                guard let seqBuf = readExact(count: 4) else { break }
+                let pongSeq = readUInt32BE(seqBuf, 0)
+                onPongReceived?(pongSeq)
+            } else {
+                break
+            }
+        }
+    }
+
+    private func writerLoop() {
+        defer { writerDoneSem.signal() }
+        var drainScratch = ContiguousArray<ControlEvent>()
+        drainScratch.reserveCapacity(ControlEventRing.capacity)
+        var coalescedScratch = ContiguousArray<ControlEvent>()
+        coalescedScratch.reserveCapacity(ControlEventRing.capacity)
+        var txBuf = [UInt8](repeating: 0, count: 32 * 1024)
+
+        while true {
+            wakeSem.wait()
+
+            var shouldExitAfterDrain = false
+            while true {
+                drainScratch.removeAll(keepingCapacity: true)
+                os_unfair_lock_lock(ringLock)
+                ring.drain(into: &drainScratch)
+                let closedNow = closed
+                if drainScratch.isEmpty {
+                    if closedNow {
+                        shouldExitAfterDrain = true
+                    } else {
+                        writerWakePending = false
+                    }
+                    os_unfair_lock_unlock(ringLock)
+                    break
+                }
+                os_unfair_lock_unlock(ringLock)
+
+                ControlEventRing.coalesce(drainScratch, into: &coalescedScratch)
+                let txLen = ControlEventRing.serialize(coalescedScratch, into: &txBuf)
+                if txLen > 0 {
+                    sendRawBytes(txBuf, count: txLen)
+                }
+
+                // Loop immediately to check for events pushed while sendRawBytes was in flight;
+                // only clears writerWakePending when ring is observed empty under ringLock.
+            }
+
+            if shouldExitAfterDrain {
+                break
+            }
+        }
+    }
+
+    func closeSocket() {
+        os_unfair_lock_lock(ringLock)
+        if closed {
+            os_unfair_lock_unlock(ringLock)
+            return
+        }
+        closed = true
+        let shouldWake = !writerWakePending
+        if shouldWake {
+            writerWakePending = true
+        }
+        os_unfair_lock_unlock(ringLock)
+
+        if shouldWake {
+            wakeSem.signal()
+        }
+
+        let waitRes = writerDoneSem.wait(timeout: .now() + .milliseconds(80))
+        Darwin.shutdown(sockFD, SHUT_RDWR)
+        if waitRes == .timedOut {
+            _ = writerDoneSem.wait(timeout: .now() + .milliseconds(50))
+        }
+        Darwin.close(sockFD)
+    }
+
+    private func clampNorm(_ v: Int) -> Int {
+        max(0, min(65535, v))
+    }
+
+    func sendTouch(cmd: UInt32, normX: Int, normY: Int, duplicate: Int = 1) {
+        _ = duplicate
+        sendPacket(
+            cmd: cmd,
+            p1: UInt32(clampNorm(normX)),
+            p2: UInt32(clampNorm(normY)),
+            p3: 0
+        )
+    }
+
+    func sendScroll(normX: Int, normY: Int, vDeltaMilli: Int32, hDeltaMilli: Int32) {
+        let nx = clampNorm(normX)
+        let ny = clampNorm(normY)
+        let packedXY = UInt32((nx & 0xFFFF) | ((ny & 0xFFFF) << 16))
+        sendPacket(cmd: cmdScroll, p1: packedXY, p2: UInt32(bitPattern: vDeltaMilli), p3: UInt32(bitPattern: hDeltaMilli))
+    }
+
+    func sendPinch(cmd: UInt32, nx0: Int, ny0: Int, nx1: Int, ny1: Int, duplicate: Int = 1) {
+        _ = duplicate
+        let x0 = clampNorm(nx0)
+        let y0 = clampNorm(ny0)
+        let x1 = clampNorm(nx1)
+        let y1 = clampNorm(ny1)
+        let p1 = UInt32((x0 & 0xFFFF) | ((y0 & 0xFFFF) << 16))
+        let p2 = UInt32((x1 & 0xFFFF) | ((y1 & 0xFFFF) << 16))
+        sendPacket(cmd: cmd, p1: p1, p2: p2, p3: 0)
+    }
+
+    func sendRotate() {
+        sendPacket(cmd: cmdRotate, p1: 0, p2: 0, p3: 0)
+    }
+
+    func sendKey(keyCode: Int32, actionMode: Int32 = 2, metaState: Int32 = 0, duplicate: Int = 1) {
+        _ = duplicate
+        sendPacket(cmd: cmdKey, p1: UInt32(bitPattern: keyCode), p2: UInt32(bitPattern: actionMode), p3: UInt32(bitPattern: metaState))
+    }
+
+    func sendScreenPower(on: Bool) {
+        sendPacket(cmd: cmdScreenPower, p1: on ? 1 : 0, p2: 0, p3: 0)
+    }
+
+    func sendRequestIDR() {
+        sendPacket(cmd: cmdRequestIDR, p1: 0, p2: 0, p3: 0)
+    }
+
+    func sendKeepalive() {
+        sendPacket(cmd: cmdKeepalive, p1: 0, p2: 0, p3: 0)
+    }
+
+    func sendStop() {
+        sendPacket(cmd: cmdStop, p1: 0, p2: 0, p3: 0)
+    }
+
+    func sendCopySync() {
+        sendPacket(cmd: cmdCopySync, p1: 0, p2: 0, p3: 0)
+    }
+
+    func sendGetClipboard() {
+        sendPacket(cmd: cmdGetClipboard, p1: 0, p2: 0, p3: 0)
+    }
+
+    @discardableResult
+    func sendPing() -> UInt32 {
+        sendPacket(cmd: cmdPing, p1: 0, p2: 0, p3: 0)
+    }
+
+    func sendPasteText(_ text: String) {
+        sendTextPacket(cmd: cmdPaste, text: text)
+    }
+
+    func sendSetClipboard(_ text: String) {
+        sendTextPacket(cmd: cmdSetClipboard, text: text)
+    }
+
+    private func sendTextPacket(cmd: UInt32, text: String) {
+        let utf8 = Array(text.utf8.prefix(16384))
+        guard !utf8.isEmpty else { return }
+        _ = enqueue(cmd: cmd, p1: UInt32(utf8.count), p2: 0, p3: 0, textBytes: utf8)
+    }
+
+    @discardableResult
+    private func sendPacket(cmd: UInt32, p1: UInt32, p2: UInt32, p3: UInt32) -> UInt32 {
+        enqueue(cmd: cmd, p1: p1, p2: p2, p3: p3, textBytes: nil)
+    }
+
+    @discardableResult
+    private func enqueue(cmd: UInt32, p1: UInt32, p2: UInt32, p3: UInt32, textBytes: [UInt8]?) -> UInt32 {
+        os_unfair_lock_lock(ringLock)
+        guard !closed else {
+            os_unfair_lock_unlock(ringLock)
+            return 0
+        }
+        seq &+= 1
+        let curSeq = seq
+        let ev = ControlEvent(seq: curSeq, cmd: cmd, p1: p1, p2: p2, p3: p3, textBytes: textBytes)
+        ring.push(ev)
+        let shouldWake = !writerWakePending
+        if shouldWake {
+            writerWakePending = true
+        }
+        os_unfair_lock_unlock(ringLock)
+
+        if shouldWake {
+            wakeSem.signal()
+        }
+        return curSeq
+    }
+
+    private func sendRawBytes(_ buf: [UInt8], count: Int) {
+        guard count > 0 else { return }
+        buf.withUnsafeBufferPointer { raw in
+            guard let base = raw.baseAddress else { return }
+            var sentTotal = 0
+            while sentTotal < count {
+                let n = Darwin.send(sockFD, base + sentTotal, count - sentTotal, 0)
+                if n > 0 {
+                    sentTotal += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Mirror Window & Toast
+
+private final class MirrorWindow: NSWindow {
+    var onRequestToggleFullScreen: (() -> Void)?
+
+    override func toggleFullScreen(_ sender: Any?) {
+        if let handler = onRequestToggleFullScreen {
+            handler()
+        } else {
+            super.toggleFullScreen(sender)
+        }
+    }
+
+    func performNativeToggleFullScreen(_ sender: Any?) {
+        super.toggleFullScreen(sender)
+    }
+}
+
+private final class ToastView: NSView {
+    private let label = NSTextField(labelWithString: "")
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.78).cgColor
+        layer?.cornerRadius = 14
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        alphaValue = 0
+        isHidden = true
+
+        label.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        label.textColor = .white
+        label.alignment = .center
+        label.lineBreakMode = .byTruncatingMiddle
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setText(_ text: String) {
+        label.stringValue = text
+    }
+}
+
+// MARK: - Video Canvas View + Multi-Touch + Drag & Drop
+
+private final class VideoCanvasView: NSView {
+    let displayLayer = AVSampleBufferDisplayLayer()
+    var videoAspect: CGFloat = 1440.0 / 2960.0
+
+    var onPointerEvent: ((UInt32, Int, Int) -> Void)?
+    var onPinchEvent: ((UInt32, Int, Int, Int, Int) -> Void)?
+    var onScrollEvent: ((Int, Int, Int32, Int32) -> Void)?
+    var onRightClick: (() -> Void)?
+    var onMiddleClick: (() -> Void)?
+    var onKeyEvent: ((NSEvent) -> Void)?
+    var onKeyEquivalent: ((NSEvent) -> Bool)?
+    var onHoverChanged: ((Bool) -> Void)?
+    var onFilesDropped: (([URL]) -> Void)?
+
+    private let pinchDot0 = CAShapeLayer()
+    private let pinchDot1 = CAShapeLayer()
+
+    private var trackingArea: NSTrackingArea?
+    private var isDragging = false
+    private var isCtrlPinching = false
+    private var trackpadPinchActive = false
+    private var trackpadPinchAnchor: (Int, Int) = (32768, 32768)
+    private var trackpadPinchSpread: CGFloat = 0.14
+
+    override var acceptsFirstResponder: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(srgbRed: 0.05, green: 0.05, blue: 0.06, alpha: 1.0).cgColor
+        layer?.cornerRadius = 22
+        layer?.masksToBounds = true
+
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = NSColor.black.cgColor
+        configureRealTimeTimebase()
+        layer?.addSublayer(displayLayer)
+
+        for dot in [pinchDot0, pinchDot1] {
+            dot.bounds = CGRect(x: 0, y: 0, width: 26, height: 26)
+            dot.path = CGPath(ellipseIn: dot.bounds, transform: nil)
+            dot.fillColor = NSColor.systemCyan.withAlphaComponent(0.32).cgColor
+            dot.strokeColor = NSColor.white.withAlphaComponent(0.9).cgColor
+            dot.lineWidth = 2.0
+            dot.isHidden = true
+            layer?.addSublayer(dot)
+        }
+
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setFullScreenStyle(_ fullScreen: Bool) {
+        layer?.cornerRadius = fullScreen ? 0 : 22
+        layer?.backgroundColor = fullScreen
+            ? NSColor.black.cgColor
+            : NSColor(srgbRed: 0.05, green: 0.05, blue: 0.06, alpha: 1.0).cgColor
+    }
+
+    private func configureRealTimeTimebase() {
+        var tb: CMTimebase?
+        if CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &tb
+        ) == noErr, let tb {
+            CMTimebaseSetTime(tb, time: CMClockGetTime(CMClockGetHostTimeClock()))
+            CMTimebaseSetRate(tb, rate: 1.0)
+            displayLayer.controlTimebase = tb
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
+
+    private func mappedPoint(from event: NSEvent) -> (nx: Int, ny: Int, inside: Bool) {
+        let pt = convert(event.locationInWindow, from: nil)
+        return mapViewPointToNormalized(pt, in: bounds, videoAspect: videoAspect)
+    }
+
+    private func updatePinchDots(nx0: Int, ny0: Int, nx1: Int, ny1: Int, visible: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pinchDot0.isHidden = !visible
+        pinchDot1.isHidden = !visible
+        if visible {
+            let vRect = computeVideoRect(in: bounds, videoAspect: videoAspect)
+            pinchDot0.position = CGPoint(
+                x: vRect.minX + (CGFloat(nx0) / 65535.0) * vRect.width,
+                y: vRect.maxY - (CGFloat(ny0) / 65535.0) * vRect.height
+            )
+            pinchDot1.position = CGPoint(
+                x: vRect.minX + (CGFloat(nx1) / 65535.0) * vRect.width,
+                y: vRect.maxY - (CGFloat(ny1) / 65535.0) * vRect.height
+            )
+        }
+        CATransaction.commit()
+    }
+
+    private func trackpadPinchPoints(anchor: (Int, Int), spread: CGFloat) -> (Int, Int, Int, Int) {
+        let delta = Int((spread * 65535.0).rounded())
+        let x0 = max(0, min(65535, anchor.0 - delta))
+        let y0 = max(0, min(65535, anchor.1 - delta))
+        let x1 = max(0, min(65535, anchor.0 + delta))
+        let y1 = max(0, min(65535, anchor.1 + delta))
+        return (x0, y0, x1, y1)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let mapped = mappedPoint(from: event)
+        guard mapped.inside else { return }
+
+        if event.modifierFlags.contains(.control) {
+            isCtrlPinching = true
+            isDragging = false
+            let nx1 = 65535 - mapped.nx
+            let ny1 = 65535 - mapped.ny
+            updatePinchDots(nx0: mapped.nx, ny0: mapped.ny, nx1: nx1, ny1: ny1, visible: true)
+            onPinchEvent?(cmdPinchDown, mapped.nx, mapped.ny, nx1, ny1)
+        } else {
+            isDragging = true
+            isCtrlPinching = false
+            onPointerEvent?(cmdDown, mapped.nx, mapped.ny)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let mapped = mappedPoint(from: event)
+        if isCtrlPinching {
+            let nx1 = 65535 - mapped.nx
+            let ny1 = 65535 - mapped.ny
+            updatePinchDots(nx0: mapped.nx, ny0: mapped.ny, nx1: nx1, ny1: ny1, visible: true)
+            onPinchEvent?(cmdPinchMove, mapped.nx, mapped.ny, nx1, ny1)
+        } else if isDragging {
+            onPointerEvent?(cmdMove, mapped.nx, mapped.ny)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let mapped = mappedPoint(from: event)
+        if isCtrlPinching {
+            isCtrlPinching = false
+            let nx1 = 65535 - mapped.nx
+            let ny1 = 65535 - mapped.ny
+            updatePinchDots(nx0: mapped.nx, ny0: mapped.ny, nx1: nx1, ny1: ny1, visible: false)
+            onPinchEvent?(cmdPinchUp, mapped.nx, mapped.ny, nx1, ny1)
+        } else if isDragging {
+            isDragging = false
+            onPointerEvent?(cmdUp, mapped.nx, mapped.ny)
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        onRightClick?()
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        onMiddleClick?()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let mapped = mappedPoint(from: event)
+        guard mapped.inside else { return }
+        let scale: Double = event.hasPreciseScrollingDeltas ? 0.08 : 1.0
+        let vMilli = Int32((event.scrollingDeltaY * scale * 1000.0).rounded())
+        let hMilli = Int32((-event.scrollingDeltaX * scale * 1000.0).rounded())
+        if vMilli != 0 || hMilli != 0 {
+            onScrollEvent?(mapped.nx, mapped.ny, vMilli, hMilli)
+        }
+    }
+
+    override func magnify(with event: NSEvent) {
+        switch event.phase {
+        case .began:
+            let mapped = mappedPoint(from: event)
+            guard mapped.inside else { return }
+            trackpadPinchActive = true
+            trackpadPinchAnchor = (mapped.nx, mapped.ny)
+            trackpadPinchSpread = 0.14
+            let (x0, y0, x1, y1) = trackpadPinchPoints(anchor: trackpadPinchAnchor, spread: trackpadPinchSpread)
+            updatePinchDots(nx0: x0, ny0: y0, nx1: x1, ny1: y1, visible: true)
+            onPinchEvent?(cmdPinchDown, x0, y0, x1, y1)
+        case .changed:
+            guard trackpadPinchActive else { return }
+            trackpadPinchSpread = min(max(trackpadPinchSpread * (1.0 + event.magnification), 0.03), 0.46)
+            let (x0, y0, x1, y1) = trackpadPinchPoints(anchor: trackpadPinchAnchor, spread: trackpadPinchSpread)
+            updatePinchDots(nx0: x0, ny0: y0, nx1: x1, ny1: y1, visible: true)
+            onPinchEvent?(cmdPinchMove, x0, y0, x1, y1)
+        case .ended, .cancelled:
+            guard trackpadPinchActive else { return }
+            trackpadPinchActive = false
+            let (x0, y0, x1, y1) = trackpadPinchPoints(anchor: trackpadPinchAnchor, spread: trackpadPinchSpread)
+            updatePinchDots(nx0: x0, ny0: y0, nx1: x1, ny1: y1, visible: false)
+            onPinchEvent?(cmdPinchUp, x0, y0, x1, y1)
+        default:
+            break
+        }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.isKeyWindow == true, let handler = onKeyEquivalent, handler(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        onKeyEvent?(event)
+    }
+
+    private func extractFileURLs(from info: NSDraggingInfo) -> [URL]? {
+        let objs = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        return objs?.filter { !$0.path.isEmpty }
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard let urls = extractFileURLs(from: sender), !urls.isEmpty else { return [] }
+        layer?.borderWidth = 2.5
+        layer?.borderColor = NSColor.controlAccentColor.cgColor
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        layer?.borderWidth = 0
+        layer?.borderColor = nil
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        layer?.borderWidth = 0
+        layer?.borderColor = nil
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        layer?.borderWidth = 0
+        layer?.borderColor = nil
+        guard let urls = extractFileURLs(from: sender), !urls.isEmpty else { return false }
+        onFilesDropped?(urls)
+        return true
+    }
+}
+
+// MARK: - UDP Mirror Window Controller
+
+final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
+    private let device: DisplayDevice
+    private let adbTarget: String
+    private let prefs: MirrorPreferences
+    private let macIP: String
+    private let controlSocketName: String
+
+    private let topBarHeight: CGFloat = 32
+    private let bezelPad: CGFloat = 2
+
+    private var window: MirrorWindow!
+    private var chassisView: NSView!
+    private var toolbarView: NSView!
+    private var canvas: VideoCanvasView!
+    private var toastView: ToastView!
+    private var toastHideWorkItem: DispatchWorkItem?
+    private var telemetryLabel: NSTextField!
+    private var screenPowerBtn: NSButton!
+    private var floatBtn: NSButton!
+    private var fullScreenBtn: NSButton!
+
+    private var toolbarHeightConstraint: NSLayoutConstraint!
+    private var canvasBottomConstraint: NSLayoutConstraint!
+    private var canvasLeadingConstraint: NSLayoutConstraint!
+    private var canvasTrailingConstraint: NSLayoutConstraint!
+
+    private var receiver: UDPVideoReceiver?
+    private var ctrlClient: ADBControlClient?
+    private var forwardedPort: UInt16 = 0
+    private var serverProcess: Process?
+    private var keepaliveTimer: Timer?
+    private var fileExplorer: VMFileExplorerController?
+    private var currentVideoAspect: CGFloat = 1440.0 / 2960.0
+    private var isScreenOn: Bool
+    private var isFloating: Bool
+    private var isFullScreen = false
+    private var restoreFloatingAfterFullScreen = false
+    private var didNotifyClose = false
+
+    private(set) var lastMeasuredFPS = 0
+    private(set) var peakMeasuredFPS = 0
+    private(set) var currentFECRecovered: UInt64 = 0
+    private(set) var currentDroppedFrames: UInt64 = 0
+    private(set) var currentCorruptGaps: UInt64 = 0
+    private(set) var currentDeliveredFrames: UInt64 = 0
+    var suppressSystemPasteboardSync = false
+
+    var onClosed: ((String) -> Void)?
+    var onError: ((String) -> Void)?
+    var onControlReady: (() -> Void)?
+    var onClipboardSynced: ((String) -> Void)?
+    var onRemoteClipboardForContinuity: ((String) -> Void)?
+    var onPong: ((UInt32) -> Void)?
+
+    func pushClipboardFromHost(_ text: String) {
+        guard !text.isEmpty else { return }
+        ctrlClient?.sendSetClipboard(text)
+    }
+
+    var currentWindowFrame: NSRect { window?.frame ?? .zero }
+    var currentWindowLevel: NSWindow.Level { window?.level ?? .normal }
+    var isCurrentlyFullScreen: Bool { isFullScreen || (window?.styleMask.contains(.fullScreen) == true) }
+    var isToolbarHidden: Bool { toolbarView?.isHidden ?? false }
+
+    var debugControlSocketName: String { controlSocketName }
+    func debugControlClient() -> ADBControlClient? { ctrlClient }
+    func debugToggleFullScreen() { toggleFullScreenAction() }
+
+    func displayedPixelBufferInfo() -> (width: Int, height: Int, nonBlack: Int)? {
+        if #available(macOS 14.4, *) {
+            guard let canvas,
+                  let px = canvas.displayLayer.sampleBufferRenderer.displayedPixelBuffer() else {
+                return nil
+            }
+            CVPixelBufferLockBaseAddress(px, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(px, .readOnly) }
+            let w = CVPixelBufferGetWidth(px)
+            let h = CVPixelBufferGetHeight(px)
+            guard w > 0, h > 0,
+                  let base = CVPixelBufferGetBaseAddressOfPlane(px, 0)?.assumingMemoryBound(to: UInt8.self) else {
+                return (w, h, 0)
+            }
+            let bpr = CVPixelBufferGetBytesPerRowOfPlane(px, 0)
+            var nonBlack = 0
+            let rowsToSample = 250
+            let colsToSample = 200
+            for r in 0..<rowsToSample {
+                let y = (r * h) / rowsToSample
+                let rowPtr = base + y * bpr
+                for c in 0..<colsToSample {
+                    let x = (c * w) / colsToSample
+                    if rowPtr[x] > 20 { nonBlack += 1 }
+                }
+            }
+            return (w, h, nonBlack)
+        }
+        return nil
+    }
+
+    init(device: DisplayDevice, adbTarget: String, prefs: MirrorPreferences) {
+        self.device = device
+        self.adbTarget = adbTarget
+        self.prefs = prefs
+        self.macIP = localIPv4ForTarget(device.ip)
+        self.controlSocketName = "udpmirror_\(UInt32.random(in: 100000...999999))"
+        self.isScreenOn = !prefs.turnScreenOff
+        self.isFloating = prefs.alwaysOnTop
+        super.init()
+    }
+
+    func start() -> Bool {
+        guard let rx = UDPVideoReceiver() else {
+            onError?("Không mở được cổng UDP trên Mac.")
+            return false
+        }
+        self.receiver = rx
+
+        buildWindow()
+
+        rx.onRequestIDR = { [weak self] in
+            self?.ctrlClient?.sendRequestIDR()
+        }
+        rx.onTelemetry = { [weak self] telem in
+            DispatchQueue.main.async {
+                self?.updateTelemetry(telem)
+            }
+        }
+        rx.onSampleBuffer = { [weak self] sample, w, h in
+            DispatchQueue.main.async {
+                self?.enqueueSample(sample, width: w, height: h)
+            }
+        }
+        rx.start()
+
+        launchDeviceServer(videoPort: rx.localPort)
+        keepaliveTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.ctrlClient?.sendKeepalive()
+        }
+        return true
+    }
+
+    func closeMirror() {
+        shutdown()
+        window?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        shutdown()
+    }
+
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        if isFullScreen || sender.styleMask.contains(.fullScreen) {
+            return frameSize
+        }
+        let overheadW = bezelPad * 2
+        let overheadH = topBarHeight + bezelPad
+        let curSize = sender.frame.size
+        let dw = abs(frameSize.width - curSize.width)
+        let dh = abs(frameSize.height - curSize.height)
+
+        let maxVisibleH = sender.screen?.visibleFrame.height ?? NSScreen.main?.visibleFrame.height ?? 1080
+        var targetW: CGFloat
+        var targetH: CGFloat
+
+        if dw > dh {
+            targetW = max(340.0, frameSize.width)
+            let canvasW = max(200.0, targetW - overheadW)
+            let canvasH = (canvasW / max(0.2, currentVideoAspect)).rounded()
+            targetH = max(380.0, canvasH + overheadH)
+            if targetH > maxVisibleH {
+                targetH = maxVisibleH
+                let clampedCanvasH = max(200.0, targetH - overheadH)
+                targetW = max(340.0, (clampedCanvasH * currentVideoAspect).rounded() + overheadW)
+            }
+        } else {
+            targetH = min(maxVisibleH, max(380.0, frameSize.height))
+            let canvasH = max(200.0, targetH - overheadH)
+            let canvasW = (canvasH * currentVideoAspect).rounded()
+            targetW = max(340.0, canvasW + overheadW)
+        }
+        return NSSize(width: targetW, height: targetH)
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        isFullScreen = true
+        toolbarView?.isHidden = true
+        toolbarHeightConstraint?.constant = 0
+        canvasBottomConstraint?.constant = 0
+        canvasLeadingConstraint?.constant = 0
+        canvasTrailingConstraint?.constant = 0
+        chassisView?.layer?.backgroundColor = NSColor.black.cgColor
+        canvas?.setFullScreenStyle(true)
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        fullScreenBtn?.image = NSImage(systemSymbolName: "arrow.down.right.and.arrow.up.left", accessibilityDescription: nil)
+        window?.makeFirstResponder(canvas)
+        showToast("Toàn màn hình • Nhấn ⌘F để thoát", duration: 2.2)
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        isFullScreen = false
+        toolbarView?.isHidden = false
+        toolbarHeightConstraint?.constant = topBarHeight
+        canvasBottomConstraint?.constant = -bezelPad
+        canvasLeadingConstraint?.constant = bezelPad
+        canvasTrailingConstraint?.constant = -bezelPad
+        chassisView?.layer?.backgroundColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 1.0).cgColor
+        canvas?.setFullScreenStyle(false)
+        isFloating = restoreFloatingAfterFullScreen
+        applyWindowLevel()
+        floatBtn?.image = NSImage(systemSymbolName: isFloating ? "pin.fill" : "pin", accessibilityDescription: nil)
+        fullScreenBtn?.image = NSImage(systemSymbolName: "arrow.up.left.and.arrow.down.right", accessibilityDescription: nil)
+        window?.makeFirstResponder(canvas)
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        isFullScreen = false
+        isFloating = restoreFloatingAfterFullScreen
+        applyWindowLevel()
+    }
+
+    private func applyWindowLevel() {
+        guard let win = window else { return }
+        win.level = (!isFullScreen && isFloating) ? .floating : .normal
+        if let zoomBtn = win.standardWindowButton(.zoomButton) {
+            zoomBtn.isEnabled = true
+            zoomBtn.target = self
+            zoomBtn.action = #selector(onToggleFullScreenClicked)
+        }
+    }
+
+    private func toggleFullScreenAction() {
+        guard let win = window else { return }
+        let currentlyFS = isFullScreen || win.styleMask.contains(.fullScreen)
+        if !currentlyFS {
+            restoreFloatingAfterFullScreen = isFloating
+            if win.level != .normal {
+                win.level = .normal
+                DispatchQueue.main.async { [weak self] in
+                    self?.window?.performNativeToggleFullScreen(nil)
+                }
+                return
+            }
+        }
+        win.performNativeToggleFullScreen(nil)
+    }
+
+    private func buildWindow() {
+        let vis = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let overheadW = bezelPad * 2
+        let overheadH = topBarHeight + bezelPad
+        var initCanvasH = max(480.0, (vis.height - overheadH - 16.0).rounded())
+        var initCanvasW = (initCanvasH * currentVideoAspect).rounded()
+        if initCanvasW + overheadW > vis.width - 40.0 {
+            initCanvasW = (vis.width - 40.0 - overheadW).rounded()
+            initCanvasH = (initCanvasW / max(0.2, currentVideoAspect)).rounded()
+        }
+        let winW = max(360.0, initCanvasW + overheadW)
+        let winH = max(380.0, initCanvasH + overheadH)
+
+        window = MirrorWindow(
+            contentRect: NSRect(x: 0, y: 0, width: winW, height: winH),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = ""
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
+        window.backgroundColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 1.0)
+        window.minSize = NSSize(width: 340, height: 380)
+        window.collectionBehavior = [.fullScreenPrimary]
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.onRequestToggleFullScreen = { [weak self] in
+            self?.toggleFullScreenAction()
+        }
+        applyWindowLevel()
+        window.setFrameOrigin(NSPoint(
+            x: (vis.midX - winW * 0.5).rounded(),
+            y: (vis.midY - winH * 0.5).rounded()
+        ))
+
+        let chassis = NSView(frame: NSRect(x: 0, y: 0, width: winW, height: winH))
+        chassis.wantsLayer = true
+        chassis.layer?.backgroundColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 1.0).cgColor
+        window.contentView = chassis
+        self.chassisView = chassis
+
+        let toolbar = NSView()
+        toolbar.translatesAutoresizingMaskIntoConstraints = false
+        self.toolbarView = toolbar
+
+        telemetryLabel = NSTextField(labelWithString: "⚡ Đang kết nối...")
+        telemetryLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        telemetryLabel.textColor = NSColor.white.withAlphaComponent(0.75)
+        telemetryLabel.lineBreakMode = .byTruncatingTail
+        telemetryLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let backBtn = makeHUDIconButton("chevron.left", tooltip: "Back (Chuột phải / ⌘B)", action: #selector(onBackClicked))
+        let homeBtn = makeHUDIconButton("circle", tooltip: "Home (⌘H)", action: #selector(onHomeClicked))
+        let recentBtn = makeHUDIconButton("square.on.square", tooltip: "Đa nhiệm (⌘S)", action: #selector(onRecentsClicked))
+        let rotateBtn = makeHUDIconButton("rotate.right", tooltip: "Xoay màn hình (⌘R)", action: #selector(onRotateClicked))
+        screenPowerBtn = makeHUDIconButton(
+            isScreenOn ? "iphone" : "iphone.slash",
+            tooltip: "Bật/tắt màn hình vật lý (⌘O)",
+            action: #selector(onToggleScreenClicked)
+        )
+        floatBtn = makeHUDIconButton(
+            isFloating ? "pin.fill" : "pin",
+            tooltip: "Ghim nổi cửa sổ",
+            action: #selector(onToggleFloatClicked)
+        )
+        fullScreenBtn = makeHUDIconButton(
+            "arrow.up.left.and.arrow.down.right",
+            tooltip: "Toàn màn hình (⌘F)",
+            action: #selector(onToggleFullScreenClicked)
+        )
+        let pasteBtn = makeHUDIconButton("doc.on.clipboard", tooltip: "Dán Clipboard từ Mac (⌘V)", action: #selector(onPasteClicked))
+        let filesBtn = makeHUDIconButton("folder", tooltip: "Duyệt tệp 2 chiều (Lấy tệp VM về Mac)", action: #selector(onFilesClicked))
+        let shotBtn = makeHUDIconButton("camera", tooltip: "Chụp ảnh màn hình Pixel về Mac", action: #selector(onScreenshotClicked))
+
+        let btnStack = NSStackView(views: [
+            backBtn, homeBtn, recentBtn, rotateBtn, screenPowerBtn, floatBtn, fullScreenBtn, pasteBtn, filesBtn, shotBtn
+        ])
+        btnStack.orientation = .horizontal
+        btnStack.alignment = .centerY
+        btnStack.spacing = 2
+        btnStack.translatesAutoresizingMaskIntoConstraints = false
+
+        toolbar.addSubview(telemetryLabel)
+        toolbar.addSubview(btnStack)
+
+        canvas = VideoCanvasView(frame: .zero)
+        canvas.videoAspect = currentVideoAspect
+        canvas.translatesAutoresizingMaskIntoConstraints = false
+
+        toastView = ToastView(frame: .zero)
+        toastView.translatesAutoresizingMaskIntoConstraints = false
+
+        chassis.addSubview(toolbar)
+        chassis.addSubview(canvas)
+        chassis.addSubview(toastView)
+
+        toolbarHeightConstraint = toolbar.heightAnchor.constraint(equalToConstant: topBarHeight)
+        canvasBottomConstraint = canvas.bottomAnchor.constraint(equalTo: chassis.bottomAnchor, constant: -bezelPad)
+        canvasLeadingConstraint = canvas.leadingAnchor.constraint(equalTo: chassis.leadingAnchor, constant: bezelPad)
+        canvasTrailingConstraint = canvas.trailingAnchor.constraint(equalTo: chassis.trailingAnchor, constant: -bezelPad)
+
+        NSLayoutConstraint.activate([
+            toolbar.topAnchor.constraint(equalTo: chassis.topAnchor),
+            toolbar.leadingAnchor.constraint(equalTo: chassis.leadingAnchor),
+            toolbar.trailingAnchor.constraint(equalTo: chassis.trailingAnchor),
+            toolbarHeightConstraint,
+
+            telemetryLabel.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 72),
+            telemetryLabel.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+            telemetryLabel.trailingAnchor.constraint(lessThanOrEqualTo: btnStack.leadingAnchor, constant: -6),
+
+            btnStack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -10),
+            btnStack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+
+            canvas.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
+            canvasBottomConstraint,
+            canvasLeadingConstraint,
+            canvasTrailingConstraint,
+
+            toastView.centerXAnchor.constraint(equalTo: chassis.centerXAnchor),
+            toastView.bottomAnchor.constraint(equalTo: chassis.bottomAnchor, constant: -24),
+            toastView.widthAnchor.constraint(lessThanOrEqualTo: chassis.widthAnchor, constant: -32),
+        ])
+
+        wireCanvasEvents()
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(canvas)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func makeHUDIconButton(_ symbolName: String, tooltip: String, action: Selector) -> NSButton {
+        let btn = NSButton()
+        btn.bezelStyle = .recessed
+        btn.isBordered = false
+        btn.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip)
+        btn.contentTintColor = NSColor.white.withAlphaComponent(0.85)
+        btn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        btn.toolTip = tooltip
+        btn.target = self
+        btn.action = action
+        btn.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        btn.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        return btn
+    }
+
+    private func wireCanvasEvents() {
+        canvas.onPointerEvent = { [weak self] cmd, nx, ny in
+            let dup = (cmd == cmdDown || cmd == cmdUp) ? 2 : 1
+            self?.ctrlClient?.sendTouch(cmd: cmd, normX: nx, normY: ny, duplicate: dup)
+        }
+        canvas.onPinchEvent = { [weak self] cmd, nx0, ny0, nx1, ny1 in
+            let dup = (cmd == cmdPinchDown || cmd == cmdPinchUp) ? 2 : 1
+            self?.ctrlClient?.sendPinch(cmd: cmd, nx0: nx0, ny0: ny0, nx1: nx1, ny1: ny1, duplicate: dup)
+        }
+        canvas.onScrollEvent = { [weak self] nx, ny, vMilli, hMilli in
+            self?.ctrlClient?.sendScroll(normX: nx, normY: ny, vDeltaMilli: vMilli, hDeltaMilli: hMilli)
+        }
+        canvas.onRightClick = { [weak self] in
+            self?.ctrlClient?.sendKey(keyCode: 4) // KEYCODE_BACK
+        }
+        canvas.onMiddleClick = { [weak self] in
+            self?.ctrlClient?.sendKey(keyCode: 3) // KEYCODE_HOME
+        }
+        canvas.onKeyEquivalent = { [weak self] event in
+            self?.handleKeyEquivalent(event) ?? false
+        }
+        canvas.onKeyEvent = { [weak self] event in
+            self?.handleKeyEvent(event)
+        }
+        canvas.onFilesDropped = { [weak self] urls in
+            self?.handleDroppedFiles(urls)
+        }
+    }
+
+    private func handleKeyEquivalent(_ event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard mods.contains(.command) else { return false }
+
+        let ch = (event.charactersIgnoringModifiers ?? "").lowercased()
+        switch ch {
+        case "f":
+            toggleFullScreenAction()
+            return true
+        case "h":
+            ctrlClient?.sendKey(keyCode: 3) // HOME
+            return true
+        case "b":
+            ctrlClient?.sendKey(keyCode: 4) // BACK
+            return true
+        case "s":
+            ctrlClient?.sendKey(keyCode: 187) // APP_SWITCH
+            return true
+        case "n":
+            ctrlClient?.sendKey(keyCode: 83) // NOTIFICATION
+            return true
+        case "v":
+            onPasteClicked()
+            return true
+        case "c":
+            ctrlClient?.sendCopySync()
+            return true
+        case "x":
+            ctrlClient?.sendKey(keyCode: 277) // CUT
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.ctrlClient?.sendGetClipboard()
+            }
+            return true
+        case "a":
+            ctrlClient?.sendKey(keyCode: 29, actionMode: 2, metaState: 0x3000) // Ctrl+A
+            return true
+        case "o":
+            let turnOn = mods.contains(.shift)
+            isScreenOn = turnOn
+            ctrlClient?.sendScreenPower(on: isScreenOn)
+            screenPowerBtn?.image = NSImage(systemSymbolName: isScreenOn ? "iphone" : "iphone.slash", accessibilityDescription: nil)
+            showToast(turnOn ? "Đã bật màn hình Pixel" : "Đã tắt màn hình Pixel", duration: 1.5)
+            return true
+        case "p":
+            ctrlClient?.sendKey(keyCode: 26) // POWER
+            return true
+        case "r":
+            onRotateClicked()
+            return true
+        case "g", "0":
+            resetWindowToDefaultSize()
+            return true
+        case "w":
+            closeMirror()
+            return true
+        case "q", "m":
+            return false // Allow macOS Quit / Minimize
+        default:
+            switch event.keyCode {
+            case 51: // Cmd+Backspace -> BACK
+                ctrlClient?.sendKey(keyCode: 4)
+                return true
+            case 126: // Cmd+Up -> Volume Up
+                ctrlClient?.sendKey(keyCode: 24)
+                return true
+            case 125: // Cmd+Down -> Volume Down
+                ctrlClient?.sendKey(keyCode: 25)
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    private func handleKeyEvent(_ event: NSEvent) {
+        if handleKeyEquivalent(event) {
+            return
+        }
+
+        switch event.keyCode {
+        case 103: toggleFullScreenAction(); return              // F11
+        case 36, 76: ctrlClient?.sendKey(keyCode: 66); return    // Enter
+        case 51: ctrlClient?.sendKey(keyCode: 67); return        // Backspace
+        case 117: ctrlClient?.sendKey(keyCode: 112); return      // Forward Delete
+        case 53: ctrlClient?.sendKey(keyCode: 4); return         // Esc -> Back
+        case 48: ctrlClient?.sendKey(keyCode: 61); return        // Tab
+        case 123: ctrlClient?.sendKey(keyCode: 21); return       // Left
+        case 124: ctrlClient?.sendKey(keyCode: 22); return       // Right
+        case 126: ctrlClient?.sendKey(keyCode: 19); return       // Up
+        case 125: ctrlClient?.sendKey(keyCode: 20); return       // Down
+        case 49: ctrlClient?.sendKey(keyCode: 62); return        // Space
+        case 116: ctrlClient?.sendKey(keyCode: 92); return       // Page Up
+        case 121: ctrlClient?.sendKey(keyCode: 93); return       // Page Down
+        case 115: ctrlClient?.sendKey(keyCode: 122); return      // Home
+        case 119: ctrlClient?.sendKey(keyCode: 123); return      // End
+        default: break
+        }
+
+        if let chars = event.characters, !chars.isEmpty {
+            if let mapped = mapBasicASCIIToAndroidKey(chars) {
+                ctrlClient?.sendKey(keyCode: mapped.code, actionMode: 2, metaState: mapped.shift ? 1 : 0, duplicate: 1)
+            } else if chars.unicodeScalars.allSatisfy({ $0.value >= 32 }) {
+                ctrlClient?.sendPasteText(chars)
+            }
+        }
+    }
+
+    private func mapBasicASCIIToAndroidKey(_ s: String) -> (code: Int32, shift: Bool)? {
+        guard s.count == 1, let ch = s.first, let ascii = ch.asciiValue else { return nil }
+        if ascii >= 97 && ascii <= 122 { // a-z
+            return (Int32(ascii - 97 + 29), false)
+        }
+        if ascii >= 65 && ascii <= 90 { // A-Z
+            return (Int32(ascii - 65 + 29), true)
+        }
+        if ascii >= 48 && ascii <= 57 { // 0-9
+            return (Int32(ascii - 48 + 7), false)
+        }
+        switch ch {
+        case ".": return (56, false)
+        case ">": return (56, true)
+        case ",": return (55, false)
+        case "<": return (55, true)
+        case "-": return (69, false)
+        case "_": return (69, true)
+        case "=": return (70, false)
+        case "+": return (70, true)
+        case "/": return (76, false)
+        case "?": return (76, true)
+        case "@": return (77, false)
+        case ";": return (74, false)
+        case ":": return (74, true)
+        case "'": return (75, false)
+        case "\"": return (75, true)
+        case "[": return (71, false)
+        case "{": return (71, true)
+        case "]": return (72, false)
+        case "}": return (72, true)
+        case "\\": return (73, false)
+        case "|": return (73, true)
+        case "`": return (68, false)
+        case "~": return (68, true)
+        case "!": return (8, true)
+        case "#": return (18, false)
+        case "$": return (11, true)
+        case "%": return (12, true)
+        case "^": return (13, true)
+        case "&": return (14, true)
+        case "*": return (17, false)
+        case "(": return (16, true)
+        case ")": return (7, true)
+        default: return nil
+        }
+    }
+
+    @objc private func onBackClicked() { ctrlClient?.sendKey(keyCode: 4) }
+    @objc private func onHomeClicked() { ctrlClient?.sendKey(keyCode: 3) }
+    @objc private func onRecentsClicked() { ctrlClient?.sendKey(keyCode: 187) }
+
+    @objc private func onRotateClicked() {
+        ctrlClient?.sendRotate()
+        showToast("Đang xoay màn hình...", duration: 1.3)
+    }
+
+    @objc private func onToggleScreenClicked() {
+        isScreenOn.toggle()
+        ctrlClient?.sendScreenPower(on: isScreenOn)
+        screenPowerBtn?.image = NSImage(systemSymbolName: isScreenOn ? "iphone" : "iphone.slash", accessibilityDescription: nil)
+        showToast(isScreenOn ? "Đã bật màn hình Pixel" : "Đã tắt màn hình Pixel", duration: 1.5)
+    }
+
+    @objc private func onToggleFloatClicked() {
+        if isFullScreen || (window?.styleMask.contains(.fullScreen) == true) {
+            showToast("Hãy thoát toàn màn hình (⌘F) trước khi ghim nổi", duration: 2.0)
+            return
+        }
+        isFloating.toggle()
+        applyWindowLevel()
+        floatBtn?.image = NSImage(systemSymbolName: isFloating ? "pin.fill" : "pin", accessibilityDescription: nil)
+    }
+
+    @objc private func onToggleFullScreenClicked() {
+        toggleFullScreenAction()
+    }
+
+    @objc private func onPasteClicked() {
+        if let str = NSPasteboard.general.string(forType: .string), !str.isEmpty {
+            ctrlClient?.sendPasteText(str)
+            showToast("Đã dán vào Pixel", duration: 1.2)
+        }
+    }
+
+    @objc private func onFilesClicked() {
+        if fileExplorer == nil {
+            fileExplorer = VMFileExplorerController(device: device, adbTarget: adbTarget)
+        }
+        fileExplorer?.show()
+    }
+
+    @objc private func onScreenshotClicked() {
+        showToast("Đang chụp màn hình Pixel...", duration: 1.5)
+        VMFileExplorerController.captureVMScreenshot(adbTarget: adbTarget) { [weak self] result in
+            switch result {
+            case .success(let url):
+                self?.showToast("📸 Đã lưu: \(url.lastPathComponent)", duration: 2.2)
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            case .failure(let err):
+                self?.showToast("Lỗi chụp màn hình: \(err.message)", duration: 2.5)
+            }
+        }
+    }
+
+    private func handleDroppedFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let target = self.adbTarget
+        let apkCount = urls.filter { $0.pathExtension.lowercased() == "apk" }.count
+        showToast(apkCount > 0 ? "Đang cài \(urls.count) tệp..." : "Đang gửi \(urls.count) tệp vào /sdcard/Download/...", duration: 3.0)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var okCount = 0
+            var lastErr = ""
+            for url in urls {
+                let path = url.path
+                let isAPK = url.pathExtension.lowercased() == "apk"
+                let args = isAPK
+                    ? ["-s", target, "install", "-r", path]
+                    : ["-s", target, "push", path, "/sdcard/Download/"]
+                let res = runCommand(adbPath, args)
+                if res.status == 0 {
+                    okCount += 1
+                } else {
+                    lastErr = res.output
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if okCount == urls.count {
+                    let noun = (apkCount == urls.count) ? "APK" : "tệp"
+                    self.showToast("✓ Đã gửi/cài xong \(okCount) \(noun)", duration: 2.5)
+                } else {
+                    let tail = lastErr.split(whereSeparator: \.isNewline).last.map(String.init) ?? lastErr
+                    self.showToast("Lỗi gửi tệp (\(okCount)/\(urls.count)): \(tail)", duration: 3.5)
+                }
+            }
+        }
+    }
+
+    private func showToast(_ message: String, duration: TimeInterval = 2.2) {
+        guard toastView != nil else { return }
+        toastHideWorkItem?.cancel()
+        toastView.setText(message)
+        toastView.isHidden = false
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.15
+            toastView.animator().alphaValue = 1.0
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let tv = self.toastView else { return }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.25
+                tv.animator().alphaValue = 0.0
+            }, completionHandler: {
+                DispatchQueue.main.async {
+                    if tv.alphaValue <= 0.01 {
+                        tv.isHidden = true
+                    }
+                }
+            })
+        }
+        toastHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    private func enqueueSample(_ sampleBuffer: CMSampleBuffer, width: Int, height: Int) {
+        guard canvas != nil else { return }
+        if width > 0 && height > 0 {
+            let aspect = CGFloat(width) / CGFloat(height)
+            if abs(aspect - currentVideoAspect) > 0.02 {
+                currentVideoAspect = aspect
+                canvas.videoAspect = aspect
+                if !isFullScreen && !(window?.styleMask.contains(.fullScreen) ?? false) {
+                    updateWindowAspectRatio(aspect)
+                }
+            }
+        }
+
+        if #available(macOS 14.0, *) {
+            let renderer = canvas.displayLayer.sampleBufferRenderer
+            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+                renderer.flush()
+                receiver?.invalidateSync()
+                ctrlClient?.sendRequestIDR()
+            }
+            renderer.enqueue(sampleBuffer)
+        } else {
+            if canvas.displayLayer.status == .failed {
+                canvas.displayLayer.flush()
+                receiver?.invalidateSync()
+                ctrlClient?.sendRequestIDR()
+            }
+            canvas.displayLayer.enqueue(sampleBuffer)
+        }
+    }
+
+    private func updateWindowAspectRatio(_ aspect: CGFloat) {
+        guard let win = window, !isFullScreen, !win.styleMask.contains(.fullScreen) else { return }
+        let vis = win.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let overheadW = bezelPad * 2
+        let overheadH = topBarHeight + bezelPad
+        let maxW = max(480.0, vis.width - 40.0)
+        let maxH = max(400.0, vis.height - 16.0)
+
+        let curH = win.frame.height
+        var canvasH = max(240.0, curH - overheadH)
+        var canvasW = (canvasH * aspect).rounded()
+        if canvasW + overheadW > maxW {
+            canvasW = (maxW - overheadW).rounded()
+            canvasH = (canvasW / max(0.2, aspect)).rounded()
+        }
+        if canvasH + overheadH > maxH {
+            canvasH = (maxH - overheadH).rounded()
+            canvasW = (canvasH * aspect).rounded()
+        }
+        let newW = max(340.0, canvasW + overheadW)
+        let newH = max(380.0, canvasH + overheadH)
+
+        var nextFrame = win.frame
+        let dx = (newW - nextFrame.width) * 0.5
+        nextFrame.origin.x = max(vis.minX + 10, min(vis.maxX - newW - 10, nextFrame.origin.x - dx))
+        nextFrame.origin.y = max(vis.minY + 10, min(vis.maxY - newH - 10, nextFrame.origin.y))
+        nextFrame.size = NSSize(width: newW, height: newH)
+        win.setFrame(nextFrame, display: true, animate: true)
+    }
+
+    private func resetWindowToDefaultSize() {
+        guard let win = window else { return }
+        if isFullScreen || win.styleMask.contains(.fullScreen) {
+            toggleFullScreenAction()
+            return
+        }
+        let vis = win.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let overheadW = bezelPad * 2
+        let overheadH = topBarHeight + bezelPad
+        var canvasH = max(480.0, (vis.height - overheadH - 16.0).rounded())
+        var canvasW = (canvasH * currentVideoAspect).rounded()
+        if canvasW + overheadW > vis.width - 40.0 {
+            canvasW = (vis.width - 40.0 - overheadW).rounded()
+            canvasH = (canvasW / max(0.2, currentVideoAspect)).rounded()
+        }
+        let newW = max(360.0, canvasW + overheadW)
+        let newH = max(380.0, canvasH + overheadH)
+        var nextFrame = win.frame
+        nextFrame.size = NSSize(width: newW, height: newH)
+        nextFrame.origin.x = (vis.midX - newW * 0.5).rounded()
+        nextFrame.origin.y = (vis.midY - newH * 0.5).rounded()
+        win.setFrame(nextFrame, display: true, animate: true)
+        showToast("Đã đặt lại kích thước chuẩn", duration: 1.4)
+    }
+
+    private func updateTelemetry(_ telem: UDPTelemetry) {
+        lastMeasuredFPS = telem.fps
+        if telem.fps > peakMeasuredFPS {
+            peakMeasuredFPS = telem.fps
+        }
+        currentFECRecovered = telem.fecRecovered
+        currentDroppedFrames = telem.droppedFrames
+        currentCorruptGaps = telem.corruptGaps
+        currentDeliveredFrames = telem.deliveredFrames
+        if telem.fecRecovered > 0 {
+            telemetryLabel?.stringValue = "⚡ \(telem.fps) fps • FEC +\(telem.fecRecovered)"
+        } else {
+            telemetryLabel?.stringValue = "⚡ \(telem.fps) fps"
+        }
+    }
+
+    private func launchDeviceServer(videoPort: UInt16) {
+        let target = self.adbTarget
+        let turnOffArg = prefs.turnScreenOff ? "1" : "0"
+        let ipForMac = self.macIP
+        let sockName = self.controlSocketName
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            _ = runCommand(adbPath, ["-s", target, "shell", "input", "keyevent", "KEYCODE_WAKEUP"])
+            let pushRes = runCommand(adbPath, ["-s", target, "push", udpServerJarPath, "/data/local/tmp/udp-mirror-server.jar"])
+            guard pushRes.status == 0 else {
+                DispatchQueue.main.async {
+                    self.onError?("Không đẩy được udp-mirror-server.jar: \(pushRes.output)")
+                    self.closeMirror()
+                }
+                return
+            }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: adbPath)
+            proc.arguments = [
+                "-s", target, "shell",
+                "CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server \(ipForMac) \(videoPort) localabstract:\(sockName) 1920 5000000 60 \(turnOffArg)"
+            ]
+            var env = ProcessInfo.processInfo.environment
+            let curPath = env["PATH"] ?? ""
+            env["PATH"] = runtimePATHPrefix + curPath
+            proc.environment = env
+
+            let errPipe = Pipe()
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = errPipe
+
+            proc.terminationHandler = { [weak self] p in
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if !self.didNotifyClose && p.terminationStatus != 0 && p.terminationStatus != 15 && !errText.isEmpty {
+                        self.onError?("UDP Server thoát: \(errText)")
+                    }
+                    self.shutdown()
+                    self.window?.close()
+                }
+            }
+
+            do {
+                try proc.run()
+                DispatchQueue.main.async {
+                    self.serverProcess = proc
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.onError?("Lỗi khởi chạy UDP Server: \(error.localizedDescription)")
+                    self.closeMirror()
+                }
+                return
+            }
+
+            let fwdRes = runCommand(adbPath, ["-s", target, "forward", "tcp:0", "localabstract:\(sockName)"])
+            guard fwdRes.status == 0,
+                  let localPort = UInt16(fwdRes.output.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  localPort > 0 else {
+                DispatchQueue.main.async {
+                    self.onError?("Không mở được kênh điều khiển adb forward: \(fwdRes.output)")
+                    self.closeMirror()
+                }
+                return
+            }
+
+            guard let client = ADBControlClient.connectWithHandshake(port: localPort, timeoutSeconds: 6.0) else {
+                _ = runCommand(adbPath, ["-s", target, "forward", "--remove", "tcp:\(localPort)"])
+                DispatchQueue.main.async {
+                    self.onError?("Hết thời gian kết nối điều khiển qua ADB loopback.")
+                    self.closeMirror()
+                }
+                return
+            }
+
+            client.onClipboardReceived = { [weak self] text in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if !self.suppressSystemPasteboardSync && !text.isEmpty {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                        self.showToast("Đã chép vào Clipboard Mac", duration: 1.4)
+                        self.onRemoteClipboardForContinuity?(text)
+                    }
+                    self.onClipboardSynced?(text)
+                }
+            }
+            client.onPongReceived = { [weak self] pongSeq in
+                DispatchQueue.main.async {
+                    self?.onPong?(pongSeq)
+                }
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    client.closeSocket()
+                    return
+                }
+                if self.didNotifyClose {
+                    client.closeSocket()
+                    return
+                }
+                self.forwardedPort = localPort
+                self.ctrlClient = client
+                if !self.isScreenOn {
+                    client.sendScreenPower(on: false)
+                }
+                self.onControlReady?()
+            }
+        }
+    }
+
+    private func shutdown() {
+        guard !didNotifyClose else { return }
+        didNotifyClose = true
+        keepaliveTimer?.invalidate()
+        keepaliveTimer = nil
+        ctrlClient?.sendStop()
+        ctrlClient?.closeSocket()
+        ctrlClient = nil
+        receiver?.stop()
+        receiver = nil
+        let target = self.adbTarget
+        let fPort = self.forwardedPort
+        self.forwardedPort = 0
+        if fPort > 0 {
+            _ = runCommand(adbPath, ["-s", target, "forward", "--remove", "tcp:\(fPort)"])
+        }
+        if let proc = serverProcess, proc.isRunning {
+            proc.terminate()
+        }
+        serverProcess = nil
+        onClosed?(device.serial)
+    }
+}

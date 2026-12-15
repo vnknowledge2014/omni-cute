@@ -1,0 +1,83 @@
+{
+  description = "Pixel Mirror + Continuity — Cross-platform ADB/scrcpy/AirDrop replacement in Rust";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    flake-utils.url = "github:numtide/flake-utils";
+  };
+
+  outputs = { self, nixpkgs, flake-utils }:
+    flake-utils.lib.eachDefaultSystem (system:
+      let
+        pkgs = nixpkgs.legacyPackages.${system};
+        linuxRuntimeLibs = with pkgs; lib.optionals stdenv.isLinux [
+          wayland
+          libxkbcommon
+          libGL
+          vulkan-loader
+          libva
+          gst_all_1.gstreamer
+          gst_all_1.gst-plugins-base
+          gst_all_1.gst-plugins-good
+          gst_all_1.gst-plugins-bad
+          gst_all_1.gst-vaapi
+          xorg.libX11
+          xorg.libXcursor
+          xorg.libXi
+          xorg.libXrandr
+          dbus
+        ];
+        gstPluginPath = pkgs.lib.optionalString pkgs.stdenv.isLinux (
+          pkgs.lib.makeSearchPath "lib/gstreamer-1.0" (with pkgs; [
+            gst_all_1.gstreamer
+            gst_all_1.gst-plugins-base
+            gst_all_1.gst-plugins-good
+            gst_all_1.gst-plugins-bad
+            gst_all_1.gst-vaapi
+          ])
+        );
+      in
+      {
+        packages.default = pkgs.rustPlatform.buildRustPackage {
+          pname = "pixel-mirror";
+          version = "0.2.0";
+          src = ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+          buildAndTestSubdir = "crates/pixel-mirror";
+
+          nativeBuildInputs = with pkgs; [
+            pkg-config
+            makeWrapper
+          ] ++ lib.optionals pkgs.stdenv.isx86_64 [ nasm ];
+
+          buildInputs = linuxRuntimeLibs ++ (with pkgs; lib.optionals stdenv.isDarwin [
+            apple-sdk_14
+          ]);
+
+          postInstall = ''
+            mkdir -p $out/share/applications
+            cp ${./packaging/linux/pixel-mirror.desktop} $out/share/applications/pixel-mirror.desktop
+          '' + pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+            wrapProgram $out/bin/pixel-mirror \
+              --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath linuxRuntimeLibs}" \
+              --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${gstPluginPath}"
+          '';
+
+          meta = with pkgs.lib; {
+            description = "Unified Android VM mirroring, ADB replacement & LAN Continuity suite";
+            platforms = platforms.unix;
+            mainProgram = "pixel-mirror";
+          };
+        };
+
+        apps.default = flake-utils.lib.mkApp {
+          drv = self.packages.${system}.default;
+        };
+
+        devShells.default = pkgs.mkShell {
+          inputsFrom = [ self.packages.${system}.default ];
+          packages = with pkgs; [ cargo rustc rustfmt clippy ];
+          LD_LIBRARY_PATH = pkgs.lib.optionalString pkgs.stdenv.isLinux (pkgs.lib.makeLibraryPath linuxRuntimeLibs);
+        };
+      });
+}

@@ -1,0 +1,797 @@
+import AppKit
+import Darwin
+import Foundation
+
+private func resolveExecutable(_ name: String) -> String {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let candidates = [
+        "\(home)/.local/bin/\(name)",
+        "/opt/homebrew/bin/\(name)",
+        "/usr/local/bin/\(name)",
+        "/usr/bin/\(name)",
+    ]
+    for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+        return path
+    }
+    return candidates[0]
+}
+
+let adbPath = resolveExecutable("adb")
+let scrcpyPath = resolveExecutable("scrcpy")
+let runtimePATHPrefix: String = {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    return "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:"
+}()
+let udpServerJarPath: String = {
+    if let res = Bundle.main.resourceURL?.appendingPathComponent("udp-mirror-server.jar").path,
+       FileManager.default.fileExists(atPath: res) {
+        return res
+    }
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    return "\(home)/Applications/Pixel 3 XL.app/Contents/Resources/udp-mirror-server.jar"
+}()
+let alnumChars = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+
+// MARK: - Models
+
+enum ConnectionMode: String, Codable, Equatable, Sendable {
+    case usb = "usb"
+    case udp = "udp"
+    case scrcpy = "scrcpy"
+
+    var displayName: String {
+        switch self {
+        case .usb: return "🔌 Có dây (USB)"
+        case .udp: return "⚡ Wi-Fi Mượt"
+        case .scrcpy: return "🎬 Wi-Fi Đầy đủ"
+        }
+    }
+}
+
+struct SavedDevice: Codable, Equatable, Sendable {
+    var serial: String
+    var model: String
+    var androidVersion: String
+    var hardware: String
+    var lastIP: String
+    var lastPort: Int
+    var lastTransport: String
+    var lastSeen: String
+    var pairedVia: String
+}
+
+struct MirrorPreferences: Codable, Equatable, Sendable {
+    var engine: String
+    var turnScreenOff: Bool
+    var smoothMode: Bool
+    var alwaysOnTop: Bool
+    var enableAudio: Bool
+    var autoSyncClipboard: Bool
+
+    static let `default` = MirrorPreferences(
+        engine: "udp",
+        turnScreenOff: true,
+        smoothMode: false,
+        alwaysOnTop: true,
+        enableAudio: true,
+        autoSyncClipboard: true
+    )
+
+    init(
+        engine: String,
+        turnScreenOff: Bool,
+        smoothMode: Bool,
+        alwaysOnTop: Bool,
+        enableAudio: Bool,
+        autoSyncClipboard: Bool = true
+    ) {
+        self.engine = engine
+        self.turnScreenOff = turnScreenOff
+        self.smoothMode = smoothMode
+        self.alwaysOnTop = alwaysOnTop
+        self.enableAudio = enableAudio
+        self.autoSyncClipboard = autoSyncClipboard
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.engine = try c.decodeIfPresent(String.self, forKey: .engine) ?? "udp"
+        self.turnScreenOff = try c.decodeIfPresent(Bool.self, forKey: .turnScreenOff) ?? true
+        self.smoothMode = try c.decodeIfPresent(Bool.self, forKey: .smoothMode) ?? false
+        self.alwaysOnTop = try c.decodeIfPresent(Bool.self, forKey: .alwaysOnTop) ?? true
+        self.enableAudio = try c.decodeIfPresent(Bool.self, forKey: .enableAudio) ?? true
+        self.autoSyncClipboard = try c.decodeIfPresent(Bool.self, forKey: .autoSyncClipboard) ?? true
+    }
+
+    var resolvedMode: ConnectionMode {
+        ConnectionMode(rawValue: engine) ?? .udp
+    }
+}
+
+struct HistoryFile: Codable, Sendable {
+    var devices: [SavedDevice]
+    var preferences: MirrorPreferences
+    var nodeId: String
+
+    init(devices: [SavedDevice], preferences: MirrorPreferences, nodeId: String = "") {
+        self.devices = devices
+        self.preferences = preferences
+        self.nodeId = nodeId
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.devices = try c.decodeIfPresent([SavedDevice].self, forKey: .devices) ?? []
+        self.preferences = try c.decodeIfPresent(MirrorPreferences.self, forKey: .preferences) ?? .default
+        self.nodeId = try c.decodeIfPresent(String.self, forKey: .nodeId) ?? ""
+    }
+}
+
+enum TransportKind: Int, Equatable, Sendable {
+    case usb = 1
+    case tcpip = 2
+    case tls = 3
+    case offline = 99
+
+    var label: String {
+        switch self {
+        case .usb: return "USB"
+        case .tcpip: return "Wi-Fi TCP"
+        case .tls: return "Wi-Fi TLS"
+        case .offline: return "Offline"
+        }
+    }
+}
+
+struct DisplayDevice: Equatable, Sendable {
+    var serial: String
+    var model: String
+    var androidVersion: String
+    var hardware: String
+    var ip: String
+    var port: Int
+    var usbTarget: String?
+    var wifiTarget: String?
+    var wifiNeedsConnect: Bool
+    var wifiTransport: TransportKind
+    var lastSeen: String
+    var pairedVia: String
+    var isSaved: Bool
+    var activeMode: ConnectionMode?
+
+    var isOnline: Bool { usbTarget != nil || wifiTarget != nil }
+    var isMirroring: Bool { activeMode != nil }
+    var bestTransport: TransportKind {
+        if usbTarget != nil { return .usb }
+        if wifiTarget != nil { return wifiTransport }
+        return .offline
+    }
+    var connectTarget: String {
+        if let usb = usbTarget { return usb }
+        if let wifi = wifiTarget { return wifi }
+        return ip.isEmpty ? serial : "\(ip):\(port > 0 ? port : 5555)"
+    }
+}
+
+// MARK: - Persistent Store
+
+final class HistoryStore: @unchecked Sendable {
+    let fileURL: URL
+    private let lock = NSLock()
+    private let isoFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        f.timeZone = TimeZone.current
+        return f
+    }()
+
+    init() {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        self.fileURL = home.appendingPathComponent(".config/pixel3-mirror/devices.json")
+    }
+
+    func load() -> HistoryFile {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadLocked()
+    }
+
+    private func loadLocked() -> HistoryFile {
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode(HistoryFile.self, from: data) else {
+            return HistoryFile(devices: [], preferences: .default)
+        }
+        return decoded
+    }
+
+    private func saveLocked(_ history: HistoryFile) {
+        let dir = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(history) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    func upsertDevice(
+        serial: String,
+        model: String,
+        androidVersion: String,
+        hardware: String,
+        ip: String,
+        port: Int,
+        transport: String,
+        pairedVia: String? = nil
+    ) {
+        guard !serial.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+
+        var history = loadLocked()
+        let nowStr = isoFormatter.string(from: Date())
+
+        if let idx = history.devices.firstIndex(where: { $0.serial == serial }) {
+            var dev = history.devices[idx]
+            if !model.isEmpty { dev.model = model }
+            if !androidVersion.isEmpty { dev.androidVersion = androidVersion }
+            if !hardware.isEmpty { dev.hardware = hardware }
+            if !ip.isEmpty { dev.lastIP = ip }
+            if port > 0 { dev.lastPort = port }
+            if !transport.isEmpty { dev.lastTransport = transport }
+            dev.lastSeen = nowStr
+            if let pv = pairedVia, !pv.isEmpty {
+                dev.pairedVia = pv
+            }
+            history.devices[idx] = dev
+        } else {
+            let newDev = SavedDevice(
+                serial: serial,
+                model: model.isEmpty ? serial : model,
+                androidVersion: androidVersion,
+                hardware: hardware,
+                lastIP: ip,
+                lastPort: port,
+                lastTransport: transport,
+                lastSeen: nowStr,
+                pairedVia: pairedVia ?? "adb"
+            )
+            history.devices.append(newDev)
+        }
+        saveLocked(history)
+    }
+
+    func removeDevice(serial: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        var history = loadLocked()
+        history.devices.removeAll { $0.serial == serial }
+        saveLocked(history)
+    }
+
+    func nodeId() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        var history = loadLocked()
+        if history.nodeId.isEmpty {
+            history.nodeId = "mac-" + UUID().uuidString.prefix(12).lowercased()
+            saveLocked(history)
+        }
+        return history.nodeId
+    }
+
+    func updatePreferences(_ mutate: (inout MirrorPreferences) -> Void) -> MirrorPreferences {
+        lock.lock()
+        defer { lock.unlock() }
+        var history = loadLocked()
+        mutate(&history.preferences)
+        saveLocked(history)
+        return history.preferences
+    }
+}
+
+// MARK: - Helpers & Network
+
+struct CommandResult {
+    let status: Int32
+    let output: String
+}
+
+func runCommand(_ executable: String, _ arguments: [String]) -> CommandResult {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments
+
+    var env = ProcessInfo.processInfo.environment
+    let currentPath = env["PATH"] ?? ""
+    env["PATH"] = runtimePATHPrefix + currentPath
+    process.environment = env
+
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = pipe
+
+    do {
+        try process.run()
+    } catch {
+        return CommandResult(status: 127, output: error.localizedDescription)
+    }
+
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return CommandResult(status: process.terminationStatus, output: text)
+}
+
+func randomAlnum(_ length: Int) -> String {
+    var result = ""
+    result.reserveCapacity(length)
+    for _ in 0..<length {
+        if let ch = alnumChars.randomElement() {
+            result.append(ch)
+        }
+    }
+    return result
+}
+
+func checkTCPOpen(host: String, port: Int, timeoutMs: Int32 = 250) -> Bool {
+    guard !host.isEmpty, port > 0, port <= 65535 else { return false }
+
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = UInt16(port).bigEndian
+
+    let valid = host.withCString { cstr in
+        inet_pton(AF_INET, cstr, &addr.sin_addr)
+    }
+    guard valid == 1 else { return false }
+
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+
+    let flags = fcntl(fd, F_GETFL, 0)
+    _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+    let connRes = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+            connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+
+    if connRes == 0 {
+        return true
+    }
+    guard errno == EINPROGRESS else {
+        return false
+    }
+
+    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+    let pollRes = poll(&pfd, 1, timeoutMs)
+    guard pollRes > 0, (pfd.revents & Int16(POLLOUT)) != 0 else {
+        return false
+    }
+
+    var sockErr: Int32 = 0
+    var len = socklen_t(MemoryLayout<Int32>.size)
+    if getsockopt(fd, SOL_SOCKET, SO_ERROR, &sockErr, &len) == 0 && sockErr == 0 {
+        return true
+    }
+    return false
+}
+
+func localIPv4ForTarget(_ targetIP: String) -> String {
+    let targetOctets = targetIP.split(separator: ".")
+    let targetPrefix: String? = (targetOctets.count == 4)
+        ? "\(targetOctets[0]).\(targetOctets[1]).\(targetOctets[2])."
+        : nil
+
+    var candidates: [(name: String, ip: String)] = []
+    var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+    if getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr {
+        defer { freeifaddrs(firstAddr) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            let flags = Int32(current.pointee.ifa_flags)
+            if (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0,
+               let addr = current.pointee.ifa_addr,
+               addr.pointee.sa_family == UInt8(AF_INET) {
+                var sin = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in.self).pointee
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let ip = String(cString: buf)
+                    if !ip.isEmpty && ip != "0.0.0.0" {
+                        let name = String(cString: current.pointee.ifa_name)
+                        candidates.append((name: name, ip: ip))
+                    }
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+    }
+
+    if let prefix = targetPrefix, let match = candidates.first(where: { $0.ip.hasPrefix(prefix) }) {
+        return match.ip
+    }
+    if let en0Match = candidates.first(where: { $0.name == "en0" }) {
+        return en0Match.ip
+    }
+    if let anyMatch = candidates.first {
+        return anyMatch.ip
+    }
+
+    let en0 = runCommand("/usr/sbin/ipconfig", ["getifaddr", "en0"])
+    if en0.status == 0 && !en0.output.isEmpty {
+        return en0.output
+    }
+    return "127.0.0.1"
+}
+
+func isAWDLActive() -> Bool {
+    let res = runCommand("/sbin/ifconfig", ["awdl0"])
+    guard res.status == 0 else { return false }
+    return res.output.contains("status: active")
+}
+
+func toggleAWDLViaOsascript(enabled: Bool) -> (Bool, String) {
+    let cmd = enabled ? "/sbin/ifconfig awdl0 up" : "/sbin/ifconfig awdl0 down"
+    let script = "do shell script \"\(cmd)\" with administrator privileges"
+    let res = runCommand("/usr/bin/osascript", ["-e", script])
+    if res.status == 0 {
+        return (true, enabled ? "Đã bật lại AirDrop/AWDL." : "Đã tối ưu Wi-Fi (tắt tạm AWDL).")
+    } else {
+        return (false, res.output.isEmpty ? "Đã hủy tối ưu Wi-Fi." : res.output)
+    }
+}
+
+func extractSerialFromMDNSName(_ name: String) -> String? {
+    guard name.hasPrefix("adb-") else { return nil }
+    let rest = String(name.dropFirst(4))
+    if let dashIdx = rest.lastIndex(of: "-") {
+        let candidate = String(rest[..<dashIdx])
+        if !candidate.isEmpty {
+            return candidate
+        }
+    }
+    return nil
+}
+
+func splitHostPort(_ addr: String) -> (host: String, port: Int)? {
+    guard let colonIdx = addr.lastIndex(of: ":") else { return nil }
+    let host = String(addr[..<colonIdx])
+    let portStr = String(addr[addr.index(after: colonIdx)...])
+    guard let port = Int(portStr), !host.isEmpty else { return nil }
+    return (host, port)
+}
+
+func formatRelativeOrShortDate(_ iso: String) -> String {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime]
+    guard let date = f.date(from: iso) else { return iso }
+
+    let diff = Int(Date().timeIntervalSince(date))
+    if diff >= 0 && diff < 60 { return "vừa xong" }
+    if diff >= 60 && diff < 3600 { return "\(diff / 60) phút trước" }
+    if diff >= 3600 && diff < 86400 { return "\(diff / 3600) giờ trước" }
+
+    let out = DateFormatter()
+    out.dateFormat = "dd/MM HH:mm"
+    return out.string(from: date)
+}
+
+func isQualcommHardware(_ hardware: String) -> Bool {
+    let hw = hardware.lowercased()
+    return hw == "crosshatch" || hw == "blueline" || hw.contains("qcom") || hw.hasPrefix("sdm") || hw.hasPrefix("sm") || hw.hasPrefix("msm")
+}
+
+// MARK: - Device Discovery
+
+struct DeviceDetails {
+    let serial: String
+    let model: String
+    let androidVersion: String
+    let hardware: String
+    let wlanIP: String
+}
+
+func queryDeviceProps(target: String) -> DeviceDetails? {
+    let res = runCommand(adbPath, [
+        "-s", target, "shell",
+        "getprop ro.serialno; getprop ro.product.model; getprop ro.build.version.release; getprop ro.hardware; ip -f inet addr show wlan0 2>/dev/null | awk '/inet / {sub(/\\/.*/, \"\", $2); print $2; exit}'"
+    ])
+    guard res.status == 0 else { return nil }
+    let lines = res.output.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    let serial = lines.count > 0 ? lines[0] : ""
+    let model = lines.count > 1 ? lines[1] : ""
+    let androidVersion = lines.count > 2 ? lines[2] : ""
+    let hardware = lines.count > 3 ? lines[3] : ""
+    let wlanIP = lines.count > 4 ? lines[4] : ""
+    guard !serial.isEmpty else { return nil }
+    return DeviceDetails(serial: serial, model: model, androidVersion: androidVersion, hardware: hardware, wlanIP: wlanIP)
+}
+
+final class DeviceScanner: @unchecked Sendable {
+    private let store: HistoryStore
+    private let lock = NSLock()
+    private var probedTargets: Set<String> = []
+    private var targetSerialCache: [String: String] = [:]
+
+    init(store: HistoryStore) {
+        self.store = store
+    }
+
+    func resetProbeCache() {
+        lock.lock()
+        defer { lock.unlock() }
+        probedTargets.removeAll()
+    }
+
+    func scan(activeModes: [String: ConnectionMode]) -> [DisplayDevice] {
+        var history = store.load()
+        let devicesRes = runCommand(adbPath, ["devices", "-l"])
+        let mdnsRes = runCommand(adbPath, ["mdns", "services"])
+
+        struct WifiCandidate {
+            var target: String
+            var ip: String
+            var port: Int
+            var transport: TransportKind
+            var needsConnect: Bool
+        }
+
+        struct LiveBucket {
+            var serial: String
+            var model: String = ""
+            var ip: String = ""
+            var port: Int = 0
+            var usbTarget: String?
+            var wifi: WifiCandidate?
+        }
+
+        var buckets: [String: LiveBucket] = [:]
+        var unknownConnectedTargets: [(target: String, modelHint: String, ip: String, port: Int, transport: TransportKind)] = []
+
+        func mergeWifi(_ serial: String, modelHint: String, cand: WifiCandidate) {
+            var b = buckets[serial] ?? LiveBucket(serial: serial)
+            if b.model.isEmpty && !modelHint.isEmpty { b.model = modelHint }
+            if b.ip.isEmpty && !cand.ip.isEmpty { b.ip = cand.ip }
+            if b.port == 0 && cand.port > 0 { b.port = cand.port }
+
+            if let existing = b.wifi {
+                if cand.transport.rawValue < existing.transport.rawValue {
+                    b.wifi = cand
+                } else if cand.transport == existing.transport && !cand.needsConnect && existing.needsConnect {
+                    b.wifi = cand
+                }
+            } else {
+                b.wifi = cand
+            }
+            buckets[serial] = b
+        }
+
+        func mergeUSB(_ serial: String, modelHint: String, target: String, wlanIP: String) {
+            var b = buckets[serial] ?? LiveBucket(serial: serial)
+            b.usbTarget = target
+            if b.model.isEmpty && !modelHint.isEmpty { b.model = modelHint }
+            if b.ip.isEmpty && !wlanIP.isEmpty { b.ip = wlanIP }
+            buckets[serial] = b
+        }
+
+        // 1. Parse `adb devices -l`
+        if devicesRes.status == 0 {
+            for line in devicesRes.output.split(whereSeparator: \.isNewline) {
+                let raw = String(line).trimmingCharacters(in: .whitespaces)
+                if raw.isEmpty || raw.hasPrefix("List of devices") || raw.hasPrefix("*") { continue }
+                let fields = raw.split(whereSeparator: \.isWhitespace).map(String.init)
+                guard fields.count >= 2, fields[1] == "device" else { continue }
+                let id = fields[0]
+
+                var modelHint = ""
+                for f in fields.dropFirst(2) {
+                    if f.hasPrefix("model:") {
+                        modelHint = String(f.dropFirst(6)).replacingOccurrences(of: "_", with: " ")
+                    }
+                }
+
+                var transport: TransportKind = .usb
+                var ip = ""
+                var port = 0
+                var serialFromID: String?
+
+                if id.hasPrefix("adb-") {
+                    transport = .tls
+                    serialFromID = extractSerialFromMDNSName(id)
+                } else if let hp = splitHostPort(id) {
+                    ip = hp.host
+                    port = hp.port
+                    transport = (port == 5555) ? .tcpip : .tls
+                } else {
+                    transport = .usb
+                    serialFromID = id
+                }
+
+                lock.lock()
+                let cachedSerial = targetSerialCache[id]
+                let alreadyProbed = probedTargets.contains(id)
+                if !alreadyProbed {
+                    probedTargets.insert(id)
+                }
+                lock.unlock()
+
+                var probedWlanIP = ""
+                if !alreadyProbed {
+                    if let props = queryDeviceProps(target: id) {
+                        lock.lock()
+                        targetSerialCache[id] = props.serial
+                        lock.unlock()
+                        probedWlanIP = props.wlanIP
+                        let resolvedIP = ip.isEmpty ? props.wlanIP : ip
+                        store.upsertDevice(
+                            serial: props.serial,
+                            model: props.model,
+                            androidVersion: props.androidVersion,
+                            hardware: props.hardware,
+                            ip: resolvedIP,
+                            port: port,
+                            transport: transport.label
+                        )
+                        history = store.load()
+                        serialFromID = props.serial
+                        modelHint = props.model
+                    }
+                } else if let cached = cachedSerial {
+                    serialFromID = cached
+                }
+
+                if serialFromID == nil && !ip.isEmpty {
+                    if let savedMatch = history.devices.first(where: { $0.lastIP == ip }) {
+                        serialFromID = savedMatch.serial
+                    }
+                }
+
+                if let resolvedSerial = serialFromID {
+                    if transport == .usb {
+                        mergeUSB(resolvedSerial, modelHint: modelHint, target: id, wlanIP: probedWlanIP)
+                    } else {
+                        mergeWifi(
+                            resolvedSerial,
+                            modelHint: modelHint,
+                            cand: WifiCandidate(target: id, ip: ip, port: port, transport: transport, needsConnect: false)
+                        )
+                    }
+                } else {
+                    unknownConnectedTargets.append((id, modelHint, ip, port, transport))
+                }
+            }
+        }
+
+        // 2. Parse `adb mdns services`
+        if mdnsRes.status == 0 {
+            for line in mdnsRes.output.split(whereSeparator: \.isNewline) {
+                let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
+                guard fields.count >= 3 else { continue }
+                let svcName = fields[0]
+                let svcType = fields[1]
+                let addr = fields[2]
+                guard svcType.hasPrefix("_adb-tls-connect._tcp") else { continue }
+                guard let serial = extractSerialFromMDNSName(svcName),
+                      let hp = splitHostPort(addr) else { continue }
+
+                mergeWifi(
+                    serial,
+                    modelHint: "",
+                    cand: WifiCandidate(target: addr, ip: hp.host, port: hp.port, transport: .tls, needsConnect: true)
+                )
+            }
+        }
+
+        // 3. Fast TCP check (:5555 or saved tcpip port) for saved devices not yet matched on Wi-Fi
+        for saved in history.devices {
+            let existingWifi = buckets[saved.serial]?.wifi
+            if existingWifi != nil || saved.lastIP.isEmpty {
+                continue
+            }
+            var portsToCheck = [5555]
+            if saved.lastTransport.lowercased().contains("tcp") && saved.lastPort > 0 && saved.lastPort != 5555 {
+                portsToCheck.append(saved.lastPort)
+            }
+            for port in portsToCheck {
+                if checkTCPOpen(host: saved.lastIP, port: port, timeoutMs: 250) {
+                    mergeWifi(
+                        saved.serial,
+                        modelHint: saved.model,
+                        cand: WifiCandidate(
+                            target: "\(saved.lastIP):\(port)",
+                            ip: saved.lastIP,
+                            port: port,
+                            transport: (port == 5555) ? .tcpip : .tls,
+                            needsConnect: true
+                        )
+                    )
+                    break
+                }
+            }
+        }
+
+        // 4. Merge saved and live buckets
+        var result: [DisplayDevice] = []
+        var seenSerials: Set<String> = []
+
+        for saved in history.devices {
+            seenSerials.insert(saved.serial)
+            let b = buckets[saved.serial]
+            let resolvedIP = (b?.wifi?.ip.isEmpty == false ? b?.wifi?.ip : nil)
+                ?? (b?.ip.isEmpty == false ? b?.ip : nil)
+                ?? saved.lastIP
+            let resolvedPort = (b?.wifi?.port ?? 0) > 0 ? (b?.wifi?.port ?? saved.lastPort) : saved.lastPort
+
+            result.append(DisplayDevice(
+                serial: saved.serial,
+                model: (b?.model.isEmpty == false ? b?.model : nil) ?? saved.model,
+                androidVersion: saved.androidVersion,
+                hardware: saved.hardware,
+                ip: resolvedIP,
+                port: resolvedPort,
+                usbTarget: b?.usbTarget,
+                wifiTarget: b?.wifi?.target,
+                wifiNeedsConnect: b?.wifi?.needsConnect ?? true,
+                wifiTransport: b?.wifi?.transport ?? .offline,
+                lastSeen: saved.lastSeen,
+                pairedVia: saved.pairedVia,
+                isSaved: true,
+                activeMode: activeModes[saved.serial]
+            ))
+        }
+
+        for (serial, b) in buckets where !seenSerials.contains(serial) {
+            result.append(DisplayDevice(
+                serial: serial,
+                model: b.model.isEmpty ? serial : b.model,
+                androidVersion: "",
+                hardware: "",
+                ip: (b.wifi?.ip.isEmpty == false ? b.wifi?.ip : nil) ?? b.ip,
+                port: b.wifi?.port ?? b.port,
+                usbTarget: b.usbTarget,
+                wifiTarget: b.wifi?.target,
+                wifiNeedsConnect: b.wifi?.needsConnect ?? true,
+                wifiTransport: b.wifi?.transport ?? .offline,
+                lastSeen: "",
+                pairedVia: "adb",
+                isSaved: false,
+                activeMode: activeModes[serial]
+            ))
+        }
+
+        for unk in unknownConnectedTargets {
+            result.append(DisplayDevice(
+                serial: unk.target,
+                model: unk.modelHint.isEmpty ? unk.target : unk.modelHint,
+                androidVersion: "",
+                hardware: "",
+                ip: unk.ip,
+                port: unk.port,
+                usbTarget: unk.transport == .usb ? unk.target : nil,
+                wifiTarget: unk.transport != .usb ? unk.target : nil,
+                wifiNeedsConnect: false,
+                wifiTransport: unk.transport != .usb ? unk.transport : .offline,
+                lastSeen: "",
+                pairedVia: "adb",
+                isSaved: false,
+                activeMode: activeModes[unk.target]
+            ))
+        }
+
+        result.sort { a, b in
+            if a.isOnline != b.isOnline {
+                return a.isOnline && !b.isOnline
+            }
+            if a.lastSeen != b.lastSeen {
+                return a.lastSeen > b.lastSeen
+            }
+            return a.model.localizedCaseInsensitiveCompare(b.model) == .orderedAscending
+        }
+
+        return result
+    }
+}

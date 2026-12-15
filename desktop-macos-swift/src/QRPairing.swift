@@ -1,0 +1,505 @@
+import AppKit
+import CoreImage
+import Foundation
+
+func makeQRCardImage(payload: String, cardSize: CGFloat = 280, padding: CGFloat = 20) -> NSImage? {
+    guard let data = payload.data(using: .utf8),
+          let filter = CIFilter(name: "CIQRCodeGenerator") else {
+        return nil
+    }
+    filter.setValue(data, forKey: "inputMessage")
+    filter.setValue("M", forKey: "inputCorrectionLevel")
+
+    guard let outputImage = filter.outputImage else { return nil }
+    let context = CIContext(options: nil)
+    guard let cgQR = context.createCGImage(outputImage, from: outputImage.extent) else {
+        return nil
+    }
+
+    let size = NSSize(width: cardSize, height: cardSize)
+    let cardImage = NSImage(size: size)
+    cardImage.lockFocus()
+    defer { cardImage.unlockFocus() }
+
+    NSColor.white.setFill()
+    NSBezierPath(rect: NSRect(origin: .zero, size: size)).fill()
+
+    let drawSize = cardSize - (padding * 2)
+    let drawRect = NSRect(x: padding, y: padding, width: drawSize, height: drawSize)
+    if let nsCtx = NSGraphicsContext.current {
+        nsCtx.imageInterpolation = .none
+        nsCtx.cgContext.interpolationQuality = .none
+        nsCtx.cgContext.draw(cgQR, in: drawRect)
+    }
+    return cardImage
+}
+
+private final class QRPairingSessionState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _sessionID: Int = 0
+    private var _serviceName: String = ""
+    private var _password: String = ""
+    private var _attemptInProgress: Bool = false
+    private var _sessionFinished: Bool = false
+
+    func reset() -> (sessionID: Int, serviceName: String, password: String, payload: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        _sessionID += 1
+        _serviceName = "studio-" + randomAlnum(10)
+        _password = randomAlnum(12)
+        _attemptInProgress = false
+        _sessionFinished = false
+        let payload = "WIFI:T:ADB;S:\(_serviceName);P:\(_password);;"
+        return (_sessionID, _serviceName, _password, payload)
+    }
+
+    func snapshot() -> (sessionID: Int, serviceName: String, password: String, busy: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (_sessionID, _serviceName, _password, _attemptInProgress || _sessionFinished)
+    }
+
+    func tryBeginAttempt(for sessionID: Int) -> (serviceName: String, password: String)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard sessionID == _sessionID, !_attemptInProgress, !_sessionFinished else { return nil }
+        _attemptInProgress = true
+        return (_serviceName, _password)
+    }
+
+    func finishAttempt(for sessionID: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard sessionID == _sessionID else { return }
+        _attemptInProgress = false
+        _sessionFinished = true
+    }
+
+    func isCurrent(_ sessionID: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessionID == _sessionID
+    }
+}
+
+final class QRPairingWindowController: NSObject, NSWindowDelegate {
+    private let store: HistoryStore
+    private let state = QRPairingSessionState()
+    private var window: NSWindow!
+    private var qrImageView: NSImageView!
+    private var spinner: NSProgressIndicator!
+    private var statusLabel: NSTextField!
+    private var refreshButton: NSButton!
+    private var manualButton: NSButton!
+    private var closeButton: NSButton!
+    private var pollingActive = true
+    private var completed = false
+
+    var onPairedSuccess: ((String, String) -> Void)?
+    var onCancelled: (() -> Void)?
+
+    init(store: HistoryStore) {
+        self.store = store
+        super.init()
+        buildWindow()
+        startNewSession()
+        startPolling()
+    }
+
+    func show() {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func close() {
+        pollingActive = false
+        window.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        pollingActive = false
+        if !completed {
+            onCancelled?()
+        }
+    }
+
+    private func buildWindow() {
+        let winSize = NSSize(width: 420, height: 520)
+        window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: winSize),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Ghép nối QR"
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.center()
+
+        let bg = NSVisualEffectView(frame: NSRect(origin: .zero, size: winSize))
+        bg.material = .underWindowBackground
+        bg.blendingMode = .behindWindow
+        bg.state = .active
+        window.contentView = bg
+
+        let iconView = NSImageView()
+        if let sym = NSImage(systemSymbolName: "qrcode.viewfinder", accessibilityDescription: nil) {
+            iconView.image = sym
+            iconView.contentTintColor = .controlAccentColor
+        }
+        iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 22, weight: .medium)
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        let titleLabel = NSTextField(labelWithString: "Quét mã QR để thêm thiết bị")
+        titleLabel.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
+        titleLabel.alignment = .center
+
+        let headerRow = NSStackView(views: [iconView, titleLabel])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 8
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let guideLabel = NSTextField(wrappingLabelWithString: "Cài đặt → Hệ thống → Tùy chọn nhà phát triển → Gỡ lỗi không dây → Ghép nối thiết bị bằng mã QR")
+        guideLabel.font = NSFont.systemFont(ofSize: 12)
+        guideLabel.textColor = .secondaryLabelColor
+        guideLabel.alignment = .center
+        guideLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let qrContainer = NSView()
+        qrContainer.wantsLayer = true
+        qrContainer.layer?.backgroundColor = NSColor.white.cgColor
+        qrContainer.layer?.cornerRadius = 16
+        qrContainer.layer?.shadowColor = NSColor.black.cgColor
+        qrContainer.layer?.shadowOpacity = 0.16
+        qrContainer.layer?.shadowRadius = 12
+        qrContainer.layer?.shadowOffset = NSSize(width: 0, height: -4)
+        qrContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        qrImageView = NSImageView()
+        qrImageView.imageScaling = .scaleProportionallyUpOrDown
+        qrImageView.translatesAutoresizingMaskIntoConstraints = false
+        qrContainer.addSubview(qrImageView)
+
+        spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+
+        statusLabel = NSTextField(wrappingLabelWithString: "Đang chờ thiết bị quét mã QR...")
+        statusLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        statusLabel.textColor = .labelColor
+        statusLabel.alignment = .left
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let statusStack = NSStackView(views: [spinner, statusLabel])
+        statusStack.orientation = .horizontal
+        statusStack.alignment = .centerY
+        statusStack.spacing = 8
+        statusStack.translatesAutoresizingMaskIntoConstraints = false
+
+        refreshButton = NSButton(title: "Tạo mã mới", target: self, action: #selector(onRefreshClicked))
+        refreshButton.bezelStyle = .rounded
+
+        manualButton = NSButton(title: "Nhập mã 6 số", target: self, action: #selector(onManualClicked))
+        manualButton.bezelStyle = .rounded
+
+        closeButton = NSButton(title: "Đóng", target: self, action: #selector(onCloseClicked))
+        closeButton.bezelStyle = .rounded
+        closeButton.keyEquivalent = "\u{1b}"
+
+        let buttonStack = NSStackView(views: [refreshButton, manualButton, closeButton])
+        buttonStack.orientation = .horizontal
+        buttonStack.distribution = .fillEqually
+        buttonStack.spacing = 10
+        buttonStack.translatesAutoresizingMaskIntoConstraints = false
+
+        bg.addSubview(headerRow)
+        bg.addSubview(guideLabel)
+        bg.addSubview(qrContainer)
+        bg.addSubview(statusStack)
+        bg.addSubview(buttonStack)
+
+        NSLayoutConstraint.activate([
+            headerRow.topAnchor.constraint(equalTo: bg.topAnchor, constant: 34),
+            headerRow.centerXAnchor.constraint(equalTo: bg.centerXAnchor),
+
+            guideLabel.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 10),
+            guideLabel.leadingAnchor.constraint(equalTo: bg.leadingAnchor, constant: 26),
+            guideLabel.trailingAnchor.constraint(equalTo: bg.trailingAnchor, constant: -26),
+
+            qrContainer.topAnchor.constraint(equalTo: guideLabel.bottomAnchor, constant: 18),
+            qrContainer.centerXAnchor.constraint(equalTo: bg.centerXAnchor),
+            qrContainer.widthAnchor.constraint(equalToConstant: 280),
+            qrContainer.heightAnchor.constraint(equalToConstant: 280),
+
+            qrImageView.topAnchor.constraint(equalTo: qrContainer.topAnchor),
+            qrImageView.bottomAnchor.constraint(equalTo: qrContainer.bottomAnchor),
+            qrImageView.leadingAnchor.constraint(equalTo: qrContainer.leadingAnchor),
+            qrImageView.trailingAnchor.constraint(equalTo: qrContainer.trailingAnchor),
+
+            statusStack.topAnchor.constraint(equalTo: qrContainer.bottomAnchor, constant: 18),
+            statusStack.leadingAnchor.constraint(equalTo: bg.leadingAnchor, constant: 28),
+            statusStack.trailingAnchor.constraint(equalTo: bg.trailingAnchor, constant: -28),
+
+            buttonStack.leadingAnchor.constraint(equalTo: bg.leadingAnchor, constant: 24),
+            buttonStack.trailingAnchor.constraint(equalTo: bg.trailingAnchor, constant: -24),
+            buttonStack.bottomAnchor.constraint(equalTo: bg.bottomAnchor, constant: -20),
+        ])
+    }
+
+    private func startNewSession() {
+        let session = state.reset()
+        qrImageView.image = makeQRCardImage(payload: session.payload)
+        setStatus("Đang chờ thiết bị quét mã QR...", color: .labelColor, spinning: true)
+    }
+
+    private func setStatus(_ text: String, color: NSColor, spinning: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.statusLabel.stringValue = text
+            self.statusLabel.textColor = color
+            if spinning {
+                self.spinner.startAnimation(nil)
+            } else {
+                self.spinner.stopAnimation(nil)
+            }
+        }
+    }
+
+    private func startPolling() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            _ = runCommand(adbPath, ["start-server"])
+            while let self, self.pollingActive {
+                let snap = self.state.snapshot()
+                if !snap.busy {
+                    let res = runCommand(adbPath, ["mdns", "services"])
+                    if res.status == 0 {
+                        for line in res.output.split(whereSeparator: \.isNewline) {
+                            let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
+                            guard fields.count >= 3 else { continue }
+                            let svcName = fields[0]
+                            let svcType = fields[1]
+                            let addr = fields[2]
+
+                            let nameMatches = (svcName == snap.serviceName || svcName.hasPrefix(snap.serviceName + "."))
+                            let typeMatches = svcType.hasPrefix("_adb-tls-pairing._tcp")
+                            if nameMatches && typeMatches {
+                                if let active = self.state.tryBeginAttempt(for: snap.sessionID) {
+                                    self.handlePairing(sessionID: snap.sessionID, addr: addr, password: active.password, pairedVia: "qr")
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+        }
+    }
+
+    private func handlePairing(sessionID: Int, addr: String, password: String, pairedVia: String) {
+        setStatus("Đã tìm thấy thiết bị tại \(addr), đang ghép nối...", color: .labelColor, spinning: true)
+        let pairRes = runCommand(adbPath, ["pair", addr, password])
+        let pairedOK = (pairRes.status == 0) || pairRes.output.localizedCaseInsensitiveContains("Successfully paired")
+
+        guard state.isCurrent(sessionID) else { return }
+        state.finishAttempt(for: sessionID)
+
+        if pairedOK {
+            let pairedIP = splitHostPort(addr)?.host ?? ""
+            setStatus("Ghép nối thành công! Đang lấy thông tin thiết bị...", color: .systemGreen, spinning: true)
+
+            let conn = connectAndRecord(pairedIP: pairedIP, pairedVia: pairedVia)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.completed = true
+                self.pollingActive = false
+                let cb = self.onPairedSuccess
+                self.window.close()
+                cb?(conn.serial, conn.target)
+            }
+        } else {
+            let errText = pairRes.output.isEmpty ? "adb pair trả về mã \(pairRes.status)" : pairRes.output
+            setStatus("Ghép nối thất bại: \(errText). Bấm \"Tạo mã mới\" để thử lại.", color: .systemRed, spinning: false)
+        }
+    }
+
+    private func connectAndRecord(pairedIP: String, pairedVia: String) -> (serial: String, target: String) {
+        let deadline = Date().addingTimeInterval(4.5)
+        var foundAddr = ""
+        var foundSerialFromMDNS = ""
+
+        while Date() < deadline {
+            let mdnsRes = runCommand(adbPath, ["mdns", "services"])
+            if mdnsRes.status == 0 {
+                for line in mdnsRes.output.split(whereSeparator: \.isNewline) {
+                    let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
+                    guard fields.count >= 3 else { continue }
+                    let svcName = fields[0]
+                    let svcType = fields[1]
+                    let connectAddr = fields[2]
+                    guard svcType.hasPrefix("_adb-tls-connect._tcp") else { continue }
+                    if pairedIP.isEmpty || connectAddr.hasPrefix(pairedIP + ":") {
+                        foundAddr = connectAddr
+                        foundSerialFromMDNS = extractSerialFromMDNSName(svcName) ?? ""
+                        break
+                    }
+                }
+            }
+            if !foundAddr.isEmpty { break }
+            Thread.sleep(forTimeInterval: 0.4)
+        }
+
+        var activeTarget = foundAddr
+        if !foundAddr.isEmpty {
+            _ = runCommand(adbPath, ["connect", foundAddr])
+        }
+
+        var resolvedSerial = foundSerialFromMDNS
+        var resolvedModel = ""
+        var resolvedAndroid = ""
+        var resolvedHardware = ""
+
+        if !activeTarget.isEmpty, let props = queryDeviceProps(target: activeTarget) {
+            resolvedSerial = props.serial
+            resolvedModel = props.model
+            resolvedAndroid = props.androidVersion
+            resolvedHardware = props.hardware
+        } else if !foundSerialFromMDNS.isEmpty {
+            let devRes = runCommand(adbPath, ["devices"])
+            for line in devRes.output.split(whereSeparator: \.isNewline) {
+                let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
+                if fields.count >= 2 && fields[1] == "device" && fields[0].contains(foundSerialFromMDNS) {
+                    activeTarget = fields[0]
+                    if let props = queryDeviceProps(target: activeTarget) {
+                        resolvedSerial = props.serial
+                        resolvedModel = props.model
+                        resolvedAndroid = props.androidVersion
+                        resolvedHardware = props.hardware
+                    }
+                    break
+                }
+            }
+        }
+
+        let hp = splitHostPort(foundAddr)
+        if !resolvedSerial.isEmpty {
+            store.upsertDevice(
+                serial: resolvedSerial,
+                model: resolvedModel,
+                androidVersion: resolvedAndroid,
+                hardware: resolvedHardware,
+                ip: hp?.host ?? pairedIP,
+                port: hp?.port ?? 0,
+                transport: "Wi-Fi TLS",
+                pairedVia: pairedVia
+            )
+        }
+        return (resolvedSerial, activeTarget)
+    }
+
+    @objc private func onRefreshClicked() {
+        startNewSession()
+    }
+
+    @objc private func onManualClicked() {
+        let alert = NSAlert()
+        alert.messageText = "Nhập mã ghép nối 6 số"
+        alert.informativeText = "Mở Wireless debugging → Pair device with pairing code trên điện thoại.\nNhập mã 6 số (có thể ghi thêm cổng hoặc ip:cổng phía sau, vd: 123456 hoặc 123456 37891):"
+        alert.addButton(withTitle: "Ghép nối")
+        alert.addButton(withTitle: "Hủy")
+
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        input.placeholderString = "Ví dụ: 123456"
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+
+        let response = alert.runModal()
+        guard response == .alertFirstButtonReturn else { return }
+
+        let raw = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = raw.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard let code = parts.first, !code.isEmpty else { return }
+
+        setStatus("Đang ghép nối bằng mã 6 số...", color: .labelColor, spinning: true)
+        manualButton.isEnabled = false
+        refreshButton.isEnabled = false
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            var pairAddr = ""
+            if parts.count >= 2 {
+                let second = parts[1]
+                if second.contains(":") {
+                    pairAddr = second
+                } else {
+                    let mdns = runCommand(adbPath, ["mdns", "services"])
+                    var discoveredIP = ""
+                    for line in mdns.output.split(whereSeparator: \.isNewline) {
+                        let f = line.split(whereSeparator: \.isWhitespace).map(String.init)
+                        if f.count >= 3, f[1].hasPrefix("_adb-tls-pairing._tcp"), let hp = splitHostPort(f[2]) {
+                            discoveredIP = hp.host
+                            break
+                        }
+                    }
+                    if discoveredIP.isEmpty {
+                        discoveredIP = self.store.load().devices.first?.lastIP ?? ""
+                    }
+                    if !discoveredIP.isEmpty {
+                        pairAddr = "\(discoveredIP):\(second)"
+                    }
+                }
+            } else {
+                let mdns = runCommand(adbPath, ["mdns", "services"])
+                for line in mdns.output.split(whereSeparator: \.isNewline) {
+                    let f = line.split(whereSeparator: \.isWhitespace).map(String.init)
+                    if f.count >= 3, f[1].hasPrefix("_adb-tls-pairing._tcp") {
+                        pairAddr = f[2]
+                        break
+                    }
+                }
+            }
+
+            guard !pairAddr.isEmpty else {
+                DispatchQueue.main.async {
+                    self.manualButton.isEnabled = true
+                    self.refreshButton.isEnabled = true
+                    self.setStatus("Không tự dò được cổng pairing. Hãy nhập dạng: <mã 6 số> <cổng>", color: .systemRed, spinning: false)
+                }
+                return
+            }
+
+            let pairRes = runCommand(adbPath, ["pair", pairAddr, code])
+            let pairedOK = (pairRes.status == 0) || pairRes.output.localizedCaseInsensitiveContains("Successfully paired")
+            if pairedOK {
+                let pairedIP = splitHostPort(pairAddr)?.host ?? ""
+                let conn = self.connectAndRecord(pairedIP: pairedIP, pairedVia: "code")
+                DispatchQueue.main.async {
+                    self.manualButton.isEnabled = true
+                    self.refreshButton.isEnabled = true
+                    self.completed = true
+                    self.pollingActive = false
+                    let cb = self.onPairedSuccess
+                    self.window.close()
+                    cb?(conn.serial, conn.target)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self.manualButton.isEnabled = true
+                    self.refreshButton.isEnabled = true
+                    let msg = pairRes.output.isEmpty ? "Mã lỗi \(pairRes.status)" : pairRes.output
+                    self.setStatus("Ghép nối thất bại: \(msg)", color: .systemRed, spinning: false)
+                }
+            }
+        }
+    }
+
+    @objc private func onCloseClicked() {
+        pollingActive = false
+        window.close()
+    }
+}

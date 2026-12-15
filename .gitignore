@@ -1,0 +1,24 @@
+# Build outputs & binaries
+target/
+build/
+dist/
+*.apk
+*.ap_
+*.class
+*.dex
+*.o
+*.a
+*.exe
+
+# Keys & credentials
+*.keystore
+*.jks
+*.pem
+*.key
+*adbkey*
+.env
+
+# OS & editor artifacts
+.DS_Store
+*.swp
+*.log

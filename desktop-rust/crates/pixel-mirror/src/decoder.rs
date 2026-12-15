@@ -1,0 +1,454 @@
+use openh264::decoder::Decoder;
+use openh264::formats::YUVSource;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuPreference {
+    Auto,
+    Discrete,
+    Integrated,
+    CpuOnly,
+}
+
+impl GpuPreference {
+    pub fn from_str_pref(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "discrete" | "dgpu" => Self::Discrete,
+            "integrated" | "igpu" | "onboard" => Self::Integrated,
+            "cpu" | "cpuonly" => Self::CpuOnly,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Discrete => "discrete",
+            Self::Integrated => "integrated",
+            Self::CpuOnly => "cpu",
+        }
+    }
+
+    pub fn label_vi(&self) -> &'static str {
+        match self {
+            Self::Auto => "Tự động (Ưu tiên GPU rời)",
+            Self::Discrete => "Card rời (dGPU)",
+            Self::Integrated => "Card onboard (iGPU)",
+            Self::CpuOnly => "CPU OpenH264",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    Nv12,
+    I420,
+}
+
+impl PixelFormat {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Nv12 => "NV12",
+            Self::I420 => "I420",
+        }
+    }
+}
+
+pub struct DecodedFrame {
+    pub width: usize,
+    pub height: usize,
+    pub format: PixelFormat,
+    pub full_range: bool,
+    pub y_plane: Vec<u8>,
+    pub uv_plane: Vec<u8>, // NV12 interleaved UV OR I420 U plane
+    pub v_plane: Vec<u8>,  // Empty for NV12; V plane for I420
+    pub seq_id: u64,
+}
+
+impl DecodedFrame {
+    pub fn new_empty() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            format: PixelFormat::Nv12,
+            full_range: false,
+            y_plane: Vec::new(),
+            uv_plane: Vec::new(),
+            v_plane: Vec::new(),
+            seq_id: 0,
+        }
+    }
+
+    pub fn sample_non_black_luma(&self, max_samples: usize) -> u64 {
+        if self.y_plane.is_empty() || max_samples == 0 {
+            return 0;
+        }
+        let step = (self.y_plane.len() / max_samples).max(1);
+        self.y_plane
+            .iter()
+            .step_by(step)
+            .take(max_samples)
+            .filter(|&&y| y > 20)
+            .count() as u64
+    }
+}
+
+/// Copies a strided 2D image plane row-by-row into a tightly packed `dst` buffer.
+pub(crate) fn copy_plane_tight(
+    src: &[u8],
+    src_stride: usize,
+    row_bytes: usize,
+    rows: usize,
+    dst: &mut Vec<u8>,
+) {
+    let total = row_bytes.saturating_mul(rows);
+    if dst.len() != total {
+        dst.resize(total, 0);
+    }
+    if total == 0 {
+        return;
+    }
+    if src_stride == row_bytes && src.len() >= total {
+        dst.copy_from_slice(&src[..total]);
+        return;
+    }
+    for r in 0..rows {
+        let s_off = r.saturating_mul(src_stride);
+        let d_off = r.saturating_mul(row_bytes);
+        if s_off + row_bytes <= src.len() {
+            dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+        }
+    }
+}
+
+/// Splits an Annex-B byte stream (3-byte `00 00 01` or 4-byte `00 00 00 01` start codes) into NAL unit slices.
+pub(crate) fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut nals = Vec::new();
+    let len = data.len();
+    let mut i = 0usize;
+    let mut nal_start: Option<usize> = None;
+
+    while i + 2 < len {
+        if data[i] == 0 && data[i + 1] == 0 {
+            let sc_len = if data[i + 2] == 1 {
+                Some(3)
+            } else if i + 3 < len && data[i + 2] == 0 && data[i + 3] == 1 {
+                Some(4)
+            } else {
+                None
+            };
+            if let Some(sc) = sc_len {
+                if let Some(prev) = nal_start {
+                    let mut end = i;
+                    while end > prev && data[end - 1] == 0 {
+                        end -= 1;
+                    }
+                    if end > prev {
+                        nals.push(&data[prev..end]);
+                    }
+                }
+                i += sc;
+                nal_start = Some(i);
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(prev) = nal_start {
+        if prev < len {
+            nals.push(&data[prev..len]);
+        }
+    }
+    nals
+}
+
+enum BackendEngine {
+    #[cfg(target_os = "macos")]
+    VideoToolbox(crate::decoder_vt::VideoToolboxDecoder),
+    #[cfg(target_os = "linux")]
+    LinuxHw(crate::decoder_linux::LinuxHwDecoder),
+    #[cfg(target_os = "windows")]
+    WinMfHw(crate::decoder_win::WinMfHwDecoder),
+    OpenH264(Decoder),
+}
+
+pub struct H264Decoder {
+    inner: Mutex<BackendEngine>,
+    fallback_sw: Mutex<Option<Decoder>>,
+    latest: Mutex<Option<DecodedFrame>>,
+    recycled: Mutex<Option<DecodedFrame>>,
+    frame_counter: AtomicU64,
+    total_decode_us: AtomicU64,
+    video_w: AtomicI32,
+    video_h: AtomicI32,
+    backend_desc: Mutex<String>,
+    hw_active: std::sync::atomic::AtomicBool,
+    cached_sps_pps: Mutex<(Vec<u8>, Vec<u8>)>,
+    latest_format: Mutex<PixelFormat>,
+}
+
+impl H264Decoder {
+    pub fn new(pref: GpuPreference) -> Result<Self, String> {
+        let mut engine: Option<(BackendEngine, String, bool)> = None;
+
+        if pref != GpuPreference::CpuOnly {
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(vt) = crate::decoder_vt::VideoToolboxDecoder::new(pref) {
+                    let desc = vt.backend_label();
+                    let hw = vt.is_hardware_accelerated();
+                    engine = Some((BackendEngine::VideoToolbox(vt), desc, hw));
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if let Ok(lh) = crate::decoder_linux::LinuxHwDecoder::try_new(pref) {
+                    let desc = lh.backend_label();
+                    engine = Some((BackendEngine::LinuxHw(lh), desc, true));
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(wh) = crate::decoder_win::WinMfHwDecoder::try_new(pref) {
+                    let desc = wh.backend_label();
+                    engine = Some((BackendEngine::WinMfHw(wh), desc, true));
+                }
+            }
+        }
+
+        let (chosen_engine, desc, hw) = match engine {
+            Some(v) => v,
+            None => {
+                let sw = Decoder::new().map_err(|e| format!("OpenH264 init failed: {e}"))?;
+                (BackendEngine::OpenH264(sw), "OpenH264 SIMD (CPU -> GPU YUV Shader)".to_string(), false)
+            }
+        };
+
+        Ok(Self {
+            inner: Mutex::new(chosen_engine),
+            fallback_sw: Mutex::new(None),
+            latest: Mutex::new(None),
+            recycled: Mutex::new(None),
+            frame_counter: AtomicU64::new(0),
+            total_decode_us: AtomicU64::new(0),
+            video_w: AtomicI32::new(0),
+            video_h: AtomicI32::new(0),
+            backend_desc: Mutex::new(desc),
+            hw_active: std::sync::atomic::AtomicBool::new(hw),
+            cached_sps_pps: Mutex::new((Vec::new(), Vec::new())),
+            latest_format: Mutex::new(if hw { PixelFormat::Nv12 } else { PixelFormat::I420 }),
+        })
+    }
+
+    pub fn backend_label(&self) -> String {
+        self.backend_desc.lock().unwrap().clone()
+    }
+
+    pub fn is_hardware_accelerated(&self) -> bool {
+        self.hw_active.load(Ordering::Relaxed)
+    }
+
+    pub fn current_video_dims(&self) -> (i32, i32) {
+        (
+            self.video_w.load(Ordering::Relaxed),
+            self.video_h.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn total_decoded_frames(&self) -> u64 {
+        self.frame_counter.load(Ordering::Relaxed)
+    }
+
+    pub fn avg_decode_us(&self) -> u64 {
+        let count = self.frame_counter.load(Ordering::Relaxed);
+        if count == 0 {
+            0
+        } else {
+            self.total_decode_us.load(Ordering::Relaxed) / count
+        }
+    }
+
+    pub fn latest_pixel_format(&self) -> PixelFormat {
+        *self.latest_format.lock().unwrap()
+    }
+
+    pub fn decode_annexb(&self, annexb: &[u8]) -> Result<bool, String> {
+        if annexb.len() < 4 {
+            return Ok(false);
+        }
+
+        // Cache SPS/PPS so if an engine needs to hot-fallback to OpenH264 mid-stream, it has parameter sets.
+        {
+            let mut g = self.cached_sps_pps.lock().unwrap();
+            for nal in split_annexb_nals(annexb) {
+                if !nal.is_empty() {
+                    match nal[0] & 0x1F {
+                        7 => g.0 = nal.to_vec(),
+                        8 => g.1 = nal.to_vec(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut frame = self
+            .recycled
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(DecodedFrame::new_empty);
+
+        let t0 = Instant::now();
+        let mut engine = self.inner.lock().unwrap();
+
+        let decode_res: Result<bool, String> = match &mut *engine {
+            #[cfg(target_os = "macos")]
+            BackendEngine::VideoToolbox(vt) => {
+                let r = vt.decode_annexb(annexb, &mut frame);
+                if vt.did_verify_hw() {
+                    self.hw_active.store(vt.is_hardware_accelerated(), Ordering::Relaxed);
+                    *self.backend_desc.lock().unwrap() = vt.backend_label();
+                }
+                r
+            }
+            #[cfg(target_os = "linux")]
+            BackendEngine::LinuxHw(lh) => lh.decode_annexb(annexb, &mut frame),
+            #[cfg(target_os = "windows")]
+            BackendEngine::WinMfHw(wh) => wh.decode_annexb(annexb, &mut frame),
+            BackendEngine::OpenH264(dec) => decode_openh264_i420(dec, annexb, &mut frame),
+        };
+
+        let got = match decode_res {
+            Ok(v) => v,
+            Err(hw_err) if !matches!(&*engine, BackendEngine::OpenH264(_)) => {
+                // Automatic safe fallback to OpenH264 if HW session errors at runtime
+                let mut sw = match Decoder::new() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        *self.recycled.lock().unwrap() = Some(frame);
+                        return Err(format!("HW error ({hw_err}) and OpenH264 fallback failed: {e}"));
+                    }
+                };
+                let (sps, pps) = self.cached_sps_pps.lock().unwrap().clone();
+                if !sps.is_empty() && !pps.is_empty() {
+                    let mut cfg = Vec::with_capacity(8 + sps.len() + pps.len());
+                    cfg.extend_from_slice(&[0, 0, 0, 1]);
+                    cfg.extend_from_slice(&sps);
+                    cfg.extend_from_slice(&[0, 0, 0, 1]);
+                    cfg.extend_from_slice(&pps);
+                    let _ = sw.decode(&cfg);
+                }
+                let ok = decode_openh264_i420(&mut sw, annexb, &mut frame);
+                *engine = BackendEngine::OpenH264(sw);
+                self.hw_active.store(false, Ordering::Relaxed);
+                *self.backend_desc.lock().unwrap() = "OpenH264 SIMD Fallback (CPU -> GPU YUV)".to_string();
+                let _ = &self.fallback_sw;
+                ok?
+            }
+            Err(e) => {
+                *self.recycled.lock().unwrap() = Some(frame);
+                return Err(e);
+            }
+        };
+
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        if got && frame.width > 0 && frame.height > 0 {
+            self.total_decode_us.fetch_add(elapsed_us, Ordering::Relaxed);
+            self.video_w.store(frame.width as i32, Ordering::Relaxed);
+            self.video_h.store(frame.height as i32, Ordering::Relaxed);
+            *self.latest_format.lock().unwrap() = frame.format;
+            let seq_id = self.frame_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            frame.seq_id = seq_id;
+            let prev = self.latest.lock().unwrap().replace(frame);
+            if let Some(old) = prev {
+                *self.recycled.lock().unwrap() = Some(old);
+            }
+            Ok(true)
+        } else {
+            *self.recycled.lock().unwrap() = Some(frame);
+            Ok(false)
+        }
+    }
+
+    pub fn take_latest_if_newer(&self, last_seen_seq: u64) -> Option<DecodedFrame> {
+        let mut g = self.latest.lock().unwrap();
+        match g.as_ref() {
+            Some(f) if f.seq_id > last_seen_seq => g.take(),
+            _ => None,
+        }
+    }
+
+    pub fn recycle_frame(&self, frame: DecodedFrame) {
+        *self.recycled.lock().unwrap() = Some(frame);
+    }
+}
+
+fn decode_openh264_i420(dec: &mut Decoder, annexb: &[u8], out: &mut DecodedFrame) -> Result<bool, String> {
+    match dec.decode(annexb) {
+        Ok(Some(yuv)) => {
+            let (w, h) = yuv.dimensions();
+            if w == 0 || h == 0 {
+                return Ok(false);
+            }
+            let (sy, su, sv) = yuv.strides();
+            let cw = (w + 1) / 2;
+            let ch = (h + 1) / 2;
+            out.width = w;
+            out.height = h;
+            out.format = PixelFormat::I420;
+            out.full_range = false;
+            copy_plane_tight(yuv.y(), sy, w, h, &mut out.y_plane);
+            copy_plane_tight(yuv.u(), su, cw, ch, &mut out.uv_plane);
+            copy_plane_tight(yuv.v(), sv, cw, ch, &mut out.v_plane);
+            Ok(true)
+        }
+        Ok(None) => Ok(false),
+        Err(e) => Err(format!("OpenH264 decode error: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annexb_nal_splitter_3_and_4_byte_start_codes() {
+        let stream: Vec<u8> = vec![
+            0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1F, // SPS (4-byte start)
+            0, 0, 1, 0x68, 0xCE, 0x3C, 0x80,    // PPS (3-byte start)
+            0, 0, 0, 1, 0x65, 0x88, 0x84,       // IDR (4-byte start)
+        ];
+        let nals = split_annexb_nals(&stream);
+        assert_eq!(nals.len(), 3);
+        assert_eq!(nals[0], &[0x67, 0x42, 0xC0, 0x1F]);
+        assert_eq!(nals[1], &[0x68, 0xCE, 0x3C, 0x80]);
+        assert_eq!(nals[2], &[0x65, 0x88, 0x84]);
+    }
+
+    #[test]
+    fn strided_plane_copy_compacts_tightly() {
+        // 4x2 plane with stride=6
+        let src = vec![
+            10, 11, 12, 13, 99, 99,
+            20, 21, 22, 23, 88, 88,
+        ];
+        let mut dst = Vec::new();
+        copy_plane_tight(&src, 6, 4, 2, &mut dst);
+        assert_eq!(dst, vec![10, 11, 12, 13, 20, 21, 22, 23]);
+    }
+
+    #[test]
+    fn decode_sps_pps_does_not_deadlock() {
+        let dec = H264Decoder::new(GpuPreference::Auto).expect("decoder init");
+        // Baseline 704x1440-style SPS + PPS Annex-B config packet
+        let cfg: Vec<u8> = vec![
+            0, 0, 0, 1, 0x67, 0x42, 0x80, 0x28, 0xDA, 0x02, 0xC0, 0x5A, 0x88,
+            0, 0, 0, 1, 0x68, 0xCE, 0x06, 0xE2,
+        ];
+        let res = dec.decode_annexb(&cfg);
+        assert!(res.is_ok());
+    }
+}

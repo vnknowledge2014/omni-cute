@@ -1,0 +1,1272 @@
+package local.mike.pixel3controller;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.content.res.Configuration;
+import android.graphics.Color;
+import android.graphics.Rect;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.text.TextUtils;
+import android.util.DisplayMetrics;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import local.mike.pixel3controller.core.AdbTcpClient;
+import local.mike.pixel3controller.core.ContinuityPeer;
+import local.mike.pixel3controller.core.ControlClient;
+
+/**
+ * Zero-chrome fullscreen Android VM Activity for Pixel Fold (folded & unfolded).
+ * Delegates socket, decoder, Continuity & Universal Clipboard lifecycle to VmSessionService
+ * so switching apps via Android Recents NEVER disconnects the remote VM session.
+ */
+public final class MirrorActivity extends Activity {
+    public static final String EXTRA_NAME = "device_name";
+    public static final String EXTRA_IP = "device_ip";
+    public static final String EXTRA_PORT = "device_port";
+
+    private static final int REQ_PICK_APK = 2001;
+    private static final int REQ_PICK_FILE = 2002;
+    private static final int REQ_PICK_CONTINUITY_FILE = 2003;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService bgPool = Executors.newCachedThreadPool();
+
+    private String deviceName;
+    private String deviceIp;
+    private int devicePort;
+    private DeviceStore store;
+    private DeviceStore.Prefs prefs;
+    private boolean pixelScreenOn;
+    private boolean autoFitEnabled;
+    private boolean autoClipboardEnabled;
+
+    private FrameLayout rootLayout;
+    private MirrorSurfaceView surfaceView;
+    private Surface currentSurface;
+    private VmSessionService boundService;
+    private boolean isBound = false;
+
+    // UI overlays
+    private FrameLayout overlayLayout;
+    private TextView overlayStatusText;
+    private Button overlayReconnectBtn;
+    private Button overlayCloseBtn;
+    private TextView vmOrb;
+    private FrameLayout sheetOverlay;
+    private TextView sheetStatsHeader;
+    private TextView sheetHealthText;
+    private Button sheetScreenBtn;
+    private Button sheetFitBtn;
+    private Button sheetAutoClipBtn;
+    private LinearLayout imeBar;
+    private EditText imeInput;
+
+    private int lastSentVmW = 0;
+    private int lastSentVmH = 0;
+    private int lastSentVmDpi = 0;
+    private int lastFPS = 0;
+    private long lastFEC = 0L;
+    private String lastHealthSummary = "Pin: --% • --°C • RAM trống: -- MB";
+    private boolean orbOnRightEdge = true;
+    private float orbYFraction = 0.20f;
+    private ContinuityPeer.PeerInfo pendingContinuityPeer;
+
+    private final class MaxSizeLinearLayout extends LinearLayout {
+        private final int maxCardWidthPx;
+
+        MaxSizeLinearLayout(Context ctx, int maxCardWidthPx) {
+            super(ctx);
+            this.maxCardWidthPx = maxCardWidthPx;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int rootW = (rootLayout != null && rootLayout.getWidth() > 0)
+                    ? rootLayout.getWidth()
+                    : getResources().getDisplayMetrics().widthPixels;
+            int rootH = (rootLayout != null && rootLayout.getHeight() > 0)
+                    ? rootLayout.getHeight()
+                    : getResources().getDisplayMetrics().heightPixels;
+            int availW = MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED
+                    ? rootW
+                    : MeasureSpec.getSize(widthMeasureSpec);
+            int availH = MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED
+                    ? rootH
+                    : MeasureSpec.getSize(heightMeasureSpec);
+            int targetW = Math.min(Math.round(availW * 0.90f), maxCardWidthPx);
+            int maxH = Math.max(dp(200), Math.round(availH * 0.88f));
+
+            super.onMeasure(
+                    MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
+            );
+            if (getChildCount() >= 2 && getMeasuredHeight() >= maxH) {
+                View hdr = getChildAt(0);
+                View bodyScroll = getChildAt(1);
+                int padV = getPaddingTop() + getPaddingBottom();
+                int hdrH = hdr.getMeasuredHeight();
+                int scrollH = Math.max(1, maxH - padV - hdrH);
+                int childWSpec = MeasureSpec.makeMeasureSpec(
+                        Math.max(1, targetW - getPaddingLeft() - getPaddingRight()),
+                        MeasureSpec.EXACTLY
+                );
+                bodyScroll.measure(childWSpec, MeasureSpec.makeMeasureSpec(scrollH, MeasureSpec.EXACTLY));
+                setMeasuredDimension(targetW, maxH);
+            }
+        }
+    }
+
+    private final Runnable dimOrbRunnable = () -> {
+        if (vmOrb != null && (sheetOverlay == null || sheetOverlay.getVisibility() != View.VISIBLE)) {
+            vmOrb.animate().alpha(0.35f).setDuration(300L).start();
+        }
+    };
+
+    private final Runnable resizeDebounceRunnable = this::applyFoldResizeIfNeeded;
+
+    private final Runnable healthPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (isBound && boundService != null && sheetOverlay != null && sheetOverlay.getVisibility() == View.VISIBLE) {
+                fetchVmHealthAsync();
+                mainHandler.postDelayed(this, 8000L);
+            }
+        }
+    };
+
+    private final VmSessionService.UiCallback serviceCallback = new VmSessionService.UiCallback() {
+        @Override
+        public void onStateChanged(VmSessionService.State state, String statusMessage, boolean showErrorControls) {
+            if (state == VmSessionService.State.STREAMING) {
+                if (boundService != null && surfaceView != null) {
+                    surfaceView.setControlClient(boundService.getControlClient());
+                }
+                if (overlayLayout != null && overlayLayout.getVisibility() == View.VISIBLE) {
+                    overlayStatusText.setText(statusMessage);
+                    overlayReconnectBtn.setVisibility(View.GONE);
+                    overlayCloseBtn.setVisibility(View.GONE);
+                }
+            } else {
+                if (overlayLayout != null) {
+                    overlayLayout.setVisibility(View.VISIBLE);
+                    overlayStatusText.setText(statusMessage);
+                    int btnVis = showErrorControls ? View.VISIBLE : View.GONE;
+                    overlayReconnectBtn.setVisibility(btnVis);
+                    overlayCloseBtn.setVisibility(View.VISIBLE);
+                }
+            }
+            refreshSheetHeaders();
+        }
+
+        @Override
+        public void onVideoSizeChanged(int width, int height) {
+            if (width > 0 && height > 0 && surfaceView != null) {
+                surfaceView.setVideoAspect((float) width / (float) height);
+            }
+        }
+
+        @Override
+        public void onFirstFrameRendered() {
+            if (overlayLayout != null) {
+                overlayLayout.setVisibility(View.GONE);
+            }
+            if (boundService != null && surfaceView != null) {
+                surfaceView.setControlClient(boundService.getControlClient());
+            }
+        }
+
+        @Override
+        public void onTelemetryUpdated(int fps, long fecRecovered) {
+            lastFPS = fps;
+            lastFEC = fecRecovered;
+            if (sheetOverlay != null && sheetOverlay.getVisibility() == View.VISIBLE) {
+                refreshSheetHeaders();
+            }
+        }
+
+        @Override
+        public void onStatusNotice(String msg) {
+            if (overlayLayout != null && overlayLayout.getVisibility() == View.VISIBLE) {
+                overlayStatusText.setText(msg);
+            }
+        }
+    };
+
+    private final ServiceConnection serviceConn = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder binder) {
+            boundService = ((VmSessionService.LocalBinder) binder).getService();
+            isBound = true;
+            boundService.setUiCallback(serviceCallback);
+            if (surfaceView != null) {
+                surfaceView.setControlClient(boundService.getControlClient());
+            }
+            if (currentSurface != null) {
+                boundService.attachSurface(currentSurface);
+            }
+            if (autoClipboardEnabled) {
+                boundService.syncHostClipboardNow();
+            }
+            if (boundService.getCurrentState() == VmSessionService.State.ERROR) {
+                boundService.reconnectNow();
+            }
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            isBound = false;
+            boundService = null;
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(lp);
+        }
+
+        store = new DeviceStore(this);
+        prefs = store.loadPrefs();
+        readIntentExtras(getIntent());
+        if (deviceIp == null || deviceIp.isEmpty()) {
+            finish();
+            return;
+        }
+        pixelScreenOn = !prefs.turnScreenOff;
+        autoFitEnabled = prefs.autoFitVmDisplay;
+        autoClipboardEnabled = prefs.autoSyncClipboard;
+
+        buildUI();
+        applyImmersiveFlags();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        readIntentExtras(intent);
+        refreshSheetHeaders();
+        startAndBindVmService();
+    }
+
+    private void readIntentExtras(Intent it) {
+        if (it == null) return;
+        String n = it.getStringExtra(EXTRA_NAME);
+        String ip = it.getStringExtra(EXTRA_IP);
+        int p = it.getIntExtra(EXTRA_PORT, 5555);
+        if (n != null && !n.isEmpty()) deviceName = n;
+        if (deviceName == null || deviceName.isEmpty()) deviceName = "Pixel 3 XL";
+        if (ip != null && !ip.isEmpty()) {
+            deviceIp = ip;
+            devicePort = p;
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        startAndBindVmService();
+    }
+
+    private void startAndBindVmService() {
+        if (deviceIp == null || deviceIp.isEmpty()) return;
+        int[] m = getRealScreenMetrics();
+        if (autoFitEnabled) {
+            lastSentVmW = m[0];
+            lastSentVmH = m[1];
+            lastSentVmDpi = m[2];
+        }
+        Intent svc = new Intent(this, VmSessionService.class);
+        svc.setAction(VmSessionService.ACTION_START_SESSION);
+        svc.putExtra(VmSessionService.EXTRA_NAME, deviceName);
+        svc.putExtra(VmSessionService.EXTRA_IP, deviceIp);
+        svc.putExtra(VmSessionService.EXTRA_PORT, devicePort);
+        svc.putExtra(VmSessionService.EXTRA_VM_W, m[0]);
+        svc.putExtra(VmSessionService.EXTRA_VM_H, m[1]);
+        svc.putExtra(VmSessionService.EXTRA_VM_DPI, m[2]);
+        svc.putExtra(VmSessionService.EXTRA_AUTO_FIT, autoFitEnabled);
+        svc.putExtra(VmSessionService.EXTRA_SCREEN_OFF, !pixelScreenOn);
+
+        if (Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(svc);
+        } else {
+            startService(svc);
+        }
+        if (!isBound) {
+            bindService(new Intent(this, VmSessionService.class), serviceConn, Context.BIND_AUTO_CREATE);
+        } else if (boundService != null) {
+            if (!boundService.matchesTarget(deviceIp, devicePort)) {
+                boundService.setUiCallback(serviceCallback);
+            }
+            if (currentSurface != null) {
+                boundService.attachSurface(currentSurface);
+            }
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        // Critical: ONLY detach UI Surface on Recents/backgrounding; keep VmSessionService alive!
+        if (isBound && boundService != null) {
+            boundService.detachUi(serviceCallback);
+        }
+        if (isBound) {
+            try {
+                unbindService(serviceConn);
+            } catch (Throwable ignored) {}
+            isBound = false;
+            boundService = null;
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            applyImmersiveFlags();
+            if (isBound && boundService != null && boundService.isAutoClipboardEnabled()) {
+                boundService.syncHostClipboardNow();
+            }
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        scheduleFoldResizeCheck();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyImmersiveFlags() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            WindowInsetsController wic = getWindow().getInsetsController();
+            if (wic != null) {
+                wic.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                wic.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        } else {
+            View decor = getWindow().getDecorView();
+            decor.setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_FULLSCREEN
+            );
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private int[] getRealScreenMetrics() {
+        int w;
+        int h;
+        int dpi = getResources().getConfiguration().densityDpi;
+        if (Build.VERSION.SDK_INT >= 30) {
+            Rect bounds = getWindowManager().getCurrentWindowMetrics().getBounds();
+            w = bounds.width();
+            h = bounds.height();
+        } else {
+            DisplayMetrics dm = new DisplayMetrics();
+            getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+            w = dm.widthPixels;
+            h = dm.heightPixels;
+            if (dpi <= 0) dpi = dm.densityDpi;
+        }
+        if (rootLayout != null && rootLayout.getWidth() > 200 && rootLayout.getHeight() > 200) {
+            w = rootLayout.getWidth();
+            h = rootLayout.getHeight();
+        }
+        w = Math.max(480, w & ~1);
+        h = Math.max(480, h & ~1);
+        dpi = Math.max(240, Math.min(640, dpi > 0 ? dpi : 420));
+        return new int[]{w, h, dpi};
+    }
+
+    private void scheduleFoldResizeCheck() {
+        mainHandler.removeCallbacks(resizeDebounceRunnable);
+        mainHandler.postDelayed(resizeDebounceRunnable, 350L);
+    }
+
+    private void applyFoldResizeIfNeeded() {
+        if (!autoFitEnabled || boundService == null) return;
+        int[] m = getRealScreenMetrics();
+        if (Math.abs(m[0] - lastSentVmW) > 20
+                || Math.abs(m[1] - lastSentVmH) > 20
+                || Math.abs(m[2] - lastSentVmDpi) > 10) {
+            lastSentVmW = m[0];
+            lastSentVmH = m[1];
+            lastSentVmDpi = m[2];
+            boundService.updateVmDisplayGeometry(m[0], m[1], m[2], true);
+            refreshSheetHeaders();
+        }
+    }
+
+    private void buildUI() {
+        rootLayout = new FrameLayout(this);
+        rootLayout.setBackgroundColor(Color.BLACK);
+        rootLayout.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) -> {
+            int newW = r - l;
+            int newH = b - t;
+            int oldW = orr - ol;
+            int oldH = ob - ot;
+            if (newW != oldW || newH != oldH) {
+                repositionOrbForBounds(newW, newH);
+                if (sheetOverlay != null && sheetOverlay.getVisibility() == View.VISIBLE) {
+                    sheetOverlay.requestLayout();
+                }
+                scheduleFoldResizeCheck();
+            }
+        });
+
+        surfaceView = new MirrorSurfaceView(this, new MirrorSurfaceView.SurfaceListener() {
+            @Override
+            public void onSurfaceAvailable(Surface surface) {
+                currentSurface = surface;
+                if (boundService != null) {
+                    boundService.attachSurface(surface);
+                }
+            }
+
+            @Override
+            public void onSurfaceLost() {
+                currentSurface = null;
+                if (boundService != null) {
+                    boundService.attachSurface(null);
+                }
+            }
+        });
+        surfaceView.setFullBleedWhenClose(autoFitEnabled);
+        FrameLayout.LayoutParams lpSurface = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER);
+        rootLayout.addView(surfaceView, lpSurface);
+
+        vmOrb = makeOrbView();
+        FrameLayout.LayoutParams lpOrb = new FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP | Gravity.START);
+        rootLayout.addView(vmOrb, lpOrb);
+
+        imeBar = new LinearLayout(this);
+        imeBar.setOrientation(LinearLayout.HORIZONTAL);
+        imeBar.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable imeBg = new GradientDrawable();
+        imeBg.setColor(0xEE1A1E29);
+        imeBg.setCornerRadius(dp(14));
+        imeBg.setStroke(dp(1), 0x44FFFFFF);
+        imeBar.setBackground(imeBg);
+        imeBar.setPadding(dp(10), dp(6), dp(8), dp(6));
+        imeBar.setVisibility(View.GONE);
+
+        imeInput = new EditText(this);
+        imeInput.setHint("Gõ tiếng Việt gửi sang VM...");
+        imeInput.setHintTextColor(0xFF94A3B8);
+        imeInput.setTextColor(Color.WHITE);
+        imeInput.setTextSize(14);
+        imeInput.setBackground(null);
+        imeInput.setSingleLine(true);
+        imeInput.setImeOptions(EditorInfo.IME_ACTION_SEND);
+        imeInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEND) {
+                sendImeText();
+                return true;
+            }
+            return false;
+        });
+        imeBar.addView(imeInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+        imeBar.addView(makeActionChip("Gửi", 0xFF3B82F6, v -> sendImeText()));
+        imeBar.addView(makeActionChip("⏎", 0xFF2B3245, v -> sendKey(KeyEvent.KEYCODE_ENTER)));
+        imeBar.addView(makeActionChip("✕", 0xFF2B3245, v -> toggleImeBar()));
+
+        FrameLayout.LayoutParams lpIme = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        lpIme.leftMargin = dp(12);
+        lpIme.rightMargin = dp(12);
+        lpIme.bottomMargin = dp(16);
+        rootLayout.addView(imeBar, lpIme);
+
+        buildVmSheetOverlay();
+        rootLayout.addView(sheetOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        overlayLayout = new FrameLayout(this);
+        overlayLayout.setBackgroundColor(0xE60F1117);
+        LinearLayout overlayBox = new LinearLayout(this);
+        overlayBox.setOrientation(LinearLayout.VERTICAL);
+        overlayBox.setGravity(Gravity.CENTER_HORIZONTAL);
+        overlayBox.setPadding(dp(24), dp(24), dp(24), dp(24));
+
+        overlayStatusText = new TextView(this);
+        overlayStatusText.setText("Đang khởi động máy ảo " + deviceName + " (" + deviceIp + ":" + devicePort + ")...");
+        overlayStatusText.setTextColor(Color.WHITE);
+        overlayStatusText.setTextSize(15);
+        overlayStatusText.setGravity(Gravity.CENTER);
+        overlayBox.addView(overlayStatusText);
+
+        overlayReconnectBtn = makeSheetButton("🔄 Kết nối lại ngay", 0xFF3B82F6, v -> {
+            if (boundService != null) {
+                boundService.reconnectNow();
+            } else {
+                startAndBindVmService();
+            }
+        });
+        overlayReconnectBtn.setVisibility(View.GONE);
+        LinearLayout.LayoutParams lpReconn = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+        lpReconn.topMargin = dp(16);
+        overlayBox.addView(overlayReconnectBtn, lpReconn);
+
+        overlayCloseBtn = makeSheetButton("Quay lại Dashboard", 0xFF2B3245, v -> {
+            if (boundService != null) boundService.disconnectAndStop();
+            finish();
+        });
+        overlayCloseBtn.setVisibility(View.VISIBLE);
+        LinearLayout.LayoutParams lpBack = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+        lpBack.topMargin = dp(10);
+        overlayBox.addView(overlayCloseBtn, lpBack);
+
+        overlayLayout.addView(overlayBox, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        rootLayout.addView(overlayLayout, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        setContentView(rootLayout);
+        resetOrbFadeTimer();
+    }
+
+    private TextView makeOrbView() {
+        TextView orb = new TextView(this);
+        orb.setText("⚡");
+        orb.setTextColor(Color.WHITE);
+        orb.setTextSize(17);
+        orb.setGravity(Gravity.CENTER);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(0xE6161B26);
+        bg.setStroke(dp(1), 0x8038BDF8);
+        orb.setBackground(bg);
+        orb.setElevation(dp(8));
+
+        final float[] downRaw = new float[2];
+        final float[] startXY = new float[2];
+        final boolean[] dragging = new boolean[1];
+
+        orb.setOnTouchListener((v, ev) -> {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    mainHandler.removeCallbacks(dimOrbRunnable);
+                    v.animate().alpha(1.0f).setDuration(80L).start();
+                    downRaw[0] = ev.getRawX();
+                    downRaw[1] = ev.getRawY();
+                    startXY[0] = v.getX();
+                    startXY[1] = v.getY();
+                    dragging[0] = false;
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    float dx = ev.getRawX() - downRaw[0];
+                    float dy = ev.getRawY() - downRaw[1];
+                    if (Math.hypot(dx, dy) > dp(8)) {
+                        dragging[0] = true;
+                    }
+                    if (dragging[0] && rootLayout != null) {
+                        float maxX = Math.max(0f, rootLayout.getWidth() - v.getWidth());
+                        float maxY = Math.max(0f, rootLayout.getHeight() - v.getHeight());
+                        v.setX(Math.max(0f, Math.min(maxX, startXY[0] + dx)));
+                        v.setY(Math.max(dp(16), Math.min(maxY - dp(16), startXY[1] + dy)));
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    if (dragging[0] && rootLayout != null && rootLayout.getWidth() > 0 && rootLayout.getHeight() > 0) {
+                        int rootW = rootLayout.getWidth();
+                        int rootH = rootLayout.getHeight();
+                        float centerX = v.getX() + v.getWidth() * 0.5f;
+                        orbOnRightEdge = !(centerX < rootW * 0.5f);
+                        float availH = Math.max(1f, rootH - v.getHeight() - dp(48));
+                        orbYFraction = Math.max(0f, Math.min(1f, (v.getY() - dp(24)) / availH));
+                        float targetX = orbOnRightEdge
+                                ? Math.max(dp(10), rootW - v.getWidth() - dp(10))
+                                : dp(10);
+                        v.animate().x(targetX).setDuration(150L).start();
+                        resetOrbFadeTimer();
+                    } else {
+                        openVmSheet();
+                    }
+                    return true;
+                default:
+                    return false;
+            }
+        });
+        return orb;
+    }
+
+    private void repositionOrbForBounds(int rootW, int rootH) {
+        if (vmOrb == null || rootW <= 0 || rootH <= 0) return;
+        int orbW = vmOrb.getWidth() > 0 ? vmOrb.getWidth() : dp(42);
+        int orbH = vmOrb.getHeight() > 0 ? vmOrb.getHeight() : dp(42);
+        float targetX = orbOnRightEdge
+                ? Math.max(dp(10), rootW - orbW - dp(10))
+                : dp(10);
+        float minY = dp(24);
+        float maxY = Math.max(minY, rootH - orbH - dp(24));
+        float targetY = Math.max(minY, Math.min(maxY, minY + orbYFraction * (maxY - minY)));
+        vmOrb.setX(targetX);
+        vmOrb.setY(targetY);
+    }
+
+    private void resetOrbFadeTimer() {
+        mainHandler.removeCallbacks(dimOrbRunnable);
+        if (vmOrb != null) {
+            vmOrb.animate().alpha(1.0f).setDuration(120L).start();
+            mainHandler.postDelayed(dimOrbRunnable, 3000L);
+        }
+    }
+
+    private void buildVmSheetOverlay() {
+        sheetOverlay = new FrameLayout(this);
+        sheetOverlay.setBackgroundColor(0x99000000);
+        sheetOverlay.setVisibility(View.GONE);
+        sheetOverlay.setOnClickListener(v -> closeVmSheet());
+
+        MaxSizeLinearLayout sheetCard = new MaxSizeLinearLayout(this, dp(440));
+        sheetCard.setOrientation(LinearLayout.VERTICAL);
+        sheetCard.setPadding(dp(16), dp(16), dp(16), dp(14));
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(0xF2151924);
+        cardBg.setCornerRadius(dp(18));
+        cardBg.setStroke(dp(1), 0x33FFFFFF);
+        sheetCard.setBackground(cardBg);
+        sheetCard.setOnClickListener(v -> {});
+
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout hdrTextCol = new LinearLayout(this);
+        hdrTextCol.setOrientation(LinearLayout.VERTICAL);
+        sheetStatsHeader = new TextView(this);
+        sheetStatsHeader.setText(deviceName + " VM • ⚡ -- fps");
+        sheetStatsHeader.setTextColor(Color.WHITE);
+        sheetStatsHeader.setTextSize(15.5f);
+        sheetStatsHeader.setTypeface(Typeface.DEFAULT_BOLD);
+        hdrTextCol.addView(sheetStatsHeader);
+
+        sheetHealthText = new TextView(this);
+        sheetHealthText.setText(lastHealthSummary);
+        sheetHealthText.setTextColor(0xFF94A3B8);
+        sheetHealthText.setTextSize(12);
+        sheetHealthText.setPadding(0, dp(3), 0, 0);
+        hdrTextCol.addView(sheetHealthText);
+        hdr.addView(hdrTextCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+
+        Button closeSheetBtn = makeSheetButton("Đóng", 0xFF2B3245, v -> closeVmSheet());
+        hdr.addView(closeSheetBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
+        sheetCard.addView(hdr);
+
+        ScrollView scroller = new ScrollView(this);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(0, dp(10), 0, 0);
+
+        body.addView(makeSectionTitle("Điều hướng Android VM"));
+        body.addView(makeButtonRow(
+                makeSheetButton("◀ Back", 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_BACK); closeVmSheet(); }),
+                makeSheetButton("● Home", 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_HOME); closeVmSheet(); }),
+                makeSheetButton("▢ Đa nhiệm", 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_APP_SWITCH); closeVmSheet(); })
+        ));
+        body.addView(makeButtonRow(
+                makeSheetButton("🔔 Thông báo", 0xFF23293A, v -> { sendKey(83); closeVmSheet(); }),
+                makeSheetButton("🔒 Khóa / Mở", 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_POWER); closeVmSheet(); })
+        ));
+
+        body.addView(makeSectionTitle("Quản lý Tệp & Ứng dụng (2 chiều như AirDrop)"));
+        body.addView(makeButtonRow(
+                makeSheetButton("📂 Tệp VM (Lấy về)", 0xFF1E3A5F, v -> { closeVmSheet(); openVmFilesDialog("/sdcard/Download"); }),
+                makeSheetButton("📁 Gửi tệp -> VM", 0xFF1E3A5F, v -> { closeVmSheet(); launchDocumentPicker(REQ_PICK_FILE, "*/*"); })
+        ));
+        body.addView(makeButtonRow(
+                makeSheetButton("📦 Ứng dụng VM", 0xFF1E3A5F, v -> { closeVmSheet(); openAppManagerDialog(); }),
+                makeSheetButton("📲 Cài APK", 0xFF1E3A5F, v -> { closeVmSheet(); launchDocumentPicker(REQ_PICK_APK, "application/vnd.android.package-archive"); })
+        ));
+        body.addView(makeButtonRow(
+                makeSheetButton("📸 Chụp -> Máy này", 0xFF1E3A5F, v -> {
+                    closeVmSheet();
+                    if (boundService != null) boundService.captureVmScreenshotToHost();
+                }),
+                makeSheetButton("🌐 Continuity Peer", 0xFF1E3A5F, v -> { closeVmSheet(); openContinuityPeerPicker(); })
+        ));
+
+        body.addView(makeSectionTitle("Clipboard đồng bộ & Hiển thị"));
+        sheetAutoClipBtn = makeSheetButton(autoClipboardEnabled ? "🔄 Auto-Clip: Bật" : "🔄 Auto-Clip: Tắt",
+                0xFF23293A, v -> toggleAutoClipboard());
+        body.addView(makeButtonRow(
+                makeSheetButton("⌨ Gõ chữ", 0xFF23293A, v -> { closeVmSheet(); toggleImeBar(); }),
+                makeSheetButton("📋 Dán -> VM", 0xFF23293A, v -> { closeVmSheet(); pasteFromPhoneClipboard(); }),
+                makeSheetButton("📋 Chép từ VM", 0xFF23293A, v -> { closeVmSheet(); copyFromPixel(); })
+        ));
+        sheetScreenBtn = makeSheetButton(pixelScreenOn ? "Màn Pixel: Bật" : "Màn Pixel: Tắt", 0xFF23293A, v -> togglePixelScreen());
+        sheetFitBtn = makeSheetButton(autoFitEnabled ? "Màn VM: Fit 100%" : "Màn VM: Tỷ lệ gốc", 0xFF23293A, v -> toggleAutoFitVm());
+        body.addView(makeButtonRow(
+                sheetAutoClipBtn,
+                sheetScreenBtn,
+                sheetFitBtn
+        ));
+        body.addView(makeButtonRow(
+                makeSheetButton("⟳ Xoay", 0xFF23293A, v -> {
+                    ControlClient cc = currentControl();
+                    if (cc != null) cc.sendRotate();
+                    closeVmSheet();
+                }),
+                makeSheetButton("🔉 Vol -", 0xFF23293A, v -> sendKey(KeyEvent.KEYCODE_VOLUME_DOWN)),
+                makeSheetButton("🔊 Vol +", 0xFF23293A, v -> sendKey(KeyEvent.KEYCODE_VOLUME_UP))
+        ));
+        body.addView(makeButtonRow(
+                makeSheetButton("🏠 Thu nhỏ (Nền)", 0xFF233245, v -> { closeVmSheet(); finish(); }),
+                makeSheetButton("🔄 Reboot VM", 0xFF4B2828, v -> confirmRebootVm()),
+                makeSheetButton("🚪 Ngắt hẳn VM", 0xFF5C2323, v -> {
+                    if (boundService != null) boundService.disconnectAndStop();
+                    finish();
+                })
+        ));
+
+        scroller.addView(body);
+        sheetCard.addView(scroller);
+
+        FrameLayout.LayoutParams lpCard = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        sheetOverlay.addView(sheetCard, lpCard);
+    }
+
+    private void openVmSheet() {
+        mainHandler.removeCallbacks(dimOrbRunnable);
+        if (vmOrb != null) vmOrb.setAlpha(1.0f);
+        refreshSheetHeaders();
+        sheetOverlay.setVisibility(View.VISIBLE);
+        mainHandler.removeCallbacks(healthPollRunnable);
+        mainHandler.post(healthPollRunnable);
+    }
+
+    private void closeVmSheet() {
+        mainHandler.removeCallbacks(healthPollRunnable);
+        if (sheetOverlay != null) sheetOverlay.setVisibility(View.GONE);
+        applyImmersiveFlags();
+        resetOrbFadeTimer();
+    }
+
+    private void refreshSheetHeaders() {
+        if (sheetStatsHeader == null) return;
+        String dimPart = (lastSentVmW > 0 && autoFitEnabled)
+                ? (lastSentVmW + "×" + lastSentVmH)
+                : "1440×2960";
+        String fecPart = lastFEC > 0 ? (" • FEC +" + lastFEC) : "";
+        sheetStatsHeader.setText(deviceName + " VM • ⚡ " + lastFPS + " fps" + fecPart + " • " + dimPart);
+        sheetHealthText.setText(lastHealthSummary);
+    }
+
+    private ControlClient currentControl() {
+        return boundService != null ? boundService.getControlClient() : null;
+    }
+
+    private AdbTcpClient currentAdb() {
+        return boundService != null ? boundService.getAdbClient() : null;
+    }
+
+    private void fetchVmHealthAsync() {
+        final AdbTcpClient adb = currentAdb();
+        if (adb == null) return;
+        bgPool.execute(() -> {
+            try {
+                String out = adb.execShellCommand(
+                        "dumpsys battery | grep -E 'level:|temperature:'; grep -E 'MemTotal|MemAvailable' /proc/meminfo",
+                        3500L
+                );
+                int level = -1;
+                int tempTenths = -1;
+                long memAvailKb = -1;
+                for (String line : out.split("\n")) {
+                    String s = line.trim();
+                    if (s.startsWith("level:")) {
+                        level = parseFirstInt(s);
+                    } else if (s.startsWith("temperature:")) {
+                        tempTenths = parseFirstInt(s);
+                    } else if (s.startsWith("MemAvailable:")) {
+                        memAvailKb = parseFirstInt(s);
+                    }
+                }
+                String batStr = (level >= 0) ? (level + "%") : "--%";
+                String tempStr = (tempTenths >= 0) ? String.format(Locale.US, "%.1f°C", tempTenths / 10.0) : "--°C";
+                String ramStr = (memAvailKb >= 0) ? ((memAvailKb / 1024L) + " MB") : "-- MB";
+                lastHealthSummary = "Pin: " + batStr + " • Nhiệt: " + tempStr + " • RAM trống: " + ramStr;
+                mainHandler.post(this::refreshSheetHeaders);
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    private static int parseFirstInt(String s) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isDigit(c)) {
+                sb.append(c);
+            } else if (sb.length() > 0) {
+                break;
+            }
+        }
+        try {
+            return sb.length() > 0 ? Integer.parseInt(sb.toString()) : -1;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    private void toggleAutoClipboard() {
+        autoClipboardEnabled = !autoClipboardEnabled;
+        DeviceStore.Prefs p = store.loadPrefs();
+        p.autoSyncClipboard = autoClipboardEnabled;
+        store.savePrefs(p);
+        sheetAutoClipBtn.setText(autoClipboardEnabled ? "🔄 Auto-Clip: Bật" : "🔄 Auto-Clip: Tắt");
+        if (autoClipboardEnabled && boundService != null) {
+            boundService.syncHostClipboardNow();
+        }
+        Toast.makeText(this, autoClipboardEnabled ? "Đã bật Universal Clipboard 2 chiều" : "Đã tắt Auto-Clip", Toast.LENGTH_SHORT).show();
+        closeVmSheet();
+    }
+
+    private void toggleAutoFitVm() {
+        autoFitEnabled = !autoFitEnabled;
+        DeviceStore.Prefs p = store.loadPrefs();
+        p.autoFitVmDisplay = autoFitEnabled;
+        store.savePrefs(p);
+        if (surfaceView != null) {
+            surfaceView.setFullBleedWhenClose(autoFitEnabled);
+        }
+        sheetFitBtn.setText(autoFitEnabled ? "Màn VM: Fit 100%" : "Màn VM: Tỷ lệ gốc");
+
+        if (boundService != null) {
+            if (autoFitEnabled) {
+                int[] m = getRealScreenMetrics();
+                lastSentVmW = m[0];
+                lastSentVmH = m[1];
+                lastSentVmDpi = m[2];
+                boundService.updateVmDisplayGeometry(m[0], m[1], m[2], true);
+                Toast.makeText(this, "Đã khớp 100% màn hình " + m[0] + "×" + m[1], Toast.LENGTH_SHORT).show();
+            } else {
+                lastSentVmW = 0;
+                lastSentVmH = 0;
+                boundService.updateVmDisplayGeometry(0, 0, 0, false);
+                Toast.makeText(this, "Đã trả về tỷ lệ gốc Pixel 3 XL", Toast.LENGTH_SHORT).show();
+            }
+        }
+        closeVmSheet();
+    }
+
+    private void openVmFilesDialog(String dir) {
+        if (boundService == null) {
+            Toast.makeText(this, "VM chưa sẵn sàng", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, "Đang đọc " + dir + "...", Toast.LENGTH_SHORT).show();
+        boundService.listRemoteFiles(dir, new VmSessionService.Callback<List<AdbTcpClient.RemoteFile>>() {
+            @Override
+            public void onResult(List<AdbTcpClient.RemoteFile> files) {
+                String[] presets = new String[]{
+                        "/sdcard/Download", "/sdcard/DCIM/Camera", "/sdcard/Pictures", "/sdcard/Documents"
+                };
+                String[] labels = new String[files.size() + 1];
+                labels[0] = "📂 Đổi thư mục nhanh... (hiện tại: " + dir + ")";
+                for (int i = 0; i < files.size(); i++) {
+                    AdbTcpClient.RemoteFile f = files.get(i);
+                    if (f.isDir) {
+                        labels[i + 1] = "📁 " + f.name + "/";
+                    } else {
+                        String sz = f.size >= (1024 * 1024)
+                                ? String.format(Locale.US, "%.1f MB", f.size / (1024.0 * 1024.0))
+                                : (Math.max(1, f.size / 1024) + " KB");
+                        labels[i + 1] = "📄 " + f.name + "  (" + sz + ")";
+                    }
+                }
+                new AlertDialog.Builder(MirrorActivity.this)
+                        .setTitle("Tệp trên " + deviceName + " (" + files.size() + ")")
+                        .setItems(labels, (d, idx) -> {
+                            if (idx == 0) {
+                                new AlertDialog.Builder(MirrorActivity.this)
+                                        .setTitle("Chọn thư mục trên VM")
+                                        .setItems(presets, (d2, pIdx) -> openVmFilesDialog(presets[pIdx]))
+                                        .show();
+                                return;
+                            }
+                            AdbTcpClient.RemoteFile picked = files.get(idx - 1);
+                            String full = dir.endsWith("/") ? (dir + picked.name) : (dir + "/" + picked.name);
+                            if (picked.isDir) {
+                                openVmFilesDialog(full);
+                            } else if (boundService != null) {
+                                boundService.pullRemoteFileToHost(full, picked.name);
+                            }
+                        })
+                        .setPositiveButton("Gửi tệp lên đây", (d, w) -> launchDocumentPicker(REQ_PICK_FILE, "*/*"))
+                        .setNegativeButton("Đóng", null)
+                        .show();
+            }
+
+            @Override
+            public void onError(String message) {
+                Toast.makeText(MirrorActivity.this, "Lỗi đọc thư mục: " + message, Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    private void openContinuityPeerPicker() {
+        ContinuityPeer cp = VmSessionService.ensureContinuityStarted(this);
+        cp.announceNow();
+        List<ContinuityPeer.PeerInfo> peers = cp.getPeers();
+        if (peers.isEmpty()) {
+            Toast.makeText(this, "Chưa thấy máy Mac/Linux/Android khác bật Pixel Mirror cùng Wi-Fi", Toast.LENGTH_LONG).show();
+            return;
+        }
+        String[] labels = new String[peers.size()];
+        for (int i = 0; i < peers.size(); i++) {
+            ContinuityPeer.PeerInfo p = peers.get(i);
+            labels[i] = p.name + " (" + p.os + " • " + p.ip + ")";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Gửi tệp qua Continuity LAN")
+                .setItems(labels, (d, idx) -> {
+                    pendingContinuityPeer = peers.get(idx);
+                    launchDocumentPicker(REQ_PICK_CONTINUITY_FILE, "*/*");
+                })
+                .setNegativeButton("Đóng", null)
+                .show();
+    }
+
+    private void openAppManagerDialog() {
+        final AdbTcpClient adb = currentAdb();
+        if (adb == null) return;
+        Toast.makeText(this, "Đang tải danh sách ứng dụng VM...", Toast.LENGTH_SHORT).show();
+        bgPool.execute(() -> {
+            try {
+                String raw = adb.execShellCommand("pm list packages -3", 5000L);
+                java.util.ArrayList<String> pkgs = new java.util.ArrayList<>();
+                for (String line : raw.split("\n")) {
+                    String t = line.trim();
+                    if (t.startsWith("package:")) {
+                        pkgs.add(t.substring("package:".length()).trim());
+                    }
+                }
+                java.util.Collections.sort(pkgs);
+                mainHandler.post(() -> {
+                    if (pkgs.isEmpty()) {
+                        Toast.makeText(this, "Không thấy ứng dụng người dùng nào trên VM", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    String[] labels = new String[pkgs.size()];
+                    for (int i = 0; i < pkgs.size(); i++) {
+                        String pkg = pkgs.get(i);
+                        int dot = pkg.lastIndexOf('.');
+                        String shortName = (dot >= 0 && dot + 1 < pkg.length()) ? pkg.substring(dot + 1) : pkg;
+                        labels[i] = shortName + "  (" + pkg + ")";
+                    }
+                    new AlertDialog.Builder(this)
+                            .setTitle("Ứng dụng trên Pixel 3 XL VM (" + pkgs.size() + ")")
+                            .setItems(labels, (dlg, idx) -> showSingleAppActions(pkgs.get(idx)))
+                            .setNegativeButton("Đóng", null)
+                            .show();
+                });
+            } catch (Throwable t) {
+                mainHandler.post(() -> Toast.makeText(this, "Lỗi tải app: " + t.getMessage(), Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    private void showSingleAppActions(String pkg) {
+        String[] actions = new String[]{"▶ Mở ứng dụng", "⏹ Buộc dừng", "🗑 Gỡ cài đặt"};
+        new AlertDialog.Builder(this)
+                .setTitle(pkg)
+                .setItems(actions, (dlg, idx) -> {
+                    final AdbTcpClient adb = currentAdb();
+                    if (adb == null) return;
+                    if (idx == 0) {
+                        bgPool.execute(() -> {
+                            try {
+                                adb.execShellCommand("monkey -p '" + VmSessionService.safeShellArg(pkg) + "' -c android.intent.category.LAUNCHER 1", 4000L);
+                            } catch (Throwable ignored) {}
+                        });
+                    } else if (idx == 1) {
+                        bgPool.execute(() -> {
+                            try {
+                                adb.execShellCommand("am force-stop '" + VmSessionService.safeShellArg(pkg) + "'", 4000L);
+                                mainHandler.post(() -> Toast.makeText(this, "Đã dừng " + pkg, Toast.LENGTH_SHORT).show());
+                            } catch (Throwable ignored) {}
+                        });
+                    } else if (idx == 2) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Gỡ cài đặt " + pkg + "?")
+                                .setPositiveButton("Gỡ", (d2, w2) -> bgPool.execute(() -> {
+                                    try {
+                                        String res = adb.execShellCommand("pm uninstall '" + VmSessionService.safeShellArg(pkg) + "'", 15_000L);
+                                        mainHandler.post(() -> Toast.makeText(this, pkg + ": " + res.trim(), Toast.LENGTH_SHORT).show());
+                                    } catch (Throwable t) {
+                                        mainHandler.post(() -> Toast.makeText(this, "Lỗi gỡ: " + t.getMessage(), Toast.LENGTH_SHORT).show());
+                                    }
+                                }))
+                                .setNegativeButton("Hủy", null)
+                                .show();
+                    }
+                })
+                .show();
+    }
+
+    private void launchDocumentPicker(int reqCode, String mime) {
+        Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        it.addCategory(Intent.CATEGORY_OPENABLE);
+        it.setType(mime);
+        startActivityForResult(it, reqCode);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        if (requestCode == REQ_PICK_APK && boundService != null) {
+            boundService.pushUriToVm(uri, true);
+        } else if (requestCode == REQ_PICK_FILE && boundService != null) {
+            boundService.pushUriToVm(uri, false);
+        } else if (requestCode == REQ_PICK_CONTINUITY_FILE && pendingContinuityPeer != null) {
+            final ContinuityPeer.PeerInfo peer = pendingContinuityPeer;
+            pendingContinuityPeer = null;
+            sendUriToContinuityPeer(peer, uri);
+        }
+    }
+
+    private void sendUriToContinuityPeer(ContinuityPeer.PeerInfo peer, Uri uri) {
+        Toast.makeText(this, "Đang gửi tệp tới " + peer.name + "...", Toast.LENGTH_SHORT).show();
+        bgPool.execute(() -> {
+            try {
+                ContinuityPeer cp = VmSessionService.ensureContinuityStarted(this);
+                String name = VmSessionService.queryDisplayName(this, uri);
+                long size = VmSessionService.queryFileSize(this, uri);
+                if (size >= 0) {
+                    try (InputStream in = getContentResolver().openInputStream(uri)) {
+                        if (in == null) throw new IllegalStateException("Không mở được tệp");
+                        cp.sendFile(peer.ip, peer.tcpPort, name, size, in);
+                    }
+                } else {
+                    byte[] bytes = VmSessionService.readUriBytes(this, uri);
+                    cp.sendFile(peer.ip, peer.tcpPort, name, bytes.length, new ByteArrayInputStream(bytes));
+                }
+                mainHandler.post(() -> Toast.makeText(this, "✓ Đã gửi " + name + " -> " + peer.name, Toast.LENGTH_LONG).show());
+            } catch (Throwable t) {
+                mainHandler.post(() -> Toast.makeText(this, "Lỗi Continuity: " + t.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    private void confirmRebootVm() {
+        new AlertDialog.Builder(this)
+                .setTitle("Khởi động lại Pixel 3 XL VM?")
+                .setMessage("Kết nối hiện tại sẽ ngắt tạm thời và tự khôi phục ADB Wi-Fi sau khi máy bật lại.")
+                .setPositiveButton("Khởi động lại", (dlg, w) -> {
+                    final AdbTcpClient adb = currentAdb();
+                    if (adb != null) {
+                        bgPool.execute(() -> {
+                            try {
+                                adb.execShellCommand("svc power reboot || reboot", 3000L);
+                            } catch (Throwable ignored) {}
+                        });
+                    }
+                    if (boundService != null) boundService.disconnectAndStop();
+                    finish();
+                })
+                .setNegativeButton("Hủy", null)
+                .show();
+    }
+
+    private void toggleImeBar() {
+        boolean show = (imeBar.getVisibility() != View.VISIBLE);
+        imeBar.setVisibility(show ? View.VISIBLE : View.GONE);
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (show) {
+            imeInput.requestFocus();
+            if (imm != null) imm.showSoftInput(imeInput, InputMethodManager.SHOW_IMPLICIT);
+        } else {
+            if (imm != null) imm.hideSoftInputFromWindow(imeInput.getWindowToken(), 0);
+            applyImmersiveFlags();
+        }
+    }
+
+    private void sendImeText() {
+        String txt = imeInput.getText().toString();
+        if (txt.isEmpty()) return;
+        ControlClient cc = currentControl();
+        if (cc != null) {
+            cc.sendPasteText(txt);
+            imeInput.setText("");
+        }
+    }
+
+    private void pasteFromPhoneClipboard() {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm == null || !cm.hasPrimaryClip()) {
+            Toast.makeText(this, "Clipboard máy này đang trống", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        ClipData clip = cm.getPrimaryClip();
+        if (clip != null && clip.getItemCount() > 0) {
+            CharSequence cs = clip.getItemAt(0).coerceToText(this);
+            ControlClient cc = currentControl();
+            if (cs != null && cs.length() > 0 && cc != null) {
+                cc.sendPasteText(cs.toString());
+                Toast.makeText(this, "Đã dán vào Pixel 3 XL VM", Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    private void copyFromPixel() {
+        ControlClient cc = currentControl();
+        if (cc != null) cc.sendCopySync();
+    }
+
+    private void togglePixelScreen() {
+        pixelScreenOn = !pixelScreenOn;
+        sheetScreenBtn.setText(pixelScreenOn ? "Màn Pixel: Bật" : "Màn Pixel: Tắt");
+        ControlClient cc = currentControl();
+        if (cc != null) cc.sendScreenPower(pixelScreenOn);
+        closeVmSheet();
+    }
+
+    private void sendKey(int keyCode) {
+        ControlClient cc = currentControl();
+        if (cc != null) cc.sendKeyTap(keyCode);
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (sheetOverlay != null && sheetOverlay.getVisibility() == View.VISIBLE) {
+            closeVmSheet();
+            return;
+        }
+        if (imeBar.getVisibility() == View.VISIBLE) {
+            toggleImeBar();
+            return;
+        }
+        if (overlayLayout.getVisibility() == View.VISIBLE || currentControl() == null) {
+            super.onBackPressed();
+            return;
+        }
+        sendKey(KeyEvent.KEYCODE_BACK);
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        mainHandler.removeCallbacksAndMessages(null);
+        bgPool.shutdownNow();
+    }
+
+    private TextView makeSectionTitle(String title) {
+        TextView tv = new TextView(this);
+        tv.setText(title);
+        tv.setTextColor(0xFF94A3B8);
+        tv.setTextSize(12);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(0, dp(10), 0, dp(6));
+        return tv;
+    }
+
+    private LinearLayout makeButtonRow(Button... buttons) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams lpRow = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpRow.bottomMargin = dp(6);
+        row.setLayoutParams(lpRow);
+        for (int i = 0; i < buttons.length; i++) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(38), 1.0f);
+            if (i + 1 < buttons.length) lp.rightMargin = dp(6);
+            row.addView(buttons[i], lp);
+        }
+        return row;
+    }
+
+    private Button makeSheetButton(String label, int bgColor, View.OnClickListener listener) {
+        Button b = new Button(this);
+        b.setAllCaps(false);
+        b.setText(label);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(12);
+        b.setSingleLine(true);
+        b.setEllipsize(TextUtils.TruncateAt.END);
+        b.setPadding(dp(8), 0, dp(8), 0);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(bgColor);
+        gd.setCornerRadius(dp(9));
+        b.setBackground(gd);
+        b.setOnClickListener(listener);
+        return b;
+    }
+
+    private TextView makeActionChip(String label, int bgColor, View.OnClickListener listener) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(12.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(dp(10), dp(6), dp(10), dp(6));
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(bgColor);
+        gd.setCornerRadius(dp(8));
+        tv.setBackground(gd);
+        tv.setOnClickListener(listener);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(6);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+}

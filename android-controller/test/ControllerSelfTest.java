@@ -1,0 +1,720 @@
+import local.mike.pixel3controller.core.AdbCrypto;
+import local.mike.pixel3controller.core.AdbTcpClient;
+import local.mike.pixel3controller.core.ContinuityPeer;
+import local.mike.pixel3controller.core.ControlClient;
+import local.mike.pixel3controller.core.ControlEventRing;
+import local.mike.pixel3controller.core.CoordinateMapper;
+import local.mike.pixel3controller.core.UdpVideoReceiver;
+import local.mike.pixel3controller.core.VideoReassemblySlot;
+
+import javax.crypto.Cipher;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.math.BigInteger;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.interfaces.RSAPublicKey;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+public final class ControllerSelfTest {
+    public static void main(String[] args) throws Exception {
+        testAdbCrypto();
+        testControlEventRing();
+        testXorFecAndSequenceGate();
+        testCoordinateMapper();
+        testAdbMockServerSyncAndControl();
+        testContinuityPeerLoopback();
+        System.out.println("OK: Pixel3XL-Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Send/Recv/List+Ctrl, ContinuityPeer, LMAX ControlEventRing, 16-slot XOR FEC, Sequence-Gap Gate, CoordinateMapper)");
+    }
+
+    private static void assertTrue(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    private static void testAdbCrypto() throws Exception {
+        File tmpDir = Files.createTempDirectory("adb-crypto-test").toFile();
+        AdbCrypto c1 = AdbCrypto.loadOrCreate(tmpDir);
+        AdbCrypto c2 = AdbCrypto.loadOrCreate(tmpDir);
+        assertTrue(c1.getPublicKey().getModulus().equals(c2.getPublicKey().getModulus()), "Keypair persistence mismatch");
+
+        RSAPublicKey pub = c1.getPublicKey();
+        byte[] struct = AdbCrypto.encodeAdbPublicKeyStruct(pub);
+        assertTrue(struct.length == 524, "Expected 524-byte ADB RSA struct, got " + struct.length);
+        assertTrue(readIntLE(struct, 0) == 64, "words != 64");
+
+        long n0inv = readIntLE(struct, 4) & 0xFFFFFFFFL;
+        long n0 = readIntLE(struct, 8) & 0xFFFFFFFFL;
+        assertTrue(((n0 * n0inv) & 0xFFFFFFFFL) == 0xFFFFFFFFL, "Montgomery n0inv check failed");
+
+        BigInteger rrDecoded = BigInteger.ZERO;
+        for (int i = 63; i >= 0; i--) {
+            long limb = readIntLE(struct, 8 + 256 + i * 4) & 0xFFFFFFFFL;
+            rrDecoded = rrDecoded.shiftLeft(32).or(BigInteger.valueOf(limb));
+        }
+        BigInteger expectedRR = BigInteger.ONE.shiftLeft(4096).mod(pub.getModulus());
+        assertTrue(rrDecoded.equals(expectedRR), "R^2 mod N mismatch");
+        assertTrue(readIntLE(struct, 520) == pub.getPublicExponent().intValue(), "exponent mismatch");
+
+        byte[] payload = c1.encodeAdbPublicKeyPayload("pixel3-controller");
+        String payloadStr = new String(payload, StandardCharsets.US_ASCII);
+        assertTrue(payloadStr.endsWith(" pixel3-controller\0"), "pubkey suffix mismatch");
+
+        byte[] token = new byte[20];
+        for (int i = 0; i < 20; i++) token[i] = (byte) (i * 7 + 3);
+        byte[] sig = c1.signToken(token);
+        assertTrue(sig.length == 256, "RSA-2048 signature must be 256 bytes");
+
+        Cipher verifyCipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        verifyCipher.init(Cipher.DECRYPT_MODE, pub);
+        byte[] recovered = verifyCipher.doFinal(sig);
+        byte[] expectedDigestInfo = new byte[35];
+        System.arraycopy(AdbCrypto.SHA1_ASN1_PREFIX, 0, expectedDigestInfo, 0, 15);
+        System.arraycopy(token, 0, expectedDigestInfo, 15, 20);
+        assertTrue(Arrays.equals(recovered, expectedDigestInfo), "Signature DigestInfo round-trip mismatch");
+    }
+
+    private static void testControlEventRing() {
+        List<ControlEventRing.Event> drained = ControlEventRing.makeDrainList();
+        List<ControlEventRing.Event> coalesced = ControlEventRing.makeDrainList();
+        byte[][] txBufRef = new byte[][]{new byte[4096]};
+
+        // 1. Touch drag conflation
+        ControlEventRing r1 = new ControlEventRing();
+        r1.push(1, ControlEventRing.CMD_DOWN, 1000, 2000, 0, null);
+        r1.push(2, ControlEventRing.CMD_MOVE, 1100, 2100, 0, null);
+        r1.push(3, ControlEventRing.CMD_MOVE, 1200, 2200, 0, null);
+        r1.push(4, ControlEventRing.CMD_MOVE, 1300, 2300, 0, null);
+        r1.push(5, ControlEventRing.CMD_UP, 1300, 2300, 0, null);
+        r1.drain(drained);
+        ControlEventRing.coalesce(drained, coalesced);
+        assertTrue(coalesced.size() == 3, "Expected 3 events after MOVE coalescing");
+        assertTrue(coalesced.get(0).cmd == ControlEventRing.CMD_DOWN, "first != DOWN");
+        assertTrue(coalesced.get(1).cmd == ControlEventRing.CMD_MOVE && coalesced.get(1).p1 == 1300 && coalesced.get(1).seq == 4, "coalesced MOVE mismatch");
+        assertTrue(coalesced.get(2).cmd == ControlEventRing.CMD_UP, "last != UP");
+
+        // 2. Scroll delta summation around discrete KEY barrier
+        drained.clear();
+        r1.push(10, ControlEventRing.CMD_SCROLL, 0x1000_1000, 100, -50, null);
+        r1.push(11, ControlEventRing.CMD_SCROLL, 0x2000_2000, 250, 20, null);
+        r1.push(12, ControlEventRing.CMD_KEY, 4, 2, 0, null);
+        r1.push(13, ControlEventRing.CMD_SCROLL, 0x3000_3000, -40, 0, null);
+        r1.drain(drained);
+        ControlEventRing.coalesce(drained, coalesced);
+        assertTrue(coalesced.size() == 3, "Expected 3 events after SCROLL barrier check");
+        assertTrue(coalesced.get(0).p2 == 350 && coalesced.get(0).p3 == -30, "scroll summation mismatch");
+        assertTrue(coalesced.get(1).cmd == ControlEventRing.CMD_KEY, "KEY barrier lost");
+        assertTrue(coalesced.get(2).p2 == -40, "trailing scroll mismatch");
+
+        // 3. Pinch conflation + 300-event ring wrap-around + wire sizes
+        drained.clear();
+        r1.push(20, ControlEventRing.CMD_PINCH_DOWN, 1, 2, 0, null);
+        r1.push(21, ControlEventRing.CMD_PINCH_MOVE, 3, 4, 0, null);
+        r1.push(22, ControlEventRing.CMD_PINCH_MOVE, 5, 6, 0, null);
+        r1.push(23, ControlEventRing.CMD_PINCH_UP, 5, 6, 0, null);
+        r1.drain(drained);
+        ControlEventRing.coalesce(drained, coalesced);
+        assertTrue(coalesced.size() == 3 && coalesced.get(1).p1 == 5 && coalesced.get(1).p2 == 6, "pinch coalescing failed");
+
+        drained.clear();
+        for (int i = 1; i <= 150; i++) r1.push(i, ControlEventRing.CMD_MOVE, i, i, 0, null);
+        r1.drain(drained);
+        ControlEventRing.coalesce(drained, coalesced);
+        assertTrue(coalesced.size() == 1 && coalesced.get(0).p1 == 150, "wrap batch 1 failed");
+
+        drained.clear();
+        for (int i = 151; i <= 300; i++) r1.push(i, ControlEventRing.CMD_KEY, i, 2, 0, null);
+        r1.drain(drained);
+        assertTrue(drained.size() == 150 && drained.get(0).seq == 151 && drained.get(149).seq == 300, "wrap batch 2 failed");
+
+        drained.clear();
+        r1.push(301, ControlEventRing.CMD_KEY, 3, 2, 0, null);
+        r1.push(302, ControlEventRing.CMD_SET_CLIPBOARD, 3, 0, 0, new byte[]{0x61, 0x62, 0x63});
+        int packedFold = (2208 & 0xFFFF) | ((1840 & 0xFFFF) << 16);
+        r1.push(303, ControlEventRing.CMD_SET_VM_DISPLAY, packedFold, 420, 1, null);
+        r1.drain(drained);
+        int wireLen = ControlEventRing.serialize(drained, txBufRef);
+        assertTrue(wireLen == 24 + 16 + 3 + 24, "wire size mismatch: " + wireLen);
+        assertTrue(readIntBE(txBufRef[0], 43 + 8) == ControlEventRing.CMD_SET_VM_DISPLAY, "CMD_SET_VM_DISPLAY cmd mismatch");
+        assertTrue((readIntBE(txBufRef[0], 43 + 12) & 0xFFFF) == 2208, "VM width unpack mismatch");
+        assertTrue(((readIntBE(txBufRef[0], 43 + 12) >>> 16) & 0xFFFF) == 1840, "VM height unpack mismatch");
+        assertTrue(readIntBE(txBufRef[0], 43 + 16) == 420, "VM dpi mismatch");
+        assertTrue(readIntBE(txBufRef[0], 43 + 20) == 1, "VM enable flag mismatch");
+    }
+
+    private static void testXorFecAndSequenceGate() throws Exception {
+        VideoReassemblySlot slot = new VideoReassemblySlot();
+        byte[][] outRef = new byte[][]{new byte[64 * VideoReassemblySlot.MAX_CHUNK_SIZE]};
+
+        verifyBurstFec(slot, outRef, 42, new int[]{777}, 1, new int[]{0});
+        verifyBurstFec(slot, outRef, 43, new int[]{1340, 1340, 1340, 517}, 2, new int[]{1, 2});
+        verifyBurstFec(slot, outRef, 44, new int[]{1340, 1340, 1340, 517}, 2, new int[]{2, 3});
+        int[] big = new int[16];
+        for (int i = 0; i < 15; i++) big[i] = 1340;
+        big[15] = 433;
+        verifyBurstFec(slot, outRef, 45, big, 4, new int[]{5, 6, 7, 8});
+        verifyBurstFec(slot, outRef, 46, big, 4, new int[]{12, 13, 14, 15});
+
+        AtomicInteger emitted = new AtomicInteger(0);
+        AtomicInteger idrReqs = new AtomicInteger(0);
+        UdpVideoReceiver rx = new UdpVideoReceiver(false, new UdpVideoReceiver.Listener() {
+            @Override
+            public void onAnnexBFrame(byte[] data, int length, int vidW, int vidH, boolean isConfig, boolean isKey) {
+                emitted.incrementAndGet();
+            }
+
+            @Override
+            public void onRequestIDR() {
+                idrReqs.incrementAndGet();
+            }
+
+            @Override
+            public void onTelemetry(UdpVideoReceiver.Telemetry telemetry) {}
+        });
+
+        byte[] idrBody = new byte[]{0, 0, 0, 1, 0x65, 1, 2, 3, 4};
+        byte[] pBody = new byte[]{0, 0, 0, 1, 0x41, 9, 8, 7};
+
+        long tNs = 1_000_000_000L;
+        rx.feedRawPacketForTest(makeUdpPkt(1, 0, 1, UdpVideoReceiver.FLAG_CONFIG | UdpVideoReceiver.FLAG_KEYFRAME, 1, idrBody.length, idrBody), tNs);
+        assertTrue(emitted.get() == 1, "seq 1 IDR not emitted");
+
+        tNs += 16_000_000L;
+        rx.feedRawPacketForTest(makeUdpPkt(2, 0, 1, 0, 1, pBody.length, pBody), tNs);
+        assertTrue(emitted.get() == 2, "seq 2 P-frame not emitted");
+
+        // seq 3 lost (1 of 4)
+        tNs += 16_000_000L;
+        rx.feedRawPacketForTest(makeUdpPkt(3, 0, 4, 0, 2, 4, new byte[]{1, 2, 3, 4}), tNs);
+
+        // seq 4 P-frame must hold & NOT corrupt decoder
+        tNs += 5_000_000L;
+        rx.feedRawPacketForTest(makeUdpPkt(4, 0, 1, 0, 1, pBody.length, pBody), tNs);
+        rx.feedRawPacketForTest(makeUdpPkt(4, 1, 1, UdpVideoReceiver.FLAG_FEC, 1, pBody.length, pBody), tNs);
+        assertTrue(emitted.get() == 2, "seq 4 emitted across gap!");
+
+        tNs += 110_000_000L;
+        rx.feedRawPacketForTest(new byte[0], tNs);
+        assertTrue(emitted.get() == 2 && idrReqs.get() >= 1 && rx.getCorruptGapsPrevented() >= 1, "stale gap recovery didn't trigger");
+
+        // seq 5 ignored while unsynced
+        tNs += 16_000_000L;
+        rx.feedRawPacketForTest(makeUdpPkt(5, 0, 1, 0, 1, pBody.length, pBody), tNs);
+        assertTrue(emitted.get() == 2, "seq 5 emitted while unsynced");
+
+        // seq 6 fresh 2-chunk IDR preserved across +30ms prune
+        tNs += 20_000_000L;
+        byte[] h1 = Arrays.copyOfRange(idrBody, 0, 4);
+        byte[] h2 = Arrays.copyOfRange(idrBody, 4, idrBody.length);
+        rx.feedRawPacketForTest(makeUdpPkt(6, 0, 2, UdpVideoReceiver.FLAG_KEYFRAME, 1, h1.length, h1), tNs);
+        tNs += 30_000_000L;
+        rx.feedRawPacketForTest(new byte[0], tNs);
+        tNs += 5_000_000L;
+        rx.feedRawPacketForTest(makeUdpPkt(6, 1, 2, UdpVideoReceiver.FLAG_KEYFRAME, 1, h2.length, h2), tNs);
+        assertTrue(emitted.get() == 3, "fresh seq 6 IDR lost during prune");
+
+        for (int s = 7; s <= 26; s++) {
+            tNs += 16_000_000L;
+            rx.feedRawPacketForTest(makeUdpPkt(s, 0, 1, 0, 1, pBody.length, pBody), tNs);
+        }
+        assertTrue(emitted.get() == 23, "16-slot ring wrap-around emitted=" + emitted.get());
+    }
+
+    private static void verifyBurstFec(
+            VideoReassemblySlot slot,
+            byte[][] outRef,
+            long seq,
+            int[] lens,
+            int fecCount,
+            int[] drops
+    ) {
+        int total = 0;
+        for (int l : lens) total += l;
+        byte[] orig = new byte[total];
+        byte[][] chunks = new byte[lens.length][];
+        int pos = 0;
+        for (int i = 0; i < lens.length; i++) {
+            chunks[i] = new byte[lens[i]];
+            for (int b = 0; b < lens[i]; b++) {
+                chunks[i][b] = (byte) ((b * 31 + i * 17 + 7) & 0xFF);
+            }
+            System.arraycopy(chunks[i], 0, orig, pos, lens[i]);
+            pos += lens[i];
+        }
+        byte[][] fecBufs = new byte[fecCount][VideoReassemblySlot.MAX_CHUNK_SIZE];
+        int[] fecLenXors = new int[fecCount];
+        int[] fecMaxLens = new int[fecCount];
+        for (int i = 0; i < chunks.length; i++) {
+            int g = i % fecCount;
+            for (int b = 0; b < chunks[i].length; b++) fecBufs[g][b] ^= chunks[i][b];
+            fecLenXors[g] ^= chunks[i].length;
+            fecMaxLens[g] = Math.max(fecMaxLens[g], chunks[i].length);
+        }
+
+        slot.begin(seq, lens.length, fecCount, 0, 928, 1920, 0L);
+        boolean[] dropFlags = new boolean[lens.length];
+        for (int d : drops) dropFlags[d] = true;
+        for (int i = 0; i < chunks.length; i++) {
+            if (!dropFlags[i]) slot.storeDataChunk(i, chunks[i], 0, chunks[i].length);
+        }
+        for (int g = 0; g < fecCount; g++) {
+            if (fecMaxLens[g] > 0) slot.storeFecChunk(g, fecLenXors[g], fecBufs[g], 0, fecMaxLens[g]);
+        }
+        assertTrue(slot.tryCompleteInPlace() && slot.wasLastFecRecovered(), "FEC failed for seq=" + seq);
+        int len = slot.copyAssembledBytes(outRef);
+        assertTrue(len == orig.length, "FEC length mismatch");
+        for (int i = 0; i < len; i++) {
+            assertTrue(outRef[0][i] == orig[i], "FEC payload mismatch at " + i);
+        }
+        slot.reset();
+    }
+
+    private static void testCoordinateMapper() {
+        float portraitAspect = 1440f / 2960f;
+        CoordinateMapper.VideoRect pRect = CoordinateMapper.computeVideoRect(1080, 2220, portraitAspect);
+        CoordinateMapper.NormPoint center = CoordinateMapper.mapTouchToNormalized(540f, 1110f, 1080, 2220, portraitAspect);
+        assertTrue(center.inside && Math.abs(center.nx - 32768) <= 1 && Math.abs(center.ny - 32768) <= 1, "portrait center mismatch");
+
+        CoordinateMapper.NormPoint topLeft = CoordinateMapper.mapTouchToNormalized(pRect.x, pRect.y, 1080, 2220, portraitAspect);
+        assertTrue(topLeft.inside && topLeft.nx == 0 && topLeft.ny == 0, "top-left must be (0,0)");
+
+        CoordinateMapper.NormPoint bottomRight = CoordinateMapper.mapTouchToNormalized(
+                pRect.x + pRect.width, pRect.y + pRect.height, 1080, 2220, portraitAspect);
+        assertTrue(bottomRight.inside && bottomRight.nx == 65535 && bottomRight.ny == 65535, "bottom-right must be (65535,65535)");
+
+        CoordinateMapper.NormPoint letterbox = CoordinateMapper.mapTouchToNormalized(20f, 500f, 1500, 1000, portraitAspect);
+        assertTrue(!letterbox.inside, "outside letterbox should be inside=false");
+
+        // Pixel Fold outer screen 1:1 VM fit (1080x2092)
+        float foldOuterAspect = 1080f / 2092f;
+        CoordinateMapper.VideoRect outerRect = CoordinateMapper.computeVideoRect(1080, 2092, foldOuterAspect);
+        assertTrue(Math.abs(outerRect.x) < 1f && Math.abs(outerRect.y) < 1f
+                && Math.abs(outerRect.width - 1080f) < 1f && Math.abs(outerRect.height - 2092f) < 1f,
+                "Fold outer VM 1:1 fill mismatch");
+
+        // Pixel Fold inner unfolded screen 1:1 VM fit (2208x1840)
+        float foldInnerAspect = 2208f / 1840f;
+        CoordinateMapper.VideoRect innerRect = CoordinateMapper.computeVideoRect(2208, 1840, foldInnerAspect);
+        assertTrue(Math.abs(innerRect.x) < 1f && Math.abs(innerRect.y) < 1f
+                && Math.abs(innerRect.width - 2208f) < 1f && Math.abs(innerRect.height - 1840f) < 1f,
+                "Fold inner VM 1:1 fill mismatch");
+        CoordinateMapper.NormPoint innerBR = CoordinateMapper.mapTouchToNormalized(2208f, 1840f, 2208, 1840, foldInnerAspect);
+        assertTrue(innerBR.inside && innerBR.nx == 65535 && innerBR.ny == 65535, "Fold inner corner mismatch");
+
+        // 16px-aligned VM full-bleed snap (0px hairline black bars within 3% tolerance)
+        float tol = CoordinateMapper.DEFAULT_VM_SNAP_TOLERANCE;
+        CoordinateMapper.VideoRect snapOuterHi = CoordinateMapper.computeVideoRect(1080, 2092, 992f / 1920f, tol);
+        assertTrue(snapOuterHi.x == 0f && snapOuterHi.y == 0f
+                && snapOuterHi.width == 1080f && snapOuterHi.height == 2092f,
+                "Fold outer 992x1920 snap mismatch");
+
+        CoordinateMapper.VideoRect snapOuterMid = CoordinateMapper.computeVideoRect(1080, 2092, 736f / 1440f, tol);
+        assertTrue(snapOuterMid.x == 0f && snapOuterMid.y == 0f
+                && snapOuterMid.width == 1080f && snapOuterMid.height == 2092f,
+                "Fold outer 736x1440 snap mismatch");
+        CoordinateMapper.NormPoint snapOuterTL = CoordinateMapper.mapTouchToNormalized(0f, 0f, 1080, 2092, 736f / 1440f, tol);
+        CoordinateMapper.NormPoint snapOuterBR = CoordinateMapper.mapTouchToNormalized(1080f, 2092f, 1080, 2092, 736f / 1440f, tol);
+        assertTrue(snapOuterTL.inside && snapOuterTL.nx == 0 && snapOuterTL.ny == 0, "Snap outer top-left mismatch");
+        assertTrue(snapOuterBR.inside && snapOuterBR.nx == 65535 && snapOuterBR.ny == 65535, "Snap outer bottom-right mismatch");
+
+        CoordinateMapper.VideoRect snapInner1920 = CoordinateMapper.computeVideoRect(2208, 1840, 1920f / 1600f, tol);
+        assertTrue(snapInner1920.x == 0f && snapInner1920.y == 0f
+                && snapInner1920.width == 2208f && snapInner1920.height == 1840f,
+                "Fold inner 1920x1600 snap mismatch");
+
+        // Native 1440x2960 on unfolded 2208x1840 must still letterbox cleanly even with snap tolerance
+        CoordinateMapper.VideoRect nativeOnUnfolded = CoordinateMapper.computeVideoRect(2208, 1840, portraitAspect, tol);
+        assertTrue(nativeOnUnfolded.width < 1100f && nativeOnUnfolded.x > 500f,
+                "Native 1440x2960 stretched unexpectedly on unfolded screen: w=" + nativeOnUnfolded.width + " x=" + nativeOnUnfolded.x);
+    }
+
+    private static void testAdbMockServerSyncAndControl() throws Exception {
+        byte[] testJar = new byte[18432];
+        for (int i = 0; i < testJar.length; i++) testJar[i] = (byte) ((i * 13 + 5) & 0xFF);
+        AtomicReference<byte[]> receivedJar = new AtomicReference<>();
+        AtomicBoolean sawAuthPubKey = new AtomicBoolean(false);
+        AtomicBoolean sawStopCmd = new AtomicBoolean(false);
+        CountDownLatch waitingAuthLatch = new CountDownLatch(1);
+
+        try (ServerSocket ss = new ServerSocket(0)) {
+            int port = ss.getLocalPort();
+            Thread serverThread = new Thread(() -> runMockAdbd(ss, receivedJar, sawAuthPubKey, sawStopCmd));
+            serverThread.setDaemon(true);
+            serverThread.start();
+
+            AdbCrypto crypto = AdbCrypto.generateEphemeral();
+            AdbTcpClient client = AdbTcpClient.connect("127.0.0.1", port, crypto, 5000, waitingAuthLatch::countDown);
+            assertTrue(waitingAuthLatch.await(2, TimeUnit.SECONDS), "Auth listener was not called on unknown key");
+            assertTrue(sawAuthPubKey.get(), "Server did not receive AUTH_RSAPUBLICKEY");
+
+            client.pushFileSync(testJar, "/data/local/tmp/udp-mirror-server.jar", 0644);
+            assertTrue(Arrays.equals(receivedJar.get(), testJar), "Pushed JAR binary mismatch");
+
+            List<AdbTcpClient.RemoteFile> listed = client.listDirSync("/sdcard/Download");
+            assertTrue(listed.size() == 2 && listed.get(0).isDir && "Photos".equals(listed.get(0).name)
+                    && !listed.get(1).isDir && "notes.txt".equals(listed.get(1).name), "ADB LIST parse/sort mismatch");
+
+            ByteArrayOutputStream pulled = new ByteArrayOutputStream();
+            client.pullFileSync("/sdcard/Download/notes.txt", pulled);
+            assertTrue("hello_pull_sync_ok".equals(new String(pulled.toByteArray(), StandardCharsets.UTF_8)), "ADB RECV mismatch");
+
+            AdbTcpClient.AdbStream ctrlStream = client.openLocalAbstractWithRetry("udpmirror_mock", 3000);
+            CountDownLatch pongLatch = new CountDownLatch(1);
+            CountDownLatch clipLatch = new CountDownLatch(1);
+            AtomicInteger gotPong = new AtomicInteger(-1);
+            AtomicReference<String> gotClip = new AtomicReference<>();
+
+            ControlClient cc = new ControlClient(ctrlStream, new ControlClient.Listener() {
+                @Override
+                public void onClipboardReceived(String text) {
+                    gotClip.set(text);
+                    clipLatch.countDown();
+                }
+
+                @Override
+                public void onPongReceived(int seq) {
+                    gotPong.set(seq);
+                    pongLatch.countDown();
+                }
+
+                @Override
+                public void onDisconnected() {}
+            });
+
+            int pSeq = cc.sendPing();
+            cc.sendGetClipboard();
+            assertTrue(pongLatch.await(3, TimeUnit.SECONDS) && gotPong.get() == pSeq, "Ping pong failed over ADB stream");
+            assertTrue(clipLatch.await(3, TimeUnit.SECONDS) && "clip_from_mock".equals(gotClip.get()), "Clipboard reply mismatch");
+
+            cc.sendStopAndClose();
+            client.close();
+            serverThread.join(2000);
+            assertTrue(sawStopCmd.get(), "CMD_STOP did not reach server before teardown");
+        }
+    }
+
+    private static void runMockAdbd(
+            ServerSocket ss,
+            AtomicReference<byte[]> receivedJar,
+            AtomicBoolean sawAuthPubKey,
+            AtomicBoolean sawStopCmd
+    ) {
+        try (Socket s = ss.accept()) {
+            InputStream in = s.getInputStream();
+            OutputStream out = s.getOutputStream();
+
+            int[] cnxn = readAdbPkt(in); // CNXN
+            assertTrue(cnxn[0] == AdbTcpClient.A_CNXN, "Expected CNXN");
+            byte[] token = new byte[20];
+            for (int i = 0; i < 20; i++) token[i] = (byte) (i + 10);
+            writeAdbPkt(out, AdbTcpClient.A_AUTH, AdbTcpClient.AUTH_TOKEN, 0, token);
+
+            readAdbPkt(in); // AUTH_SIGNATURE (unknown -> re-challenge)
+            writeAdbPkt(out, AdbTcpClient.A_AUTH, AdbTcpClient.AUTH_TOKEN, 0, token);
+
+            byte[][] authPub = readAdbPktWithData(in);
+            assertTrue(readIntLE(authPub[0], 0) == AdbTcpClient.A_AUTH && readIntLE(authPub[0], 4) == AdbTcpClient.AUTH_RSAPUBLICKEY, "Expected AUTH_RSAPUBLICKEY");
+            sawAuthPubKey.set(true);
+            writeAdbPkt(out, AdbTcpClient.A_CNXN, AdbTcpClient.CONNECT_VERSION, 65536, "device::ro.product.model=Pixel_3_XL;\0".getBytes(StandardCharsets.UTF_8));
+
+            ByteArrayOutputStream syncBuf = new ByteArrayOutputStream();
+            ByteArrayOutputStream jarBuf = new ByteArrayOutputStream();
+            int syncRemote = 100;
+            int ctrlRemote = 200;
+            int syncClientId = -1;
+            int ctrlClientId = -1;
+            ByteArrayOutputStream ctrlAccum = new ByteArrayOutputStream();
+            boolean helloSent = false;
+
+            while (true) {
+                byte[][] pkt;
+                try {
+                    pkt = readAdbPktWithData(in);
+                } catch (EOFException eof) {
+                    break;
+                }
+                int cmd = readIntLE(pkt[0], 0);
+                int arg0 = readIntLE(pkt[0], 4);
+                int arg1 = readIntLE(pkt[0], 8);
+                byte[] data = pkt[1];
+
+                if (cmd == AdbTcpClient.A_OPEN) {
+                    String dest = new String(data, StandardCharsets.UTF_8).replace("\0", "");
+                    if ("sync:".equals(dest)) {
+                        syncClientId = arg0;
+                        syncBuf.reset();
+                        writeAdbPkt(out, AdbTcpClient.A_OKAY, syncRemote, syncClientId, null);
+                    } else if (dest.startsWith("localabstract:")) {
+                        ctrlClientId = arg0;
+                        writeAdbPkt(out, AdbTcpClient.A_OKAY, ctrlRemote, ctrlClientId, null);
+                        if (!helloSent) {
+                            helloSent = true;
+                            writeAdbPkt(out, AdbTcpClient.A_WRTE, ctrlRemote, ctrlClientId, new byte[]{0x55, 0x44, 0x50, 0x41});
+                        }
+                    }
+                } else if (cmd == AdbTcpClient.A_WRTE && arg1 == syncRemote) {
+                    writeAdbPkt(out, AdbTcpClient.A_OKAY, syncRemote, syncClientId, null);
+                    syncBuf.write(data);
+                    byte[] all = syncBuf.toByteArray();
+                    // Check RECV/LIST/SEND/QUIT
+                    int pos = 0;
+                    jarBuf.reset();
+                    boolean gotDone = false;
+                    boolean gotQuit = false;
+                    boolean gotRecv = false;
+                    boolean gotList = false;
+                    while (pos + 8 <= all.length) {
+                        String tag = new String(all, pos, 4, StandardCharsets.US_ASCII);
+                        int val = readIntLE(all, pos + 4);
+                        pos += 8;
+                        if ("SEND".equals(tag) || "DATA".equals(tag)) {
+                            if (pos + val > all.length) break;
+                            if ("DATA".equals(tag)) jarBuf.write(all, pos, val);
+                            pos += val;
+                        } else if ("LIST".equals(tag)) {
+                            if (pos + val > all.length) break;
+                            pos += val;
+                            gotList = true;
+                        } else if ("RECV".equals(tag)) {
+                            if (pos + val > all.length) break;
+                            pos += val;
+                            gotRecv = true;
+                        } else if ("DONE".equals(tag)) {
+                            gotDone = true;
+                        } else if ("QUIT".equals(tag)) {
+                            gotQuit = true;
+                        }
+                    }
+                    if (gotList) {
+                        ByteArrayOutputStream listOut = new ByteArrayOutputStream();
+                        writeDentry(listOut, 0x81A4, 18, 1700000100, "notes.txt");
+                        writeDentry(listOut, 0x41ED, 4096, 1700000050, "Photos");
+                        writeSyncTag(listOut, 'D', 'O', 'N', 'E', 0);
+                        writeAdbPkt(out, AdbTcpClient.A_WRTE, syncRemote, syncClientId, listOut.toByteArray());
+                        syncBuf.reset();
+                    }
+                    if (gotRecv) {
+                        byte[] payload = "hello_pull_sync_ok".getBytes(StandardCharsets.UTF_8);
+                        ByteArrayOutputStream recvOut = new ByteArrayOutputStream();
+                        writeSyncTag(recvOut, 'D', 'A', 'T', 'A', payload.length);
+                        recvOut.write(payload);
+                        writeSyncTag(recvOut, 'D', 'O', 'N', 'E', 0);
+                        writeAdbPkt(out, AdbTcpClient.A_WRTE, syncRemote, syncClientId, recvOut.toByteArray());
+                        syncBuf.reset();
+                    }
+                    if (gotDone && receivedJar.get() == null && jarBuf.size() > 0) {
+                        receivedJar.set(jarBuf.toByteArray());
+                        writeAdbPkt(out, AdbTcpClient.A_WRTE, syncRemote, syncClientId, new byte[]{'O', 'K', 'A', 'Y', 0, 0, 0, 0});
+                    }
+                    if (gotQuit) {
+                        syncBuf.reset();
+                        writeAdbPkt(out, AdbTcpClient.A_CLSE, syncRemote, syncClientId, null);
+                    }
+                } else if (cmd == AdbTcpClient.A_WRTE && arg1 == ctrlRemote) {
+                    writeAdbPkt(out, AdbTcpClient.A_OKAY, ctrlRemote, ctrlClientId, null);
+                    ctrlAccum.write(data);
+                    byte[] ca = ctrlAccum.toByteArray();
+                    int off = 0;
+                    while (off + 24 <= ca.length) {
+                        int m = readIntBE(ca, off);
+                        int seq = readIntBE(ca, off + 4);
+                        int c = readIntBE(ca, off + 8);
+                        if (m != ControlEventRing.CTRL_MAGIC) break;
+                        if (c == ControlEventRing.CMD_PING) {
+                            byte[] pong = new byte[8];
+                            putIntBE(pong, 0, ControlClient.REPLY_PONG);
+                            putIntBE(pong, 4, seq);
+                            writeAdbPkt(out, AdbTcpClient.A_WRTE, ctrlRemote, ctrlClientId, pong);
+                        } else if (c == ControlEventRing.CMD_GET_CLIPBOARD) {
+                            byte[] clipBytes = "clip_from_mock".getBytes(StandardCharsets.UTF_8);
+                            byte[] rep = new byte[8 + clipBytes.length];
+                            putIntBE(rep, 0, ControlClient.REPLY_CLIPBOARD);
+                            putIntBE(rep, 4, clipBytes.length);
+                            System.arraycopy(clipBytes, 0, rep, 8, clipBytes.length);
+                            writeAdbPkt(out, AdbTcpClient.A_WRTE, ctrlRemote, ctrlClientId, rep);
+                        } else if (c == ControlEventRing.CMD_STOP) {
+                            sawStopCmd.set(true);
+                        }
+                        off += 24;
+                    }
+                    if (off > 0) {
+                        byte[] rem = Arrays.copyOfRange(ca, off, ca.length);
+                        ctrlAccum.reset();
+                        ctrlAccum.write(rem);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static int[] readAdbPkt(InputStream in) throws IOException {
+        byte[][] res = readAdbPktWithData(in);
+        return new int[]{readIntLE(res[0], 0), readIntLE(res[0], 4), readIntLE(res[0], 8)};
+    }
+
+    private static byte[][] readAdbPktWithData(InputStream in) throws IOException {
+        byte[] hdr = new byte[24];
+        readExact(in, hdr, 24);
+        int len = readIntLE(hdr, 12);
+        byte[] data = new byte[len];
+        if (len > 0) readExact(in, data, len);
+        return new byte[][]{hdr, data};
+    }
+
+    private static void writeAdbPkt(OutputStream out, int cmd, int arg0, int arg1, byte[] data) throws IOException {
+        int len = (data == null) ? 0 : data.length;
+        int sum = 0;
+        if (data != null) for (byte b : data) sum += (b & 0xFF);
+        byte[] hdr = new byte[24];
+        putIntLE(hdr, 0, cmd);
+        putIntLE(hdr, 4, arg0);
+        putIntLE(hdr, 8, arg1);
+        putIntLE(hdr, 12, len);
+        putIntLE(hdr, 16, sum);
+        putIntLE(hdr, 20, ~cmd);
+        synchronized (out) {
+            out.write(hdr);
+            if (len > 0) out.write(data);
+            out.flush();
+        }
+    }
+
+    private static void readExact(InputStream in, byte[] dst, int len) throws IOException {
+        int got = 0;
+        while (got < len) {
+            int n = in.read(dst, got, len - got);
+            if (n < 0) throw new EOFException();
+            got += n;
+        }
+    }
+
+    private static byte[] makeUdpPkt(int seq, int fragIdx, int dc, int flags, int fc, int plen, byte[] body) {
+        byte[] p = new byte[UdpVideoReceiver.HEADER_SIZE + body.length];
+        putIntBE(p, 0, UdpVideoReceiver.MAGIC_VIDEO);
+        putIntBE(p, 4, seq);
+        p[8] = (byte) ((fragIdx >>> 8) & 0xFF);
+        p[9] = (byte) (fragIdx & 0xFF);
+        p[10] = (byte) ((dc >>> 8) & 0xFF);
+        p[11] = (byte) (dc & 0xFF);
+        p[12] = (byte) (flags & 0xFF);
+        p[13] = (byte) ((fc & 0xF) << 4);
+        p[14] = (byte) ((plen >>> 8) & 0xFF);
+        p[15] = (byte) (plen & 0xFF);
+        p[16] = (byte) (928 >>> 8);
+        p[17] = (byte) (928 & 0xFF);
+        p[18] = (byte) (1920 >>> 8);
+        p[19] = (byte) (1920 & 0xFF);
+        System.arraycopy(body, 0, p, UdpVideoReceiver.HEADER_SIZE, body.length);
+        return p;
+    }
+
+    private static int readIntLE(byte[] b, int off) {
+        return (b[off] & 0xFF)
+                | ((b[off + 1] & 0xFF) << 8)
+                | ((b[off + 2] & 0xFF) << 16)
+                | ((b[off + 3] & 0xFF) << 24);
+    }
+
+    private static void putIntLE(byte[] b, int off, int v) {
+        b[off] = (byte) (v & 0xFF);
+        b[off + 1] = (byte) ((v >>> 8) & 0xFF);
+        b[off + 2] = (byte) ((v >>> 16) & 0xFF);
+        b[off + 3] = (byte) ((v >>> 24) & 0xFF);
+    }
+
+    private static int readIntBE(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 24)
+                | ((b[off + 1] & 0xFF) << 16)
+                | ((b[off + 2] & 0xFF) << 8)
+                | (b[off + 3] & 0xFF);
+    }
+
+    private static void testContinuityPeerLoopback() throws Exception {
+        CountDownLatch clipLatch = new CountDownLatch(1);
+        CountDownLatch fileLatch = new CountDownLatch(1);
+        AtomicReference<String> gotClip = new AtomicReference<>();
+        AtomicReference<String> gotFilename = new AtomicReference<>();
+        AtomicReference<byte[]> gotFileData = new AtomicReference<>();
+
+        ContinuityPeer peerB = new ContinuityPeer("node_b", "LinuxBox", "linux", 0, 0, null, new ContinuityPeer.Listener() {
+            @Override
+            public void onPeersChanged(List<ContinuityPeer.PeerInfo> peers) {}
+
+            @Override
+            public void onClipboardReceived(String fromName, String text) {
+                gotClip.set(fromName + ":" + text);
+                clipLatch.countDown();
+            }
+
+            @Override
+            public void onIncomingFile(String fromName, String filename, long size, InputStream stream) throws IOException {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = stream.read(buf)) != -1) bos.write(buf, 0, n);
+                gotFilename.set(filename);
+                gotFileData.set(bos.toByteArray());
+                fileLatch.countDown();
+            }
+        });
+        ContinuityPeer peerA = new ContinuityPeer("node_a", "PixelFold", "android", 0, 0, null, null);
+        peerB.start();
+        peerA.start();
+        try {
+            peerA.addOrUpdateManualPeer("node_b", "LinuxBox", "linux", "127.0.0.1", peerB.getBoundTcpPort());
+            peerA.broadcastClipboard("Xin chào Pixel 3 XL 🚀");
+            assertTrue(clipLatch.await(3, TimeUnit.SECONDS), "Continuity clip timeout");
+            assertTrue("PixelFold:Xin chào Pixel 3 XL 🚀".equals(gotClip.get()), "Continuity clip mismatch: " + gotClip.get());
+
+            byte[] payload = new byte[24576];
+            for (int i = 0; i < payload.length; i++) payload[i] = (byte) ((i * 29 + 11) & 0xFF);
+            peerA.sendFile("127.0.0.1", peerB.getBoundTcpPort(), "../photo/test.jpg", payload.length, new ByteArrayInputStream(payload));
+            assertTrue(fileLatch.await(3, TimeUnit.SECONDS), "Continuity file timeout");
+            assertTrue("test.jpg".equals(gotFilename.get()), "Continuity sanitized filename mismatch: " + gotFilename.get());
+            assertTrue(Arrays.equals(payload, gotFileData.get()), "Continuity file bytes mismatch");
+        } finally {
+            peerA.stop();
+            peerB.stop();
+        }
+    }
+
+    private static void writeDentry(ByteArrayOutputStream bos, int mode, int size, int mtime, String name) throws IOException {
+        byte[] nb = name.getBytes(StandardCharsets.UTF_8);
+        writeSyncTag(bos, 'D', 'E', 'N', 'T', mode);
+        byte[] rest = new byte[12 + nb.length];
+        putIntLE(rest, 0, size);
+        putIntLE(rest, 4, mtime);
+        putIntLE(rest, 8, nb.length);
+        System.arraycopy(nb, 0, rest, 12, nb.length);
+        bos.write(rest);
+    }
+
+    private static void writeSyncTag(ByteArrayOutputStream bos, char a, char b, char c, char d, int val) throws IOException {
+        byte[] h = new byte[8];
+        h[0] = (byte) a;
+        h[1] = (byte) b;
+        h[2] = (byte) c;
+        h[3] = (byte) d;
+        putIntLE(h, 4, val);
+        bos.write(h);
+    }
+
+    private static void putIntBE(byte[] b, int off, int v) {
+        b[off] = (byte) ((v >>> 24) & 0xFF);
+        b[off + 1] = (byte) ((v >>> 16) & 0xFF);
+        b[off + 2] = (byte) ((v >>> 8) & 0xFF);
+        b[off + 3] = (byte) (v & 0xFF);
+    }
+}

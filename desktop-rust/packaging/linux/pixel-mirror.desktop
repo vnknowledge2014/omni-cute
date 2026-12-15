@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Pixel Mirror + Continuity
+Comment=Remote Android VM, Pure-Rust ADB & LAN AirDrop/Universal Clipboard
+Exec=pixel-mirror
+Terminal=false
+Type=Application
+Categories=Utility;Network;Development;
+StartupNotify=true

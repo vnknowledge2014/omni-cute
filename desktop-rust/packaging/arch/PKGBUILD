@@ -1,0 +1,28 @@
+pkgname=pixel-mirror
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Unified Multi-GPU Android VM mirroring, pure-Rust ADB & Continuity AirDrop/Clipboard suite"
+arch=('x86_64' 'aarch64')
+url="https://local.mike/pixel-mirror"
+license=('MIT')
+depends=('libglvnd' 'vulkan-icd-loader' 'libxkbcommon' 'wayland' 'libx11' 'libxi' 'libxcursor' 'libxrandr')
+optdepends=(
+  'libva: Hardware H.264 decode via VA-API (Intel/AMD)'
+  'gstreamer: Hardware H.264 decode runtime loader'
+  'gst-plugins-bad: Hardware H.264 decode (NVDEC/Vulkan Video)'
+  'gstreamer-vaapi: VA-API GStreamer plugin'
+)
+makedepends=('cargo' 'nasm' 'gcc')
+source=()
+
+build() {
+  cd "$startdir/../.."
+  export RUSTUP_TOOLCHAIN=stable
+  cargo build --release --locked -p pixel-mirror
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 "target/release/pixel-mirror" "$pkgdir/usr/bin/pixel-mirror"
+  install -Dm644 "packaging/linux/pixel-mirror.desktop" "$pkgdir/usr/share/applications/pixel-mirror.desktop"
+}

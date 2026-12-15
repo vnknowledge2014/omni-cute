@@ -1,0 +1,257 @@
+package local.mike.pixel3controller;
+
+import android.content.Context;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
+
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
+import java.net.Socket;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.Enumeration;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+import local.mike.pixel3controller.core.NetworkSocketBinder;
+
+/**
+ * Resolves the active local Wi-Fi IPv4, probes/scans LAN port 5555 devices over Wi-Fi
+ * (bypassing active VPN tunnels via NetworkSocketBinder), and discovers mDNS ADB endpoints.
+ */
+public final class LanScanner {
+    public interface MdnsCallback {
+        void onServiceDiscovered(String name, String host, int port);
+    }
+
+    public static final class MdnsSession {
+        private final NsdManager nsd;
+        private final MdnsCallback callback;
+        private final List<NsdManager.DiscoveryListener> listeners = new ArrayList<>();
+        private final Deque<NsdServiceInfo> resolveQueue = new ArrayDeque<>();
+        private final Object resolveLock = new Object();
+        private boolean resolving = false;
+        private volatile boolean stopped = false;
+
+        MdnsSession(NsdManager nsd, MdnsCallback callback) {
+            this.nsd = nsd;
+            this.callback = callback;
+        }
+
+        void add(NsdManager.DiscoveryListener l) {
+            listeners.add(l);
+        }
+
+        void enqueueResolve(NsdServiceInfo serviceInfo) {
+            if (stopped || nsd == null || callback == null || serviceInfo == null) return;
+            synchronized (resolveLock) {
+                resolveQueue.addLast(serviceInfo);
+                if (!resolving) {
+                    startNextResolveLocked();
+                }
+            }
+        }
+
+        private void onResolveFinished() {
+            synchronized (resolveLock) {
+                resolving = false;
+                if (!stopped) {
+                    startNextResolveLocked();
+                }
+            }
+        }
+
+        @SuppressWarnings("deprecation")
+        private void startNextResolveLocked() {
+            while (!stopped) {
+                NsdServiceInfo next = resolveQueue.pollFirst();
+                if (next == null) {
+                    resolving = false;
+                    return;
+                }
+                resolving = true;
+                try {
+                    nsd.resolveService(next, new NsdManager.ResolveListener() {
+                        @Override
+                        public void onResolveFailed(NsdServiceInfo info, int errorCode) {
+                            onResolveFinished();
+                        }
+
+                        @Override
+                        public void onServiceResolved(NsdServiceInfo resolved) {
+                            try {
+                                InetAddress host = resolved.getHost();
+                                int port = resolved.getPort();
+                                if (!stopped && host instanceof Inet4Address && port > 0) {
+                                    String ip = host.getHostAddress();
+                                    if (ip != null && !ip.startsWith("127.")) {
+                                        callback.onServiceDiscovered(resolved.getServiceName(), ip, port);
+                                    }
+                                }
+                            } finally {
+                                onResolveFinished();
+                            }
+                        }
+                    });
+                    return;
+                } catch (Throwable ignored) {
+                    resolving = false;
+                }
+            }
+            resolveQueue.clear();
+            resolving = false;
+        }
+
+        public void stop() {
+            stopped = true;
+            synchronized (resolveLock) {
+                resolveQueue.clear();
+                resolving = false;
+            }
+            if (nsd == null) return;
+            for (NsdManager.DiscoveryListener l : listeners) {
+                try {
+                    nsd.stopServiceDiscovery(l);
+                } catch (Throwable ignored) {}
+            }
+            listeners.clear();
+        }
+    }
+
+    private LanScanner() {}
+
+    public static String localIPv4ForTarget(String targetIp) {
+        String targetPrefix = prefix24(targetIp);
+        String prefixMatch = null;
+        String wlanMatch = null;
+        String fallbackSite = null;
+
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface nif = ifaces.nextElement();
+                if (!nif.isUp() || nif.isLoopback()) continue;
+                String name = nif.getName();
+                if (name != null && (name.startsWith("tun") || name.startsWith("ppp") || name.startsWith("rmnet"))) {
+                    continue;
+                }
+                for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
+                    if (!(addr instanceof Inet4Address)) continue;
+                    String ip = addr.getHostAddress();
+                    if (ip == null || ip.startsWith("127.")) continue;
+                    if (!targetPrefix.isEmpty() && targetPrefix.equals(prefix24(ip))) {
+                        prefixMatch = ip;
+                        break;
+                    }
+                    if (name != null && name.startsWith("wlan") && addr.isSiteLocalAddress()) {
+                        wlanMatch = ip;
+                    }
+                    if (fallbackSite == null && addr.isSiteLocalAddress()) {
+                        fallbackSite = ip;
+                    }
+                }
+                if (prefixMatch != null) break;
+            }
+        } catch (Throwable ignored) {}
+
+        if (prefixMatch != null) return prefixMatch;
+        if (wlanMatch != null) return wlanMatch;
+        if (fallbackSite != null) return fallbackSite;
+        return "0.0.0.0";
+    }
+
+    public static boolean probeTcpPort(String ip, int port, int timeoutMs, NetworkSocketBinder binder) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try (Socket sock = new Socket()) {
+                if (attempt == 0 && binder != null) {
+                    binder.bindSocket(sock);
+                }
+                sock.connect(new InetSocketAddress(ip, port), timeoutMs);
+                return true;
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    public static List<String> scanLocalSubnet5555(String localIp, NetworkSocketBinder binder) {
+        List<String> found = new ArrayList<>();
+        String p24 = prefix24(localIp);
+        if (p24.isEmpty()) return found;
+
+        ExecutorService pool = Executors.newFixedThreadPool(32);
+        List<Future<String>> futures = new ArrayList<>(254);
+        for (int last = 1; last <= 254; last++) {
+            final String candidate = p24 + last;
+            if (candidate.equals(localIp)) continue;
+            futures.add(pool.submit((Callable<String>) () -> {
+                try (Socket sock = new Socket()) {
+                    if (binder != null) binder.bindSocket(sock);
+                    sock.connect(new InetSocketAddress(candidate, 5555), 300);
+                    return candidate;
+                } catch (Throwable t) {
+                    return null;
+                }
+            }));
+        }
+        pool.shutdown();
+
+        for (Future<String> f : futures) {
+            try {
+                String okIp = f.get();
+                if (okIp != null) found.add(okIp);
+            } catch (Throwable ignored) {}
+        }
+        return found;
+    }
+
+    @SuppressWarnings("deprecation")
+    public static MdnsSession startMdnsDiscovery(Context ctx, MdnsCallback callback) {
+        NsdManager nsd = (NsdManager) ctx.getApplicationContext().getSystemService(Context.NSD_SERVICE);
+        MdnsSession session = new MdnsSession(nsd, callback);
+        if (nsd == null || callback == null) return session;
+
+        String[] types = new String[]{"_adb._tcp.", "_adb-tls-connect._tcp."};
+        for (String svcType : types) {
+            NsdManager.DiscoveryListener dl = new NsdManager.DiscoveryListener() {
+                @Override
+                public void onStartDiscoveryFailed(String serviceType, int errorCode) {}
+
+                @Override
+                public void onStopDiscoveryFailed(String serviceType, int errorCode) {}
+
+                @Override
+                public void onDiscoveryStarted(String serviceType) {}
+
+                @Override
+                public void onDiscoveryStopped(String serviceType) {}
+
+                @Override
+                public void onServiceFound(NsdServiceInfo serviceInfo) {
+                    session.enqueueResolve(serviceInfo);
+                }
+
+                @Override
+                public void onServiceLost(NsdServiceInfo serviceInfo) {}
+            };
+            try {
+                nsd.discoverServices(svcType, NsdManager.PROTOCOL_DNS_SD, dl);
+                session.add(dl);
+            } catch (Throwable ignored) {}
+        }
+        return session;
+    }
+
+    private static String prefix24(String ip) {
+        if (ip == null) return "";
+        int lastDot = ip.lastIndexOf('.');
+        if (lastDot <= 0) return "";
+        return ip.substring(0, lastDot + 1);
+    }
+}

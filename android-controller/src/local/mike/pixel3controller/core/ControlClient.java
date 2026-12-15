@@ -1,0 +1,241 @@
+package local.mike.pixel3controller.core;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+/**
+ * Bidirectional LMAX-queued control client over an ADB localabstract stream.
+ */
+public final class ControlClient {
+    public static final int REPLY_CLIPBOARD = 0x55445052; // "UDPR"
+    public static final int REPLY_PONG = 0x55445050;      // "UDPP"
+
+    public interface Listener {
+        void onClipboardReceived(String text);
+        void onPongReceived(int seq);
+        void onDisconnected();
+    }
+
+    private final AdbTcpClient.AdbStream stream;
+    private final Listener listener;
+    private final Object ringLock = new Object();
+    private final ControlEventRing ring = new ControlEventRing();
+    private final Thread writerThread;
+    private final Thread readerThread;
+
+    private boolean wakePending = false;
+    private boolean writerDone = false;
+    private boolean closed = false;
+    private int seq = 0;
+
+    public ControlClient(AdbTcpClient.AdbStream stream, Listener listener) {
+        this.stream = stream;
+        this.listener = listener;
+
+        this.writerThread = new Thread(this::writerLoop, "ctrl-tx");
+        this.writerThread.setPriority(Thread.MAX_PRIORITY);
+        this.writerThread.setDaemon(true);
+        this.writerThread.start();
+
+        this.readerThread = new Thread(this::readerLoop, "ctrl-rx");
+        this.readerThread.setDaemon(true);
+        this.readerThread.start();
+    }
+
+    public void sendTouch(int cmd, int normX, int normY) {
+        enqueue(cmd, clampNorm(normX), clampNorm(normY), 0, null);
+    }
+
+    public void sendScroll(int normX, int normY, int vDeltaMilli, int hDeltaMilli) {
+        int packedXY = (clampNorm(normX) & 0xFFFF) | ((clampNorm(normY) & 0xFFFF) << 16);
+        enqueue(ControlEventRing.CMD_SCROLL, packedXY, vDeltaMilli, hDeltaMilli, null);
+    }
+
+    public void sendPinch(int cmd, int nx0, int ny0, int nx1, int ny1) {
+        int p1 = (clampNorm(nx0) & 0xFFFF) | ((clampNorm(ny0) & 0xFFFF) << 16);
+        int p2 = (clampNorm(nx1) & 0xFFFF) | ((clampNorm(ny1) & 0xFFFF) << 16);
+        enqueue(cmd, p1, p2, 0, null);
+    }
+
+    public void sendKey(int keyCode, int actionMode, int metaState) {
+        enqueue(ControlEventRing.CMD_KEY, keyCode, actionMode, metaState, null);
+    }
+
+    public void sendKeyTap(int keyCode) {
+        sendKey(keyCode, 2, 0);
+    }
+
+    public void sendRotate() {
+        enqueue(ControlEventRing.CMD_ROTATE, 0, 0, 0, null);
+    }
+
+    public void sendScreenPower(boolean on) {
+        enqueue(ControlEventRing.CMD_SCREEN_POWER, on ? 1 : 0, 0, 0, null);
+    }
+
+    public void sendRequestIDR() {
+        enqueue(ControlEventRing.CMD_REQUEST_IDR, 0, 0, 0, null);
+    }
+
+    public void sendKeepalive() {
+        enqueue(ControlEventRing.CMD_KEEPALIVE, 0, 0, 0, null);
+    }
+
+    public void sendCopySync() {
+        enqueue(ControlEventRing.CMD_COPY_SYNC, 0, 0, 0, null);
+    }
+
+    public void sendGetClipboard() {
+        enqueue(ControlEventRing.CMD_GET_CLIPBOARD, 0, 0, 0, null);
+    }
+
+    public int sendPing() {
+        return enqueue(ControlEventRing.CMD_PING, 0, 0, 0, null);
+    }
+
+    public void sendPasteText(String text) {
+        sendTextCommand(ControlEventRing.CMD_TEXT_PASTE, text);
+    }
+
+    public void sendSetClipboard(String text) {
+        sendTextCommand(ControlEventRing.CMD_SET_CLIPBOARD, text);
+    }
+
+    public void sendSetVmDisplay(int width, int height, int dpi) {
+        int packedSize = (width & 0xFFFF) | ((height & 0xFFFF) << 16);
+        enqueue(ControlEventRing.CMD_SET_VM_DISPLAY, packedSize, dpi, 1, null);
+    }
+
+    public void sendResetVmDisplay() {
+        enqueue(ControlEventRing.CMD_SET_VM_DISPLAY, 0, 0, 0, null);
+    }
+
+    private void sendTextCommand(int cmd, String text) {
+        if (text == null || text.isEmpty()) return;
+        byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
+        if (utf8.length > 16384) {
+            byte[] clipped = new byte[16384];
+            System.arraycopy(utf8, 0, clipped, 0, 16384);
+            utf8 = clipped;
+        }
+        enqueue(cmd, utf8.length, 0, 0, utf8);
+    }
+
+    private int enqueue(int cmd, int p1, int p2, int p3, byte[] textBytes) {
+        synchronized (ringLock) {
+            if (closed) return 0;
+            int curSeq = ++seq;
+            ring.push(curSeq, cmd, p1, p2, p3, textBytes);
+            if (!wakePending) {
+                wakePending = true;
+                ringLock.notifyAll();
+            }
+            return curSeq;
+        }
+    }
+
+    private void writerLoop() {
+        final List<ControlEventRing.Event> drainList = ControlEventRing.makeDrainList();
+        final List<ControlEventRing.Event> coalesced = ControlEventRing.makeDrainList();
+        final byte[][] txBufRef = new byte[][]{new byte[32 * 1024]};
+
+        try {
+            while (true) {
+                drainList.clear();
+                synchronized (ringLock) {
+                    while (ring.isEmpty() && !closed) {
+                        wakePending = false;
+                        try {
+                            ringLock.wait();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                    if (!ring.isEmpty()) {
+                        ring.drain(drainList);
+                    } else if (closed) {
+                        break;
+                    }
+                }
+
+                if (!drainList.isEmpty()) {
+                    ControlEventRing.coalesce(drainList, coalesced);
+                    int txLen = ControlEventRing.serialize(coalesced, txBufRef);
+                    if (txLen > 0) {
+                        stream.write(txBufRef[0], 0, txLen);
+                    }
+                }
+            }
+        } catch (IOException ignored) {
+        } finally {
+            synchronized (ringLock) {
+                writerDone = true;
+                ringLock.notifyAll();
+            }
+        }
+    }
+
+    private void readerLoop() {
+        try {
+            while (!closed) {
+                int magic = stream.readIntBE();
+                if (magic == REPLY_CLIPBOARD) {
+                    int len = stream.readIntBE();
+                    if (len < 0 || len > 65536) break;
+                    if (len == 0) {
+                        if (listener != null) listener.onClipboardReceived("");
+                    } else {
+                        byte[] payload = new byte[len];
+                        stream.readFully(payload, 0, len);
+                        if (listener != null) {
+                            listener.onClipboardReceived(new String(payload, StandardCharsets.UTF_8));
+                        }
+                    }
+                } else if (magic == REPLY_PONG) {
+                    int pongSeq = stream.readIntBE();
+                    if (listener != null) listener.onPongReceived(pongSeq);
+                } else {
+                    break;
+                }
+            }
+        } catch (IOException ignored) {
+        } finally {
+            boolean wasOpen;
+            synchronized (ringLock) {
+                wasOpen = !closed;
+            }
+            if (wasOpen && listener != null) {
+                listener.onDisconnected();
+            }
+        }
+    }
+
+    public void sendStopAndClose() {
+        enqueue(ControlEventRing.CMD_STOP, 0, 0, 0, null);
+        long deadline = System.currentTimeMillis() + 120L;
+        synchronized (ringLock) {
+            if (!closed) {
+                closed = true;
+                wakePending = true;
+                ringLock.notifyAll();
+            }
+            while (!writerDone) {
+                long rem = deadline - System.currentTimeMillis();
+                if (rem <= 0) break;
+                try {
+                    ringLock.wait(rem);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        stream.close();
+    }
+
+    private static int clampNorm(int v) {
+        return Math.max(0, Math.min(65535, v));
+    }
+}

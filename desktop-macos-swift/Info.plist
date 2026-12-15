@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>Pixel 3 XL</string>
+  <key>CFBundleDisplayName</key>
+  <string>Pixel 3 XL</string>
+  <key>CFBundleIdentifier</key>
+  <string>local.mike.pixel3xl-mirror</string>
+  <key>CFBundleVersion</key>
+  <string>3.8</string>
+  <key>CFBundleShortVersionString</key>
+  <string>3.8</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Pixel 3 XL.app cần quyền mạng cục bộ để nhận luồng video độ trễ thấp và đồng bộ điều khiển với điện thoại Android trong cùng Wi-Fi.</string>
+  <key>CFBundleExecutable</key>
+  <string>mirror-hub</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.0</string>
+</dict>
+</plist>
