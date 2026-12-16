@@ -71,7 +71,7 @@ public final class NotifActionReceiver extends BroadcastReceiver {
                     cm.setPrimaryClip(ClipData.newPlainText("Omni-Cute OTP", otp));
                 }
                 String label = appName.isEmpty() ? otp : (otp + " (" + appName + ")");
-                Toast.makeText(appCtx, "📋 Đã copy OTP: " + label, Toast.LENGTH_SHORT).show();
+                Toast.makeText(appCtx, "Đã copy OTP: " + label, Toast.LENGTH_SHORT).show();
             }
             return;
         }
@@ -116,7 +116,7 @@ public final class NotifActionReceiver extends BroadcastReceiver {
                         cp.sendNotifAction(peerIp, peerPort, notifKey, pkg, "reply", replyText);
                     }
                     String target = appName.isEmpty() ? pkg : appName;
-                    MAIN.post(() -> Toast.makeText(appCtx, "✓ Đã trả lời qua " + target, Toast.LENGTH_SHORT).show());
+                    MAIN.post(() -> Toast.makeText(appCtx, "Đã trả lời qua " + target, Toast.LENGTH_SHORT).show());
                 } catch (Throwable t) {
                     MAIN.post(() -> Toast.makeText(appCtx, "Lỗi trả lời: " + t.getMessage(), Toast.LENGTH_SHORT).show());
                 } finally {

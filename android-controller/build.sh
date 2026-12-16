@@ -11,7 +11,7 @@ KEYSTORE="${KEYSTORE:-$HOME/.android/debug.keystore}"
 
 cd "$PROJECT_DIR"
 rm -rf build
-mkdir -p build/test build/classes build/dex assets
+mkdir -p build/test build/classes build/dex build/gen assets
 
 if [ -f "$REPO_ROOT/android-server/build/udp-mirror-server.jar" ]; then
   cp "$REPO_ROOT/android-server/build/udp-mirror-server.jar" assets/udp-mirror-server.jar
@@ -38,6 +38,7 @@ echo "[2/5] Compiling Android resources..."
   --manifest AndroidManifest.xml \
   --min-sdk-version 26 \
   --target-sdk-version 34 \
+  --java build/gen \
   -A assets \
   build/res.zip \
   -o build/unsigned.apk
@@ -47,7 +48,8 @@ javac --release 11 \
   -classpath "$ANDROID_JAR" \
   -d build/classes \
   src/local/mike/pixel3controller/core/*.java \
-  src/local/mike/pixel3controller/*.java
+  src/local/mike/pixel3controller/*.java \
+  $(find build/gen -name '*.java')
 
 "$BUILD_TOOLS/d8" \
   --min-api 26 \

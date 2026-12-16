@@ -10,15 +10,35 @@ private final class FlippedStackView: NSStackView {
 private final class PillBadge: NSView {
     private let textField = NSTextField(labelWithString: "")
 
-    init(text: String, textColor: NSColor, bgColor: NSColor) {
+    init(icon: String? = nil, dotColor: NSColor? = nil, text: String, textColor: NSColor, bgColor: NSColor) {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = bgColor.cgColor
         layer?.cornerRadius = 9
 
-        textField.stringValue = text
-        textField.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        let font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        textField.font = font
         textField.textColor = textColor
+        if let icon {
+            textField.attributedStringValue = SvgIcons.attributed(
+                icon: icon,
+                text: text,
+                size: 11,
+                font: font,
+                tint: textColor,
+                textColor: textColor
+            )
+        } else if let dotColor {
+            textField.attributedStringValue = SvgIcons.attributedDot(
+                color: dotColor,
+                text: text,
+                dotSize: 7.5,
+                font: font,
+                textColor: textColor
+            )
+        } else {
+            textField.stringValue = text
+        }
         textField.translatesAutoresizingMaskIntoConstraints = false
         addSubview(textField)
 
@@ -163,31 +183,32 @@ private final class DeviceCardView: NSView {
         switch selectedMode {
         case .usb:
             if device.usbTarget != nil {
-                badges.append(PillBadge(text: "● Đã cắm USB", textColor: .systemGreen, bgColor: NSColor.systemGreen.withAlphaComponent(0.15)))
+                badges.append(PillBadge(dotColor: .systemGreen, text: "Đã cắm USB", textColor: .systemGreen, bgColor: NSColor.systemGreen.withAlphaComponent(0.15)))
             } else if device.wifiTarget != nil {
                 badges.append(PillBadge(text: "Chưa cắm cáp USB", textColor: .systemOrange, bgColor: NSColor.systemOrange.withAlphaComponent(0.14)))
             } else {
-                badges.append(PillBadge(text: "● Offline", textColor: .secondaryLabelColor, bgColor: .quaternaryLabelColor))
+                badges.append(PillBadge(dotColor: .secondaryLabelColor, text: "Offline", textColor: .secondaryLabelColor, bgColor: .quaternaryLabelColor))
             }
         case .udp, .scrcpy:
             if device.wifiTarget != nil {
-                badges.append(PillBadge(text: "● Online", textColor: .systemGreen, bgColor: NSColor.systemGreen.withAlphaComponent(0.15)))
+                badges.append(PillBadge(dotColor: .systemGreen, text: "Online", textColor: .systemGreen, bgColor: NSColor.systemGreen.withAlphaComponent(0.15)))
                 badges.append(PillBadge(text: "Wi-Fi", textColor: .labelColor, bgColor: .quaternaryLabelColor))
             } else if device.usbTarget != nil {
-                badges.append(PillBadge(text: "● Đang cắm USB", textColor: .systemGreen, bgColor: NSColor.systemGreen.withAlphaComponent(0.15)))
+                badges.append(PillBadge(dotColor: .systemGreen, text: "Đang cắm USB", textColor: .systemGreen, bgColor: NSColor.systemGreen.withAlphaComponent(0.15)))
             } else {
-                badges.append(PillBadge(text: "● Offline", textColor: .secondaryLabelColor, bgColor: .quaternaryLabelColor))
+                badges.append(PillBadge(dotColor: .secondaryLabelColor, text: "Offline", textColor: .secondaryLabelColor, bgColor: .quaternaryLabelColor))
             }
         }
 
         if let active = device.activeMode {
             let activeText: String
             switch active {
-            case .usb: activeText = "🔌 USB đang mở"
-            case .udp: activeText = "⚡ Wi-Fi Mượt đang mở"
-            case .scrcpy: activeText = "🎬 Wi-Fi Đầy đủ đang mở"
+            case .usb: activeText = "USB đang mở"
+            case .udp: activeText = "Wi-Fi Mượt đang mở"
+            case .scrcpy: activeText = "Wi-Fi Đầy đủ đang mở"
             }
             badges.append(PillBadge(
+                icon: active.iconName,
                 text: activeText,
                 textColor: .systemBlue,
                 bgColor: NSColor.systemBlue.withAlphaComponent(0.15)
@@ -399,8 +420,14 @@ private final class OEMGuidePopoverController: NSViewController {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 256))
         self.view = root
 
-        let titleLbl = NSTextField(labelWithString: "📖 Hướng dẫn nhanh OEM (Android 10–16)")
-        titleLbl.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+        let titleLbl = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "book-open",
+            text: "Hướng dẫn nhanh OEM (Android 10–16)",
+            size: 14.5,
+            font: NSFont.systemFont(ofSize: 13.5, weight: .bold),
+            tint: .controlAccentColor,
+            textColor: .labelColor
+        ))
 
         seg = NSSegmentedControl(
             labels: ["Android 14–16", "Xiaomi", "Oppo/Realme", "Samsung"],
@@ -667,8 +694,9 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         qrItem.target = self
         menu.addItem(qrItem)
 
-        let mcastItem = NSMenuItem(title: "📡 Xem Multicast (1→N)", action: #selector(onWatchMulticastClicked), keyEquivalent: "")
+        let mcastItem = NSMenuItem(title: "Xem Multicast (1→N)", action: #selector(onWatchMulticastClicked), keyEquivalent: "")
         mcastItem.target = self
+        mcastItem.image = SvgIcons.image("radio", size: 14)
         menu.addItem(mcastItem)
 
         menu.addItem(NSMenuItem.separator())
@@ -682,11 +710,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             menu.addItem(empty)
         } else {
             for dev in devices {
-                let badge = dev.isOnline ? "🟢" : "⚫"
                 let sub = dev.usbTarget != nil ? "USB" : (dev.wifiTarget != nil ? "Wi-Fi" : "Offline")
-                let mItem = NSMenuItem(title: "   \(badge) \(dev.model) (\(sub))", action: #selector(onStatusMenuDeviceClicked(_:)), keyEquivalent: "")
+                let mItem = NSMenuItem(title: "\(dev.model) (\(sub))", action: #selector(onStatusMenuDeviceClicked(_:)), keyEquivalent: "")
                 mItem.target = self
                 mItem.representedObject = dev.serial
+                mItem.image = SvgIcons.dotImage(color: dev.isOnline ? .systemGreen : .tertiaryLabelColor, size: 8)
                 menu.addItem(mItem)
             }
         }
@@ -715,30 +743,35 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         dropHdr.isEnabled = false
         menu.addItem(dropHdr)
 
-        let sendDropItem = NSMenuItem(title: "📤 Gửi tệp qua OmniDrop...", action: #selector(onSendOmniDropFromMenuClicked), keyEquivalent: "")
+        let sendDropItem = NSMenuItem(title: "Gửi tệp qua OmniDrop...", action: #selector(onSendOmniDropFromMenuClicked), keyEquivalent: "")
         sendDropItem.target = self
+        sendDropItem.image = SvgIcons.image("upload", size: 14)
         menu.addItem(sendDropItem)
 
-        let openDropFolderItem = NSMenuItem(title: "📂 Mở thư mục OmniDrop", action: #selector(onOpenOmniDropClicked), keyEquivalent: "")
+        let openDropFolderItem = NSMenuItem(title: "Mở thư mục OmniDrop", action: #selector(onOpenOmniDropClicked), keyEquivalent: "")
         openDropFolderItem.target = self
+        openDropFolderItem.image = SvgIcons.image("folder-open", size: 14)
         menu.addItem(openDropFolderItem)
 
         for (idx, rec) in recentTransfers.prefix(5).enumerated() {
             let clipped = rec.title.count > 36 ? String(rec.title.prefix(36)) + "…" : rec.title
-            let tItem = NSMenuItem(title: "   📥 \(clipped) (\(rec.fromName))", action: #selector(onStatusMenuTransferClicked(_:)), keyEquivalent: "")
+            let tItem = NSMenuItem(title: "\(clipped) (\(rec.fromName))", action: #selector(onStatusMenuTransferClicked(_:)), keyEquivalent: "")
             tItem.target = self
             tItem.tag = idx
+            tItem.image = SvgIcons.image("download", size: 13)
             menu.addItem(tItem)
         }
 
         menu.addItem(NSMenuItem.separator())
-        let otpToggle = NSMenuItem(title: "🔑 Tự động chép mã OTP", action: #selector(onStatusMenuToggleOtpClicked), keyEquivalent: "")
+        let otpToggle = NSMenuItem(title: "Tự động chép mã OTP", action: #selector(onStatusMenuToggleOtpClicked), keyEquivalent: "")
         otpToggle.target = self
+        otpToggle.image = SvgIcons.image("key", size: 14)
         otpToggle.state = prefs.autoCopyOtp ? .on : .off
         menu.addItem(otpToggle)
 
-        let clipToggle = NSMenuItem(title: "📋 Đồng bộ Clipboard", action: #selector(onStatusMenuToggleClipClicked), keyEquivalent: "")
+        let clipToggle = NSMenuItem(title: "Đồng bộ Clipboard", action: #selector(onStatusMenuToggleClipClicked), keyEquivalent: "")
         clipToggle.target = self
+        clipToggle.image = SvgIcons.image("clipboard", size: 14)
         clipToggle.state = prefs.autoSyncClipboard ? .on : .off
         menu.addItem(clipToggle)
 
@@ -748,6 +781,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             let mItem = NSMenuItem(title: mode.displayName, action: #selector(onStatusMenuModeClicked(_:)), keyEquivalent: "")
             mItem.target = self
             mItem.representedObject = mode.rawValue
+            mItem.image = SvgIcons.image(mode.iconName, size: 14)
             mItem.state = (mode == currentMode) ? .on : .off
             modeSub.addItem(mItem)
         }
@@ -784,11 +818,19 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         // Header
         let emblem = NSImageView()
-        if let sym = NSImage(systemSymbolName: "iphone.gen3.radiowaves.left.and.right", accessibilityDescription: nil) {
-            emblem.image = sym
-            emblem.contentTintColor = .controlAccentColor
+        if let appIcon = NSImage(named: NSImage.Name("AppIcon")) ?? NSApp.applicationIconImage {
+            emblem.image = appIcon
+            emblem.wantsLayer = true
+            emblem.layer?.cornerRadius = 7
+            emblem.layer?.masksToBounds = true
+            emblem.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                emblem.widthAnchor.constraint(equalToConstant: 28),
+                emblem.heightAnchor.constraint(equalToConstant: 28),
+            ])
+        } else {
+            emblem.image = SvgIcons.image("smartphone", size: 22, tint: .controlAccentColor)
         }
-        emblem.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 23, weight: .medium)
 
         let titleLabel = NSTextField(labelWithString: "Omni-Cute")
         titleLabel.font = NSFont.systemFont(ofSize: 17.5, weight: .bold)
@@ -807,21 +849,24 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         headerLeft.alignment = .centerY
         headerLeft.spacing = 10
 
-        let watchMulticastBtn = NSButton(title: "📡 Multicast", target: self, action: #selector(onWatchMulticastClicked))
+        let watchMulticastBtn = NSButton(title: "Multicast", target: self, action: #selector(onWatchMulticastClicked))
         watchMulticastBtn.bezelStyle = .rounded
         watchMulticastBtn.toolTip = "Xem & nghe luồng LAN UDP Multicast (239.255.42.1:5600/5601) không cần ADB"
+        SvgIcons.configureButton(watchMulticastBtn, icon: "radio", title: "Multicast", size: 13)
 
-        oemGuideBtn = NSButton(title: "📖 OEM", target: self, action: #selector(onOEMGuideClicked))
+        oemGuideBtn = NSButton(title: "OEM", target: self, action: #selector(onOEMGuideClicked))
         oemGuideBtn.bezelStyle = .rounded
         oemGuideBtn.toolTip = "Hướng dẫn bật quyền cho Xiaomi / Oppo / Samsung / Android 14–16"
+        SvgIcons.configureButton(oemGuideBtn, icon: "book-open", title: "OEM", size: 13)
 
-        let addQRBtn = NSButton(title: "+ Quét QR", target: self, action: #selector(onAddQRClicked))
+        let addQRBtn = NSButton(title: "Quét QR", target: self, action: #selector(onAddQRClicked))
         addQRBtn.bezelStyle = .rounded
         addQRBtn.bezelColor = .controlAccentColor
+        SvgIcons.configureButton(addQRBtn, icon: "qr-code", title: "Quét QR", size: 13)
 
         let refreshBtn = NSButton()
         refreshBtn.bezelStyle = .rounded
-        refreshBtn.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Làm mới")
+        SvgIcons.configureButton(refreshBtn, icon: "refresh-cw", title: "", size: 13)
         refreshBtn.toolTip = "Làm mới (⌘R)"
         refreshBtn.target = self
         refreshBtn.action = #selector(onRefreshClicked)
@@ -846,12 +891,15 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         modeCard.translatesAutoresizingMaskIntoConstraints = false
 
         modeSegment = NSSegmentedControl(
-            labels: ["🔌 Có dây (USB)", "⚡ Wi-Fi Mượt", "🎬 Wi-Fi Đầy đủ"],
+            labels: ["Có dây (USB)", "Wi-Fi Mượt", "Wi-Fi Đầy đủ"],
             trackingMode: .selectOne,
             target: self,
             action: #selector(onModeChanged)
         )
         modeSegment.segmentStyle = .rounded
+        modeSegment.setImage(SvgIcons.image("usb", size: 12.5), forSegment: 0)
+        modeSegment.setImage(SvgIcons.image("zap", size: 12.5), forSegment: 1)
+        modeSegment.setImage(SvgIcons.image("film", size: 12.5), forSegment: 2)
         modeSegment.translatesAutoresizingMaskIntoConstraints = false
 
         modeDescLabel = NSTextField(wrappingLabelWithString: "")
@@ -904,12 +952,14 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         let addPeerIPBtn = NSButton(title: "+ Nhập IP", target: self, action: #selector(onAddPeerIPClicked))
         addPeerIPBtn.bezelStyle = .rounded
         addPeerIPBtn.controlSize = .small
-        let scanPeerBtn = NSButton(title: "↻ Dò peer", target: self, action: #selector(onAnnouncePeersClicked))
+        let scanPeerBtn = NSButton(title: "Dò peer", target: self, action: #selector(onAnnouncePeersClicked))
         scanPeerBtn.bezelStyle = .rounded
         scanPeerBtn.controlSize = .small
-        let openDropBtn = NSButton(title: "📂 OmniDrop", target: self, action: #selector(onOpenOmniDropClicked))
+        SvgIcons.configureButton(scanPeerBtn, icon: "refresh-cw", title: "Dò peer", size: 11.5)
+        let openDropBtn = NSButton(title: "OmniDrop", target: self, action: #selector(onOpenOmniDropClicked))
         openDropBtn.bezelStyle = .rounded
         openDropBtn.controlSize = .small
+        SvgIcons.configureButton(openDropBtn, icon: "folder-open", title: "OmniDrop", size: 11.5)
         let contHdrBtns = NSStackView(views: [addPeerIPBtn, scanPeerBtn, openDropBtn])
         contHdrBtns.orientation = .horizontal
         contHdrBtns.spacing = 5
@@ -940,8 +990,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         autoCopyOtpCheck = NSButton(checkboxWithTitle: "Tự chép OTP", target: self, action: #selector(onPrefChanged))
         audioCheck = NSButton(checkboxWithTitle: "Âm thanh", target: self, action: #selector(onPrefChanged))
         smoothCheck = NSButton(checkboxWithTitle: "Chống rung 30ms", target: self, action: #selector(onPrefChanged))
-        abrCheck = NSButton(checkboxWithTitle: "🚀 ABR/FEC", target: self, action: #selector(onPrefChanged))
-        multicastCheck = NSButton(checkboxWithTitle: "📡 Multicast 1→N", target: self, action: #selector(onPrefChanged))
+        abrCheck = NSButton(checkboxWithTitle: "ABR/FEC", target: self, action: #selector(onPrefChanged))
+        SvgIcons.setCheckbox(abrCheck, icon: "rocket", title: "ABR/FEC", size: 12, font: abrCheck.font)
+        multicastCheck = NSButton(checkboxWithTitle: "Multicast 1→N", target: self, action: #selector(onPrefChanged))
+        SvgIcons.setCheckbox(multicastCheck, icon: "radio", title: "Multicast 1→N", size: 12, font: multicastCheck.font)
         scrcpyFallbackCheck = NSButton(checkboxWithTitle: "Dùng scrcpy Pro (dự phòng)", target: self, action: #selector(onPrefChanged))
 
         let prefsRow1 = NSStackView(views: [screenOffCheck, floatCheck, syncClipCheck, autoCopyOtpCheck])
@@ -1205,7 +1257,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 NSPasteboard.general.setString(text, forType: .string)
                 self.lastPasteChangeCount = NSPasteboard.general.changeCount
                 self.pushClipboardToActiveUDP(text)
-                self.setFooterStatus("📋 Nhận clipboard từ \(fromName)", isError: false)
+                self.setFooterStatus("Nhận clipboard từ \(fromName)", isError: false)
             }
         }
         cp.onImageClipboardReceived = { [weak self] fromName, pngData, width, height in
@@ -1217,7 +1269,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 if PasteboardImageHelper.writePNG(pngData, to: .general) {
                     self.lastPasteChangeCount = NSPasteboard.general.changeCount
                 }
-                self.setFooterStatus("🖼 Nhận ảnh Clipboard (\(width)×\(height)) từ \(fromName)", isError: false)
+                self.setFooterStatus("Nhận ảnh Clipboard (\(width)×\(height)) từ \(fromName)", isError: false)
                 self.overlayManager.showClipboardImageReceived(
                     fromName: fromName,
                     pngData: pngData,
@@ -1248,7 +1300,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             DispatchQueue.main.async {
                 guard let self else { return }
                 let kb = max(1, size / 1024)
-                self.setFooterStatus("📥 Nhận \(url.lastPathComponent) (\(kb) KB) từ \(fromName) -> OmniDrop", isError: false)
+                self.setFooterStatus("Nhận \(url.lastPathComponent) (\(kb) KB) từ \(fromName) -> OmniDrop", isError: false)
                 let isImage = ["png", "jpg", "jpeg", "webp", "heic", "gif"].contains(url.pathExtension.lowercased())
                 let rec = OmniDropTransferRecord(
                     id: UUID().uuidString,
@@ -1301,10 +1353,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
                 if ev.autoOpen, let safeUrl = EcosystemOverlayManager.validatedWebURL(ev.url) {
                     NSWorkspace.shared.open(safeUrl)
-                    self.setFooterStatus("🔗 Đã mở liên kết từ \(ev.fromName): \(ev.url)", isError: false)
+                    self.setFooterStatus("Đã mở liên kết từ \(ev.fromName): \(ev.url)", isError: false)
                     return
                 }
-                self.setFooterStatus("🔗 Nhận liên kết từ \(ev.fromName): \(ev.url)", isError: false)
+                self.setFooterStatus("Nhận liên kết từ \(ev.fromName): \(ev.url)", isError: false)
                 self.overlayManager.showUrlHandoff(
                     ev,
                     onOpenUrl: { url in
@@ -1339,7 +1391,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(otp, forType: .string)
                         self.lastPasteChangeCount = NSPasteboard.general.changeCount
-                        self.setFooterStatus("🔑 Đã chép mã OTP: \(otp)", isError: false)
+                        self.setFooterStatus("Đã chép mã OTP: \(otp)", isError: false)
                     },
                     onReply: { [weak self] targetNotif, replyText in
                         self?.sendQuickReply(for: targetNotif, replyText: replyText)
@@ -1381,7 +1433,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                     replyText: replyText
                 )
                 DispatchQueue.main.async {
-                    self?.setFooterStatus("✓ Đã gửi trả lời nhanh qua \(notif.appName).", isError: false)
+                    self?.setFooterStatus("Đã gửi trả lời nhanh qua \(notif.appName).", isError: false)
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -1561,7 +1613,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             guard hash != lastSyncedImageHash else { return }
             lastSyncedImageHash = hash
             continuity?.broadcastImageClipboard(img.data, width: img.width, height: img.height)
-            setFooterStatus("🖼 Đã đồng bộ ảnh Clipboard (\(img.width)×\(img.height))", isError: false)
+            setFooterStatus("Đã đồng bộ ảnh Clipboard (\(img.width)×\(img.height))", isError: false)
             return
         }
 
@@ -1605,19 +1657,26 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         for (idx, p) in peers.enumerated() {
             let roleTag = p.role.isEmpty ? p.os.uppercased() : "\(p.os.uppercased())/\(p.role.uppercased())"
-            let lbl = NSTextField(labelWithString: "● \(p.name) [\(roleTag) • \(p.ip)]")
-            lbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-            lbl.textColor = .systemGreen
+            let lblFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+            let lbl = NSTextField(labelWithAttributedString: SvgIcons.attributedDot(
+                color: .systemGreen,
+                text: "\(p.name) [\(roleTag) • \(p.ip)]",
+                dotSize: 7.5,
+                font: lblFont,
+                textColor: .systemGreen
+            ))
             lbl.lineBreakMode = .byTruncatingTail
 
-            let fileBtn = NSButton(title: "📁 Gửi tệp", target: self, action: #selector(onSendPeerFileClicked(_:)))
+            let fileBtn = NSButton(title: "Gửi tệp", target: self, action: #selector(onSendPeerFileClicked(_:)))
             fileBtn.bezelStyle = .rounded
             fileBtn.controlSize = .small
+            SvgIcons.configureButton(fileBtn, icon: "folder", title: "Gửi tệp", size: 11.5)
             fileBtn.tag = idx
 
-            let clipBtn = NSButton(title: "📋 Clip", target: self, action: #selector(onSendPeerClipClicked(_:)))
+            let clipBtn = NSButton(title: "Clip", target: self, action: #selector(onSendPeerClipClicked(_:)))
             clipBtn.bezelStyle = .rounded
             clipBtn.controlSize = .small
+            SvgIcons.configureButton(clipBtn, icon: "clipboard", title: "Clip", size: 11.5)
             clipBtn.tag = idx
 
             let btns = NSStackView(views: [fileBtn, clipBtn])
@@ -1694,7 +1753,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
             DispatchQueue.main.async {
                 if ok > 0 && lastErr.isEmpty {
-                    self?.setFooterStatus("✓ Đã gửi \(urls.count) tệp qua OmniDrop.", isError: false)
+                    self?.setFooterStatus("Đã gửi \(urls.count) tệp qua OmniDrop.", isError: false)
                 } else if ok > 0 {
                     self?.setFooterStatus("Gửi một phần qua OmniDrop (\(ok)): \(lastErr)", isError: true)
                 } else {
@@ -1754,7 +1813,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
             DispatchQueue.main.async {
                 if lastErr.isEmpty {
-                    self?.setFooterStatus("✓ Đã gửi \(ok) tệp tới \(peer.name).", isError: false)
+                    self?.setFooterStatus("Đã gửi \(ok) tệp tới \(peer.name).", isError: false)
                 } else {
                     self?.setFooterStatus("Gửi \(ok)/\(urls.count) tệp tới \(peer.name): \(lastErr)", isError: true)
                 }
@@ -1771,7 +1830,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 do {
                     try cp.sendImageClipboard(to: peer, pngData: img.data, width: img.width, height: img.height)
                     DispatchQueue.main.async {
-                        self?.setFooterStatus("✓ Đã gửi ảnh Clipboard tới \(peer.name).", isError: false)
+                        self?.setFooterStatus("Đã gửi ảnh Clipboard tới \(peer.name).", isError: false)
                     }
                 } catch {
                     DispatchQueue.main.async {
@@ -1789,7 +1848,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             do {
                 try cp.sendClipboard(to: peer, text: str)
                 DispatchQueue.main.async {
-                    self?.setFooterStatus("✓ Đã gửi clipboard tới \(peer.name).", isError: false)
+                    self?.setFooterStatus("Đã gửi clipboard tới \(peer.name).", isError: false)
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -1911,7 +1970,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         procLock.unlock()
 
         if ctrl.start() {
-            setFooterStatus("📡 Đang xem Multicast \(group):\(vPort)/\(aPort) (không cần ADB).", isError: false)
+            setFooterStatus("Đang xem Multicast \(group):\(vPort)/\(aPort) (không cần ADB).", isError: false)
         } else {
             procLock.lock()
             activeUDP.removeValue(forKey: watchKey)
@@ -2466,7 +2525,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         mode: ConnectionMode,
         prefs: MirrorPreferences
     ) {
-        let modeTitle = isUSB ? "🔌 scrcpy Pro (USB)" : "🎬 scrcpy Pro (Wi-Fi)"
+        let modeTitle = isUSB ? "scrcpy Pro (USB)" : "scrcpy Pro (Wi-Fi)"
         setFooterStatus("Đang mở \(modeTitle) cho \(device.model)...", isError: false)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -2944,9 +3003,13 @@ struct MirrorHubEntry {
                 fputs("ERROR: IPv4/IPv6 ADB TLS target format/parse check failed\n", stderr)
                 exit(1)
             }
+            guard runSvgIconsCheck() else {
+                fputs("ERROR: SvgIcons vector icon check failed\n", stderr)
+                exit(1)
+            }
             let store = HistoryStore()
             let history = store.load()
-            print("OK: omni-cute v6.0 verified (QR 280x280, LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0 UDPV/UDPE/UDPC OK, Aeron v5.0 ABR/NAK/Multicast OK, Wire v6.0 UDPH/UDPB/Cmds26-30 OK, Continuity PXDR v2 loopback OK, \(history.devices.count) saved device(s))")
+            print("OK: omni-cute v6.0 verified (QR 280x280, LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0 UDPV/UDPE/UDPC OK, Aeron v5.0 ABR/NAK/Multicast OK, Wire v6.0 UDPH/UDPB/Cmds26-30 OK, Continuity PXDR v2 loopback OK, SvgIcons 68 OK, \(history.devices.count) saved device(s))")
             exit(0)
         }
 

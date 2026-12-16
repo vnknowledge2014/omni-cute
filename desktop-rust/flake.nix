@@ -55,8 +55,12 @@
           ]);
 
           postInstall = ''
-            mkdir -p $out/share/applications
+            mkdir -p $out/share/applications \
+              $out/share/icons/hicolor/scalable/apps \
+              $out/share/icons/hicolor/512x512/apps
             cp ${./packaging/linux/pixel-mirror.desktop} $out/share/applications/pixel-mirror.desktop
+            cp ${./assets/omni-cute.svg} $out/share/icons/hicolor/scalable/apps/omni-cute.svg
+            cp ${./assets/omni-cute-icon-512.png} $out/share/icons/hicolor/512x512/apps/omni-cute.png
           '' + pkgs.lib.optionalString pkgs.stdenv.isLinux ''
             wrapProgram $out/bin/pixel-mirror \
               --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath linuxRuntimeLibs}" \

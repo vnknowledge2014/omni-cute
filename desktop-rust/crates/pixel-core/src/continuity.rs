@@ -1277,10 +1277,10 @@ mod tests {
             "127.0.0.1".into(),
             peer_b.bound_tcp_port(),
         );
-        peer_a.broadcast_clipboard("Universal Clipboard OK 🎯");
+        peer_a.broadcast_clipboard("Universal Clipboard OK");
         let (from, clip) = rx_clip.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(from, "MacHost");
-        assert_eq!(clip, "Universal Clipboard OK 🎯");
+        assert_eq!(clip, "Universal Clipboard OK");
 
         let payload: Vec<u8> = (0..32768).map(|i| ((i * 19 + 3) & 0xFF) as u8).collect();
         peer_a

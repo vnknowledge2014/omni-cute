@@ -2,6 +2,7 @@ use crate::audio::{AudioPlayer, MicCapture};
 use crate::decoder::{GpuPreference, H264Decoder};
 use crate::fonts::configure_vietnamese_fonts;
 use crate::gpu_video::{make_video_paint_callback, GpuAdapterSummary};
+use crate::icons::{self, Icon};
 use crate::notifications;
 use crate::EMBEDDED_SERVER_JAR;
 use eframe::egui;
@@ -290,9 +291,9 @@ impl ConnectionMode {
 
     fn label_vi(self) -> &'static str {
         match self {
-            Self::Usb => "🔌 Có dây (USB)",
-            Self::WifiSmooth => "⚡ Wi-Fi Mượt",
-            Self::WifiFull => "🎬 Wi-Fi Đầy đủ",
+            Self::Usb => "Có dây (USB)",
+            Self::WifiSmooth => "Wi-Fi Mượt",
+            Self::WifiFull => "Wi-Fi Đầy đủ",
         }
     }
 
@@ -901,9 +902,9 @@ impl PixelMirrorApp {
                 if let Some(c) = &cp {
                     c.add_hint_ip(&wlan_ip);
                 }
-                push_msg(format!("✓ Đã bật Wi-Fi :5555 cho {model} ({wlan_ip}:5555)"));
+                push_msg(format!("Đã bật Wi-Fi :5555 cho {model} ({wlan_ip}:5555)"));
             } else {
-                push_msg("✓ Đã bật tcpip:5555 (chưa đọc được IP wlan0 — hãy bấm Quét Wi-Fi)".into());
+                push_msg("Đã bật tcpip:5555 (chưa đọc được IP wlan0 — hãy bấm Quét Wi-Fi)".into());
             }
             std::thread::sleep(Duration::from_millis(600));
             let mut devs = store.load_devices();
@@ -1190,7 +1191,7 @@ impl PixelMirrorApp {
             watch_only_multicast: true,
             prefer_pcm: false,
             status: format!(
-                "📡 Đang xem Multicast {group}:{vport}/{aport} (Watch-Only, chờ IDR frame...)"
+                "Đang xem Multicast {group}:{vport}/{aport} (Watch-Only, chờ IDR frame...)"
             ),
             connected: true,
             adb: None,
@@ -1239,7 +1240,7 @@ impl PixelMirrorApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
             "Omni-Cute — Multicast {group}"
         )));
-        self.set_toast(format!("📡 Đã mở Xem Multicast {group}:{vport}/{aport}"));
+        self.set_toast(format!("Đã mở Xem Multicast {group}:{vport}/{aport}"));
     }
 
     fn toggle_session_multicast(&mut self, enable: bool) {
@@ -1280,7 +1281,7 @@ impl PixelMirrorApp {
                             cc.send_request_idr();
                         }
                         ok_flag = true;
-                        toast_msg = Some(format!("📡 Đã bật Multicast 1→N ({group}:{vport}/{aport})"));
+                        toast_msg = Some(format!("Đã bật Multicast 1→N ({group}:{vport}/{aport})"));
                     }
                     (vid_res, aud_res) => {
                         let err_txt = match (vid_res, aud_res) {
@@ -1328,7 +1329,7 @@ impl PixelMirrorApp {
                     cc.send_request_idr();
                 }
                 ok_flag = true;
-                toast_msg = Some("⚡ Đã chuyển về Wi-Fi UDP Unicast".into());
+                toast_msg = Some("Đã chuyển về Wi-Fi UDP Unicast".into());
             }
         }
 
@@ -1913,7 +1914,7 @@ impl PixelMirrorApp {
                         arx.send_uplink(s, pts, pcm, 16_000, 1, use_adpcm);
                     }) {
                         Ok(cap) => {
-                            toast_msg = Some(format!("🎤 Đang truyền mic: {}", cap.backend_label()));
+                            toast_msg = Some(format!("Đang truyền mic: {}", cap.backend_label()));
                             m.mic_capture = Some(cap);
                         }
                         Err(e) => {
@@ -2004,7 +2005,7 @@ impl PixelMirrorApp {
                         },
                     );
                     Some(format!(
-                        "📱 Đang mở {} trên {}",
+                        "Đang mở {} trên {}",
                         if payload.app_name.is_empty() {
                             &payload.pkg
                         } else {
@@ -2115,7 +2116,7 @@ impl PixelMirrorApp {
             let label = if app_name.is_empty() { pkg.clone() } else { app_name };
             std::thread::spawn(move || {
                 let msg = match cp.send_notif_action(&ip, port, &nk, &pkg, "reply", Some(&txt)) {
-                    Ok(()) => format!("✓ Đã gửi trả lời nhanh tới {label}"),
+                    Ok(()) => format!("Đã gửi trả lời nhanh tới {label}"),
                     Err(e) => format!("Lỗi gửi trả lời: {e}"),
                 };
                 ev.lock().unwrap().push_back(UiEvent::Status(msg));
@@ -2157,12 +2158,12 @@ impl PixelMirrorApp {
                 Ok(png) => {
                     if let Some((ip, port, pname)) = target_peer {
                         match cp.send_image_clipboard(&ip, port, &png, w, h) {
-                            Ok(()) => format!("✓ Đã gửi ảnh clipboard ({w}×{h}) -> {pname}"),
+                            Ok(()) => format!("Đã gửi ảnh clipboard ({w}×{h}) -> {pname}"),
                             Err(e) => format!("Lỗi gửi ảnh clipboard: {e}"),
                         }
                     } else {
                         cp.broadcast_image_clipboard(&png, w, h);
-                        format!("✓ Đã phát ảnh clipboard ({w}×{h}) tới các máy LAN")
+                        format!("Đã phát ảnh clipboard ({w}×{h}) tới các máy LAN")
                     }
                 }
                 Err(e) => format!("Lỗi nén PNG clipboard: {e}"),
@@ -2249,7 +2250,7 @@ impl PixelMirrorApp {
                         m.rtt_ms = rtt_ms;
                     }
                     if let Some(seq) = manual_seq {
-                        self.set_toast(format!("🏓 Ping OK (seq={seq}) • RTT {rtt_ms} ms"));
+                        self.set_toast(format!("Ping OK (seq={seq}) • RTT {rtt_ms} ms"));
                     }
                 }
                 UiEvent::AudioStatusUpdated(st) => {
@@ -2295,7 +2296,7 @@ impl PixelMirrorApp {
                         if let Some(cp) = &self.continuity {
                             cp.broadcast_clipboard(&text);
                         }
-                        self.set_toast("📋 Đã đồng bộ clipboard từ VM");
+                        self.set_toast("Đã đồng bộ clipboard từ VM");
                     }
                 }
                 UiEvent::ContinuityPeers(list) => {
@@ -2335,7 +2336,7 @@ impl PixelMirrorApp {
                                 cc.send_set_clipboard(&text);
                             }
                         }
-                        self.set_toast(format!("📋 Nhận clipboard từ {from}"));
+                        self.set_toast(format!("Nhận clipboard từ {from}"));
                     }
                 }
                 UiEvent::ContinuityImageClipboard {
@@ -2377,7 +2378,7 @@ impl PixelMirrorApp {
                             while self.omnidrop_cards.len() > 20 {
                                 self.omnidrop_cards.pop_back();
                             }
-                            self.set_toast(format!("🖼 Nhận ảnh Clipboard từ {from} ({w}×{h})"));
+                            self.set_toast(format!("Nhận ảnh Clipboard từ {from} ({w}×{h})"));
                         }
                     }
                 }
@@ -2417,7 +2418,7 @@ impl PixelMirrorApp {
                             &format!("{kb} KB • Đã lưu vào {}", path.display()),
                         );
                     }
-                    self.set_toast(format!("📥 Nhận {fname} ({kb} KB) từ {from}"));
+                    self.set_toast(format!("Nhận {fname} ({kb} KB) từ {from}"));
                 }
                 UiEvent::ContinuityUrlHandoff {
                     from,
@@ -2446,9 +2447,9 @@ impl PixelMirrorApp {
                             );
                         }
                         self.set_toast(if opened {
-                            format!("🌐 Đang mở liên kết từ {from}")
+                            format!("Đang mở liên kết từ {from}")
                         } else {
-                            format!("🔗 Nhận liên kết từ {from}")
+                            format!("Nhận liên kết từ {from}")
                         });
                     }
                 }
@@ -2468,7 +2469,7 @@ impl PixelMirrorApp {
                         if let Some(cb) = &mut self.clipboard {
                             let _ = cb.set_text(payload.otp.clone());
                         }
-                        self.set_toast(format!("🔑 Đã tự động copy OTP: {}", payload.otp));
+                        self.set_toast(format!("Đã tự động copy OTP: {}", payload.otp));
                     }
                     if self.prefs.native_notifications {
                         let native_title = format!("[{dev_lbl}] {app_lbl}");
@@ -2624,7 +2625,7 @@ impl PixelMirrorApp {
                     Ok(()) => events
                         .lock()
                         .unwrap()
-                        .push_back(UiEvent::Status(format!("✓ Đã tải về {}", dst.display()))),
+                        .push_back(UiEvent::Status(format!("Đã tải về {}", dst.display()))),
                     Err(e) => events
                         .lock()
                         .unwrap()
@@ -2678,7 +2679,7 @@ impl PixelMirrorApp {
                             Ok(()) => events
                                 .lock()
                                 .unwrap()
-                                .push_back(UiEvent::Status(format!("✓ Đã đẩy {safe} -> {remote}"))),
+                                .push_back(UiEvent::Status(format!("Đã đẩy {safe} -> {remote}"))),
                             Err(e) => events
                                 .lock()
                                 .unwrap()
@@ -2717,7 +2718,7 @@ impl PixelMirrorApp {
                     ));
                     if std::fs::write(&out, &png).is_ok() {
                         events.lock().unwrap().push_back(UiEvent::Status(format!(
-                            "📸 Đã lưu ảnh VM: {}",
+                            "Đã lưu ảnh VM: {}",
                             out.display()
                         )));
                     }
@@ -2787,10 +2788,15 @@ impl PixelMirrorApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let scanning = self.scanning.load(Ordering::Relaxed);
                         if ui
-                            .add_enabled(
-                                !scanning,
-                                egui::Button::new(if scanning { "Đang quét..." } else { "↻ Quét" }),
-                            )
+                            .add_enabled_ui(!scanning, |ui| {
+                                icons::icon_button(
+                                    ui,
+                                    Icon::RefreshCw,
+                                    egui::Color32::from_rgb(96, 165, 250),
+                                    if scanning { "Đang quét..." } else { "Quét" },
+                                )
+                            })
+                            .inner
                             .clicked()
                         {
                             self.trigger_device_probe(true);
@@ -2807,14 +2813,27 @@ impl PixelMirrorApp {
                         }
                         let notif_n = self.notifications.len();
                         let notif_lbl = if notif_n > 0 {
-                            format!("🔔 ({notif_n})")
+                            format!("{notif_n}")
                         } else {
-                            "🔔".to_string()
+                            String::new()
                         };
-                        if ui
-                            .selectable_label(self.show_notif_hub, notif_lbl)
-                            .on_hover_text("Trung tâm thông báo Android (PXDR v2)")
-                            .clicked()
+                        let notif_fill = if self.show_notif_hub {
+                            Some(egui::Color32::from_rgba_unmultiplied(59, 130, 246, 85))
+                        } else {
+                            None
+                        };
+                        if icons::icon_text_button(
+                            ui,
+                            Icon::Bell,
+                            egui::Color32::from_rgb(96, 165, 250),
+                            &notif_lbl,
+                            24.0,
+                            12.0,
+                            notif_fill,
+                            None,
+                        )
+                        .on_hover_text("Trung tâm thông báo Android (PXDR v2)")
+                        .clicked()
                         {
                             self.show_notif_hub = !self.show_notif_hub;
                         }
@@ -2836,7 +2855,17 @@ impl PixelMirrorApp {
                                 ConnectionMode::WifiSmooth,
                                 ConnectionMode::WifiFull,
                             ] {
-                                if ui.selectable_label(selected_mode == m, m.label_vi()).clicked() {
+                                let (m_ico, m_col) = match m {
+                                    ConnectionMode::Usb => (Icon::Usb, egui::Color32::from_rgb(56, 189, 248)),
+                                    ConnectionMode::WifiSmooth => (Icon::Zap, egui::Color32::from_rgb(250, 204, 21)),
+                                    ConnectionMode::WifiFull => (Icon::Film, egui::Color32::from_rgb(167, 139, 250)),
+                                };
+                                let fill = if selected_mode == m {
+                                    Some(egui::Color32::from_rgba_unmultiplied(56, 189, 248, 70))
+                                } else {
+                                    None
+                                };
+                                if icons::icon_text_button(ui, m_ico, m_col, m.label_vi(), 26.0, 12.5, fill, None).clicked() {
                                     selected_mode = m;
                                     self.prefs.connection_mode = m.as_pref().to_string();
                                     self.store.save_prefs(&self.prefs);
@@ -2849,9 +2878,12 @@ impl PixelMirrorApp {
                                 .size(11.5)
                                 .color(egui::Color32::from_rgb(148, 163, 184)),
                         );
-                        ui.label(
+                        icons::icon_label(
+                            ui,
+                            Icon::Zap,
+                            egui::Color32::from_rgb(125, 211, 252),
                             egui::RichText::new(format!(
-                                "⚡ {} • Aeron v5.0 (ABR/AFEC + IDR NAK + Multicast 1→N)",
+                                "{} • Aeron v5.0 (ABR/AFEC + IDR NAK + Multicast 1→N)",
                                 self.active_gpu_label
                             ))
                             .size(11.0)
@@ -2859,10 +2891,14 @@ impl PixelMirrorApp {
                         );
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            if ui
-                                .button("📡 Xem Multicast (1→N)")
-                                .on_hover_text("Mở cửa sổ xem/nghe Multicast LAN (không khóa ADB)")
-                                .clicked()
+                            if icons::icon_button(
+                                ui,
+                                Icon::Radio,
+                                egui::Color32::from_rgb(52, 211, 153),
+                                "Xem Multicast (1→N)",
+                            )
+                            .on_hover_text("Mở cửa sổ xem/nghe Multicast LAN (không khóa ADB)")
+                            .clicked()
                             {
                                 open_mcast_watch = true;
                             }
@@ -2917,9 +2953,9 @@ impl PixelMirrorApp {
                                             ui.horizontal(|ui| {
                                                 ui.label(egui::RichText::new(u.display_name()).size(15.5).strong());
                                                 if u.is_ready() {
-                                                    ui.label(egui::RichText::new("● USB Sẵn sàng").size(12.0).color(egui::Color32::from_rgb(34, 197, 94)));
+                                                    icons::status_dot_label(ui, egui::Color32::from_rgb(34, 197, 94), egui::RichText::new("USB Sẵn sàng").size(12.0).color(egui::Color32::from_rgb(34, 197, 94)));
                                                 } else {
-                                                    ui.label(egui::RichText::new(format!("⚠ {}", u.state)).size(12.0).color(egui::Color32::from_rgb(251, 191, 36)));
+                                                    icons::icon_label(ui, Icon::AlertTriangle, egui::Color32::from_rgb(251, 191, 36), egui::RichText::new(&u.state).size(12.0).color(egui::Color32::from_rgb(251, 191, 36)));
                                                 }
                                             });
                                             let meta = if u.usb_path.is_empty() {
@@ -2930,10 +2966,10 @@ impl PixelMirrorApp {
                                             ui.label(egui::RichText::new(meta).size(12.0).color(egui::Color32::from_rgb(148, 163, 184)));
                                         });
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if ui.add_enabled(u.is_ready(), egui::Button::new("🔌 Mở USB")).clicked() {
+                                            if ui.add_enabled_ui(u.is_ready(), |ui| icons::icon_button(ui, Icon::Usb, egui::Color32::from_rgb(56, 189, 248), "Mở USB")).inner.clicked() {
                                                 launch_target = Some(LaunchTarget::Usb(u.clone()));
                                             }
-                                            if ui.add_enabled(u.is_ready(), egui::Button::new("📶 Bật Wi-Fi (:5555)")).clicked() {
+                                            if ui.add_enabled_ui(u.is_ready(), |ui| icons::icon_button(ui, Icon::Wifi, egui::Color32::from_rgb(52, 211, 153), "Bật Wi-Fi (:5555)")).inner.clicked() {
                                                 enable_wifi_usb = Some(u.clone());
                                             }
                                         });
@@ -2958,9 +2994,9 @@ impl PixelMirrorApp {
                                     ui.horizontal(|ui| {
                                         ui.label(egui::RichText::new(&d.name).size(16.0).strong());
                                         if d.online {
-                                            ui.label(egui::RichText::new("● Online").size(12.0).color(egui::Color32::from_rgb(34, 197, 94)));
+                                            icons::status_dot_label(ui, egui::Color32::from_rgb(34, 197, 94), egui::RichText::new("Online").size(12.0).color(egui::Color32::from_rgb(34, 197, 94)));
                                         } else {
-                                            ui.label(egui::RichText::new("● Offline").size(12.0).color(egui::Color32::from_rgb(100, 116, 139)));
+                                            icons::status_dot_label(ui, egui::Color32::from_rgb(100, 116, 139), egui::RichText::new("Offline").size(12.0).color(egui::Color32::from_rgb(100, 116, 139)));
                                         }
                                         ui.label(egui::RichText::new("[Wi-Fi]").size(11.0).color(egui::Color32::from_rgb(148, 163, 184)));
                                     });
@@ -2973,14 +3009,14 @@ impl PixelMirrorApp {
                                 });
 
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.button("🗑").on_hover_text("Xóa khỏi danh sách").clicked() {
+                                    if icons::icon_only_button(ui, Icon::Trash2, egui::Color32::from_rgb(248, 113, 113), 24.0, false, "Xóa khỏi danh sách").clicked() {
                                         delete_id = Some(d.id.clone());
                                     }
-                                    let btn_label = match selected_mode {
-                                        ConnectionMode::WifiFull => "🎬 Mở TCP Đầy đủ",
-                                        _ => "⚡ Mở Wi-Fi",
+                                    let (btn_ico, btn_col, btn_label) = match selected_mode {
+                                        ConnectionMode::WifiFull => (Icon::Film, egui::Color32::from_rgb(167, 139, 250), "Mở TCP Đầy đủ"),
+                                        _ => (Icon::Zap, egui::Color32::from_rgb(56, 189, 248), "Mở Wi-Fi"),
                                     };
-                                    if ui.button(btn_label).clicked() {
+                                    if icons::icon_button(ui, btn_ico, btn_col, btn_label).clicked() {
                                         launch_target = Some(LaunchTarget::Wifi {
                                             device: d.clone(),
                                             reliable_tcp: selected_mode == ConnectionMode::WifiFull,
@@ -3004,7 +3040,7 @@ impl PixelMirrorApp {
                                                 Err("Key error".into())
                                             };
                                             if res.is_ok() {
-                                                ev.lock().unwrap().push_back(UiEvent::Status("✓ Đã reset độ phân giải Pixel gốc".into()));
+                                                ev.lock().unwrap().push_back(UiEvent::Status("Đã reset độ phân giải Pixel gốc".into()));
                                             }
                                         });
                                     }
@@ -3037,7 +3073,7 @@ impl PixelMirrorApp {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("OmniDrop & Universal Clipboard (Text + Ảnh)").size(14.0).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("↻ Dò peer").clicked() {
+                                if icons::icon_button(ui, Icon::RefreshCw, egui::Color32::from_rgb(96, 165, 250), "Dò peer").clicked() {
                                     if let Some(cp) = &self.continuity {
                                         cp.announce_now();
                                         self.set_toast("Đã phát tín hiệu Continuity trên LAN");
@@ -3046,7 +3082,7 @@ impl PixelMirrorApp {
                                 if ui.button("+ Nhập IP").clicked() {
                                     self.show_peer_ip_modal = true;
                                 }
-                                if ui.button("🖼 Gửi ảnh Clip").on_hover_text("Phát ảnh đang có trong Clipboard").clicked() {
+                                if icons::icon_button(ui, Icon::Image, egui::Color32::from_rgb(192, 132, 252), "Gửi ảnh Clip").on_hover_text("Phát ảnh đang có trong Clipboard").clicked() {
                                     send_img_all = true;
                                 }
                             });
@@ -3078,13 +3114,15 @@ impl PixelMirrorApp {
                                     } else {
                                         String::new()
                                     };
-                                    ui.label(
-                                        egui::RichText::new(format!("● {} [{} • {}{}]", p.name, p.os.to_uppercase(), p.ip, role_badge))
+                                    icons::status_dot_label(
+                                        ui,
+                                        egui::Color32::from_rgb(134, 239, 172),
+                                        egui::RichText::new(format!("{} [{} • {}{}]", p.name, p.os.to_uppercase(), p.ip, role_badge))
                                             .size(13.0)
                                             .color(egui::Color32::from_rgb(134, 239, 172)),
                                     );
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.button("📋 Clip").clicked() {
+                                        if icons::icon_button(ui, Icon::Clipboard, egui::Color32::from_rgb(96, 165, 250), "Clip").clicked() {
                                             if let (Some(cp), Some(cb)) = (&self.continuity, &mut self.clipboard) {
                                                 if let Ok(txt) = cb.get_text() {
                                                     if !txt.is_empty() {
@@ -3095,7 +3133,7 @@ impl PixelMirrorApp {
                                                         let ev = Arc::clone(&self.events);
                                                         std::thread::spawn(move || {
                                                             match cp.send_clipboard_to(&ip, port, &txt) {
-                                                                Ok(()) => ev.lock().unwrap().push_back(UiEvent::Status(format!("✓ Đã gửi clipboard -> {pname}"))),
+                                                                Ok(()) => ev.lock().unwrap().push_back(UiEvent::Status(format!("Đã gửi clipboard -> {pname}"))),
                                                                 Err(e) => ev.lock().unwrap().push_back(UiEvent::Status(format!("Lỗi clip: {e}"))),
                                                             }
                                                         });
@@ -3103,10 +3141,10 @@ impl PixelMirrorApp {
                                                 }
                                             }
                                         }
-                                        if ui.button("🖼 Ảnh").on_hover_text("Gửi ảnh Clipboard qua PXDR v2").clicked() {
+                                        if icons::icon_button(ui, Icon::Image, egui::Color32::from_rgb(192, 132, 252), "Ảnh").on_hover_text("Gửi ảnh Clipboard qua PXDR v2").clicked() {
                                             send_img_peer = Some((p.ip.clone(), p.tcp_port, p.name.clone()));
                                         }
-                                        if ui.button("📁 Gửi tệp").clicked() {
+                                        if icons::icon_button(ui, Icon::Folder, egui::Color32::from_rgb(56, 189, 248), "Gửi tệp").clicked() {
                                             if let Some(file) = rfd::FileDialog::new().pick_file() {
                                                 if let Some(cp) = &self.continuity {
                                                     let cp = Arc::clone(cp);
@@ -3116,7 +3154,7 @@ impl PixelMirrorApp {
                                                     let ev = Arc::clone(&self.events);
                                                     std::thread::spawn(move || {
                                                         match cp.send_file_path(&ip, port, &file) {
-                                                            Ok(()) => ev.lock().unwrap().push_back(UiEvent::Status(format!("✓ Đã gửi tệp -> {pname}"))),
+                                                            Ok(()) => ev.lock().unwrap().push_back(UiEvent::Status(format!("Đã gửi tệp -> {pname}"))),
                                                             Err(e) => ev.lock().unwrap().push_back(UiEvent::Status(format!("Lỗi gửi tệp: {e}"))),
                                                         }
                                                     });
@@ -3148,7 +3186,7 @@ impl PixelMirrorApp {
                         .inner_margin(12.0)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(format!("📥 OmniDrop Đã Nhận ({})", self.omnidrop_cards.len())).size(14.0).strong());
+                                icons::icon_heading(ui, Icon::Download, egui::Color32::from_rgb(56, 189, 248), egui::RichText::new(format!("OmniDrop Đã Nhận ({})", self.omnidrop_cards.len())).size(14.0).strong(), 15.0);
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.small_button("Xóa hết").clicked() {
                                         clear_cards = true;
@@ -3175,7 +3213,7 @@ impl PixelMirrorApp {
                                                     OmniDropKind::File { path, size, .. } => {
                                                         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
                                                         let kb = (*size / 1024).max(1);
-                                                        ui.label(egui::RichText::new(format!("📄 {name} ({kb} KB)")).strong().size(12.5));
+                                                        icons::icon_label(ui, Icon::File, egui::Color32::from_rgb(148, 163, 184), egui::RichText::new(format!("{name} ({kb} KB)")).strong().size(12.5));
                                                         ui.label(egui::RichText::new(format!("Từ {} • {}", card.from_name, path.display())).size(11.0).color(egui::Color32::from_rgb(148, 163, 184)));
                                                         ui.horizontal(|ui| {
                                                             if ui.small_button("Mở ngay").clicked() {
@@ -3187,7 +3225,7 @@ impl PixelMirrorApp {
                                                         });
                                                     }
                                                     OmniDropKind::ImageClip { width, height, png_bytes, saved_path, .. } => {
-                                                        ui.label(egui::RichText::new(format!("🖼 Ảnh Clipboard ({width}×{height})")).strong().size(12.5));
+                                                        icons::icon_label(ui, Icon::Image, egui::Color32::from_rgb(192, 132, 252), egui::RichText::new(format!("Ảnh Clipboard ({width}×{height})")).strong().size(12.5));
                                                         ui.label(egui::RichText::new(format!("Từ {} • Đã nạp vào Clipboard hệ thống", card.from_name)).size(11.0).color(egui::Color32::from_rgb(148, 163, 184)));
                                                         ui.horizontal(|ui| {
                                                             if ui.small_button("Mở ngay").clicked() {
@@ -3206,25 +3244,25 @@ impl PixelMirrorApp {
                                                     }
                                                     OmniDropKind::Url { url, title } => {
                                                         let ttl = if title.is_empty() { "Liên kết OmniDrop" } else { title.as_str() };
-                                                        ui.label(egui::RichText::new(format!("🔗 {ttl}")).strong().size(12.5));
+                                                        icons::icon_label(ui, Icon::Link, egui::Color32::from_rgb(56, 189, 248), egui::RichText::new(format!("{ttl}")).strong().size(12.5));
                                                         ui.label(egui::RichText::new(format!("Từ {} • {url}", card.from_name)).size(11.0).color(egui::Color32::from_rgb(125, 211, 252)));
                                                         ui.horizontal(|ui| {
                                                             if ui.small_button("Mở liên kết").clicked() {
                                                                 notifications::open_url(url);
                                                             }
-                                                            if ui.small_button("📋 Copy URL").clicked() {
+                                                            if icons::icon_small_button(ui, Icon::Clipboard, egui::Color32::from_rgb(96, 165, 250), "Copy URL").clicked() {
                                                                 if let Some(cb) = &mut self.clipboard {
                                                                     let _ = cb.set_text(url.clone());
                                                                 }
                                                                 self.last_synced_clip = url.clone();
-                                                                toast_after = Some("📋 Đã copy URL".to_string());
+                                                                toast_after = Some("Đã copy URL".to_string());
                                                             }
                                                         });
                                                     }
                                                 }
                                             });
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                                                if ui.small_button("✕").clicked() {
+                                                if icons::icon_only_button(ui, Icon::X, egui::Color32::from_rgb(148, 163, 184), 20.0, false, "Đóng").clicked() {
                                                     remove_card_id = Some(card.id);
                                                 }
                                             });
@@ -3255,23 +3293,23 @@ impl PixelMirrorApp {
                         let mut changed = false;
                         changed |= ui.checkbox(&mut self.prefs.turn_screen_off, "Tắt màn hình vật lý Android khi mở").changed();
                         changed |= ui.checkbox(&mut self.prefs.auto_sync_clipboard, "Đồng bộ Clipboard tự động 2 chiều (Text + Ảnh)").changed();
-                        changed |= ui.checkbox(&mut self.prefs.auto_copy_otp, "🔑 Tự động copy mã OTP từ thông báo Android").changed();
-                        changed |= ui.checkbox(&mut self.prefs.native_notifications, "🔔 Hiện thông báo hệ thống (macOS/Linux/Windows)").changed();
-                        changed |= ui.checkbox(&mut self.prefs.auto_open_handoff_url, "🌐 Tự động mở liên kết nhận từ OmniDrop").changed();
+                        changed |= icons::icon_checkbox(ui, &mut self.prefs.auto_copy_otp, Icon::Key, egui::Color32::from_rgb(251, 191, 36), "Tự động copy mã OTP từ thông báo Android");
+                        changed |= icons::icon_checkbox(ui, &mut self.prefs.native_notifications, Icon::Bell, egui::Color32::from_rgb(96, 165, 250), "Hiện thông báo hệ thống (macOS/Linux/Windows)");
+                        changed |= icons::icon_checkbox(ui, &mut self.prefs.auto_open_handoff_url, Icon::Globe, egui::Color32::from_rgb(56, 189, 248), "Tự động mở liên kết nhận từ OmniDrop");
                         let mut mute_sys_on_remote = !self.prefs.keep_system_audio_on_source;
-                        if ui
-                            .checkbox(
-                                &mut mute_sys_on_remote,
-                                "🔕 Tắt tiếng bàn phím/thông báo trên máy gốc khi REMOTE_ONLY",
-                            )
-                            .changed()
-                        {
+                        if icons::icon_checkbox(
+                            ui,
+                            &mut mute_sys_on_remote,
+                            Icon::BellOff,
+                            egui::Color32::from_rgb(251, 191, 36),
+                            "Tắt tiếng bàn phím/thông báo trên máy gốc khi REMOTE_ONLY",
+                        ) {
                             self.prefs.keep_system_audio_on_source = !mute_sys_on_remote;
                             changed = true;
                         }
                         changed |= ui.checkbox(&mut self.prefs.fit_vm_display, "Khớp độ phân giải máy ảo theo cửa sổ desktop").changed();
-                        changed |= ui.checkbox(&mut self.prefs.adaptive_bitrate, "🚀 Aeron ABR/FEC Tự động (Wi-Fi UDP)").changed();
-                        changed |= ui.checkbox(&mut self.prefs.multicast_enabled, "📡 Phát Multicast 1→N khi mở Wi-Fi UDP").changed();
+                        changed |= icons::icon_checkbox(ui, &mut self.prefs.adaptive_bitrate, Icon::Rocket, egui::Color32::from_rgb(56, 189, 248), "Aeron ABR/FEC Tự động (Wi-Fi UDP)");
+                        changed |= icons::icon_checkbox(ui, &mut self.prefs.multicast_enabled, Icon::Radio, egui::Color32::from_rgb(52, 211, 153), "Phát Multicast 1→N khi mở Wi-Fi UDP");
 
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("Multicast:").size(12.0));
@@ -3389,13 +3427,18 @@ impl PixelMirrorApp {
                     .inner_margin(12.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let arrow = if self.show_oem_guide { "▾" } else { "▸" };
-                            if ui
-                                .button(format!("{arrow} 📖 Hướng dẫn cài đặt OEM (Xiaomi / Oppo / Samsung / Android 14–16)"))
-                                .clicked()
+                            let arrow_ico = if self.show_oem_guide { Icon::ChevronDown } else { Icon::ChevronRight };
+                            if icons::icon_button(
+                                ui,
+                                arrow_ico,
+                                egui::Color32::from_rgb(148, 163, 184),
+                                "Hướng dẫn cài đặt OEM (Xiaomi / Oppo / Samsung / Android 14–16)",
+                            )
+                            .clicked()
                             {
                                 self.show_oem_guide = !self.show_oem_guide;
                             }
+                            icons::allocate_icon(ui, Icon::BookOpen, 14.0, egui::Color32::from_rgb(96, 165, 250));
                         });
                         if self.show_oem_guide {
                             ui.add_space(6.0);
@@ -3486,11 +3529,18 @@ impl PixelMirrorApp {
                                 .rounding(8.0)
                                 .inner_margin(8.0)
                                 .show(ui, |ui| {
-                                    ui.label(egui::RichText::new("💓 Sức khỏe thiết bị").strong());
-                                    let batt_ico = if dh.charging { "⚡" } else { "🔋" };
-                                    ui.label(
+                                    icons::icon_heading(ui, Icon::Activity, egui::Color32::from_rgb(52, 211, 153), egui::RichText::new("Sức khỏe thiết bị").strong(), 14.0);
+                                    let (batt_ico, batt_col) = if dh.charging {
+                                        (Icon::BatteryCharging, egui::Color32::from_rgb(134, 239, 172))
+                                    } else {
+                                        (Icon::Battery, egui::Color32::from_rgb(134, 239, 172))
+                                    };
+                                    icons::icon_label(
+                                        ui,
+                                        batt_ico,
+                                        batt_col,
                                         egui::RichText::new(format!(
-                                            "{batt_ico} {}% • {:.1}°C • RAM trống {} MB",
+                                            "{}% • {:.1}°C • RAM trống {} MB",
                                             dh.battery_pct,
                                             dh.temp_celsius(),
                                             dh.free_ram_mb
@@ -3521,21 +3571,15 @@ impl PixelMirrorApp {
                                 .rounding(8.0)
                                 .inner_margin(8.0)
                                 .show(ui, |ui| {
-                                    ui.label(egui::RichText::new("🚀 Aeron Transport").strong());
-                                    if ui
-                                        .checkbox(&mut self.prefs.adaptive_bitrate, "🚀 Aeron ABR/FEC Tự động")
-                                        .changed()
-                                    {
+                                    icons::icon_heading(ui, Icon::Rocket, egui::Color32::from_rgb(56, 189, 248), egui::RichText::new("Aeron Transport").strong(), 14.0);
+                                    if icons::icon_checkbox(ui, &mut self.prefs.adaptive_bitrate, Icon::Rocket, egui::Color32::from_rgb(56, 189, 248), "Aeron ABR/FEC Tự động") {
                                         m.abr_enabled_atomic
                                             .store(self.prefs.adaptive_bitrate, Ordering::Relaxed);
                                         abr_dirty = true;
                                         prefs_dirty = true;
                                     }
                                     let mut mcast_chk = mcast_on;
-                                    if ui
-                                        .checkbox(&mut mcast_chk, "📡 Multicast 1→N (LAN)")
-                                        .changed()
-                                    {
+                                    if icons::icon_checkbox(ui, &mut mcast_chk, Icon::Radio, egui::Color32::from_rgb(52, 211, 153), "Multicast 1→N (LAN)") {
                                         action_toggle_mcast = Some(mcast_chk);
                                     }
                                     let abr_mbps = if m.transport_stats.applied_bitrate_kbps > 0 {
@@ -3574,7 +3618,7 @@ impl PixelMirrorApp {
                             .rounding(8.0)
                             .inner_margin(8.0)
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new("🔊 Media Audio").strong());
+                                icons::icon_heading(ui, Icon::Volume2, egui::Color32::from_rgb(96, 165, 250), egui::RichText::new("Media Audio").strong(), 14.0);
                                 ui.horizontal_wrapped(|ui| {
                                     for (idx, lbl) in [
                                         (0u8, "Máy gốc"),
@@ -3592,13 +3636,13 @@ impl PixelMirrorApp {
                                     }
                                 });
                                 let mut mute_sys_on_remote = !self.prefs.keep_system_audio_on_source;
-                                if ui
-                                    .checkbox(
-                                        &mut mute_sys_on_remote,
-                                        "🔕 Tắt tiếng bàn phím/thông báo máy gốc (REMOTE_ONLY)",
-                                    )
-                                    .changed()
-                                {
+                                if icons::icon_checkbox(
+                                    ui,
+                                    &mut mute_sys_on_remote,
+                                    Icon::BellOff,
+                                    egui::Color32::from_rgb(251, 191, 36),
+                                    "Tắt tiếng bàn phím/thông báo máy gốc (REMOTE_ONLY)",
+                                ) {
                                     self.prefs.keep_system_audio_on_source = !mute_sys_on_remote;
                                     audio_cfg_dirty = true;
                                     prefs_dirty = true;
@@ -3627,10 +3671,12 @@ impl PixelMirrorApp {
                             .inner_margin(8.0)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("📞 Đàm thoại Audio").strong());
+                                    icons::icon_heading(ui, Icon::Phone, egui::Color32::from_rgb(52, 211, 153), egui::RichText::new("Đàm thoại Audio").strong(), 14.0);
                                     if m.audio_status.in_call {
-                                        ui.label(
-                                            egui::RichText::new("● Đang gọi")
+                                        icons::status_dot_label(
+                                            ui,
+                                            egui::Color32::from_rgb(34, 197, 94),
+                                            egui::RichText::new("Đang gọi")
                                                 .size(11.5)
                                                 .color(egui::Color32::from_rgb(34, 197, 94)),
                                         );
@@ -3653,10 +3699,7 @@ impl PixelMirrorApp {
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .checkbox(&mut self.prefs.mic_uplink_enabled, "🎤 Mic Uplink")
-                                        .changed()
-                                    {
+                                    if icons::icon_checkbox(ui, &mut self.prefs.mic_uplink_enabled, Icon::Mic, egui::Color32::from_rgb(96, 165, 250), "Mic Uplink") {
                                         audio_cfg_dirty = true;
                                         mic_toggle_dirty = true;
                                         prefs_dirty = true;
@@ -3689,23 +3732,32 @@ impl PixelMirrorApp {
 
                                 match m.audio_status.mic_uplink_state {
                                     MIC_STATE_SW_INJ => {
-                                        ui.label(
-                                            egui::RichText::new("✓ Mic Software Injector đang truyền")
+                                        icons::icon_label(
+                                            ui,
+                                            Icon::Check,
+                                            egui::Color32::from_rgb(134, 239, 172),
+                                            egui::RichText::new("Mic Software Injector đang truyền")
                                                 .size(11.0)
                                                 .color(egui::Color32::from_rgb(134, 239, 172)),
                                         );
                                     }
                                     MIC_STATE_BT_HFP_ACTIVE => {
-                                        ui.label(
-                                            egui::RichText::new("✓ Bluetooth HFP đang hoạt động")
+                                        icons::icon_label(
+                                            ui,
+                                            Icon::Check,
+                                            egui::Color32::from_rgb(134, 239, 172),
+                                            egui::RichText::new("Bluetooth HFP đang hoạt động")
                                                 .size(11.0)
                                                 .color(egui::Color32::from_rgb(134, 239, 172)),
                                         );
                                     }
                                     MIC_STATE_NONROOT_USE_BT_HFP => {
-                                        ui.label(
+                                        icons::icon_label(
+                                            ui,
+                                            Icon::Info,
+                                            egui::Color32::from_rgb(251, 191, 36),
                                             egui::RichText::new(
-                                                "ℹ Android 12 non-root: cần ghép tai nghe/máy tính qua Bluetooth HFP (Hands-Free) để truyền mic khi gọi.",
+                                                "Android 12 non-root: cần ghép tai nghe/máy tính qua Bluetooth HFP (Hands-Free) để truyền mic khi gọi.",
                                             )
                                             .size(11.0)
                                             .color(egui::Color32::from_rgb(251, 191, 36)),
@@ -3720,9 +3772,12 @@ impl PixelMirrorApp {
                                         .rounding(6.0)
                                         .inner_margin(6.0)
                                         .show(ui, |ui| {
-                                            ui.label(
+                                            icons::icon_label(
+                                                ui,
+                                                Icon::AlertTriangle,
+                                                egui::Color32::from_rgb(252, 165, 165),
                                                 egui::RichText::new(
-                                                    "⚠ Feedback Guard: Đã tự ngắt loa máy gốc để chống hú vòng lặp!",
+                                                    "Feedback Guard: Đã tự ngắt loa máy gốc để chống hú vòng lặp!",
                                                 )
                                                 .size(11.0)
                                                 .color(egui::Color32::from_rgb(252, 165, 165)),
@@ -3739,11 +3794,11 @@ impl PixelMirrorApp {
                             .rounding(8.0)
                             .inner_margin(8.0)
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new("⟳ Xoay màn hình").strong());
+                                icons::icon_heading(ui, Icon::RefreshCw, egui::Color32::from_rgb(167, 139, 250), egui::RichText::new("Xoay màn hình").strong(), 14.0);
                                 ui.horizontal_wrapped(|ui| {
                                     for (mode_id, lbl) in [
                                         (ORIENT_FOLLOW_SOURCE as u8, "Theo máy gốc"),
-                                        (ORIENT_INDEPENDENT_REMOTE as u8, "Xoay độc lập ↺↻"),
+                                        (ORIENT_INDEPENDENT_REMOTE as u8, "Xoay độc lập"),
                                         (ORIENT_FORCE_PORTRAIT as u8, "Force Dọc"),
                                         (ORIENT_FORCE_LANDSCAPE as u8, "Force Ngang"),
                                     ] {
@@ -3759,13 +3814,13 @@ impl PixelMirrorApp {
                                 });
                                 if self.prefs.orientation_mode as i32 == ORIENT_INDEPENDENT_REMOTE {
                                     ui.horizontal(|ui| {
-                                        if ui.button("↺ -90°").clicked() {
+                                        if icons::icon_button(ui, Icon::RotateCcw, egui::Color32::from_rgb(167, 139, 250), "-90°").clicked() {
                                             self.prefs.remote_local_rot = (self.prefs.remote_local_rot + 3) & 3;
                                             prefs_dirty = true;
                                         }
                                         let deg = (self.prefs.remote_local_rot & 3) as u16 * 90;
                                         ui.label(egui::RichText::new(format!("Góc cửa sổ: {deg}°")).size(11.5));
-                                        if ui.button("↻ +90°").clicked() {
+                                        if icons::icon_button(ui, Icon::RotateCw, egui::Color32::from_rgb(167, 139, 250), "+90°").clicked() {
                                             self.prefs.remote_local_rot = (self.prefs.remote_local_rot + 1) & 3;
                                             prefs_dirty = true;
                                         }
@@ -3782,7 +3837,7 @@ impl PixelMirrorApp {
 
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button("🏓 Ping").clicked() {
+                            if icons::icon_button(ui, Icon::Activity, egui::Color32::from_rgb(56, 189, 248), "Ping").clicked() {
                                 if let Some(cc) = &m.ctrl {
                                     let seq = cc.send_ping();
                                     if seq > 0 {
@@ -3790,19 +3845,19 @@ impl PixelMirrorApp {
                                     }
                                 }
                             }
-                            if ui.button("📋 Dán Clip").clicked() {
+                            if icons::icon_button(ui, Icon::Clipboard, egui::Color32::from_rgb(96, 165, 250), "Dán Clip").clicked() {
                                 if let (Some(cc), Some(cb)) = (&m.ctrl, &mut self.clipboard) {
                                     if let Ok(txt) = cb.get_text() {
                                         cc.send_paste_text(&txt);
                                     }
                                 }
                             }
-                            if ui.button("📋 Chép VM").clicked() {
+                            if icons::icon_button(ui, Icon::Clipboard, egui::Color32::from_rgb(52, 211, 153), "Chép VM").clicked() {
                                 if let Some(cc) = &m.ctrl {
                                     cc.send_copy_sync();
                                 }
                             }
-                            if ui.button("🖼 Ảnh Clip").clicked() {
+                            if icons::icon_button(ui, Icon::Image, egui::Color32::from_rgb(192, 132, 252), "Ảnh Clip").clicked() {
                                 action_send_clip_img = true;
                             }
                         });
@@ -3842,7 +3897,7 @@ impl PixelMirrorApp {
                                     action_reload_dir = Some(dir.to_string());
                                 }
                             }
-                            if ui.button("↻").clicked() {
+                            if icons::icon_only_button(ui, Icon::RefreshCw, egui::Color32::from_rgb(96, 165, 250), 22.0, false, "Làm mới").clicked() {
                                 action_reload_dir = Some(m.current_dir.clone());
                             }
                         });
@@ -3853,12 +3908,12 @@ impl PixelMirrorApp {
                             .inner_margin(6.0)
                             .show(ui, |ui| {
                                 if m.remote_files.is_empty() {
-                                    ui.label("Thư mục trống hoặc bấm ↻ để tải");
+                                    ui.label("Thư mục trống hoặc bấm làm mới để tải");
                                 } else {
                                     for f in &m.remote_files {
                                         ui.horizontal(|ui| {
                                             if f.is_dir {
-                                                if ui.button(format!("📁 {}", f.name)).clicked() {
+                                                if icons::icon_button(ui, Icon::Folder, egui::Color32::from_rgb(251, 191, 36), &f.name).clicked() {
                                                     let next = if m.current_dir.ends_with('/') {
                                                         format!("{}{}", m.current_dir, f.name)
                                                     } else {
@@ -3867,14 +3922,19 @@ impl PixelMirrorApp {
                                                     action_reload_dir = Some(next);
                                                 }
                                             } else {
-                                                ui.label(egui::RichText::new(format!("📄 {}", f.name)).size(11.5));
+                                                icons::icon_label(ui, Icon::File, egui::Color32::from_rgb(148, 163, 184), egui::RichText::new(&f.name).size(11.5));
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {
-                                                        if ui
-                                                            .small_button("⬇")
-                                                            .on_hover_text("Tải về Downloads/OmniDrop")
-                                                            .clicked()
+                                                        if icons::icon_only_button(
+                                                            ui,
+                                                            Icon::Download,
+                                                            egui::Color32::from_rgb(56, 189, 248),
+                                                            20.0,
+                                                            false,
+                                                            "Tải về Downloads/OmniDrop",
+                                                        )
+                                                        .clicked()
                                                         {
                                                             let full = if m.current_dir.ends_with('/') {
                                                                 format!("{}{}", m.current_dir, f.name)
@@ -3894,7 +3954,7 @@ impl PixelMirrorApp {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("Ứng dụng VM").strong());
-                            if ui.button("↻ Tải App").clicked() {
+                            if icons::icon_button(ui, Icon::RefreshCw, egui::Color32::from_rgb(96, 165, 250), "Tải App").clicked() {
                                 action_load_apps = true;
                             }
                         });
@@ -3904,13 +3964,13 @@ impl PixelMirrorApp {
                                 ui.label(egui::RichText::new(short).size(11.5))
                                     .on_hover_text(pkg);
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("🗑").clicked() {
+                                    if icons::icon_only_button(ui, Icon::Trash2, egui::Color32::from_rgb(248, 113, 113), 20.0, false, "Gỡ app").clicked() {
                                         action_uninstall_pkg = Some(pkg.clone());
                                     }
-                                    if ui.small_button("⏹").clicked() {
+                                    if icons::icon_only_button(ui, Icon::Square, egui::Color32::from_rgb(251, 191, 36), 20.0, false, "Dừng app").clicked() {
                                         action_stop_pkg = Some(pkg.clone());
                                     }
-                                    if ui.small_button("▶").clicked() {
+                                    if icons::icon_only_button(ui, Icon::Play, egui::Color32::from_rgb(52, 211, 153), 20.0, false, "Mở app").clicked() {
                                         action_launch_pkg = Some(pkg.clone());
                                     }
                                 });
@@ -3983,11 +4043,16 @@ impl PixelMirrorApp {
                         0.0,
                         egui::Color32::from_rgba_unmultiplied(30, 58, 138, 170),
                     );
+                    let drop_ico_rect = egui::Rect::from_center_size(
+                        avail.center() - egui::vec2(0.0, 26.0),
+                        egui::vec2(38.0, 38.0),
+                    );
+                    icons::draw_icon(ui.painter(), drop_ico_rect, Icon::Download, egui::Color32::WHITE);
                     ui.painter().text(
-                        avail.center(),
+                        avail.center() + egui::vec2(0.0, 12.0),
                         egui::Align2::CENTER_CENTER,
-                        "📥 Thả tệp / APK vào đây để gửi vào VM",
-                        egui::FontId::proportional(18.0),
+                        "Thả tệp / APK vào đây để gửi vào VM",
+                        egui::FontId::proportional(17.0),
                         egui::Color32::WHITE,
                     );
                 }
@@ -4216,7 +4281,7 @@ impl PixelMirrorApp {
                         .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("◀").on_hover_text("Về Dashboard").clicked() {
+                                if icons::icon_only_button(ui, Icon::ArrowLeft, egui::Color32::from_rgb(226, 232, 240), 24.0, false, "Về Dashboard").clicked() {
                                     exit_mirror = true;
                                 }
                                 let mode_tag = if watch_only {
@@ -4248,7 +4313,7 @@ impl PixelMirrorApp {
                                 ));
 
                                 if let Some(dh) = m.device_health {
-                                    let batt_ico = if dh.charging { "⚡" } else { "🔋" };
+                                    let batt_ico = if dh.charging { Icon::BatteryCharging } else { Icon::Battery };
                                     let batt_color = if dh.charging || dh.battery_pct >= 50 {
                                         egui::Color32::from_rgb(134, 239, 172)
                                     } else if dh.battery_pct >= 20 {
@@ -4257,25 +4322,32 @@ impl PixelMirrorApp {
                                         egui::Color32::from_rgb(248, 113, 113)
                                     };
                                     let ram_gb = dh.free_ram_mb as f32 / 1024.0;
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{batt_ico} {}% • {:.1}°C • {ram_gb:.1}G",
-                                            dh.battery_pct,
-                                            dh.temp_celsius()
-                                        ))
-                                        .size(11.0)
-                                        .color(batt_color),
-                                    )
-                                    .on_hover_text(format!(
-                                        "Wi-Fi {} dBm ({}/4) • RAM trống {} MB • Android SDK {}",
-                                        dh.wifi_rssi, dh.wifi_signal_level, dh.free_ram_mb, dh.android_sdk
-                                    ));
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.5;
+                                        icons::allocate_icon(ui, batt_ico, 13.0, batt_color);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{}% • {:.1}°C • {ram_gb:.1}G",
+                                                dh.battery_pct,
+                                                dh.temp_celsius()
+                                            ))
+                                            .size(11.0)
+                                            .color(batt_color),
+                                        )
+                                        .on_hover_text(format!(
+                                            "Wi-Fi {} dBm ({}/4) • RAM trống {} MB • Android SDK {}",
+                                            dh.wifi_rssi, dh.wifi_signal_level, dh.free_ram_mb, dh.android_sdk
+                                        ));
+                                    });
                                 }
 
                                 if let Some((hev, at)) = &m.last_haptic {
                                     if at.elapsed() < Duration::from_millis(450) {
-                                        ui.label(
-                                            egui::RichText::new(format!("📳 {}", hev.kind_label()))
+                                        icons::icon_label(
+                                            ui,
+                                            Icon::Vibrate,
+                                            egui::Color32::from_rgb(56, 189, 248),
+                                            egui::RichText::new(hev.kind_label())
                                                 .size(11.0)
                                                 .strong()
                                                 .color(egui::Color32::from_rgb(56, 189, 248)),
@@ -4285,10 +4357,15 @@ impl PixelMirrorApp {
 
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if !watch_only {
-                                        if ui
-                                            .selectable_label(m.sidebar_open, "🔧")
-                                            .on_hover_text("Mở/đóng trình quản lý VM")
-                                            .clicked()
+                                        if icons::icon_only_button(
+                                            ui,
+                                            Icon::Wrench,
+                                            egui::Color32::from_rgb(226, 232, 240),
+                                            24.0,
+                                            m.sidebar_open,
+                                            "Mở/đóng trình quản lý VM",
+                                        )
+                                        .clicked()
                                         {
                                             m.sidebar_open = !m.sidebar_open;
                                             let delta = if m.sidebar_open { 320.0 } else { -320.0 };
@@ -4298,87 +4375,107 @@ impl PixelMirrorApp {
                                                 cur.y,
                                             )));
                                         }
-                                        if ui
-                                            .selectable_label(m.show_settings_popover, "⚙")
-                                            .on_hover_text("Cài đặt nhanh & Âm thanh / Aeron")
-                                            .clicked()
+                                        if icons::icon_only_button(
+                                            ui,
+                                            Icon::Settings,
+                                            egui::Color32::from_rgb(226, 232, 240),
+                                            24.0,
+                                            m.show_settings_popover,
+                                            "Cài đặt nhanh & Âm thanh / Aeron",
+                                        )
+                                        .clicked()
                                         {
                                             m.show_settings_popover = !m.show_settings_popover;
                                         }
                                     }
                                     let notif_n = self.notifications.len();
                                     let n_lbl = if notif_n > 0 {
-                                        format!("🔔{notif_n}")
+                                        format!("{notif_n}")
                                     } else {
-                                        "🔔".to_string()
+                                        String::new()
                                     };
-                                    if ui
-                                        .selectable_label(self.show_notif_hub, n_lbl)
-                                        .on_hover_text("Trung tâm thông báo Android")
-                                        .clicked()
+                                    let n_fill = if self.show_notif_hub {
+                                        Some(egui::Color32::from_rgba_unmultiplied(59, 130, 246, 85))
+                                    } else {
+                                        None
+                                    };
+                                    if icons::icon_text_button(
+                                        ui,
+                                        Icon::Bell,
+                                        egui::Color32::from_rgb(96, 165, 250),
+                                        &n_lbl,
+                                        24.0,
+                                        11.5,
+                                        n_fill,
+                                        None,
+                                    )
+                                    .on_hover_text("Trung tâm thông báo Android")
+                                    .clicked()
                                     {
                                         action_toggle_notif_hub = true;
                                     }
                                     if !watch_only {
-                                        if ui.button("📁").on_hover_text("Gửi tệp / Cài APK").clicked() {
+                                        if icons::icon_only_button(ui, Icon::Folder, egui::Color32::from_rgb(251, 191, 36), 24.0, false, "Gửi tệp / Cài APK").clicked() {
                                             action_push_pick = true;
                                         }
-                                        if ui.button("📸").on_hover_text("Chụp màn hình").clicked() {
+                                        if icons::icon_only_button(ui, Icon::Camera, egui::Color32::from_rgb(56, 189, 248), 24.0, false, "Chụp màn hình").clicked() {
                                             action_screenshot = true;
                                         }
                                     }
                                     if let Some(ap) = &m.audio_player {
                                         let muted = ap.is_muted();
-                                        let icon = if muted {
-                                            "🔇"
+                                        let (a_ico, a_col) = if muted {
+                                            (Icon::VolumeX, egui::Color32::from_rgb(248, 113, 113))
                                         } else if m.audio_status.in_call {
-                                            "📞"
+                                            (Icon::Phone, egui::Color32::from_rgb(52, 211, 153))
                                         } else if watch_only || self.prefs.media_audio_mode > 0 || self.prefs.call_audio_mode > 0 {
-                                            "🔊"
+                                            (Icon::Volume2, egui::Color32::from_rgb(96, 165, 250))
                                         } else {
-                                            "🔈"
+                                            (Icon::Volume1, egui::Color32::from_rgb(148, 163, 184))
                                         };
-                                        if ui.button(icon).on_hover_text("Tắt/Bật tiếng loa desktop").clicked() {
+                                        if icons::icon_only_button(ui, a_ico, a_col, 24.0, false, "Tắt/Bật tiếng loa desktop").clicked() {
                                             ap.set_muted(!muted);
                                         }
                                     }
-                                    if !watch_only
-                                        && ui
-                                            .button(if m.pixel_screen_on { "🔆" } else { "🌙" })
-                                            .on_hover_text("Tắt/Bật màn hình Android")
-                                            .clicked()
-                                    {
-                                        m.pixel_screen_on = !m.pixel_screen_on;
-                                        if let Some(cc) = &m.ctrl {
-                                            cc.send_screen_power(m.pixel_screen_on);
+                                    if !watch_only {
+                                        let (p_ico, p_col) = if m.pixel_screen_on {
+                                            (Icon::Sun, egui::Color32::from_rgb(251, 191, 36))
+                                        } else {
+                                            (Icon::Moon, egui::Color32::from_rgb(167, 139, 250))
+                                        };
+                                        if icons::icon_only_button(ui, p_ico, p_col, 24.0, false, "Tắt/Bật màn hình Android").clicked() {
+                                            m.pixel_screen_on = !m.pixel_screen_on;
+                                            if let Some(cc) = &m.ctrl {
+                                                cc.send_screen_power(m.pixel_screen_on);
+                                            }
                                         }
                                     }
                                     if watch_only || self.prefs.orientation_mode as i32 == ORIENT_INDEPENDENT_REMOTE {
-                                        if ui.button("↻").on_hover_text("Xoay cửa sổ +90° CW").clicked() {
+                                        if icons::icon_only_button(ui, Icon::RotateCw, egui::Color32::from_rgb(226, 232, 240), 24.0, false, "Xoay cửa sổ +90° CW").clicked() {
                                             self.prefs.remote_local_rot = (self.prefs.remote_local_rot + 1) & 3;
                                             prefs_dirty = true;
                                         }
-                                        if ui.button("↺").on_hover_text("Xoay cửa sổ -90° CCW").clicked() {
+                                        if icons::icon_only_button(ui, Icon::RotateCcw, egui::Color32::from_rgb(226, 232, 240), 24.0, false, "Xoay cửa sổ -90° CCW").clicked() {
                                             self.prefs.remote_local_rot = (self.prefs.remote_local_rot + 3) & 3;
                                             prefs_dirty = true;
                                         }
-                                    } else if ui.button("⟳").on_hover_text("Xoay màn hình Android").clicked() {
+                                    } else if icons::icon_only_button(ui, Icon::RefreshCw, egui::Color32::from_rgb(226, 232, 240), 24.0, false, "Xoay màn hình Android").clicked() {
                                         if let Some(cc) = &m.ctrl {
                                             cc.send_rotate();
                                         }
                                     }
                                     if !watch_only {
-                                        if ui.button("▢").on_hover_text("Đa nhiệm").clicked() {
+                                        if icons::icon_only_button(ui, Icon::Square, egui::Color32::from_rgb(226, 232, 240), 24.0, false, "Đa nhiệm").clicked() {
                                             if let Some(cc) = &m.ctrl {
                                                 cc.send_key_tap(187);
                                             }
                                         }
-                                        if ui.button("●").on_hover_text("Home").clicked() {
+                                        if icons::icon_only_button(ui, Icon::CircleDot, egui::Color32::from_rgb(226, 232, 240), 24.0, false, "Home").clicked() {
                                             if let Some(cc) = &m.ctrl {
                                                 cc.send_key_tap(3);
                                             }
                                         }
-                                        if ui.button("◀").on_hover_text("Back").clicked() {
+                                        if icons::icon_only_button(ui, Icon::ArrowLeft, egui::Color32::from_rgb(226, 232, 240), 24.0, false, "Back").clicked() {
                                             if let Some(cc) = &m.ctrl {
                                                 cc.send_key_tap(4);
                                             }
@@ -4403,9 +4500,9 @@ impl PixelMirrorApp {
                             .inner_margin(12.0)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("⚙ Cài đặt nhanh Omni-Cute").strong().size(13.0));
+                                    icons::icon_heading(ui, Icon::Settings, egui::Color32::from_rgb(96, 165, 250), egui::RichText::new("Cài đặt nhanh Omni-Cute").strong().size(13.0), 14.0);
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("✕").clicked() {
+                                        if icons::icon_only_button(ui, Icon::X, egui::Color32::from_rgb(148, 163, 184), 20.0, false, "Đóng").clicked() {
                                             m.show_settings_popover = false;
                                         }
                                     });
@@ -4419,9 +4516,12 @@ impl PixelMirrorApp {
                                     } else {
                                         self.prefs.bitrate_bps as f32 / 1_000_000.0
                                     };
-                                    ui.label(
+                                    icons::icon_label(
+                                        ui,
+                                        Icon::Rocket,
+                                        egui::Color32::from_rgb(134, 239, 172),
                                         egui::RichText::new(format!(
-                                            "🚀 ABR {abr_mbps:.1}M • FEC {} • NAK +{} • Jitter {:.0}ms • RTT {}ms",
+                                            "ABR {abr_mbps:.1}M • FEC {} • NAK +{} • Jitter {:.0}ms • RTT {}ms",
                                             m.transport_stats.fec_label(),
                                             m.telemetry.nack_recovered,
                                             m.telemetry.jitter_ms,
@@ -4430,13 +4530,13 @@ impl PixelMirrorApp {
                                         .size(11.0)
                                         .color(egui::Color32::from_rgb(134, 239, 172)),
                                     );
-                                    if ui.checkbox(&mut self.prefs.adaptive_bitrate, "🚀 Aeron ABR/FEC Tự động").changed() {
+                                    if icons::icon_checkbox(ui, &mut self.prefs.adaptive_bitrate, Icon::Rocket, egui::Color32::from_rgb(56, 189, 248), "Aeron ABR/FEC Tự động") {
                                         m.abr_enabled_atomic.store(self.prefs.adaptive_bitrate, Ordering::Relaxed);
                                         abr_dirty = true;
                                         prefs_dirty = true;
                                     }
                                     let mut mc = mcast_on;
-                                    if ui.checkbox(&mut mc, "📡 Multicast 1→N").changed() {
+                                    if icons::icon_checkbox(ui, &mut mc, Icon::Radio, egui::Color32::from_rgb(52, 211, 153), "Multicast 1→N") {
                                         action_toggle_mcast = Some(mc);
                                     }
                                     ui.separator();
@@ -4453,15 +4553,15 @@ impl PixelMirrorApp {
                                     }
                                 });
                                 let mut mute_sys = !self.prefs.keep_system_audio_on_source;
-                                if ui.checkbox(&mut mute_sys, "🔕 Tắt tiếng hệ thống máy gốc (REMOTE_ONLY)").changed() {
+                                if icons::icon_checkbox(ui, &mut mute_sys, Icon::BellOff, egui::Color32::from_rgb(251, 191, 36), "Tắt tiếng hệ thống máy gốc (REMOTE_ONLY)") {
                                     self.prefs.keep_system_audio_on_source = !mute_sys;
                                     audio_cfg_dirty = true;
                                     prefs_dirty = true;
                                 }
-                                if ui.checkbox(&mut self.prefs.auto_copy_otp, "🔑 Tự động copy OTP").changed() {
+                                if icons::icon_checkbox(ui, &mut self.prefs.auto_copy_otp, Icon::Key, egui::Color32::from_rgb(251, 191, 36), "Tự động copy OTP") {
                                     prefs_dirty = true;
                                 }
-                                if ui.checkbox(&mut self.prefs.native_notifications, "🔔 Thông báo OS").changed() {
+                                if icons::icon_checkbox(ui, &mut self.prefs.native_notifications, Icon::Bell, egui::Color32::from_rgb(96, 165, 250), "Thông báo OS") {
                                     prefs_dirty = true;
                                 }
                             });
@@ -4712,16 +4812,16 @@ impl PixelMirrorApp {
             let mut prefs_dirty = false;
             let mut open_win = self.show_notif_hub;
 
-            egui::Window::new("🔔 Trung tâm thông báo Android")
+            egui::Window::new("Trung tâm thông báo Android")
                 .open(&mut open_win)
                 .default_width(360.0)
                 .max_height(460.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.checkbox(&mut self.prefs.auto_copy_otp, "🔑 Tự copy OTP").changed() {
+                        if icons::icon_checkbox(ui, &mut self.prefs.auto_copy_otp, Icon::Key, egui::Color32::from_rgb(251, 191, 36), "Tự copy OTP") {
                             prefs_dirty = true;
                         }
-                        if ui.checkbox(&mut self.prefs.native_notifications, "🔔 Thông báo OS").changed() {
+                        if icons::icon_checkbox(ui, &mut self.prefs.native_notifications, Icon::Bell, egui::Color32::from_rgb(96, 165, 250), "Thông báo OS") {
                             prefs_dirty = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4766,7 +4866,7 @@ impl PixelMirrorApp {
                 if let Some(cb) = &mut self.clipboard {
                     let _ = cb.set_text(otp.clone());
                 }
-                self.set_toast(format!("📋 Đã copy OTP: {otp}"));
+                self.set_toast(format!("Đã copy OTP: {otp}"));
             }
             if let Some((key, txt)) = reply_submit {
                 self.send_reply_for_notif(&key, &txt);
@@ -4823,7 +4923,7 @@ impl PixelMirrorApp {
                 if let Some(cb) = &mut self.clipboard {
                     let _ = cb.set_text(otp.clone());
                 }
-                self.set_toast(format!("📋 Đã copy OTP: {otp}"));
+                self.set_toast(format!("Đã copy OTP: {otp}"));
             }
             if let Some((key, txt)) = reply_submit {
                 self.send_reply_for_notif(&key, &txt);
@@ -4865,7 +4965,7 @@ impl PixelMirrorApp {
                                             match &mut card.kind {
                                                 OmniDropKind::File { path, .. } => {
                                                     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-                                                    ui.label(egui::RichText::new(format!("📥 {name}")).strong().size(12.0));
+                                                    icons::icon_label(ui, Icon::Download, egui::Color32::from_rgb(56, 189, 248), egui::RichText::new(name).strong().size(12.0));
                                                     ui.horizontal(|ui| {
                                                         if ui.small_button("Mở ngay").clicked() {
                                                             notifications::open_file(path);
@@ -4876,7 +4976,7 @@ impl PixelMirrorApp {
                                                     });
                                                 }
                                                 OmniDropKind::ImageClip { width, height, png_bytes, saved_path, .. } => {
-                                                    ui.label(egui::RichText::new(format!("🖼 Ảnh Clip ({width}×{height})")).strong().size(12.0));
+                                                    icons::icon_label(ui, Icon::Image, egui::Color32::from_rgb(192, 132, 252), egui::RichText::new(format!("Ảnh Clip ({width}×{height})")).strong().size(12.0));
                                                     ui.horizontal(|ui| {
                                                         if ui.small_button("Mở ngay").clicked() {
                                                             if let Some(p) = save_clip_image_if_needed(saved_path, png_bytes) {
@@ -4892,19 +4992,19 @@ impl PixelMirrorApp {
                                                 }
                                                 OmniDropKind::Url { url, title } => {
                                                     let ttl = if title.is_empty() { "Liên kết OmniDrop" } else { title.as_str() };
-                                                    ui.label(egui::RichText::new(format!("🔗 {ttl}")).strong().size(12.0));
+                                                    icons::icon_label(ui, Icon::Link, egui::Color32::from_rgb(56, 189, 248), egui::RichText::new(ttl).strong().size(12.0));
                                                     ui.horizontal(|ui| {
                                                         if ui.small_button("Mở liên kết").clicked() {
                                                             notifications::open_url(url);
                                                         }
-                                                        if ui.small_button("📋 Copy").clicked() {
+                                                        if icons::icon_small_button(ui, Icon::Clipboard, egui::Color32::from_rgb(96, 165, 250), "Copy").clicked() {
                                                             copied_url = true;
                                                         }
                                                     });
                                                 }
                                             }
                                         });
-                                        if ui.small_button("✕").clicked() {
+                                        if icons::icon_only_button(ui, Icon::X, egui::Color32::from_rgb(148, 163, 184), 20.0, false, "Đóng").clicked() {
                                             close_card = true;
                                         }
                                     });
@@ -4917,7 +5017,7 @@ impl PixelMirrorApp {
                             if let Some(cb) = &mut self.clipboard {
                                 let _ = cb.set_text(u);
                             }
-                            self.set_toast("📋 Đã copy URL");
+                            self.set_toast("Đã copy URL");
                         }
                     }
                     if close_card {
@@ -5059,7 +5159,7 @@ fn render_notif_card(
                 if let Some(tex) = &n.icon_tex {
                     ui.image((tex.id(), egui::vec2(30.0, 30.0)));
                 } else {
-                    ui.label(egui::RichText::new("🔔").size(20.0));
+                    icons::allocate_icon(ui, Icon::Bell, 20.0, egui::Color32::from_rgb(96, 165, 250));
                 }
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
@@ -5088,7 +5188,7 @@ fn render_notif_card(
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    if ui.small_button("✕").on_hover_text("Đóng thông báo 2 chiều").clicked() {
+                    if icons::icon_only_button(ui, Icon::X, egui::Color32::from_rgb(148, 163, 184), 20.0, false, "Đóng thông báo 2 chiều").clicked() {
                         if n.payload.notif_key.is_empty() {
                             n.banner_dismissed = true;
                         } else {
@@ -5104,16 +5204,20 @@ fn render_notif_card(
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if !n.payload.otp.is_empty()
-                    && ui
-                        .small_button(format!("📋 Copy OTP: {}", n.payload.otp))
-                        .clicked()
+                    && icons::icon_small_button(
+                        ui,
+                        Icon::Clipboard,
+                        egui::Color32::from_rgb(251, 191, 36),
+                        &format!("Copy OTP: {}", n.payload.otp),
+                    )
+                    .clicked()
                 {
                     *copy_otp_val = Some(n.payload.otp.clone());
                 }
-                if !n.payload.pkg.is_empty() && ui.small_button("📱 Mở App").clicked() {
+                if !n.payload.pkg.is_empty() && icons::icon_small_button(ui, Icon::Smartphone, egui::Color32::from_rgb(52, 211, 153), "Mở App").clicked() {
                     *open_notif = Some(n.payload.clone());
                 }
-                if n.payload.can_reply && ui.small_button("💬 Trả lời").clicked() {
+                if n.payload.can_reply && icons::icon_small_button(ui, Icon::MessageSquare, egui::Color32::from_rgb(96, 165, 250), "Trả lời").clicked() {
                     n.reply_open = !n.reply_open;
                 }
             });

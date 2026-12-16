@@ -25,4 +25,6 @@ package() {
   cd "$startdir/../.."
   install -Dm755 "target/release/pixel-mirror" "$pkgdir/usr/bin/pixel-mirror"
   install -Dm644 "packaging/linux/pixel-mirror.desktop" "$pkgdir/usr/share/applications/pixel-mirror.desktop"
+  install -Dm644 "assets/omni-cute.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/omni-cute.svg"
+  install -Dm644 "assets/omni-cute-icon-512.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/omni-cute.png"
 }

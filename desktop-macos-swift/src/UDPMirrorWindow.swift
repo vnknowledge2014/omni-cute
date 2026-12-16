@@ -2168,7 +2168,7 @@ func runProtocolV6Check() -> Bool {
     let p3Gps: UInt32 = UInt32(12) | (UInt32(270) << 16) | (UInt32(1) << 31)
     let launchBytes = Array("com.vng.zalo\nnotif_42".utf8)
     let dismissBytes = Array("notif_42".utf8)
-    let commitBytes = Array("Tiếng Việt 🎯".utf8)
+    let commitBytes = Array("Tiếng Việt".utf8)
 
     var prefsKeep = MirrorPreferences.default
     let flagsDefault = prefsKeep.audioModeFlags(preferPcm: false)
@@ -3085,8 +3085,13 @@ private final class AudioControlPopoverController: NSViewController {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 328, height: 300))
         self.view = root
 
-        let titleLabel = NSTextField(labelWithString: "🔊 Âm thanh 3 chế độ")
-        titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+        let titleLabel = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "volume-2",
+            text: "Âm thanh 3 chế độ",
+            size: 14,
+            font: NSFont.systemFont(ofSize: 13.5, weight: .bold),
+            textColor: .labelColor
+        ))
 
         statusBadge = NSTextField(labelWithString: "")
         statusBadge.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
@@ -3139,14 +3144,17 @@ private final class AudioControlPopoverController: NSViewController {
         delaySlider.isContinuous = true
         delaySlider.controlSize = .small
 
-        micCheck = NSButton(checkboxWithTitle: "🎤 Gửi Mic Mac lên điện thoại (Uplink)", target: self, action: #selector(onMicOrBtToggled))
+        micCheck = NSButton(checkboxWithTitle: "Gửi Mic Mac lên điện thoại (Uplink)", target: self, action: #selector(onMicOrBtToggled))
         micCheck.controlSize = .small
+        SvgIcons.setCheckbox(micCheck, icon: "mic", title: "Gửi Mic Mac lên điện thoại (Uplink)", size: 12)
 
-        btHfpCheck = NSButton(checkboxWithTitle: "🎧 Ưu tiên Bluetooth HFP (không cần root)", target: self, action: #selector(onMicOrBtToggled))
+        btHfpCheck = NSButton(checkboxWithTitle: "Ưu tiên Bluetooth HFP (không cần root)", target: self, action: #selector(onMicOrBtToggled))
         btHfpCheck.controlSize = .small
+        SvgIcons.setCheckbox(btHfpCheck, icon: "headphones", title: "Ưu tiên Bluetooth HFP (không cần root)", size: 12)
 
-        keepSystemAudioCheck = NSButton(checkboxWithTitle: "🔔 Giữ âm hệ thống/bàn phím trên máy gốc", target: self, action: #selector(onMicOrBtToggled))
+        keepSystemAudioCheck = NSButton(checkboxWithTitle: "Giữ âm hệ thống/bàn phím trên máy gốc", target: self, action: #selector(onMicOrBtToggled))
         keepSystemAudioCheck.controlSize = .small
+        SvgIcons.setCheckbox(keepSystemAudioCheck, icon: "bell", title: "Giữ âm hệ thống/bàn phím trên máy gốc", size: 12)
         keepSystemAudioCheck.toolTip = "Mặc định tắt: tự tắt âm bàn phím, thông báo & chuông trên máy gốc khi phát qua Mac"
 
         micStatusLabel = NSTextField(wrappingLabelWithString: "")
@@ -3164,9 +3172,15 @@ private final class AudioControlPopoverController: NSViewController {
         feedbackBox.layer?.borderWidth = 1
         feedbackBox.layer?.cornerRadius = 8
 
-        feedbackLabel = NSTextField(wrappingLabelWithString: "⚠️ Feedback Safety Guard: đã ngắt loa máy gốc để chống hú âm!")
-        feedbackLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
-        feedbackLabel.textColor = .systemOrange
+        feedbackLabel = NSTextField(wrappingLabelWithString: "")
+        feedbackLabel.attributedStringValue = SvgIcons.attributed(
+            icon: "alert-triangle",
+            text: "Feedback Safety Guard: đã ngắt loa máy gốc để chống hú âm!",
+            size: 12,
+            font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
+            tint: .systemOrange,
+            textColor: .systemOrange
+        )
 
         let resetBtn = NSButton(title: "Đặt lại", target: self, action: #selector(onResetGuardClicked))
         resetBtn.bezelStyle = .rounded
@@ -3242,11 +3256,23 @@ private final class AudioControlPopoverController: NSViewController {
         keepSystemAudioCheck.state = prefs.keepSystemAudioOnSource ? .on : .off
 
         if remoteStatus.inCallDetected {
-            statusBadge.stringValue = "📞 Đang đàm thoại"
-            statusBadge.textColor = .systemGreen
+            statusBadge.attributedStringValue = SvgIcons.attributed(
+                icon: "phone",
+                text: "Đang đàm thoại",
+                size: 11.5,
+                font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                tint: .systemGreen,
+                textColor: .systemGreen
+            )
         } else if effMedia > 0 {
-            statusBadge.stringValue = "🎵 Media"
-            statusBadge.textColor = .systemCyan
+            statusBadge.attributedStringValue = SvgIcons.attributed(
+                icon: "music",
+                text: "Media",
+                size: 11.5,
+                font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                tint: .systemCyan,
+                textColor: .systemCyan
+            )
         } else {
             statusBadge.stringValue = "Tắt"
             statusBadge.textColor = .secondaryLabelColor
@@ -3318,8 +3344,13 @@ private final class OrientationControlPopoverController: NSViewController {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 210))
         self.view = root
 
-        let titleLabel = NSTextField(labelWithString: "⟳ Chế độ xoay màn hình")
-        titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+        let titleLabel = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "refresh-cw",
+            text: "Chế độ xoay màn hình",
+            size: 14,
+            font: NSFont.systemFont(ofSize: 13.5, weight: .bold),
+            textColor: .labelColor
+        ))
 
         sourceLabel = NSTextField(labelWithString: "")
         sourceLabel.font = NSFont.systemFont(ofSize: 11)
@@ -3354,13 +3385,15 @@ private final class OrientationControlPopoverController: NSViewController {
         let localTitle = NSTextField(labelWithString: "Xoay khung Mac:")
         localTitle.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
 
-        let ccwBtn = NSButton(title: "↺ -90°", target: self, action: #selector(onRotateCCW))
+        let ccwBtn = NSButton(title: "-90°", target: self, action: #selector(onRotateCCW))
         ccwBtn.bezelStyle = .rounded
         ccwBtn.controlSize = .small
+        SvgIcons.configureButton(ccwBtn, icon: "rotate-ccw", title: "-90°", size: 11.5)
 
-        let cwBtn = NSButton(title: "↻ +90°", target: self, action: #selector(onRotateCW))
+        let cwBtn = NSButton(title: "+90°", target: self, action: #selector(onRotateCW))
         cwBtn.bezelStyle = .rounded
         cwBtn.controlSize = .small
+        SvgIcons.configureButton(cwBtn, icon: "rotate-cw", title: "+90°", size: 11.5)
 
         let zeroBtn = NSButton(title: "0°", target: self, action: #selector(onRotateReset))
         zeroBtn.bezelStyle = .rounded
@@ -3578,13 +3611,22 @@ private final class MirrorSettingsPopoverController: NSViewController {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 356, height: 390))
         self.view = root
 
-        let titleLbl = NSTextField(labelWithString: "⚙️ Cài đặt & Thao tác Omni-Cute")
-        titleLbl.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+        let titleLbl = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "settings",
+            text: "Cài đặt & Thao tác Omni-Cute",
+            size: 14,
+            font: NSFont.systemFont(ofSize: 13.5, weight: .bold),
+            textColor: .labelColor
+        ))
 
-        screenBtn = NSButton(title: "📱 Màn hình", target: self, action: #selector(onScreenClicked))
-        pasteBtn = NSButton(title: "📋 Dán", target: self, action: #selector(onPasteClicked))
-        filesBtn = NSButton(title: "📁 Tệp 2 chiều", target: self, action: #selector(onFilesClicked))
-        shotBtn = NSButton(title: "📸 Chụp", target: self, action: #selector(onShotClicked))
+        screenBtn = NSButton(title: "Màn hình", target: self, action: #selector(onScreenClicked))
+        pasteBtn = NSButton(title: "Dán", target: self, action: #selector(onPasteClicked))
+        filesBtn = NSButton(title: "Tệp 2 chiều", target: self, action: #selector(onFilesClicked))
+        shotBtn = NSButton(title: "Chụp", target: self, action: #selector(onShotClicked))
+        SvgIcons.configureButton(screenBtn, icon: "smartphone", title: "Màn hình", size: 12)
+        SvgIcons.configureButton(pasteBtn, icon: "clipboard", title: "Dán", size: 12)
+        SvgIcons.configureButton(filesBtn, icon: "folder", title: "Tệp 2 chiều", size: 12)
+        SvgIcons.configureButton(shotBtn, icon: "camera", title: "Chụp", size: 12)
         for b in [screenBtn!, pasteBtn!, filesBtn!, shotBtn!] {
             b.bezelStyle = .rounded
             b.controlSize = .small
@@ -3594,9 +3636,13 @@ private final class MirrorSettingsPopoverController: NSViewController {
         toolsRow.distribution = .fillEqually
         toolsRow.spacing = 5
 
-        let audioHdr = NSTextField(labelWithString: "🔊 Âm thanh Media & Máy gốc")
-        audioHdr.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        audioHdr.textColor = .secondaryLabelColor
+        let audioHdr = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "volume-2",
+            text: "Âm thanh Media & Máy gốc",
+            size: 12,
+            font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            textColor: .secondaryLabelColor
+        ))
 
         mediaSegment = NSSegmentedControl(
             labels: ["Máy gốc", "Đồng bộ 2 máy", "Chỉ Mac"],
@@ -3620,9 +3666,13 @@ private final class MirrorSettingsPopoverController: NSViewController {
         mixerBtn.controlSize = .small
         mixerBtn.isEnabled = !watchOnly
 
-        let orientHdr = NSTextField(labelWithString: "⟳ Xoay màn hình")
-        orientHdr.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        orientHdr.textColor = .secondaryLabelColor
+        let orientHdr = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "refresh-cw",
+            text: "Xoay màn hình",
+            size: 12,
+            font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            textColor: .secondaryLabelColor
+        ))
 
         orientSegment = NSSegmentedControl(
             labels: ["Theo gốc", "Độc lập", "Dọc", "Ngang"],
@@ -3633,15 +3683,21 @@ private final class MirrorSettingsPopoverController: NSViewController {
         orientSegment.controlSize = .small
         orientSegment.segmentStyle = .rounded
 
-        let transHdr = NSTextField(labelWithString: "🚀 Bitrate, Aeron & Multicast 1→N")
-        transHdr.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        transHdr.textColor = .secondaryLabelColor
+        let transHdr = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "rocket",
+            text: "Bitrate, Aeron & Multicast 1→N",
+            size: 12,
+            font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            textColor: .secondaryLabelColor
+        ))
 
-        abrCheck = NSButton(checkboxWithTitle: "🚀 ABR/FEC Tự động (Điều chỉnh Bitrate linh hoạt)", target: self, action: #selector(onAbrToggledClicked))
+        abrCheck = NSButton(checkboxWithTitle: "ABR/FEC Tự động (Điều chỉnh Bitrate linh hoạt)", target: self, action: #selector(onAbrToggledClicked))
         abrCheck.controlSize = .small
+        SvgIcons.setCheckbox(abrCheck, icon: "rocket", title: "ABR/FEC Tự động (Điều chỉnh Bitrate linh hoạt)", size: 12)
 
-        multicastCheck = NSButton(checkboxWithTitle: "📡 Multicast 1→N (Phát LAN nhiều máy)", target: self, action: #selector(onMulticastClicked))
+        multicastCheck = NSButton(checkboxWithTitle: "Multicast 1→N (Phát LAN nhiều máy)", target: self, action: #selector(onMulticastClicked))
         multicastCheck.controlSize = .small
+        SvgIcons.setCheckbox(multicastCheck, icon: "radio", title: "Multicast 1→N (Phát LAN nhiều máy)", size: 12)
 
         let gLbl = NSTextField(labelWithString: "Group:")
         gLbl.font = NSFont.systemFont(ofSize: 11)
@@ -3753,7 +3809,7 @@ private final class MirrorSettingsPopoverController: NSViewController {
     }
 
     private func syncUI() {
-        screenBtn.title = isScreenOn ? "📱 Tắt màn" : "📱 Bật màn"
+        SvgIcons.configureButton(screenBtn, icon: isScreenOn ? "sun" : "moon", title: isScreenOn ? "Tắt màn" : "Bật màn", size: 12)
         for b in [screenBtn!, pasteBtn!, filesBtn!, shotBtn!] {
             b.isEnabled = !watchOnly
         }
@@ -4027,7 +4083,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         let aPort = UInt16(max(1, min(65535, audioPort)))
         self.device = DisplayDevice(
             serial: "mcast-\(validGroup)-\(vPort)",
-            model: "📡 Multicast \(validGroup):\(vPort)",
+            model: "Multicast \(validGroup):\(vPort)",
             androidVersion: "",
             hardware: "",
             ip: validGroup,
@@ -4390,12 +4446,20 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         toolbar.translatesAutoresizingMaskIntoConstraints = false
         self.toolbarView = toolbar
 
-        let badgeInit = watchOnlyMulticast
-            ? "📡 MCAST Chờ \(activeMulticastGroup):\(activeMulticastVideoPort)..."
+        let initText = watchOnlyMulticast
+            ? "MCAST Chờ \(activeMulticastGroup):\(activeMulticastVideoPort)..."
             : "\(transportMode.shortBadge) Đang kết nối..."
-        telemetryLabel = NSTextField(labelWithString: badgeInit)
-        telemetryLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
-        telemetryLabel.textColor = NSColor.white.withAlphaComponent(0.78)
+        let initIcon = watchOnlyMulticast ? "radio" : transportMode.iconName
+        let telemFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        let telemColor = NSColor.white.withAlphaComponent(0.78)
+        telemetryLabel = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: initIcon,
+            text: initText,
+            size: 11.5,
+            font: telemFont,
+            tint: telemColor,
+            textColor: telemColor
+        ))
         telemetryLabel.lineBreakMode = .byTruncatingTail
         telemetryLabel.translatesAutoresizingMaskIntoConstraints = false
 
@@ -5039,7 +5103,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         refreshTransportPopover()
         refreshToolbarIcons()
         refreshTelemetryLabel()
-        showToast(enabled ? "🚀 Đã bật ABR/FEC tự động (Aeron)" : "🚀 Đã tắt ABR/FEC tự động", duration: 1.5)
+        showToast(enabled ? "Đã bật ABR/FEC tự động (Aeron)" : "Đã tắt ABR/FEC tự động", duration: 1.5)
     }
 
     private func applyMulticastConfig(enable: Bool, group: String, videoPort: Int, audioPort: Int) {
@@ -5095,7 +5159,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             refreshTransportPopover()
             refreshToolbarIcons()
             refreshTelemetryLabel()
-            showToast("📡 Đang nhận Multicast \(trimmedGroup):\(vPort)/\(aPort)", duration: 1.8)
+            showToast("Đang nhận Multicast \(trimmedGroup):\(vPort)/\(aPort)", duration: 1.8)
             return
         }
 
@@ -5129,7 +5193,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         refreshTransportPopover()
         refreshToolbarIcons()
         refreshTelemetryLabel()
-        showToast("📡 Đã tắt Multicast, quay về Unicast", duration: 1.6)
+        showToast("Đã tắt Multicast, quay về Unicast", duration: 1.6)
     }
 
     private func refreshTransportPopover() {
@@ -5175,21 +5239,29 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     private func handleDeviceHealth(_ health: RemoteDeviceHealth) {
         latestDeviceHealth = health
         if let pill = healthPillLabel {
-            let bolt = health.isCharging ? "⚡" : "🔋"
+            let iconName = health.isCharging ? "battery-charging" : "battery"
             let tempStr = String(format: "%.0f°C", health.tempCelsius)
             let ramStr = health.freeRamMb >= 1024
                 ? String(format: "%.1fG", Double(health.freeRamMb) / 1024.0)
                 : "\(health.freeRamMb)M"
-            pill.stringValue = " \(bolt) \(health.batteryPct)% • \(tempStr) • \(ramStr) "
+            let pillColor: NSColor
             if health.batteryPct <= 15 && !health.isCharging {
-                pill.textColor = .systemRed
+                pillColor = .systemRed
             } else if health.tempCelsius >= 43.0 || (health.batteryPct <= 25 && !health.isCharging) {
-                pill.textColor = .systemOrange
+                pillColor = .systemOrange
             } else if health.isCharging {
-                pill.textColor = .systemGreen
+                pillColor = .systemGreen
             } else {
-                pill.textColor = NSColor.white.withAlphaComponent(0.88)
+                pillColor = NSColor.white.withAlphaComponent(0.88)
             }
+            pill.attributedStringValue = SvgIcons.attributed(
+                icon: iconName,
+                text: "\(health.batteryPct)% • \(tempStr) • \(ramStr)",
+                size: 11,
+                font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
+                tint: pillColor,
+                textColor: pillColor
+            )
             let chgLabel = health.isCharging ? "Đang sạc" : "Pin"
             pill.toolTip = "Pin: \(health.batteryPct)% (\(chgLabel)) • Nhiệt độ: \(String(format: "%.1f°C", health.tempCelsius)) • RAM trống: \(health.freeRamMb) MB • Wi-Fi: \(health.wifiRssi) dBm (mức \(health.signalLevel)/4) • Android API \(health.androidSdk)"
             pill.isHidden = false
@@ -5346,7 +5418,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         refreshSettingsPopover()
         refreshToolbarIcons()
         if newlyTripped {
-            showToast("⚠️ Feedback Safety Guard đã tự ngắt loa máy gốc để chống hú âm!", duration: 3.5)
+            showToast("Feedback Safety Guard đã tự ngắt loa máy gốc để chống hú âm!", duration: 3.5)
         }
     }
 
@@ -5415,7 +5487,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         VMFileExplorerController.captureVMScreenshot(adbTarget: adbTarget) { [weak self] result in
             switch result {
             case .success(let url):
-                self?.showToast("📸 Đã lưu: \(url.lastPathComponent)", duration: 2.2)
+                self?.showToast("Đã lưu: \(url.lastPathComponent)", duration: 2.2)
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             case .failure(let err):
                 self?.showToast("Lỗi chụp màn hình: \(err.message)", duration: 2.5)
@@ -5432,7 +5504,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         if !regularUrls.isEmpty && apkUrls.isEmpty,
            let forwarder = onForwardDroppedFilesToContinuity,
            forwarder(regularUrls, device.ip) {
-            showToast("📥 Đang gửi \(regularUrls.count) tệp qua OmniDrop...", duration: 2.2)
+            showToast("Đang gửi \(regularUrls.count) tệp qua OmniDrop...", duration: 2.2)
             return
         }
 
@@ -5463,7 +5535,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
                 guard let self else { return }
                 if okCount == urls.count {
                     let noun = (apkUrls.count == urls.count) ? "APK" : "tệp"
-                    self.showToast("✓ Đã gửi/cài xong \(okCount) \(noun)", duration: 2.5)
+                    self.showToast("Đã gửi/cài xong \(okCount) \(noun)", duration: 2.5)
                 } else {
                     let tail = lastErr.split(whereSeparator: \.isNewline).last.map(String.init) ?? lastErr
                     self.showToast("Lỗi gửi tệp (\(okCount)/\(urls.count)): \(tail)", duration: 3.5)
@@ -5475,12 +5547,12 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     private func handleDroppedImage(pngData: Data, width: Int, height: Int) {
         if let forwarder = onForwardDroppedImageToContinuity,
            forwarder(pngData, width, height, device.ip) {
-            showToast("🖼 Đã gửi ảnh \(width)×\(height) qua OmniDrop", duration: 2.0)
+            showToast("Đã gửi ảnh \(width)×\(height) qua OmniDrop", duration: 2.0)
             return
         }
         let target = self.adbTarget
         guard !target.isEmpty else { return }
-        showToast("🖼 Đang đẩy ảnh \(width)×\(height) sang \(device.model)...", duration: 2.0)
+        showToast("Đang đẩy ảnh \(width)×\(height) sang \(device.model)...", duration: 2.0)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("omnidrop_\(Int(Date().timeIntervalSince1970)).png")
             defer { try? FileManager.default.removeItem(at: tmp) }
@@ -5495,7 +5567,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
                 _ = runCommand(adbPath, ["-s", target, "shell", "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file://\(remote)'"])
             }
             DispatchQueue.main.async {
-                self?.showToast(res.status == 0 ? "✓ Đã gửi ảnh vào \(remote)" : "Lỗi gửi ảnh: \(res.output)", duration: 2.4)
+                self?.showToast(res.status == 0 ? "Đã gửi ảnh vào \(remote)" : "Lỗi gửi ảnh: \(res.output)", duration: 2.4)
             }
         }
     }
@@ -5631,13 +5703,30 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         let rtt = latestRttMs
         statsLock.unlock()
 
+        let telemFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        let telemColor = NSColor.white.withAlphaComponent(0.78)
+
         if watchOnlyMulticast {
             if let telem = lastTelemetry {
                 let mbpsStr = String(format: "%.1fM", telem.mbps)
-                telemetryLabel?.stringValue = "📡 MCAST \(telem.fps)fps • \(mbpsStr) • FEC +\(telem.fecRecovered) • NAK \(telem.nackRecovered) • J\(jit)ms"
+                telemetryLabel?.attributedStringValue = SvgIcons.attributed(
+                    icon: "radio",
+                    text: "MCAST \(telem.fps)fps • \(mbpsStr) • FEC +\(telem.fecRecovered) • NAK \(telem.nackRecovered) • J\(jit)ms",
+                    size: 11.5,
+                    font: telemFont,
+                    tint: telemColor,
+                    textColor: telemColor
+                )
                 telemetryLabel?.toolTip = "Watch-Only Multicast \(activeMulticastGroup):\(activeMulticastVideoPort)/\(activeMulticastAudioPort)\nFPS: \(telem.fps) | Rx: \(mbpsStr) | FEC: +\(telem.fecRecovered) | NAK: \(telem.nackRecovered) | Jitter: \(jit)ms"
             } else {
-                telemetryLabel?.stringValue = "📡 MCAST Chờ \(activeMulticastGroup):\(activeMulticastVideoPort)..."
+                telemetryLabel?.attributedStringValue = SvgIcons.attributed(
+                    icon: "radio",
+                    text: "MCAST Chờ \(activeMulticastGroup):\(activeMulticastVideoPort)...",
+                    size: 11.5,
+                    font: telemFont,
+                    tint: telemColor,
+                    textColor: telemColor
+                )
                 telemetryLabel?.toolTip = "Đang lắng nghe Multicast \(activeMulticastGroup):\(activeMulticastVideoPort)/\(activeMulticastAudioPort)"
             }
             return
@@ -5645,23 +5734,37 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
 
         if transportMode == .udpWifi {
             let mActive = isMulticastActiveLocal || latestTransportStats.multicastActive
-            let prefix = mActive ? "📡 MCAST" : "⚡"
+            let iconName = mActive ? "radio" : "zap"
+            let prefixText = mActive ? "MCAST " : ""
             let abrMbps = latestTransportStats.appliedBitrateKbps > 0
                 ? latestTransportStats.mbps
                 : (lastTelemetry?.mbps ?? 5.0)
             let abrStr = String(format: "%.1fM", abrMbps)
             let fecStr = "\(latestTransportStats.fecLabel)\(currentFECRecovered > 0 ? "+\(currentFECRecovered)" : "")"
             let nakVal = max(Int(currentNackRecovered), latestTransportStats.nackRetransmits)
-            telemetryLabel?.stringValue = "\(prefix) \(lastMeasuredFPS)fps • ABR \(abrStr) • FEC \(fecStr) • NAK \(nakVal) • J\(jit)ms"
+            telemetryLabel?.attributedStringValue = SvgIcons.attributed(
+                icon: iconName,
+                text: "\(prefixText)\(lastMeasuredFPS)fps • ABR \(abrStr) • FEC \(fecStr) • NAK \(nakVal) • J\(jit)ms",
+                size: 11.5,
+                font: telemFont,
+                tint: telemColor,
+                textColor: telemColor
+            )
             telemetryLabel?.toolTip = "ABR: \(abrStr) | FEC: \(latestTransportStats.fecLabel) (+\(currentFECRecovered)) | Pacing: \(latestTransportStats.pacingUsPerPkt) µs\nNAK retx/rec: \(latestTransportStats.nackRetransmits)/\(currentNackRecovered) | Jitter: \(jit)ms | RTT: \(rtt)ms | MCAST: \(mActive ? "\(activeMulticastGroup):\(activeMulticastVideoPort)" : "Tắt")"
             return
         }
 
-        if currentFECRecovered > 0 {
-            telemetryLabel?.stringValue = "\(transportMode.shortBadge) \(lastMeasuredFPS) fps • FEC +\(currentFECRecovered)"
-        } else {
-            telemetryLabel?.stringValue = "\(transportMode.shortBadge) \(lastMeasuredFPS) fps"
-        }
+        let suffixText = currentFECRecovered > 0
+            ? "\(transportMode.shortBadge) \(lastMeasuredFPS) fps • FEC +\(currentFECRecovered)"
+            : "\(transportMode.shortBadge) \(lastMeasuredFPS) fps"
+        telemetryLabel?.attributedStringValue = SvgIcons.attributed(
+            icon: transportMode.iconName,
+            text: suffixText,
+            size: 11.5,
+            font: telemFont,
+            tint: telemColor,
+            textColor: telemColor
+        )
     }
 
     private func forwardLocalAbstract(target: String, socketName: String) -> UInt16? {

@@ -28,6 +28,8 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.ScrollView;
@@ -118,7 +120,7 @@ public final class MainActivity extends Activity {
     private TextView vpnBadgeLabel;
     private LinearLayout activeVmCard;
     private TextView activeVmLabel;
-    private Button refreshBtn;
+    private ImageButton refreshBtn;
     private LinearLayout deviceListContainer;
     private LinearLayout continuityPeersContainer;
     private CheckBox autoFitCheck;
@@ -314,29 +316,31 @@ public final class MainActivity extends Activity {
 
         headerRow.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
 
-        Button guideBtn = makePillButton("📖 OEM", ACCENT_SLATE, TEXT_PRIMARY);
+        Button guideBtn = makePillButton("OEM", R.drawable.ic_ui_book_open, ACCENT_SLATE, TEXT_PRIMARY);
         guideBtn.setOnClickListener(v -> showOemGuideDialog());
         LinearLayout.LayoutParams lpGuide = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
         lpGuide.rightMargin = dp(6);
         headerRow.addView(guideBtn, lpGuide);
 
-        Button addBtn = makePillButton("+ Thêm", ACCENT_SLATE, TEXT_PRIMARY);
+        Button addBtn = makePillButton("Thêm", R.drawable.ic_ui_plus, ACCENT_SLATE, TEXT_PRIMARY);
         addBtn.setOnClickListener(v -> showAddDeviceDialog(null));
         LinearLayout.LayoutParams lpAdd = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
         lpAdd.rightMargin = dp(6);
         headerRow.addView(addBtn, lpAdd);
 
-        refreshBtn = makePillButton("↻", ACCENT_BLUE, TEXT_PRIMARY);
+        refreshBtn = makeIconPillButton(R.drawable.ic_ui_refresh_cw, ACCENT_BLUE, TEXT_PRIMARY);
         refreshBtn.setOnClickListener(v -> refreshAllDevices(true));
-        headerRow.addView(refreshBtn, new LinearLayout.LayoutParams(dp(44), dp(38)));
+        headerRow.addView(refreshBtn, new LinearLayout.LayoutParams(dp(42), dp(38)));
         root.addView(headerRow);
 
         // Omni-Cute v6.0 feature strip
         TextView modeStrip = new TextView(this);
-        modeStrip.setText("⚡ Omni-Cute v6.0 • Aeron LMAX + Haptics + GPS + Thông báo + OmniDrop");
+        modeStrip.setText("Omni-Cute v6.0 • Aeron LMAX + Haptics + GPS + Thông báo + OmniDrop");
         modeStrip.setTextColor(0xFFBFDBFE);
         modeStrip.setTextSize(12);
+        modeStrip.setGravity(Gravity.CENTER_VERTICAL);
         modeStrip.setPadding(dp(12), dp(8), dp(12), dp(8));
+        UiIcons.applyStartIcon(modeStrip, R.drawable.ic_ui_zap, 15, 0xFF38BDF8);
         GradientDrawable stripBg = new GradientDrawable();
         stripBg.setColor(0x223B82F6);
         stripBg.setCornerRadius(dp(10));
@@ -348,10 +352,12 @@ public final class MainActivity extends Activity {
         root.addView(modeStrip, lpStrip);
 
         vpnBadgeLabel = new TextView(this);
-        vpnBadgeLabel.setText("⚠ VPN đang bật — đã tự định tuyến qua Wi-Fi");
+        vpnBadgeLabel.setText("VPN đang bật — đã tự định tuyến qua Wi-Fi");
         vpnBadgeLabel.setTextColor(COLOR_WARN);
         vpnBadgeLabel.setTextSize(12);
+        vpnBadgeLabel.setGravity(Gravity.CENTER_VERTICAL);
         vpnBadgeLabel.setPadding(dp(10), dp(7), dp(10), dp(7));
+        UiIcons.applyStartIcon(vpnBadgeLabel, R.drawable.ic_ui_shield, 15, COLOR_WARN);
         GradientDrawable vpnBg = new GradientDrawable();
         vpnBg.setColor(0x1AF59E0B);
         vpnBg.setCornerRadius(dp(10));
@@ -376,10 +382,12 @@ public final class MainActivity extends Activity {
         activeVmCard.setVisibility(View.GONE);
 
         activeVmLabel = new TextView(this);
-        activeVmLabel.setText("⚡ Máy ảo đang chạy nền — Chạm để quay lại ngay");
+        activeVmLabel.setText("Máy ảo đang chạy nền — Chạm để quay lại ngay");
         activeVmLabel.setTextColor(0xFF86EFAC);
         activeVmLabel.setTextSize(12.5f);
+        activeVmLabel.setGravity(Gravity.CENTER_VERTICAL);
         activeVmLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        UiIcons.applyStartIcon(activeVmLabel, R.drawable.ic_ui_zap, 15, 0xFF86EFAC);
         activeVmLabel.setOnClickListener(v -> {
             VmSessionService svc = VmSessionService.getActiveInstance();
             if (svc == null) return;
@@ -443,7 +451,7 @@ public final class MainActivity extends Activity {
 
         mcastRow.addView(mcastCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
 
-        Button watchMcastBtn = makePillButton("📡 Xem Multicast (1→N)", 0xFF0F766E, TEXT_PRIMARY);
+        Button watchMcastBtn = makePillButton("Xem Multicast (1→N)", R.drawable.ic_ui_radio, 0xFF0F766E, TEXT_PRIMARY);
         watchMcastBtn.setOnClickListener(v -> {
             DeviceStore.Prefs p = store.loadPrefs();
             launchMulticastWatch(p.multicastGroup, p.multicastVideoPort, p.multicastAudioPort);
@@ -454,7 +462,7 @@ public final class MainActivity extends Activity {
         lpWatch.rightMargin = dp(6);
         mcastRow.addView(watchMcastBtn, lpWatch);
 
-        Button mcastCfgBtn = makePillButton("⚙", ACCENT_SLATE, TEXT_PRIMARY);
+        ImageButton mcastCfgBtn = makeIconPillButton(R.drawable.ic_ui_settings, ACCENT_SLATE, TEXT_PRIMARY);
         mcastCfgBtn.setOnClickListener(v -> showMulticastConfigDialog());
         mcastRow.addView(mcastCfgBtn, new LinearLayout.LayoutParams(dp(38), dp(36)));
 
@@ -485,7 +493,7 @@ public final class MainActivity extends Activity {
         contTitle.setTypeface(Typeface.DEFAULT_BOLD);
         contHdr.addView(contTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
 
-        Button pingPeerBtn = makePillButton("↻ Dò", ACCENT_SLATE, TEXT_PRIMARY);
+        Button pingPeerBtn = makePillButton("Dò", R.drawable.ic_ui_refresh_cw, ACCENT_SLATE, TEXT_PRIMARY);
         pingPeerBtn.setOnClickListener(v -> {
             if (continuity != null) {
                 for (DeviceStore.SavedDevice d : store.loadDevices()) {
@@ -687,9 +695,11 @@ public final class MainActivity extends Activity {
         VmSessionService svc = VmSessionService.getActiveInstance();
         if (svc != null && VmSessionService.isSessionActive()) {
             if (svc.isWatchOnlyMulticast()) {
-                activeVmLabel.setText("📡 Đang xem Multicast (" + svc.getLastFps() + " fps) — Chạm quay lại ngay");
+                activeVmLabel.setText("Đang xem Multicast (" + svc.getLastFps() + " fps) — Chạm quay lại ngay");
+                UiIcons.applyStartIcon(activeVmLabel, R.drawable.ic_ui_radio, 15, 0xFF86EFAC);
             } else {
-                activeVmLabel.setText("⚡ " + svc.getTargetName() + " đang chạy nền (" + svc.getLastFps() + " fps) — Chạm quay lại ngay");
+                activeVmLabel.setText(svc.getTargetName() + " đang chạy nền (" + svc.getLastFps() + " fps) — Chạm quay lại ngay");
+                UiIcons.applyStartIcon(activeVmLabel, R.drawable.ic_ui_zap, 15, 0xFF86EFAC);
             }
             activeVmCard.setVisibility(View.VISIBLE);
         } else {
@@ -724,7 +734,7 @@ public final class MainActivity extends Activity {
             info.setSingleLine(false);
             row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
 
-            Button fileBtn = makePillButton("📁 Tệp", ACCENT_BLUE, TEXT_PRIMARY);
+            Button fileBtn = makePillButton("Tệp", R.drawable.ic_ui_folder, ACCENT_BLUE, TEXT_PRIMARY);
             fileBtn.setOnClickListener(v -> {
                 pendingContinuityPeer = p;
                 Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -736,7 +746,7 @@ public final class MainActivity extends Activity {
             lpF.rightMargin = dp(6);
             row.addView(fileBtn, lpF);
 
-            Button clipBtn = makePillButton("📋 Clip", ACCENT_SLATE, TEXT_PRIMARY);
+            Button clipBtn = makePillButton("Clip", R.drawable.ic_ui_clipboard, ACCENT_SLATE, TEXT_PRIMARY);
             clipBtn.setOnClickListener(v -> sendClipboardToPeer(p));
             row.addView(clipBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
 
@@ -760,7 +770,7 @@ public final class MainActivity extends Activity {
                 if (continuity != null) {
                     continuity.sendClipboardToPeer(peer, text);
                 }
-                mainHandler.post(() -> Toast.makeText(this, "✓ Đã gửi clipboard tới " + peer.name, Toast.LENGTH_SHORT).show());
+                mainHandler.post(() -> Toast.makeText(this, "Đã gửi clipboard tới " + peer.name, Toast.LENGTH_SHORT).show());
             } catch (Throwable t) {
                 mainHandler.post(() -> Toast.makeText(this, "Lỗi gửi clipboard: " + t.getMessage(), Toast.LENGTH_SHORT).show());
             }
@@ -789,7 +799,7 @@ public final class MainActivity extends Activity {
                         byte[] bytes = VmSessionService.readUriBytes(this, uri);
                         continuity.sendFile(peer.ip, peer.tcpPort, name, bytes.length, new ByteArrayInputStream(bytes));
                     }
-                    mainHandler.post(() -> Toast.makeText(this, "✓ Đã gửi " + name + " -> " + peer.name, Toast.LENGTH_LONG).show());
+                    mainHandler.post(() -> Toast.makeText(this, "Đã gửi " + name + " -> " + peer.name, Toast.LENGTH_LONG).show());
                 } catch (Throwable t) {
                     mainHandler.post(() -> Toast.makeText(this, "Lỗi gửi tệp: " + t.getMessage(), Toast.LENGTH_LONG).show());
                 }
@@ -806,13 +816,15 @@ public final class MainActivity extends Activity {
         GradientDrawable vpnBg = new GradientDrawable();
         vpnBg.setCornerRadius(dp(10));
         if (onlineCount > 0) {
-            vpnBadgeLabel.setText("✓ Đang bật VPN — đã tự định tuyến LAN trực tiếp qua Wi-Fi");
+            vpnBadgeLabel.setText("Đang bật VPN — đã tự định tuyến LAN trực tiếp qua Wi-Fi");
             vpnBadgeLabel.setTextColor(COLOR_ONLINE);
+            UiIcons.applyStartIcon(vpnBadgeLabel, R.drawable.ic_ui_shield, 15, COLOR_ONLINE);
             vpnBg.setColor(0x1A22C55E);
             vpnBg.setStroke(dp(1), 0x4422C55E);
         } else {
-            vpnBadgeLabel.setText("⚠ Đang bật VPN & chưa thấy máy — thử bật 'Bypass LAN' trong VPN hoặc kiểm tra Wi-Fi");
+            vpnBadgeLabel.setText("Đang bật VPN & chưa thấy máy — thử bật 'Bypass LAN' trong VPN hoặc kiểm tra Wi-Fi");
             vpnBadgeLabel.setTextColor(COLOR_WARN);
+            UiIcons.applyStartIcon(vpnBadgeLabel, R.drawable.ic_ui_alert_triangle, 15, COLOR_WARN);
             vpnBg.setColor(0x1AF59E0B);
             vpnBg.setStroke(dp(1), 0x44F59E0B);
         }
@@ -842,7 +854,7 @@ public final class MainActivity extends Activity {
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
 
-            // Left rounded phone icon badge matching Mac card
+            // Left rounded phone vector badge matching Mac card
             FrameLayout phoneBadge = new FrameLayout(this);
             GradientDrawable badgeBg = new GradientDrawable();
             badgeBg.setCornerRadius(dp(10));
@@ -850,14 +862,14 @@ public final class MainActivity extends Activity {
             badgeBg.setStroke(dp(1), d.online ? 0x6622C55E : 0x22FFFFFF);
             phoneBadge.setBackground(badgeBg);
 
-            FrameLayout handsetBody = new FrameLayout(this);
-            GradientDrawable bodyBg = new GradientDrawable();
-            bodyBg.setCornerRadius(dp(4));
-            bodyBg.setColor(d.online ? 0x3322C55E : 0x2294A3B8);
-            bodyBg.setStroke(dp(2), d.online ? COLOR_ONLINE : COLOR_OFFLINE);
-            handsetBody.setBackground(bodyBg);
-            FrameLayout.LayoutParams lpBody = new FrameLayout.LayoutParams(dp(14), dp(22), Gravity.CENTER);
-            phoneBadge.addView(handsetBody, lpBody);
+            ImageView handsetIcon = UiIcons.makeIconView(
+                    this,
+                    R.drawable.ic_ui_smartphone,
+                    20,
+                    d.online ? COLOR_ONLINE : COLOR_OFFLINE
+            );
+            FrameLayout.LayoutParams lpBody = new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER);
+            phoneBadge.addView(handsetIcon, lpBody);
 
             LinearLayout.LayoutParams lpPhone = new LinearLayout.LayoutParams(dp(38), dp(38));
             lpPhone.rightMargin = dp(12);
@@ -1196,12 +1208,31 @@ public final class MainActivity extends Activity {
     }
 
     private Button makePillButton(String text, int bgColor, int textColor) {
+        return makePillButton(text, 0, bgColor, textColor);
+    }
+
+    private Button makePillButton(String text, int iconRes, int bgColor, int textColor) {
         Button btn = new Button(this);
         btn.setAllCaps(false);
         btn.setText(text);
         btn.setTextColor(textColor);
         btn.setTextSize(13);
         btn.setPadding(dp(12), 0, dp(12), 0);
+        if (iconRes != 0) {
+            UiIcons.applyStartIcon(btn, iconRes, 15, textColor);
+        }
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(bgColor);
+        bg.setCornerRadius(dp(10));
+        btn.setBackground(bg);
+        return btn;
+    }
+
+    private ImageButton makeIconPillButton(int iconRes, int bgColor, int iconTint) {
+        ImageButton btn = new ImageButton(this);
+        btn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        btn.setPadding(dp(9), dp(9), dp(9), dp(9));
+        btn.setImageDrawable(UiIcons.getTinted(this, iconRes, 18, iconTint));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(bgColor);
         bg.setCornerRadius(dp(10));

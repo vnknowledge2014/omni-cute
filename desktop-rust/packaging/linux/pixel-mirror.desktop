@@ -2,6 +2,7 @@
 Name=Omni-Cute
 Comment=Remote Android Mirror, Pure-Rust ADB & OmniDrop Continuity
 Exec=pixel-mirror
+Icon=omni-cute
 Terminal=false
 Type=Application
 Categories=Utility;Network;Development;

@@ -53,15 +53,20 @@ final class VMFileExplorerController: NSWindowController {
         pathLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
         pathLabel.lineBreakMode = .byTruncatingMiddle
 
-        let upBtn = NSButton(title: "⬆ Lên", target: self, action: #selector(onUpClicked))
+        let upBtn = NSButton(title: "Lên", target: self, action: #selector(onUpClicked))
         upBtn.bezelStyle = .rounded
-        let refBtn = NSButton(title: "↻", target: self, action: #selector(onRefreshClicked))
+        SvgIcons.configureButton(upBtn, icon: "arrow-up", title: "Lên", size: 13)
+        let refBtn = NSButton(title: "", target: self, action: #selector(onRefreshClicked))
         refBtn.bezelStyle = .rounded
-        let pushBtn = NSButton(title: "📤 Đẩy tệp / APK", target: self, action: #selector(onPushClicked))
+        refBtn.toolTip = "Làm mới"
+        SvgIcons.configureButton(refBtn, icon: "refresh-cw", title: "", size: 13)
+        let pushBtn = NSButton(title: "Đẩy tệp / APK", target: self, action: #selector(onPushClicked))
         pushBtn.bezelStyle = .rounded
         pushBtn.bezelColor = .controlAccentColor
-        let openDlBtn = NSButton(title: "📂 OmniDrop", target: self, action: #selector(onOpenOmniDropClicked))
+        SvgIcons.configureButton(pushBtn, icon: "upload", title: "Đẩy tệp / APK", size: 13)
+        let openDlBtn = NSButton(title: "OmniDrop", target: self, action: #selector(onOpenOmniDropClicked))
         openDlBtn.bezelStyle = .rounded
+        SvgIcons.configureButton(openDlBtn, icon: "folder-open", title: "OmniDrop", size: 13)
 
         let topBar = NSStackView(views: [pathLabel, upBtn, refBtn, pushBtn, openDlBtn])
         topBar.orientation = .horizontal
@@ -186,18 +191,29 @@ final class VMFileExplorerController: NSWindowController {
             return
         }
         for (idx, ent) in entries.enumerated() {
-            let title = ent.isDir ? "📁 \(ent.name)" : "📄 \(ent.name)"
-            let lbl = NSTextField(labelWithString: title)
-            lbl.font = NSFont.systemFont(ofSize: 12.5)
+            let lblFont = NSFont.systemFont(ofSize: 12.5)
+            let lbl = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+                icon: ent.isDir ? "folder" : "file",
+                text: ent.name,
+                size: 13,
+                font: lblFont,
+                tint: ent.isDir ? .systemYellow : .secondaryLabelColor,
+                textColor: .labelColor
+            ))
             lbl.lineBreakMode = .byTruncatingMiddle
 
             let actBtn = NSButton(
-                title: ent.isDir ? "Mở" : "⬇ Tải về",
+                title: ent.isDir ? "Mở" : "Tải về",
                 target: self,
                 action: ent.isDir ? #selector(onOpenFolderClicked(_:)) : #selector(onPullFileClicked(_:))
             )
             actBtn.bezelStyle = .rounded
             actBtn.controlSize = .small
+            if !ent.isDir {
+                SvgIcons.configureButton(actBtn, icon: "download", title: "Tải về", size: 11.5)
+            } else {
+                SvgIcons.configureButton(actBtn, icon: "folder-open", title: "Mở", size: 11.5)
+            }
             actBtn.tag = idx
 
             let row = NSStackView(views: [lbl, actBtn])
@@ -251,7 +267,7 @@ final class VMFileExplorerController: NSWindowController {
             let res = runCommand(adbPath, ["-s", target, "pull", remote, localURL.path])
             DispatchQueue.main.async {
                 if res.status == 0 {
-                    self?.statusLabel.stringValue = "✓ Đã lưu: \(localURL.path)"
+                    self?.statusLabel.stringValue = "Đã lưu: \(localURL.path)"
                     NSWorkspace.shared.activateFileViewerSelecting([localURL])
                 } else {
                     self?.statusLabel.stringValue = "Lỗi tải \(ent.name): \(res.output)"
@@ -284,7 +300,7 @@ final class VMFileExplorerController: NSWindowController {
                 if r.status == 0 { ok += 1 }
             }
             DispatchQueue.main.async {
-                self?.statusLabel.stringValue = "✓ Hoàn tất \(ok)/\(urls.count) tệp"
+                self?.statusLabel.stringValue = "Hoàn tất \(ok)/\(urls.count) tệp"
                 self?.loadDir(dstDir)
             }
         }

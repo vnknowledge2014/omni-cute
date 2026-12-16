@@ -45,9 +45,17 @@ enum ConnectionMode: String, Codable, Equatable, Sendable {
 
     var displayName: String {
         switch self {
-        case .usb: return "🔌 Có dây (USB)"
-        case .udp: return "⚡ Wi-Fi Mượt"
-        case .scrcpy: return "🎬 Wi-Fi Đầy đủ"
+        case .usb: return "Có dây (USB)"
+        case .udp: return "Wi-Fi Mượt"
+        case .scrcpy: return "Wi-Fi Đầy đủ"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .usb: return "usb"
+        case .udp: return "zap"
+        case .scrcpy: return "film"
         }
     }
 }
@@ -71,9 +79,17 @@ enum MirrorTransportMode: Sendable, Equatable {
 
     var shortBadge: String {
         switch self {
-        case .usbLocalStream: return "🔌 USB"
-        case .udpWifi: return "⚡ UDP"
-        case .tcpWifiLocalStream: return "🎬 TCP"
+        case .usbLocalStream: return "USB"
+        case .udpWifi: return "UDP"
+        case .tcpWifiLocalStream: return "TCP"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .usbLocalStream: return "usb"
+        case .udpWifi: return "zap"
+        case .tcpWifiLocalStream: return "film"
         }
     }
 }
@@ -134,9 +150,9 @@ struct RemoteAudioStatus: Equatable, Sendable {
 
     var micStateLabel: String {
         switch micUplinkState {
-        case 1: return "Mic uplink: 🟢 Software Injector"
-        case 2: return "Mic uplink: 🟢 Bluetooth HFP"
-        case 3: return "⚠️ Android non-root: cần Bluetooth HFP cho mic cuộc gọi"
+        case 1: return "Mic uplink: Software Injector"
+        case 2: return "Mic uplink: Bluetooth HFP"
+        case 3: return "Android non-root: cần Bluetooth HFP cho mic cuộc gọi"
         default: return "Mic uplink: Tắt"
         }
     }

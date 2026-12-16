@@ -8,13 +8,19 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ArrayAdapter;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -61,11 +67,15 @@ public final class AgentShareActivity extends Activity {
     private static final class ShareChoice {
         final String label;
         final int mode;
+        final int iconRes;
+        final int iconTint;
         final List<AgentContinuityPeer.PeerInfo> targets;
 
-        ShareChoice(String label, int mode, List<AgentContinuityPeer.PeerInfo> targets) {
+        ShareChoice(String label, int mode, int iconRes, int iconTint, List<AgentContinuityPeer.PeerInfo> targets) {
             this.label = label;
             this.mode = mode;
+            this.iconRes = iconRes;
+            this.iconTint = iconTint;
             this.targets = targets;
         }
     }
@@ -144,20 +154,26 @@ public final class AgentShareActivity extends Activity {
         if (peers.size() > 1) {
             if (hasFiles) {
                 choices.add(new ShareChoice(
-                        "📡 Gửi tệp tới tất cả (" + peers.size() + " thiết bị)",
+                        "Gửi tệp tới tất cả (" + peers.size() + " thiết bị)",
                         MODE_FILE,
+                        R.drawable.ic_ui_radio,
+                        0xFF22D3EE,
                         peers
                 ));
             } else if (!detectedUrl.isEmpty()) {
                 choices.add(new ShareChoice(
-                        "📡 Mở liên kết trên tất cả (" + peers.size() + " thiết bị)",
+                        "Mở liên kết trên tất cả (" + peers.size() + " thiết bị)",
                         MODE_URL_HANDOFF,
+                        R.drawable.ic_ui_radio,
+                        0xFF22D3EE,
                         peers
                 ));
             } else {
                 choices.add(new ShareChoice(
-                        "📡 Gửi Clipboard tới tất cả (" + peers.size() + " thiết bị)",
+                        "Gửi Clipboard tới tất cả (" + peers.size() + " thiết bị)",
                         MODE_CLIP_TEXT,
+                        R.drawable.ic_ui_radio,
+                        0xFF22D3EE,
                         peers
                 ));
             }
@@ -167,15 +183,15 @@ public final class AgentShareActivity extends Activity {
             List<AgentContinuityPeer.PeerInfo> single = List.of(p);
             String desc = p.name + " (" + p.os + " • " + p.ip + ")";
             if (hasFiles) {
-                choices.add(new ShareChoice("📤 OmniDrop → " + desc, MODE_FILE, single));
+                choices.add(new ShareChoice("OmniDrop -> " + desc, MODE_FILE, R.drawable.ic_ui_upload, 0xFF38BDF8, single));
                 if (singleImage) {
-                    choices.add(new ShareChoice("🖼 Copy ảnh Clipboard → " + desc, MODE_CLIP_IMAGE, single));
+                    choices.add(new ShareChoice("Copy ảnh Clipboard -> " + desc, MODE_CLIP_IMAGE, R.drawable.ic_ui_image, 0xFF2DD4BF, single));
                 }
             } else if (!detectedUrl.isEmpty()) {
-                choices.add(new ShareChoice("🌐 Mở liên kết → " + desc, MODE_URL_HANDOFF, single));
-                choices.add(new ShareChoice("📋 Copy văn bản → " + desc, MODE_CLIP_TEXT, single));
+                choices.add(new ShareChoice("Mở liên kết -> " + desc, MODE_URL_HANDOFF, R.drawable.ic_ui_globe, 0xFF38BDF8, single));
+                choices.add(new ShareChoice("Copy văn bản -> " + desc, MODE_CLIP_TEXT, R.drawable.ic_ui_clipboard, 0xFF94A3B8, single));
             } else {
-                choices.add(new ShareChoice("📋 Gửi Clipboard → " + desc, MODE_CLIP_TEXT, single));
+                choices.add(new ShareChoice("Gửi Clipboard -> " + desc, MODE_CLIP_TEXT, R.drawable.ic_ui_clipboard, 0xFF38BDF8, single));
             }
         }
 
@@ -188,17 +204,58 @@ public final class AgentShareActivity extends Activity {
                         "hint_" + hintIp, hintIp, "lan", hintIp, PxdrProtocol.DEFAULT_PORT, "", 0, System.currentTimeMillis()
                 );
                 int mode = hasFiles ? MODE_FILE : (!detectedUrl.isEmpty() ? MODE_URL_HANDOFF : MODE_CLIP_TEXT);
-                choices.add(new ShareChoice("📌 IP đã lưu: " + hintIp, mode, List.of(hintPeer)));
+                choices.add(new ShareChoice("IP đã lưu: " + hintIp, mode, R.drawable.ic_ui_map_pin, 0xFF94A3B8, List.of(hintPeer)));
             }
         }
 
-        choices.add(new ShareChoice("🔄 Quét lại thiết bị PXDR (:5567)", MODE_RESCAN, Collections.emptyList()));
-        choices.add(new ShareChoice("➕ Nhập IP đích thủ công...", MODE_MANUAL_IP, Collections.emptyList()));
+        choices.add(new ShareChoice("Quét lại thiết bị PXDR (:5567)", MODE_RESCAN, R.drawable.ic_ui_refresh_cw, 0xFF67E8F9, Collections.emptyList()));
+        choices.add(new ShareChoice("Nhập IP đích thủ công...", MODE_MANUAL_IP, R.drawable.ic_ui_plus, 0xFFA5B4FC, Collections.emptyList()));
 
-        String[] labels = new String[choices.size()];
-        for (int i = 0; i < choices.size(); i++) {
-            labels[i] = choices.get(i).label;
-        }
+        float density = getResources().getDisplayMetrics().density;
+        ArrayAdapter<ShareChoice> adapter = new ArrayAdapter<ShareChoice>(this, 0, choices) {
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                ShareChoice item = getItem(position);
+                LinearLayout row;
+                ImageView iv;
+                TextView tv;
+                if (convertView instanceof LinearLayout) {
+                    row = (LinearLayout) convertView;
+                    iv = (ImageView) row.getChildAt(0);
+                    tv = (TextView) row.getChildAt(1);
+                } else {
+                    row = new LinearLayout(AgentShareActivity.this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    int padH = Math.round(18 * density);
+                    int padV = Math.round(13 * density);
+                    row.setPadding(padH, padV, padH, padV);
+
+                    iv = new ImageView(AgentShareActivity.this);
+                    int iconPx = Math.round(20 * density);
+                    LinearLayout.LayoutParams lpIcon = new LinearLayout.LayoutParams(iconPx, iconPx);
+                    lpIcon.setMarginEnd(Math.round(14 * density));
+                    iv.setLayoutParams(lpIcon);
+                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+
+                    tv = new TextView(AgentShareActivity.this);
+                    tv.setTextSize(15f);
+                    tv.setTextColor(0xFFF1F5F9);
+                    row.addView(iv);
+                    row.addView(tv);
+                }
+                if (item != null) {
+                    Drawable dr = getResources().getDrawable(item.iconRes, getTheme());
+                    if (dr != null) {
+                        dr = dr.mutate();
+                        dr.setTint(item.iconTint);
+                        iv.setImageDrawable(dr);
+                    }
+                    tv.setText(item.label);
+                }
+                return row;
+            }
+        };
 
         String title;
         if (hasFiles) {
@@ -212,9 +269,9 @@ public final class AgentShareActivity extends Activity {
             title = "OmniDrop Văn bản";
         }
 
-        activeDialog = new AlertDialog.Builder(this)
+        activeDialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(title)
-                .setItems(labels, (dlg, idx) -> {
+                .setAdapter(adapter, (dlg, idx) -> {
                     ShareChoice chosen = choices.get(idx);
                     if (chosen.mode == MODE_RESCAN) {
                         if (peerEngine != null) peerEngine.announceNow();
@@ -328,7 +385,7 @@ public final class AgentShareActivity extends Activity {
 
             if (okPeers > 0) {
                 String dst = targets.size() == 1 ? targets.get(0).name : (okPeers + " thiết bị");
-                finishWithToast("✓ Đã gửi OmniDrop tới " + dst);
+                finishWithToast("Đã gửi OmniDrop tới " + dst);
             } else {
                 finishWithToast("Lỗi OmniDrop: " + (lastErr != null && !lastErr.isEmpty() ? lastErr : "Không kết nối được"));
             }

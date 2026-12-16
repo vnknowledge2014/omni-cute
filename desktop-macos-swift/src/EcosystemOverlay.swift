@@ -356,20 +356,25 @@ final class EcosystemOverlayManager {
         // Action pills row
         var actionButtons: [NSView] = []
         if !notif.otp.isEmpty {
-            let otpTitle = autoCopyOtp ? "✓ Đã chép OTP: \(notif.otp)" : "🔑 Copy OTP: \(notif.otp)"
-            let otpBtn = makeActionPill(title: otpTitle, accent: true)
+            let otpBtn = makeActionPill(
+                title: autoCopyOtp ? "Đã chép OTP: \(notif.otp)" : "Copy OTP: \(notif.otp)",
+                icon: autoCopyOtp ? "check" : "key",
+                accent: true
+            )
             item.otpValue = notif.otp
             item.otpButton = otpBtn
             let handler = ClosureButtonTarget { [weak otpBtn] in
                 onCopyOtp(notif.otp)
-                otpBtn?.title = "✓ Đã chép OTP: \(notif.otp)"
+                if let btn = otpBtn {
+                    SvgIcons.configureButton(btn, icon: "check", title: "Đã chép OTP: \(notif.otp)", size: 12)
+                }
             }
             attachTarget(handler, to: otpBtn)
             actionButtons.append(otpBtn)
         }
 
         if notif.canReply {
-            let replyBtn = makeActionPill(title: "↩ Trả lời nhanh", accent: false)
+            let replyBtn = makeActionPill(title: "Trả lời nhanh", icon: "corner-down-left", accent: false)
             replyBtn.target = item
             replyBtn.action = #selector(ActiveBannerItem.onToggleReplyClicked)
             actionButtons.append(replyBtn)
@@ -500,10 +505,12 @@ final class EcosystemOverlayManager {
             item?.dismiss(animated: true)
         }, to: finderBtn)
 
-        let copyBtn = makeActionPill(title: "Sao chép", accent: false)
+        let copyBtn = makeActionPill(title: "Sao chép", icon: "clipboard", accent: false)
         attachTarget(ClosureButtonTarget { [weak copyBtn] in
             onCopyFile(fileURL)
-            copyBtn?.title = "✓ Đã chép"
+            if let btn = copyBtn {
+                SvgIcons.configureButton(btn, icon: "check", title: "Đã chép", size: 12)
+            }
         }, to: copyBtn)
 
         let actionRow = NSStackView(views: [openNowBtn, finderBtn, copyBtn])
@@ -577,7 +584,7 @@ final class EcosystemOverlayManager {
         subLbl.font = NSFont.systemFont(ofSize: 12)
         subLbl.textColor = .labelColor
 
-        let saveBtn = makeActionPill(title: "Lưu OmniDrop", accent: true)
+        let saveBtn = makeActionPill(title: "Lưu OmniDrop", icon: "download", accent: true)
         attachTarget(ClosureButtonTarget { [weak item] in
             if let url = onSaveToOmniDrop(pngData) {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -585,10 +592,12 @@ final class EcosystemOverlayManager {
             item?.dismiss(animated: true)
         }, to: saveBtn)
 
-        let copyBtn = makeActionPill(title: "Sao chép", accent: false)
+        let copyBtn = makeActionPill(title: "Sao chép", icon: "clipboard", accent: false)
         attachTarget(ClosureButtonTarget { [weak copyBtn] in
             onCopyAgain(pngData)
-            copyBtn?.title = "✓ Đã chép"
+            if let btn = copyBtn {
+                SvgIcons.configureButton(btn, icon: "check", title: "Đã chép", size: 12)
+            }
         }, to: copyBtn)
 
         let actionRow = NSStackView(views: [saveBtn, copyBtn])
@@ -661,7 +670,7 @@ final class EcosystemOverlayManager {
 
         let safeURL = Self.validatedWebURL(event.url)
 
-        let openBtn = makeActionPill(title: "🔗 Mở liên kết", accent: true)
+        let openBtn = makeActionPill(title: "Mở liên kết", icon: "link", accent: true)
         openBtn.isEnabled = (safeURL != nil)
         attachTarget(ClosureButtonTarget { [weak item] in
             if let u = safeURL {
@@ -670,10 +679,12 @@ final class EcosystemOverlayManager {
             item?.dismiss(animated: true)
         }, to: openBtn)
 
-        let copyBtn = makeActionPill(title: "Sao chép", accent: false)
+        let copyBtn = makeActionPill(title: "Sao chép", icon: "clipboard", accent: false)
         attachTarget(ClosureButtonTarget { [weak copyBtn] in
             onCopyUrl(event.url)
-            copyBtn?.title = "✓ Đã chép"
+            if let btn = copyBtn {
+                SvgIcons.configureButton(btn, icon: "check", title: "Đã chép", size: 12)
+            }
         }, to: copyBtn)
 
         let actionRow = NSStackView(views: [openBtn, copyBtn])
@@ -834,11 +845,14 @@ final class EcosystemOverlayManager {
         return btn
     }
 
-    private func makeActionPill(title: String, accent: Bool) -> NSButton {
+    private func makeActionPill(title: String, icon: String? = nil, accent: Bool) -> NSButton {
         let btn = NSButton(title: title, target: nil, action: nil)
         btn.bezelStyle = .rounded
         btn.controlSize = .small
         btn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        if let icon {
+            SvgIcons.configureButton(btn, icon: icon, title: title, size: 12)
+        }
         if accent {
             btn.bezelColor = .controlAccentColor
         }

@@ -7,15 +7,24 @@ APP_DIR="${APP_DIR:-$HOME/Applications/Omni-Cute.app}"
 LEGACY_APP_DIR="${LEGACY_APP_DIR:-$HOME/Applications/Pixel 3 XL.app}"
 SERVER_JAR="${SERVER_JAR:-$REPO_ROOT/desktop-rust/assets/udp-mirror-server.jar}"
 
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/src"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/src" "$APP_DIR/Contents/Resources/icons/ui"
 cp "$PROJECT_DIR/Info.plist" "$APP_DIR/Contents/Info.plist"
 cp "$PROJECT_DIR/src/"*.swift "$APP_DIR/Contents/Resources/src/"
+
+if [ -f "$PROJECT_DIR/AppIcon.icns" ]; then
+  cp "$PROJECT_DIR/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
+
+if [ -d "$PROJECT_DIR/assets/icons/ui" ]; then
+  cp "$PROJECT_DIR/assets/icons/ui/"*.svg "$APP_DIR/Contents/Resources/icons/ui/"
+fi
 
 if [ -f "$SERVER_JAR" ]; then
   cp "$SERVER_JAR" "$APP_DIR/Contents/Resources/udp-mirror-server.jar"
 fi
 
 swiftc -O -parse-as-library \
+  "$PROJECT_DIR/src/SvgIcons.swift" \
   "$PROJECT_DIR/src/Models.swift" \
   "$PROJECT_DIR/src/AeronTransport.swift" \
   "$PROJECT_DIR/src/AudioEngine.swift" \

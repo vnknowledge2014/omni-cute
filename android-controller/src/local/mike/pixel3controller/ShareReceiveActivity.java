@@ -43,12 +43,16 @@ public final class ShareReceiveActivity extends Activity {
     private static final class ShareTarget {
         final String label;
         final int kind; // 0=vm_push, 1=vm_apk, 2=continuity_peer, 3=manual_peer
+        final int iconRes;
+        final int iconTint;
         final DeviceStore.SavedDevice vmDevice;
         final ContinuityPeer.PeerInfo peer;
 
-        ShareTarget(String label, int kind, DeviceStore.SavedDevice vmDevice, ContinuityPeer.PeerInfo peer) {
+        ShareTarget(String label, int kind, int iconRes, int iconTint, DeviceStore.SavedDevice vmDevice, ContinuityPeer.PeerInfo peer) {
             this.label = label;
             this.kind = kind;
+            this.iconRes = iconRes;
+            this.iconTint = iconTint;
             this.vmDevice = vmDevice;
             this.peer = peer;
         }
@@ -107,12 +111,12 @@ public final class ShareReceiveActivity extends Activity {
 
         for (DeviceStore.SavedDevice d : store.loadDevices()) {
             if (!sharedUris.isEmpty()) {
-                targets.add(new ShareTarget("📱 " + d.name + " (" + d.ip + ") — Lưu vào VM /Download", 0, d, null));
+                targets.add(new ShareTarget(d.name + " (" + d.ip + ") — Lưu vào VM /Download", 0, R.drawable.ic_ui_smartphone, 0xFF38BDF8, d, null));
                 if (hasApk) {
-                    targets.add(new ShareTarget("📲 Cài APK lên " + d.name + " (" + d.ip + ")", 1, d, null));
+                    targets.add(new ShareTarget("Cài APK lên " + d.name + " (" + d.ip + ")", 1, R.drawable.ic_ui_package, 0xFF2DD4BF, d, null));
                 }
             } else {
-                targets.add(new ShareTarget("📋 Dán văn bản sang VM " + d.name + " (" + d.ip + ")", 0, d, null));
+                targets.add(new ShareTarget("Dán văn bản sang VM " + d.name + " (" + d.ip + ")", 0, R.drawable.ic_ui_clipboard, 0xFF38BDF8, d, null));
             }
         }
 
@@ -120,23 +124,24 @@ public final class ShareReceiveActivity extends Activity {
         boolean isUrl = sharedUris.isEmpty() && isHttpUrl(sharedText);
         for (ContinuityPeer.PeerInfo p : peers) {
             String modeDesc = !sharedUris.isEmpty() ? "OmniDrop Tệp" : (isUrl ? "Mở URL trên máy kia" : "Gửi Clipboard");
-            targets.add(new ShareTarget("💻 " + p.name + " (" + p.os + " • " + p.ip + ") — " + modeDesc, 2, null, p));
+            int iconRes = !sharedUris.isEmpty() ? R.drawable.ic_ui_upload : (isUrl ? R.drawable.ic_ui_globe : R.drawable.ic_ui_laptop);
+            targets.add(new ShareTarget(p.name + " (" + p.os + " • " + p.ip + ") — " + modeDesc, 2, iconRes, 0xFF22D3EE, null, p));
         }
 
-        targets.add(new ShareTarget("➕ Nhập IP OmniDrop thủ công...", 3, null, null));
+        targets.add(new ShareTarget("Nhập IP OmniDrop thủ công...", 3, R.drawable.ic_ui_plus, 0xFFA5B4FC, null, null));
 
-        String[] labels = new String[targets.size()];
-        for (int i = 0; i < targets.size(); i++) {
-            labels[i] = targets.get(i).label;
+        List<UiIcons.IconChoice> choices = new ArrayList<>(targets.size());
+        for (ShareTarget t : targets) {
+            choices.add(new UiIcons.IconChoice(t.label, t.iconRes, t.iconTint));
         }
 
         String summary = !sharedUris.isEmpty()
                 ? ("Gửi " + sharedUris.size() + " mục (" + VmSessionService.queryDisplayName(this, sharedUris.get(0)) + ")")
                 : "Chia sẻ văn bản / liên kết";
 
-        new AlertDialog.Builder(this)
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(summary)
-                .setItems(labels, (dlg, idx) -> {
+                .setAdapter(UiIcons.makeDialogAdapter(this, choices), (dlg, idx) -> {
                     ShareTarget chosen = targets.get(idx);
                     if (chosen.kind == 3) {
                         promptManualPeerIp();
@@ -175,7 +180,7 @@ public final class ShareReceiveActivity extends Activity {
                     }
                     ContinuityPeer.PeerInfo manual = new ContinuityPeer.PeerInfo(
                             "manual_" + ip, ip, "lan", ip, ContinuityPeer.DEFAULT_PORT, System.currentTimeMillis());
-                    executeShare(new ShareTarget(ip, 2, null, manual));
+                    executeShare(new ShareTarget(ip, 2, R.drawable.ic_ui_upload, 0xFF38BDF8, null, manual));
                 })
                 .setNegativeButton("Hủy", (d, w) -> finish())
                 .setOnCancelListener(d -> finish())
@@ -194,14 +199,14 @@ public final class ShareReceiveActivity extends Activity {
                         for (Uri u : sharedUris) {
                             sendUriToContinuity(u, target.peer.ip, target.peer.tcpPort);
                         }
-                        finishWithToast("✓ Đã gửi " + sharedUris.size() + " tệp tới " + target.peer.name);
+                        finishWithToast("Đã gửi " + sharedUris.size() + " tệp tới " + target.peer.name);
                     } else if (!sharedText.isEmpty()) {
                         if (isHttpUrl(sharedText)) {
                             continuity.sendUrlHandoff(target.peer, sharedText.trim(), "", false);
-                            finishWithToast("✓ Đã gửi liên kết tới " + target.peer.name);
+                            finishWithToast("Đã gửi liên kết tới " + target.peer.name);
                         } else {
                             continuity.sendClipboardToPeer(target.peer, sharedText);
-                            finishWithToast("✓ Đã gửi văn bản tới " + target.peer.name);
+                            finishWithToast("Đã gửi văn bản tới " + target.peer.name);
                         }
                     }
                     return;
@@ -214,7 +219,7 @@ public final class ShareReceiveActivity extends Activity {
                     ControlClient cc = liveSvc.getControlClient();
                     if (cc != null) {
                         cc.sendSetClipboard(sharedText);
-                        finishWithToast("✓ Đã gửi văn bản sang clipboard " + dev.name);
+                        finishWithToast("Đã gửi văn bản sang clipboard " + dev.name);
                         return;
                     }
                 }
@@ -238,12 +243,12 @@ public final class ShareReceiveActivity extends Activity {
                                 } catch (Throwable ignored) {}
                             }
                         }
-                        finishWithToast("✓ Đã gửi " + sharedUris.size() + " tệp vào " + dev.name + " (/sdcard/Download)");
+                        finishWithToast("Đã gửi " + sharedUris.size() + " tệp vào " + dev.name + " (/sdcard/Download)");
                     } else if (!sharedText.isEmpty()) {
                         String safeB64 = android.util.Base64.encodeToString(
                                 sharedText.getBytes(java.nio.charset.StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
                         adb.execShellCommand("service call clipboard 2 i32 0 s16 com.android.shell s16 \"$(echo " + safeB64 + " | base64 -d)\" || true", 3000L);
-                        finishWithToast("✓ Đã gửi văn bản tới " + dev.name);
+                        finishWithToast("Đã gửi văn bản tới " + dev.name);
                     }
                 }
             } catch (Throwable t) {

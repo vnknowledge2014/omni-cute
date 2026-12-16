@@ -43,6 +43,7 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -148,7 +149,7 @@ public final class MirrorActivity extends Activity {
     private TextView overlayStatusText;
     private Button overlayReconnectBtn;
     private Button overlayCloseBtn;
-    private TextView vmOrb;
+    private ImageView vmOrb;
     private FrameLayout sheetOverlay;
     private TextView sheetStatsHeader;
     private TextView sheetHealthText;
@@ -794,11 +795,11 @@ public final class MirrorActivity extends Activity {
             }
         });
         imeBar.addView(imeInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
-        imeLiveChip = makeActionChip("⚡ Live", 0xFF0F766E, v -> toggleImeLiveCommit());
+        imeLiveChip = makeActionChip("Live", R.drawable.ic_ui_zap, 0xFF0F766E, v -> toggleImeLiveCommit());
         imeBar.addView(imeLiveChip);
-        imeBar.addView(makeActionChip("Gửi", 0xFF3B82F6, v -> sendImeText()));
-        imeBar.addView(makeActionChip("⏎", 0xFF2B3245, v -> sendKey(KeyEvent.KEYCODE_ENTER)));
-        imeBar.addView(makeActionChip("✕", 0xFF2B3245, v -> toggleImeBar()));
+        imeBar.addView(makeActionChip("Gửi", 0, 0xFF3B82F6, v -> sendImeText()));
+        imeBar.addView(makeActionChip("", R.drawable.ic_ui_corner_down_left, 0xFF2B3245, v -> sendKey(KeyEvent.KEYCODE_ENTER)));
+        imeBar.addView(makeActionChip("", R.drawable.ic_ui_x, 0xFF2B3245, v -> toggleImeBar()));
 
         FrameLayout.LayoutParams lpIme = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
@@ -827,7 +828,7 @@ public final class MirrorActivity extends Activity {
         overlayStatusText.setGravity(Gravity.CENTER);
         overlayBox.addView(overlayStatusText);
 
-        overlayReconnectBtn = makeSheetButton("🔄 Kết nối lại ngay", 0xFF3B82F6, v -> {
+        overlayReconnectBtn = makeSheetButton("Kết nối lại ngay", R.drawable.ic_ui_refresh_cw, 0xFF3B82F6, v -> {
             if (boundService != null) {
                 boundService.reconnectNow();
             } else {
@@ -859,12 +860,11 @@ public final class MirrorActivity extends Activity {
         resetOrbFadeTimer();
     }
 
-    private TextView makeOrbView() {
-        TextView orb = new TextView(this);
-        orb.setText("⚡");
-        orb.setTextColor(Color.WHITE);
-        orb.setTextSize(14);
-        orb.setGravity(Gravity.CENTER);
+    private ImageView makeOrbView() {
+        ImageView orb = new ImageView(this);
+        orb.setImageDrawable(UiIcons.getTinted(this, R.drawable.ic_ui_sliders, 18, 0xFFE0F2FE));
+        orb.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        orb.setPadding(dp(9), dp(9), dp(9), dp(9));
         orb.setHapticFeedbackEnabled(true);
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
@@ -972,10 +972,11 @@ public final class MirrorActivity extends Activity {
         LinearLayout hdrTextCol = new LinearLayout(this);
         hdrTextCol.setOrientation(LinearLayout.VERTICAL);
         sheetStatsHeader = new TextView(this);
-        sheetStatsHeader.setText(deviceName + " • Omni-Cute • ⚡ -- fps");
+        sheetStatsHeader.setText(deviceName + " • Omni-Cute • -- fps");
         sheetStatsHeader.setTextColor(Color.WHITE);
         sheetStatsHeader.setTextSize(15.5f);
         sheetStatsHeader.setTypeface(Typeface.DEFAULT_BOLD);
+        UiIcons.applyStartIcon(sheetStatsHeader, R.drawable.ic_ui_smartphone, 16, 0xFF38BDF8);
         hdrTextCol.addView(sheetStatsHeader);
 
         sheetHealthText = new TextView(this);
@@ -983,10 +984,11 @@ public final class MirrorActivity extends Activity {
         sheetHealthText.setTextColor(0xFF94A3B8);
         sheetHealthText.setTextSize(12);
         sheetHealthText.setPadding(0, dp(3), 0, 0);
+        UiIcons.applyStartIcon(sheetHealthText, R.drawable.ic_ui_battery, 14, 0xFF94A3B8);
         hdrTextCol.addView(sheetHealthText);
         hdr.addView(hdrTextCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
 
-        Button closeSheetBtn = makeSheetButton("Đóng", 0xFF2B3245, v -> closeVmSheet());
+        Button closeSheetBtn = makeSheetButton("Đóng", 0, 0xFF2B3245, v -> closeVmSheet());
         hdr.addView(closeSheetBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
         sheetCard.addView(hdr);
 
@@ -995,7 +997,7 @@ public final class MirrorActivity extends Activity {
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(0, dp(10), 0, 0);
 
-        body.addView(makeSectionTitle("🚀 Omni-Cute Transport v6.0"));
+        body.addView(makeSectionTitle("Omni-Cute Transport v6.0", R.drawable.ic_ui_rocket));
         aeronStatsLabel = new TextView(this);
         aeronStatsLabel.setTextColor(0xFFBFDBFE);
         aeronStatsLabel.setTextSize(11.5f);
@@ -1010,22 +1012,22 @@ public final class MirrorActivity extends Activity {
         lpAeron.bottomMargin = dp(6);
         body.addView(aeronStatsLabel, lpAeron);
 
-        abrToggleBtn = makeSheetButton("🚀 ABR/FEC Tự động: Bật", COLOR_ACTIVE_BTN, v -> toggleAdaptiveBitrate());
-        mcastToggleBtn = makeSheetButton("📡 Multicast 1→N: Tắt", COLOR_IDLE_BTN, v -> toggleMulticast());
+        abrToggleBtn = makeSheetButton("ABR/FEC Tự động: Bật", R.drawable.ic_ui_rocket, COLOR_ACTIVE_BTN, v -> toggleAdaptiveBitrate());
+        mcastToggleBtn = makeSheetButton("Multicast 1→N: Tắt", R.drawable.ic_ui_radio, COLOR_IDLE_BTN, v -> toggleMulticast());
         body.addView(makeButtonRow(abrToggleBtn, mcastToggleBtn));
 
-        body.addView(makeSectionTitle("Điều hướng thiết bị"));
+        body.addView(makeSectionTitle("Điều hướng thiết bị", R.drawable.ic_ui_smartphone));
         body.addView(makeButtonRow(
-                makeSheetButton("◀ Back", 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_BACK); closeVmSheet(); }),
-                makeSheetButton("● Home", 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_HOME); closeVmSheet(); }),
-                makeSheetButton("▢ Đa nhiệm", 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_APP_SWITCH); closeVmSheet(); })
+                makeSheetButton("Back", 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_BACK); closeVmSheet(); }),
+                makeSheetButton("Home", R.drawable.ic_ui_home, 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_HOME); closeVmSheet(); }),
+                makeSheetButton("Đa nhiệm", R.drawable.ic_ui_square, 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_APP_SWITCH); closeVmSheet(); })
         ));
         body.addView(makeButtonRow(
-                makeSheetButton("🔔 Thông báo", 0xFF23293A, v -> { sendKey(83); closeVmSheet(); }),
-                makeSheetButton("🔒 Khóa / Mở", 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_POWER); closeVmSheet(); })
+                makeSheetButton("Thông báo", R.drawable.ic_ui_bell, 0xFF23293A, v -> { sendKey(83); closeVmSheet(); }),
+                makeSheetButton("Khóa / Mở", R.drawable.ic_ui_lock, 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_POWER); closeVmSheet(); })
         ));
 
-        body.addView(makeSectionTitle("🔊 Âm thanh (Media & Đàm thoại)"));
+        body.addView(makeSectionTitle("Âm thanh (Media & Đàm thoại)", R.drawable.ic_ui_volume_2));
         body.addView(makeSubLabel("Media (Nhạc / Video / Game):"));
         mediaModeBtns[0] = makeSheetButton("Máy gốc", COLOR_IDLE_BTN, v -> selectMediaAudioMode(0));
         mediaModeBtns[1] = makeSheetButton("Đồng bộ 2 máy", COLOR_IDLE_BTN, v -> selectMediaAudioMode(1));
@@ -1069,11 +1071,11 @@ public final class MirrorActivity extends Activity {
         });
         body.addView(audioSyncSeekBar, lpSync);
 
-        micUplinkBtn = makeSheetButton("🎤 Mic Uplink: Tắt", COLOR_IDLE_BTN, v -> toggleMicUplink());
-        btHfpBtn = makeSheetButton("🎧 BT HFP: Tắt", COLOR_IDLE_BTN, v -> togglePreferBtHfp());
+        micUplinkBtn = makeSheetButton("Mic Uplink: Tắt", R.drawable.ic_ui_mic, COLOR_IDLE_BTN, v -> toggleMicUplink());
+        btHfpBtn = makeSheetButton("BT HFP: Tắt", R.drawable.ic_ui_headphones, COLOR_IDLE_BTN, v -> togglePreferBtHfp());
         body.addView(makeButtonRow(micUplinkBtn, btHfpBtn));
 
-        muteSysAudioBtn = makeSheetButton("🔇 Tắt tiếng hệ thống máy gốc (REMOTE_ONLY): Bật", COLOR_ACTIVE_BTN, v -> toggleMuteSystemAudioOnSource());
+        muteSysAudioBtn = makeSheetButton("Tắt tiếng hệ thống máy gốc (REMOTE_ONLY): Bật", R.drawable.ic_ui_volume_x, COLOR_ACTIVE_BTN, v -> toggleMuteSystemAudioOnSource());
         body.addView(makeButtonRow(muteSysAudioBtn));
 
         audioStatusLabel = new TextView(this);
@@ -1090,7 +1092,7 @@ public final class MirrorActivity extends Activity {
         lpAudStat.bottomMargin = dp(4);
         body.addView(audioStatusLabel, lpAudStat);
 
-        body.addView(makeSectionTitle("⟳ Chế độ Xoay (" + deviceName + " & máy này)"));
+        body.addView(makeSectionTitle("Chế độ Xoay (" + deviceName + " & máy này)", R.drawable.ic_ui_rotate_cw));
         orientModeBtns[0] = makeSheetButton("Theo máy gốc", COLOR_IDLE_BTN, v -> selectOrientationMode(ControlClient.ORIENT_FOLLOW_SOURCE));
         orientModeBtns[1] = makeSheetButton("Xoay độc lập", COLOR_IDLE_BTN, v -> selectOrientationMode(ControlClient.ORIENT_INDEPENDENT_REMOTE));
         orientModeBtns[2] = makeSheetButton("Force Dọc", COLOR_IDLE_BTN, v -> selectOrientationMode(ControlClient.ORIENT_FORCE_PORTRAIT));
@@ -1101,9 +1103,9 @@ public final class MirrorActivity extends Activity {
         orientModeBtns[5] = makeSheetButton("Ngang ngược", COLOR_IDLE_BTN, v -> selectOrientationMode(ControlClient.ORIENT_FORCE_REV_LANDSCAPE));
         body.addView(makeButtonRow(orientModeBtns[3], orientModeBtns[4], orientModeBtns[5]));
 
-        localRotLeftBtn = makeSheetButton("↺ Xoay trái", COLOR_IDLE_BTN, v -> stepLocalRotation(-1));
+        localRotLeftBtn = makeSheetButton("Xoay trái", R.drawable.ic_ui_rotate_cw, COLOR_IDLE_BTN, v -> stepLocalRotation(-1));
         localRotResetBtn = makeSheetButton("Góc máy này: 0°", COLOR_IDLE_BTN, v -> resetLocalRotation());
-        localRotRightBtn = makeSheetButton("↻ Xoay phải", COLOR_IDLE_BTN, v -> stepLocalRotation(1));
+        localRotRightBtn = makeSheetButton("Xoay phải", R.drawable.ic_ui_rotate_cw, COLOR_IDLE_BTN, v -> stepLocalRotation(1));
         body.addView(makeButtonRow(localRotLeftBtn, localRotResetBtn, localRotRightBtn));
 
         body.addView(makeSubLabel("Khóa xoay & Cảm biến tay cầm:"));
@@ -1113,47 +1115,47 @@ public final class MirrorActivity extends Activity {
         foldLockBtns[3] = makeSheetButton("Khóa Ngang", COLOR_IDLE_BTN, v -> selectFoldLock(3));
         body.addView(makeButtonRow(foldLockBtns[0], foldLockBtns[1], foldLockBtns[2], foldLockBtns[3]));
 
-        followHandBtn = makeSheetButton("🧭 Xoay theo tay cầm: Tắt", COLOR_IDLE_BTN, v -> toggleFollowHandOrient());
+        followHandBtn = makeSheetButton("Xoay theo tay cầm: Tắt", R.drawable.ic_ui_compass, COLOR_IDLE_BTN, v -> toggleFollowHandOrient());
         forceIgnoreAppBtn = makeSheetButton("Ép app cứng đầu: Tắt", COLOR_IDLE_BTN, v -> toggleForceIgnoreApp());
         body.addView(makeButtonRow(followHandBtn, forceIgnoreAppBtn));
 
-        body.addView(makeSectionTitle("📍 Vị trí GPS & Thông báo thông minh"));
-        gpsForwardBtn = makeSheetButton("📍 Forward GPS từ máy này: Tắt", COLOR_IDLE_BTN, v -> toggleGpsForward());
-        autoOtpBtn = makeSheetButton("🔑 Tự động copy OTP: Bật", COLOR_ACTIVE_BTN, v -> toggleAutoCopyOtp());
+        body.addView(makeSectionTitle("Vị trí GPS & Thông báo thông minh", R.drawable.ic_ui_map_pin));
+        gpsForwardBtn = makeSheetButton("Forward GPS từ máy này: Tắt", R.drawable.ic_ui_map_pin, COLOR_IDLE_BTN, v -> toggleGpsForward());
+        autoOtpBtn = makeSheetButton("Tự động copy OTP: Bật", R.drawable.ic_ui_key, COLOR_ACTIVE_BTN, v -> toggleAutoCopyOtp());
         body.addView(makeButtonRow(gpsForwardBtn, autoOtpBtn));
 
-        body.addView(makeSectionTitle("OmniDrop & Quản lý Tệp (2 chiều)"));
+        body.addView(makeSectionTitle("OmniDrop & Quản lý Tệp (2 chiều)", R.drawable.ic_ui_folder_open));
         body.addView(makeButtonRow(
-                makeSheetButton("📂 Tệp trên máy (Lấy về)", 0xFF1E3A5F, v -> { closeVmSheet(); openVmFilesDialog("/sdcard/Download"); }),
-                makeSheetButton("📁 Gửi tệp -> " + deviceName, 0xFF1E3A5F, v -> { closeVmSheet(); launchDocumentPicker(REQ_PICK_FILE, "*/*"); })
+                makeSheetButton("Tệp trên máy (Lấy về)", R.drawable.ic_ui_folder_open, 0xFF1E3A5F, v -> { closeVmSheet(); openVmFilesDialog("/sdcard/Download"); }),
+                makeSheetButton("Gửi tệp -> " + deviceName, R.drawable.ic_ui_upload, 0xFF1E3A5F, v -> { closeVmSheet(); launchDocumentPicker(REQ_PICK_FILE, "*/*"); })
         ));
         body.addView(makeButtonRow(
-                makeSheetButton("📦 Ứng dụng", 0xFF1E3A5F, v -> { closeVmSheet(); openAppManagerDialog(); }),
-                makeSheetButton("📲 Cài APK", 0xFF1E3A5F, v -> { closeVmSheet(); launchDocumentPicker(REQ_PICK_APK, "application/vnd.android.package-archive"); })
+                makeSheetButton("Ứng dụng", R.drawable.ic_ui_package, 0xFF1E3A5F, v -> { closeVmSheet(); openAppManagerDialog(); }),
+                makeSheetButton("Cài APK", R.drawable.ic_ui_download, 0xFF1E3A5F, v -> { closeVmSheet(); launchDocumentPicker(REQ_PICK_APK, "application/vnd.android.package-archive"); })
         ));
         body.addView(makeButtonRow(
-                makeSheetButton("📸 Chụp -> Gallery", 0xFF1E3A5F, v -> {
+                makeSheetButton("Chụp -> Gallery", R.drawable.ic_ui_camera, 0xFF1E3A5F, v -> {
                     closeVmSheet();
                     if (boundService != null) boundService.captureVmScreenshotToHost();
                 }),
-                makeSheetButton("🌐 OmniDrop Peer", 0xFF1E3A5F, v -> { closeVmSheet(); openContinuityPeerPicker(); })
+                makeSheetButton("OmniDrop Peer", R.drawable.ic_ui_globe, 0xFF1E3A5F, v -> { closeVmSheet(); openContinuityPeerPicker(); })
         ));
         body.addView(makeButtonRow(
-                makeSheetButton("🖼 OmniDrop Chia sẻ ảnh trong Clipboard", 0xFF0F766E, v -> {
+                makeSheetButton("OmniDrop Chia sẻ ảnh trong Clipboard", R.drawable.ic_ui_image, 0xFF0F766E, v -> {
                     closeVmSheet();
                     if (boundService != null) boundService.sendClipboardImageNow();
                 })
         ));
 
-        body.addView(makeSectionTitle("Clipboard đồng bộ & Hiển thị"));
-        sheetAutoClipBtn = makeSheetButton(autoClipboardEnabled ? "🔄 Auto-Clip: Bật" : "🔄 Auto-Clip: Tắt",
-                0xFF23293A, v -> toggleAutoClipboard());
+        body.addView(makeSectionTitle("Clipboard đồng bộ & Hiển thị", R.drawable.ic_ui_clipboard));
+        sheetAutoClipBtn = makeSheetButton(autoClipboardEnabled ? "Auto-Clip: Bật" : "Auto-Clip: Tắt",
+                R.drawable.ic_ui_refresh_cw, 0xFF23293A, v -> toggleAutoClipboard());
         body.addView(makeButtonRow(
-                makeSheetButton("⌨ Gõ chữ", 0xFF23293A, v -> { closeVmSheet(); toggleImeBar(); }),
-                makeSheetButton("📋 Dán -> Máy", 0xFF23293A, v -> { closeVmSheet(); pasteFromPhoneClipboard(); }),
-                makeSheetButton("📋 Chép từ Máy", 0xFF23293A, v -> { closeVmSheet(); copyFromPixel(); })
+                makeSheetButton("Gõ chữ", R.drawable.ic_ui_keyboard, 0xFF23293A, v -> { closeVmSheet(); toggleImeBar(); }),
+                makeSheetButton("Dán -> Máy", R.drawable.ic_ui_clipboard, 0xFF23293A, v -> { closeVmSheet(); pasteFromPhoneClipboard(); }),
+                makeSheetButton("Chép từ Máy", R.drawable.ic_ui_clipboard, 0xFF23293A, v -> { closeVmSheet(); copyFromPixel(); })
         ));
-        sheetScreenBtn = makeSheetButton(pixelScreenOn ? "Màn máy gốc: Bật" : "Màn máy gốc: Tắt", 0xFF23293A, v -> togglePixelScreen());
+        sheetScreenBtn = makeSheetButton(pixelScreenOn ? "Màn máy gốc: Bật" : "Màn máy gốc: Tắt", R.drawable.ic_ui_power, 0xFF23293A, v -> togglePixelScreen());
         sheetFitBtn = makeSheetButton(autoFitEnabled ? "Khung hình: Fit 100%" : "Khung hình: Tỷ lệ gốc", 0xFF23293A, v -> toggleAutoFitVm());
         body.addView(makeButtonRow(
                 sheetAutoClipBtn,
@@ -1161,18 +1163,18 @@ public final class MirrorActivity extends Activity {
                 sheetFitBtn
         ));
         body.addView(makeButtonRow(
-                makeSheetButton("⟳ Xoay", 0xFF23293A, v -> {
+                makeSheetButton("Xoay", R.drawable.ic_ui_rotate_cw, 0xFF23293A, v -> {
                     ControlClient cc = currentControl();
                     if (cc != null) cc.sendRotate();
                     closeVmSheet();
                 }),
-                makeSheetButton("🔉 Vol -", 0xFF23293A, v -> sendKey(KeyEvent.KEYCODE_VOLUME_DOWN)),
-                makeSheetButton("🔊 Vol +", 0xFF23293A, v -> sendKey(KeyEvent.KEYCODE_VOLUME_UP))
+                makeSheetButton("Vol -", R.drawable.ic_ui_volume_1, 0xFF23293A, v -> sendKey(KeyEvent.KEYCODE_VOLUME_DOWN)),
+                makeSheetButton("Vol +", R.drawable.ic_ui_volume_2, 0xFF23293A, v -> sendKey(KeyEvent.KEYCODE_VOLUME_UP))
         ));
         body.addView(makeButtonRow(
-                makeSheetButton("🏠 Thu nhỏ (Nền)", 0xFF233245, v -> { closeVmSheet(); finish(); }),
-                makeSheetButton("🔄 Reboot", 0xFF4B2828, v -> confirmRebootVm()),
-                makeSheetButton("🚪 Ngắt kết nối", 0xFF5C2323, v -> {
+                makeSheetButton("Thu nhỏ (Nền)", R.drawable.ic_ui_home, 0xFF233245, v -> { closeVmSheet(); finish(); }),
+                makeSheetButton("Reboot", R.drawable.ic_ui_refresh_cw, 0xFF4B2828, v -> confirmRebootVm()),
+                makeSheetButton("Ngắt kết nối", R.drawable.ic_ui_log_out, 0xFF5C2323, v -> {
                     if (boundService != null) boundService.disconnectAndStop();
                     finish();
                 })
@@ -1233,20 +1235,29 @@ public final class MirrorActivity extends Activity {
                             : "Gốc");
         }
         String fecPart = lastFEC > 0 ? (" • FEC +" + lastFEC) : "";
-        sheetStatsHeader.setText(deviceName + " • ⚡ " + lastFPS + " fps" + fecPart + " • " + dimPart);
+        sheetStatsHeader.setText(deviceName + " • " + lastFPS + " fps" + fecPart + " • " + dimPart);
         sheetHealthText.setText(watchOnlyMulticast
-                ? "📡 Watch-Only Multicast (Chỉ xem/nghe, không chiếm ADB)"
+                ? "Watch-Only Multicast (Chỉ xem/nghe, không chiếm ADB)"
                 : lastHealthSummary);
+        if (watchOnlyMulticast) {
+            UiIcons.applyStartIcon(sheetHealthText, R.drawable.ic_ui_radio, 14, 0xFF2DD4BF);
+        } else {
+            int battIcon = (lastDeviceHealth != null && lastDeviceHealth.charging)
+                    ? R.drawable.ic_ui_battery_charging : R.drawable.ic_ui_battery;
+            int battTint = (lastDeviceHealth != null && lastDeviceHealth.batteryPct <= 20)
+                    ? 0xFFF59E0B : 0xFF94A3B8;
+            UiIcons.applyStartIcon(sheetHealthText, battIcon, 14, battTint);
+        }
     }
 
     private static String formatDeviceHealth(ControlClient.DeviceHealth h) {
         if (h == null) return "Pin: --% • --°C • RAM trống: -- MB";
-        String chg = h.charging ? " ⚡" : "";
+        String chg = h.charging ? " (Đang sạc)" : "";
         String wifi = h.wifiRssi < 0 ? (" • Wi-Fi " + h.wifiRssi + " dBm") : "";
         String sdk = h.androidSdk > 0 ? (" • API " + h.androidSdk) : "";
         return String.format(
                 Locale.US,
-                "🔋 %d%%%s • %.1f°C • RAM trống: %d MB%s%s",
+                "Pin %d%%%s • %.1f°C • RAM trống: %d MB%s%s",
                 h.batteryPct, chg, h.tempCelsius(), h.freeRamMb, wifi, sdk
         );
     }
@@ -1335,19 +1346,19 @@ public final class MirrorActivity extends Activity {
 
         if (abrToggleBtn != null) {
             if (watchOnlyMulticast) {
-                abrToggleBtn.setText("🚀 ABR: Theo máy phát");
+                abrToggleBtn.setText("ABR: Theo máy phát");
                 setButtonFill(abrToggleBtn, COLOR_IDLE_BTN);
             } else {
-                abrToggleBtn.setText(adaptiveBitrateEnabled ? "🚀 ABR/FEC Tự động: Bật" : "🚀 ABR/FEC Tự động: Tắt");
+                abrToggleBtn.setText(adaptiveBitrateEnabled ? "ABR/FEC Tự động: Bật" : "ABR/FEC Tự động: Tắt");
                 setButtonFill(abrToggleBtn, adaptiveBitrateEnabled ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
             }
         }
         if (mcastToggleBtn != null) {
             if (watchOnlyMulticast) {
-                mcastToggleBtn.setText("📡 Đang xem Multicast");
+                mcastToggleBtn.setText("Đang xem Multicast");
                 setButtonFill(mcastToggleBtn, 0xFF0F766E);
             } else {
-                mcastToggleBtn.setText(multicastEnabled ? "📡 Multicast 1→N: Bật" : "📡 Multicast 1→N: Tắt");
+                mcastToggleBtn.setText(multicastEnabled ? "Multicast 1→N: Bật" : "Multicast 1→N: Tắt");
                 setButtonFill(mcastToggleBtn, multicastEnabled ? 0xFF0F766E : COLOR_IDLE_BTN);
             }
         }
@@ -1426,7 +1437,7 @@ public final class MirrorActivity extends Activity {
         DeviceStore.Prefs p = loadCurrentPrefs();
         p.autoSyncClipboard = autoClipboardEnabled;
         saveCurrentPrefs(p);
-        sheetAutoClipBtn.setText(autoClipboardEnabled ? "🔄 Auto-Clip: Bật" : "🔄 Auto-Clip: Tắt");
+        sheetAutoClipBtn.setText(autoClipboardEnabled ? "Auto-Clip: Bật" : "Auto-Clip: Tắt");
         if (autoClipboardEnabled && boundService != null) {
             boundService.syncHostClipboardNow();
         }
@@ -1474,22 +1485,26 @@ public final class MirrorActivity extends Activity {
                 String[] presets = new String[]{
                         "/sdcard/Download", "/sdcard/DCIM/Camera", "/sdcard/Pictures", "/sdcard/Documents"
                 };
-                String[] labels = new String[files.size() + 1];
-                labels[0] = "📂 Đổi thư mục nhanh... (hiện tại: " + dir + ")";
+                List<UiIcons.IconChoice> rowItems = new java.util.ArrayList<>(files.size() + 1);
+                rowItems.add(new UiIcons.IconChoice(
+                        "Đổi thư mục nhanh... (hiện tại: " + dir + ")",
+                        R.drawable.ic_ui_folder_open,
+                        0xFF67E8F9
+                ));
                 for (int i = 0; i < files.size(); i++) {
                     AdbTcpClient.RemoteFile f = files.get(i);
                     if (f.isDir) {
-                        labels[i + 1] = "📁 " + f.name + "/";
+                        rowItems.add(new UiIcons.IconChoice(f.name + "/", R.drawable.ic_ui_folder, 0xFFFBBF24));
                     } else {
                         String sz = f.size >= (1024 * 1024)
                                 ? String.format(Locale.US, "%.1f MB", f.size / (1024.0 * 1024.0))
                                 : (Math.max(1, f.size / 1024) + " KB");
-                        labels[i + 1] = "📄 " + f.name + "  (" + sz + ")";
+                        rowItems.add(new UiIcons.IconChoice(f.name + "  (" + sz + ")", R.drawable.ic_ui_file, 0xFF94A3B8));
                     }
                 }
-                new AlertDialog.Builder(MirrorActivity.this)
+                new AlertDialog.Builder(MirrorActivity.this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                         .setTitle("Tệp trên " + deviceName + " (" + files.size() + ")")
-                        .setItems(labels, (d, idx) -> {
+                        .setAdapter(UiIcons.makeDialogAdapter(MirrorActivity.this, rowItems), (d, idx) -> {
                             if (idx == 0) {
                                 new AlertDialog.Builder(MirrorActivity.this)
                                         .setTitle("Chọn thư mục trên VM")
@@ -1580,10 +1595,13 @@ public final class MirrorActivity extends Activity {
     }
 
     private void showSingleAppActions(String pkg) {
-        String[] actions = new String[]{"▶ Mở ứng dụng", "⏹ Buộc dừng", "🗑 Gỡ cài đặt"};
-        new AlertDialog.Builder(this)
+        List<UiIcons.IconChoice> actions = new java.util.ArrayList<>();
+        actions.add(new UiIcons.IconChoice("Mở ứng dụng", R.drawable.ic_ui_rocket, 0xFF38BDF8));
+        actions.add(new UiIcons.IconChoice("Buộc dừng", R.drawable.ic_ui_square, 0xFFF59E0B));
+        actions.add(new UiIcons.IconChoice("Gỡ cài đặt", R.drawable.ic_ui_trash_2, 0xFFF87171));
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(pkg)
-                .setItems(actions, (dlg, idx) -> {
+                .setAdapter(UiIcons.makeDialogAdapter(this, actions), (dlg, idx) -> {
                     final AdbTcpClient adb = currentAdb();
                     if (adb == null) return;
                     if (idx == 0) {
@@ -1665,7 +1683,7 @@ public final class MirrorActivity extends Activity {
             if (boundService != null) {
                 if (granted) {
                     boundService.setGpsForwardEnabled(true);
-                    Toast.makeText(this, "📍 Đã bật Forward GPS sang " + deviceName, Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "Đã bật Forward GPS sang " + deviceName, Toast.LENGTH_SHORT).show();
                 } else {
                     boundService.setGpsForwardEnabled(false);
                     Toast.makeText(this, "Chưa được cấp quyền vị trí để Forward GPS", Toast.LENGTH_SHORT).show();
@@ -1691,7 +1709,7 @@ public final class MirrorActivity extends Activity {
                     byte[] bytes = VmSessionService.readUriBytes(this, uri);
                     cp.sendFile(peer.ip, peer.tcpPort, name, bytes.length, new ByteArrayInputStream(bytes));
                 }
-                mainHandler.post(() -> Toast.makeText(this, "✓ Đã gửi " + name + " -> " + peer.name, Toast.LENGTH_LONG).show());
+                mainHandler.post(() -> Toast.makeText(this, "Đã gửi " + name + " -> " + peer.name, Toast.LENGTH_LONG).show());
             } catch (Throwable t) {
                 mainHandler.post(() -> Toast.makeText(this, "Lỗi Continuity: " + t.getMessage(), Toast.LENGTH_LONG).show());
             }
@@ -1736,7 +1754,7 @@ public final class MirrorActivity extends Activity {
         if (imeLiveChip != null && imeLiveChip.getBackground() instanceof GradientDrawable) {
             ((GradientDrawable) imeLiveChip.getBackground()).setColor(imeLiveCommit ? 0xFF0F766E : 0xFF2B3245);
         }
-        Toast.makeText(this, imeLiveCommit ? "⚡ Gửi tiếng Việt tức thì từng từ: Bật" : "Gửi thủ công khi bấm Gửi", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, imeLiveCommit ? "Gửi tiếng Việt tức thì từng từ: Bật" : "Gửi thủ công khi bấm Gửi", Toast.LENGTH_SHORT).show();
     }
 
     private static boolean isSentencePunct(char c) {
@@ -1868,7 +1886,7 @@ public final class MirrorActivity extends Activity {
             p.gpsForwardEnabled = gpsForwardEnabled;
             saveCurrentPrefs(p);
         }
-        Toast.makeText(this, gpsForwardEnabled ? ("📍 Đã bật Forward GPS sang " + deviceName) : "Đã tắt Forward GPS", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, gpsForwardEnabled ? ("Đã bật Forward GPS sang " + deviceName) : "Đã tắt Forward GPS", Toast.LENGTH_SHORT).show();
         refreshAudioAndOrientControls();
     }
 
@@ -1886,7 +1904,7 @@ public final class MirrorActivity extends Activity {
         DeviceStore.Prefs p = loadCurrentPrefs();
         p.autoCopyOtp = autoCopyOtp;
         saveCurrentPrefs(p);
-        Toast.makeText(this, autoCopyOtp ? "🔑 Tự động copy OTP khi có thông báo: Bật" : "Đã tắt tự động copy OTP", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, autoCopyOtp ? "Tự động copy OTP khi có thông báo: Bật" : "Đã tắt tự động copy OTP", Toast.LENGTH_SHORT).show();
         refreshAudioAndOrientControls();
     }
 
@@ -2037,30 +2055,32 @@ public final class MirrorActivity extends Activity {
             audioSyncSeekBar.setProgress(audioSyncDelayMs);
         }
         if (micUplinkBtn != null) {
-            micUplinkBtn.setText(micUplinkEnabled ? "🎤 Mic Uplink: Bật" : "🎤 Mic Uplink: Tắt");
+            micUplinkBtn.setText(micUplinkEnabled ? "Mic Uplink: Bật" : "Mic Uplink: Tắt");
             setButtonFill(micUplinkBtn, micUplinkEnabled ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
         }
         if (btHfpBtn != null) {
-            btHfpBtn.setText(preferBtHfp ? "🎧 BT HFP: Bật" : "🎧 BT HFP: Tắt");
+            btHfpBtn.setText(preferBtHfp ? "BT HFP: Bật" : "BT HFP: Tắt");
             setButtonFill(btHfpBtn, preferBtHfp ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
         }
         if (muteSysAudioBtn != null) {
             boolean muteSys = !keepSystemAudioOnSource;
             muteSysAudioBtn.setText(muteSys
-                    ? "🔇 Tắt tiếng hệ thống máy gốc (REMOTE_ONLY): Bật"
-                    : "🔔 Tắt tiếng hệ thống máy gốc (REMOTE_ONLY): Tắt");
+                    ? "Tắt tiếng hệ thống máy gốc (REMOTE_ONLY): Bật"
+                    : "Tắt tiếng hệ thống máy gốc (REMOTE_ONLY): Tắt");
+            UiIcons.applyStartIcon(muteSysAudioBtn,
+                    muteSys ? R.drawable.ic_ui_volume_x : R.drawable.ic_ui_bell, 15, Color.WHITE);
             setButtonFill(muteSysAudioBtn, muteSys ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
         }
         if (gpsForwardBtn != null) {
-            gpsForwardBtn.setText(gpsForwardEnabled ? "📍 Forward GPS từ máy này: Bật" : "📍 Forward GPS từ máy này: Tắt");
+            gpsForwardBtn.setText(gpsForwardEnabled ? "Forward GPS từ máy này: Bật" : "Forward GPS từ máy này: Tắt");
             setButtonFill(gpsForwardBtn, gpsForwardEnabled ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
         }
         if (followHandBtn != null) {
-            followHandBtn.setText(followHandOrient ? "🧭 Xoay theo tay cầm: Bật" : "🧭 Xoay theo tay cầm: Tắt");
+            followHandBtn.setText(followHandOrient ? "Xoay theo tay cầm: Bật" : "Xoay theo tay cầm: Tắt");
             setButtonFill(followHandBtn, followHandOrient ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
         }
         if (autoOtpBtn != null) {
-            autoOtpBtn.setText(autoCopyOtp ? "🔑 Tự động copy OTP: Bật" : "🔑 Tự động copy OTP: Tắt");
+            autoOtpBtn.setText(autoCopyOtp ? "Tự động copy OTP: Bật" : "Tự động copy OTP: Tắt");
             setButtonFill(autoOtpBtn, autoCopyOtp ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
         }
         if (audioStatusLabel != null) {
@@ -2071,13 +2091,13 @@ public final class MirrorActivity extends Activity {
             } else {
                 String backendName = formatBackendName(st.backend);
                 String micDesc = formatMicState(st.micState);
-                String callTag = st.inCall ? "📞 Đang gọi • " : "";
+                String callTag = st.inCall ? "Đang gọi • " : "";
                 StringBuilder sb = new StringBuilder();
                 sb.append(callTag).append("Backend: ").append(backendName)
                         .append(" • Sync: ").append(st.syncDelayMs).append("ms\n")
                         .append(micDesc);
                 if (st.feedbackTripped) {
-                    sb.append("\n🛡 Feedback Guard: ĐÃ NGẮT loa máy gốc chống hú!");
+                    sb.append("\nFeedback Guard: ĐÃ NGẮT loa máy gốc chống hú!");
                     audioStatusLabel.setTextColor(0xFFFCA5A5);
                 } else if (st.micState == ControlClient.MIC_NONROOT_USE_BT_HFP) {
                     audioStatusLabel.setTextColor(0xFFFCD34D);
@@ -2127,11 +2147,11 @@ public final class MirrorActivity extends Activity {
     private static String formatMicState(int micState) {
         switch (micState) {
             case ControlClient.MIC_SOFTWARE_INJECTOR:
-                return "Mic: Software Injector ✓";
+                return "Mic: Software Injector (Sẵn sàng)";
             case ControlClient.MIC_BT_HFP_ACTIVE:
-                return "Mic: Bluetooth HFP đang hoạt động ✓";
+                return "Mic: Bluetooth HFP đang hoạt động";
             case ControlClient.MIC_NONROOT_USE_BT_HFP:
-                return "⚠ Android 12+ non-root: Kết nối BT HFP vào máy nguồn để dùng mic";
+                return "Android 12+ non-root: Kết nối BT HFP vào máy nguồn để dùng mic";
             case ControlClient.MIC_OFF:
             default:
                 return "Mic: Tắt";
@@ -2182,12 +2202,20 @@ public final class MirrorActivity extends Activity {
     }
 
     private TextView makeSectionTitle(String title) {
+        return makeSectionTitle(title, 0);
+    }
+
+    private TextView makeSectionTitle(String title, int iconRes) {
         TextView tv = new TextView(this);
         tv.setText(title);
         tv.setTextColor(0xFF94A3B8);
         tv.setTextSize(12);
+        tv.setGravity(Gravity.CENTER_VERTICAL);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setPadding(0, dp(10), 0, dp(6));
+        if (iconRes != 0) {
+            UiIcons.applyStartIcon(tv, iconRes, 14, 0xFF94A3B8);
+        }
         return tv;
     }
 
@@ -2207,6 +2235,10 @@ public final class MirrorActivity extends Activity {
     }
 
     private Button makeSheetButton(String label, int bgColor, View.OnClickListener listener) {
+        return makeSheetButton(label, 0, bgColor, listener);
+    }
+
+    private Button makeSheetButton(String label, int iconRes, int bgColor, View.OnClickListener listener) {
         Button b = new Button(this);
         b.setAllCaps(false);
         b.setText(label);
@@ -2215,6 +2247,9 @@ public final class MirrorActivity extends Activity {
         b.setSingleLine(true);
         b.setEllipsize(TextUtils.TruncateAt.END);
         b.setPadding(dp(8), 0, dp(8), 0);
+        if (iconRes != 0) {
+            UiIcons.applyStartIcon(b, iconRes, 14, Color.WHITE);
+        }
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(bgColor);
         gd.setCornerRadius(dp(9));
@@ -2227,13 +2262,17 @@ public final class MirrorActivity extends Activity {
         return b;
     }
 
-    private TextView makeActionChip(String label, int bgColor, View.OnClickListener listener) {
+    private TextView makeActionChip(String label, int iconRes, int bgColor, View.OnClickListener listener) {
         TextView tv = new TextView(this);
         tv.setText(label);
         tv.setTextColor(Color.WHITE);
         tv.setTextSize(12.5f);
+        tv.setGravity(Gravity.CENTER);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setPadding(dp(10), dp(6), dp(10), dp(6));
+        if (iconRes != 0) {
+            UiIcons.applyStartIcon(tv, iconRes, 15, Color.WHITE);
+        }
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(bgColor);
         gd.setCornerRadius(dp(8));

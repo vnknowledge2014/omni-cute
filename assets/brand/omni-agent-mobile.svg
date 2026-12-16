@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="108" height="108">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0E202E"/>
+      <stop offset="55%" stop-color="#09131F"/>
+      <stop offset="100%" stop-color="#050912"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="45%">
+      <stop offset="0%" stop-color="#14B8A6" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#09131F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ring" x1="25" y1="25" x2="83" y2="83" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+  </defs>
+  <rect width="108" height="108" rx="24" fill="url(#bg)"/>
+  <rect width="108" height="108" rx="24" fill="url(#glow)"/>
+  <!-- Outer continuum ring within safe zone -->
+  <circle cx="54" cy="54" r="28" fill="#0D2234" stroke="url(#ring)" stroke-width="3.2"/>
+  <circle cx="54" cy="54" r="21" fill="none" stroke="#5EEAD4" stroke-opacity="0.28" stroke-width="1.4"/>
+  <!-- Wireless continuum bridge wave + active pulse -->
+  <path d="M 38 56 C 45 45, 63 45, 70 56" fill="none" stroke="#67E8F9" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M 43 63 C 49 56, 59 56, 65 63" fill="none" stroke="#2DD4BF" stroke-width="2.8" stroke-linecap="round"/>
+  <circle cx="54" cy="40" r="3.6" fill="#CCFBF1"/>
+  <circle cx="54" cy="69" r="3.2" fill="#22D3EE"/>
+</svg>

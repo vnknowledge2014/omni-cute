@@ -17,6 +17,7 @@ import android.content.pm.ServiceInfo;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.drawable.Icon;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -287,7 +288,7 @@ public final class VmSessionService extends Service {
                                     if (cm != null) {
                                         cm.setPrimaryClip(ClipData.newPlainText("OmniDrop " + fromName, text));
                                     }
-                                    Toast.makeText(appCtx, "📋 Đã chép clipboard từ " + fromName, Toast.LENGTH_SHORT).show();
+                                    Toast.makeText(appCtx, "Đã chép clipboard từ " + fromName, Toast.LENGTH_SHORT).show();
                                 });
                                 VmSessionService svc = activeService;
                                 if (svc != null && svc.isAutoClipboardEnabled()) {
@@ -301,7 +302,7 @@ public final class VmSessionService extends Service {
                                 SavedMediaResult res = saveOmniDropStream(appCtx, filename, null, stream);
                                 uiHandler.post(() -> {
                                     postOmniDropReceivedNotification(appCtx, fromName, filename, res);
-                                    Toast.makeText(appCtx, "📥 Đã nhận từ " + fromName + ": " + res.displayPath, Toast.LENGTH_LONG).show();
+                                    Toast.makeText(appCtx, "Đã nhận từ " + fromName + ": " + res.displayPath, Toast.LENGTH_LONG).show();
                                 });
                             }
 
@@ -325,7 +326,7 @@ public final class VmSessionService extends Service {
                                                 ));
                                             }
                                         }
-                                        Toast.makeText(appCtx, "🖼 Đã chép ảnh clipboard từ " + fromName + " → " + res.displayPath, Toast.LENGTH_LONG).show();
+                                        Toast.makeText(appCtx, "Đã chép ảnh clipboard từ " + fromName + " -> " + res.displayPath, Toast.LENGTH_LONG).show();
                                     });
                                 } catch (Throwable t) {
                                     uiHandler.post(() ->
@@ -348,7 +349,7 @@ public final class VmSessionService extends Service {
                                             appCtx.startActivity(view);
                                         } catch (Throwable ignored) {}
                                     }
-                                    Toast.makeText(appCtx, "🔗 Liên kết từ " + fromName + ": " + url, Toast.LENGTH_SHORT).show();
+                                    Toast.makeText(appCtx, "Liên kết từ " + fromName + ": " + url, Toast.LENGTH_SHORT).show();
                                 });
                             }
 
@@ -788,7 +789,7 @@ public final class VmSessionService extends Service {
                         newAc.start();
                         newRx.start();
                         cc.sendSetMulticast(true, mcastGroup, mcastVideoPort, mcastAudioPort);
-                        notifyUser("📡 Đã bật Multicast 1→N (" + mcastGroup + ":" + mcastVideoPort + ")");
+                        notifyUser("Đã bật Multicast 1->N (" + mcastGroup + ":" + mcastVideoPort + ")");
                     } catch (Throwable t) {
                         releaseMulticastLock();
                         DeviceStore.Prefs rev = loadActivePrefs();
@@ -986,7 +987,7 @@ public final class VmSessionService extends Service {
                             sent++;
                         } catch (Throwable ignored) {}
                     }
-                    notifyUser(sent > 0 ? ("🖼 Đã chia sẻ ảnh Clipboard tới " + sent + " máy") : "Không gửi được ảnh tới peer nào");
+                    notifyUser(sent > 0 ? ("Đã chia sẻ ảnh Clipboard tới " + sent + " máy") : "Không gửi được ảnh tới peer nào");
                 } else {
                     cp.broadcastImageClipboard(pngBytes, w, h);
                 }
@@ -1045,7 +1046,7 @@ public final class VmSessionService extends Service {
                 try (InputStream fis = new java.io.FileInputStream(tmp)) {
                     res = saveOmniDropStream(getApplicationContext(), safeName, null, fis);
                 }
-                notifyUser("✓ Đã lưu " + safeName + " vào " + res.displayPath);
+                notifyUser("Đã lưu " + safeName + " vào " + res.displayPath);
             } catch (Throwable t) {
                 notifyUser("Lỗi tải tệp: " + t.getMessage());
             } finally {
@@ -1074,7 +1075,7 @@ public final class VmSessionService extends Service {
                     adb.execShellCommand("rm -f '" + tmpRemote + "'", 2000L);
                 } catch (Throwable ignored) {}
                 String savedWhere = saveScreenshotBytes(getApplicationContext(), outName, png);
-                notifyUser("✓ Đã lưu ảnh vào " + savedWhere);
+                notifyUser("Đã lưu ảnh vào " + savedWhere);
             } catch (Throwable t) {
                 notifyUser("Lỗi chụp ảnh: " + t.getMessage());
             }
@@ -1103,7 +1104,7 @@ public final class VmSessionService extends Service {
                     try {
                         adb.execShellCommand("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file://" + safeShellArg(remotePath) + "'", 3000L);
                     } catch (Throwable ignored) {}
-                    notifyUser("✓ Đã lưu sang " + targetName + ": " + remotePath);
+                    notifyUser("Đã lưu sang " + targetName + ": " + remotePath);
                 }
             } catch (Throwable t) {
                 notifyUser("Lỗi gửi tệp: " + t.getMessage());
@@ -1561,7 +1562,7 @@ public final class VmSessionService extends Service {
                                 if (cm != null) {
                                     cm.setPrimaryClip(ClipData.newPlainText(targetName, text));
                                 }
-                                Toast.makeText(getApplicationContext(), "📋 Đã chép từ " + targetName, Toast.LENGTH_SHORT).show();
+                                Toast.makeText(getApplicationContext(), "Đã chép từ " + targetName, Toast.LENGTH_SHORT).show();
                             });
                             ContinuityPeer cp = sharedContinuity;
                             if (cp != null) {
@@ -1909,7 +1910,7 @@ public final class VmSessionService extends Service {
                 : new Notification.Builder(this);
         b.setContentTitle(targetName + " • Omni-Cute")
                 .setContentText(content)
-                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                .setSmallIcon(R.drawable.ic_notif_brand)
                 .setOngoing(true)
                 .setContentIntent(contentPi)
                 .addAction(new Notification.Action.Builder(null, "Ngắt kết nối", stopPi).build());
@@ -1989,7 +1990,7 @@ public final class VmSessionService extends Service {
                     if (cm != null) {
                         cm.setPrimaryClip(ClipData.newPlainText("Omni-Cute OTP", notif.otp));
                     }
-                    Toast.makeText(appCtx, "📋 Đã tự copy OTP " + notif.otp + " (" + appLabel + ")", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(appCtx, "Đã tự copy OTP " + notif.otp + " (" + appLabel + ")", Toast.LENGTH_SHORT).show();
                 });
             }
         }
@@ -2031,7 +2032,7 @@ public final class VmSessionService extends Service {
         Notification.Builder b = (Build.VERSION.SDK_INT >= 26)
                 ? new Notification.Builder(appCtx, MIRRORED_NOTIF_CHANNEL_ID)
                 : new Notification.Builder(appCtx);
-        b.setSmallIcon(android.R.drawable.stat_notify_chat)
+        b.setSmallIcon(R.drawable.ic_notif_brand)
                 .setContentTitle(titleText)
                 .setContentText(bodyText)
                 .setSubText(subLabel)
@@ -2065,7 +2066,11 @@ public final class VmSessionService extends Service {
             otpIntent.putExtra(NotifActionReceiver.EXTRA_NOTIF_TAG, tag);
             otpIntent.putExtra(NotifActionReceiver.EXTRA_LOCAL_NOTIF_ID, MIRRORED_NOTIF_BASE_ID);
             PendingIntent otpPi = PendingIntent.getBroadcast(appCtx, reqBase + 3, otpIntent, imFlags);
-            b.addAction(new Notification.Action.Builder(null, "📋 Copy " + notif.otp, otpPi).build());
+            b.addAction(new Notification.Action.Builder(
+                    Icon.createWithResource(appCtx, R.drawable.ic_ui_clipboard),
+                    "Copy " + notif.otp,
+                    otpPi
+            ).build());
         }
 
         if (notif.canReply) {
@@ -2083,13 +2088,19 @@ public final class VmSessionService extends Service {
             replyIntent.putExtra(NotifActionReceiver.EXTRA_PEER_PORT, peerPort);
             int mutFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
             PendingIntent replyPi = PendingIntent.getBroadcast(appCtx, reqBase + 4, replyIntent, mutFlags);
-            b.addAction(new Notification.Action.Builder(null, "💬 Trả lời", replyPi)
-                    .addRemoteInput(remoteInput)
-                    .build());
+            b.addAction(new Notification.Action.Builder(
+                    Icon.createWithResource(appCtx, R.drawable.ic_ui_message_square),
+                    "Trả lời",
+                    replyPi
+            ).addRemoteInput(remoteInput).build());
         }
 
         if (!adbHost.isEmpty()) {
-            b.addAction(new Notification.Action.Builder(null, "📱 Mở app", openPi).build());
+            b.addAction(new Notification.Action.Builder(
+                    Icon.createWithResource(appCtx, R.drawable.ic_ui_smartphone),
+                    "Mở app",
+                    openPi
+            ).build());
         }
 
         try {
@@ -2128,7 +2139,7 @@ public final class VmSessionService extends Service {
         Notification.Builder b = (Build.VERSION.SDK_INT >= 26)
                 ? new Notification.Builder(appCtx, OMNIDROP_CHANNEL_ID)
                 : new Notification.Builder(appCtx);
-        b.setSmallIcon(android.R.drawable.stat_sys_download_done)
+        b.setSmallIcon(R.drawable.ic_notif_brand)
                 .setContentTitle("OmniDrop từ " + fromName)
                 .setContentText("Đã lưu " + filename + " (" + res.displayPath + ")")
                 .setAutoCancel(true)
@@ -2157,8 +2168,8 @@ public final class VmSessionService extends Service {
         Notification.Builder b = (Build.VERSION.SDK_INT >= 26)
                 ? new Notification.Builder(appCtx, OMNIDROP_CHANNEL_ID)
                 : new Notification.Builder(appCtx);
-        b.setSmallIcon(android.R.drawable.ic_menu_share)
-                .setContentTitle("🔗 " + displayTitle)
+        b.setSmallIcon(R.drawable.ic_notif_brand)
+                .setContentTitle(displayTitle)
                 .setContentText(url)
                 .setSubText("OmniDrop • " + fromName)
                 .setAutoCancel(true)

@@ -14,10 +14,14 @@ fi
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/share/applications"
+mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/share/applications" \
+  "$STAGE/usr/share/icons/hicolor/scalable/apps" \
+  "$STAGE/usr/share/icons/hicolor/512x512/apps"
 cp "$BIN_PATH" "$STAGE/usr/bin/pixel-mirror"
 chmod 755 "$STAGE/usr/bin/pixel-mirror"
 cp "$ROOT_DIR/packaging/linux/pixel-mirror.desktop" "$STAGE/usr/share/applications/pixel-mirror.desktop"
+[ -f "$ROOT_DIR/assets/omni-cute.svg" ] && cp "$ROOT_DIR/assets/omni-cute.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/omni-cute.svg"
+[ -f "$ROOT_DIR/assets/omni-cute-icon-512.png" ] && cp "$ROOT_DIR/assets/omni-cute-icon-512.png" "$STAGE/usr/share/icons/hicolor/512x512/apps/omni-cute.png"
 
 cat > "$STAGE/DEBIAN/control" << 'EOF'
 Package: pixel-mirror

@@ -354,7 +354,7 @@ public class AgentDaemonService extends Service {
                 String title = "OmniDrop từ " + fromName;
                 String body = filename + " (" + formatBytes(size) + ") → " + folder;
                 postClickableUriNotification(appCtx, title, body, savedUri, mime);
-                main.post(() -> Toast.makeText(appCtx, "✓ " + filename + " (" + fromName + ")", Toast.LENGTH_SHORT).show());
+                main.post(() -> Toast.makeText(appCtx, "Đã nhận " + filename + " (" + fromName + ")", Toast.LENGTH_SHORT).show());
             }
 
             @Override

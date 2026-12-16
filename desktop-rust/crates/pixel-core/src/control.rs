@@ -976,7 +976,7 @@ mod tests {
         assert!((dh_pos.temp_celsius() - 34.2).abs() < 0.01);
 
         // Test wire serialization of CMD_INJECT_LOCATION, CMD_LAUNCH_PACKAGE, CMD_DISMISS_NOTIF, CMD_COMMIT_TEXT, and audio flag 0x10
-        let commit_bytes = "Xin chào Việt Nam 🇻🇳".as_bytes().to_vec();
+        let commit_bytes = "Xin chào Việt Nam".as_bytes().to_vec();
         let launch_bytes = "com.example.chat\n0|com.example.chat|42".as_bytes().to_vec();
         let dismiss_bytes = "0|com.example.chat|42".as_bytes().to_vec();
         let p3_loc = (12u32 & 0xFFFF) | ((90u32 & 0x1FF) << 16) | (1u32 << 31);

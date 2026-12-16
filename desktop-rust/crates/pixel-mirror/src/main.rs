@@ -16,12 +16,23 @@ mod decoder_vt;
 mod decoder_win;
 mod fonts;
 mod gpu_video;
+mod icons;
 mod notifications;
 
 use eframe::egui;
 use pixel_core::discovery::DeviceStore;
 
 pub const EMBEDDED_SERVER_JAR: &[u8] = include_bytes!("../../../assets/udp-mirror-server.jar");
+
+fn load_window_icon() -> Option<std::sync::Arc<egui::IconData>> {
+    const ICON_PNG: &[u8] = include_bytes!("../../../assets/omni-cute-icon-256.png");
+    let (rgba, width, height) = app::decode_png_to_rgba(ICON_PNG).ok()?;
+    Some(std::sync::Arc::new(egui::IconData {
+        rgba,
+        width,
+        height,
+    }))
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -35,11 +46,16 @@ fn main() {
         _ => wgpu::PowerPreference::HighPerformance,
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([580.0, 780.0])
+        .with_min_inner_size([400.0, 540.0])
+        .with_title("Omni-Cute");
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([580.0, 780.0])
-            .with_min_inner_size([400.0, 540.0])
-            .with_title("Omni-Cute"),
+        viewport,
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: egui_wgpu::WgpuConfiguration {
             power_preference,

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="108" height="108">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#131D3A"/>
+      <stop offset="55%" stop-color="#0B1124"/>
+      <stop offset="100%" stop-color="#060914"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="48%" r="48%">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#0B1124" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="front" x1="45" y1="29" x2="80" y2="83" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0E4A66"/>
+      <stop offset="100%" stop-color="#1B1F4B"/>
+    </linearGradient>
+    <linearGradient id="frontStroke" x1="45" y1="29" x2="80" y2="83" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+  </defs>
+  <rect width="108" height="108" rx="24" fill="url(#bg)"/>
+  <rect width="108" height="108" rx="24" fill="url(#glow)"/>
+  <!-- Rear device centered cleanly inside Android adaptive safe zone (21..87) -->
+  <rect x="27" y="23" width="33" height="55" rx="7" fill="#101836" stroke="#6366F1" stroke-width="2.4"/>
+  <!-- Front mirrored screen -->
+  <rect x="46" y="30" width="35" height="58" rx="7.5" fill="url(#front)" stroke="url(#frontStroke)" stroke-width="2.6"/>
+  <!-- Continuity arc + nodes -->
+  <path d="M 38 51 C 45 43, 56 42, 65 49" fill="none" stroke="#67E8F9" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M 41 58 C 48 51, 58 51, 67 57" fill="none" stroke="#38BDF8" stroke-width="2.3" stroke-linecap="round"/>
+  <circle cx="38" cy="51" r="2.7" fill="#E0F2FE"/>
+  <circle cx="67" cy="57" r="2.9" fill="#ECFEFF"/>
+  <!-- Home pill -->
+  <rect x="57.5" y="79" width="12" height="2" rx="1" fill="#BAE6FD" fill-opacity="0.8"/>
+</svg>

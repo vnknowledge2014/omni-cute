@@ -18,6 +18,8 @@
   <string>Omni-Cute cần quyền micro để truyền giọng nói từ Mac lên cuộc gọi trên điện thoại Android (Mic Uplink).</string>
   <key>CFBundleExecutable</key>
   <string>mirror-hub</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>LSMinimumSystemVersion</key>

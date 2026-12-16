@@ -1406,8 +1406,8 @@ func runContinuityLoopbackCheck() -> Bool {
     )
 
     // 1. KIND_CLIP_TEXT
-    peerA.broadcastClipboard("Swift Continuity Việt OK 🎯")
-    guard clipSem.wait(timeout: .now() + 3.0) == .success, gotClip == "Swift Continuity Việt OK 🎯" else {
+    peerA.broadcastClipboard("Swift Continuity Việt OK")
+    guard clipSem.wait(timeout: .now() + 3.0) == .success, gotClip == "Swift Continuity Việt OK" else {
         return false
     }
 
@@ -1548,7 +1548,7 @@ func runContinuityLoopbackCheck() -> Bool {
             notifKey: testNotif.notifKey,
             pkg: "com.vng.zalo",
             action: "reply",
-            replyText: "Đã nhận nha 👍"
+            replyText: "Đã nhận nha"
         )
     } catch {
         return false
@@ -1557,7 +1557,7 @@ func runContinuityLoopbackCheck() -> Bool {
           gotAction.key == testNotif.notifKey,
           gotAction.pkg == "com.vng.zalo",
           gotAction.act == "reply",
-          gotAction.reply == "Đã nhận nha 👍" else {
+          gotAction.reply == "Đã nhận nha" else {
         return false
     }
 

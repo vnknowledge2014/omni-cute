@@ -1,0 +1,925 @@
+use eframe::egui::{self, Color32, Pos2, Rect, Response, Rounding, Sense, Stroke, Ui, Vec2};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Icon {
+    Activity,
+    AlertTriangle,
+    ArrowLeft,
+    ArrowUp,
+    Battery,
+    BatteryCharging,
+    Bell,
+    BellOff,
+    BookOpen,
+    Camera,
+    Check,
+    ChevronDown,
+    ChevronRight,
+    CircleDot,
+    Clipboard,
+    Compass,
+    CornerDownLeft,
+    Crosshair,
+    Download,
+    File,
+    Film,
+    Folder,
+    FolderOpen,
+    Globe,
+    Headphones,
+    Home,
+    Image,
+    Info,
+    Key,
+    Keyboard,
+    Laptop,
+    Link,
+    Lock,
+    LogOut,
+    MapPin,
+    MessageSquare,
+    Mic,
+    Moon,
+    Music,
+    Package,
+    Phone,
+    Play,
+    Plus,
+    Power,
+    QrCode,
+    Radio,
+    RefreshCw,
+    Rocket,
+    RotateCcw,
+    RotateCw,
+    Settings,
+    Shield,
+    Signal,
+    Sliders,
+    Smartphone,
+    Square,
+    Sun,
+    Trash2,
+    Upload,
+    Usb,
+    Vibrate,
+    Volume1,
+    Volume2,
+    VolumeX,
+    Wifi,
+    Wrench,
+    X,
+    Zap,
+}
+
+impl Icon {
+    pub fn all() -> &'static [Icon] {
+        use Icon::*;
+        &[
+            Activity, AlertTriangle, ArrowLeft, ArrowUp, Battery, BatteryCharging, Bell, BellOff,
+            BookOpen, Camera, Check, ChevronDown, ChevronRight, CircleDot, Clipboard, Compass,
+            CornerDownLeft, Crosshair, Download, File, Film, Folder, FolderOpen, Globe, Headphones,
+            Home, Image, Info, Key, Keyboard, Laptop, Link, Lock, LogOut, MapPin, MessageSquare,
+            Mic, Moon, Music, Package, Phone, Play, Plus, Power, QrCode, Radio, RefreshCw, Rocket,
+            RotateCcw, RotateCw, Settings, Shield, Signal, Sliders, Smartphone, Square, Sun,
+            Trash2, Upload, Usb, Vibrate, Volume1, Volume2, VolumeX, Wifi, Wrench, X, Zap,
+        ]
+    }
+
+    pub fn svg_source(self) -> &'static str {
+        use Icon::*;
+        match self {
+            Activity => include_str!("../../../assets/icons/ui/activity.svg"),
+            AlertTriangle => include_str!("../../../assets/icons/ui/alert-triangle.svg"),
+            ArrowLeft => include_str!("../../../assets/icons/ui/arrow-left.svg"),
+            ArrowUp => include_str!("../../../assets/icons/ui/arrow-up.svg"),
+            Battery => include_str!("../../../assets/icons/ui/battery.svg"),
+            BatteryCharging => include_str!("../../../assets/icons/ui/battery-charging.svg"),
+            Bell => include_str!("../../../assets/icons/ui/bell.svg"),
+            BellOff => include_str!("../../../assets/icons/ui/bell-off.svg"),
+            BookOpen => include_str!("../../../assets/icons/ui/book-open.svg"),
+            Camera => include_str!("../../../assets/icons/ui/camera.svg"),
+            Check => include_str!("../../../assets/icons/ui/check.svg"),
+            ChevronDown => include_str!("../../../assets/icons/ui/chevron-down.svg"),
+            ChevronRight => include_str!("../../../assets/icons/ui/chevron-right.svg"),
+            CircleDot => include_str!("../../../assets/icons/ui/circle-dot.svg"),
+            Clipboard => include_str!("../../../assets/icons/ui/clipboard.svg"),
+            Compass => include_str!("../../../assets/icons/ui/compass.svg"),
+            CornerDownLeft => include_str!("../../../assets/icons/ui/corner-down-left.svg"),
+            Crosshair => include_str!("../../../assets/icons/ui/crosshair.svg"),
+            Download => include_str!("../../../assets/icons/ui/download.svg"),
+            File => include_str!("../../../assets/icons/ui/file.svg"),
+            Film => include_str!("../../../assets/icons/ui/film.svg"),
+            Folder => include_str!("../../../assets/icons/ui/folder.svg"),
+            FolderOpen => include_str!("../../../assets/icons/ui/folder-open.svg"),
+            Globe => include_str!("../../../assets/icons/ui/globe.svg"),
+            Headphones => include_str!("../../../assets/icons/ui/headphones.svg"),
+            Home => include_str!("../../../assets/icons/ui/home.svg"),
+            Image => include_str!("../../../assets/icons/ui/image.svg"),
+            Info => include_str!("../../../assets/icons/ui/info.svg"),
+            Key => include_str!("../../../assets/icons/ui/key.svg"),
+            Keyboard => include_str!("../../../assets/icons/ui/keyboard.svg"),
+            Laptop => include_str!("../../../assets/icons/ui/laptop.svg"),
+            Link => include_str!("../../../assets/icons/ui/link.svg"),
+            Lock => include_str!("../../../assets/icons/ui/lock.svg"),
+            LogOut => include_str!("../../../assets/icons/ui/log-out.svg"),
+            MapPin => include_str!("../../../assets/icons/ui/map-pin.svg"),
+            MessageSquare => include_str!("../../../assets/icons/ui/message-square.svg"),
+            Mic => include_str!("../../../assets/icons/ui/mic.svg"),
+            Moon => include_str!("../../../assets/icons/ui/moon.svg"),
+            Music => include_str!("../../../assets/icons/ui/music.svg"),
+            Package => include_str!("../../../assets/icons/ui/package.svg"),
+            Phone => include_str!("../../../assets/icons/ui/phone.svg"),
+            Play => include_str!("../../../assets/icons/ui/play.svg"),
+            Plus => include_str!("../../../assets/icons/ui/plus.svg"),
+            Power => include_str!("../../../assets/icons/ui/power.svg"),
+            QrCode => include_str!("../../../assets/icons/ui/qr-code.svg"),
+            Radio => include_str!("../../../assets/icons/ui/radio.svg"),
+            RefreshCw => include_str!("../../../assets/icons/ui/refresh-cw.svg"),
+            Rocket => include_str!("../../../assets/icons/ui/rocket.svg"),
+            RotateCcw => include_str!("../../../assets/icons/ui/rotate-ccw.svg"),
+            RotateCw => include_str!("../../../assets/icons/ui/rotate-cw.svg"),
+            Settings => include_str!("../../../assets/icons/ui/settings.svg"),
+            Shield => include_str!("../../../assets/icons/ui/shield.svg"),
+            Signal => include_str!("../../../assets/icons/ui/signal.svg"),
+            Sliders => include_str!("../../../assets/icons/ui/sliders.svg"),
+            Smartphone => include_str!("../../../assets/icons/ui/smartphone.svg"),
+            Square => include_str!("../../../assets/icons/ui/square.svg"),
+            Sun => include_str!("../../../assets/icons/ui/sun.svg"),
+            Trash2 => include_str!("../../../assets/icons/ui/trash-2.svg"),
+            Upload => include_str!("../../../assets/icons/ui/upload.svg"),
+            Usb => include_str!("../../../assets/icons/ui/usb.svg"),
+            Vibrate => include_str!("../../../assets/icons/ui/vibrate.svg"),
+            Volume1 => include_str!("../../../assets/icons/ui/volume-1.svg"),
+            Volume2 => include_str!("../../../assets/icons/ui/volume-2.svg"),
+            VolumeX => include_str!("../../../assets/icons/ui/volume-x.svg"),
+            Wifi => include_str!("../../../assets/icons/ui/wifi.svg"),
+            Wrench => include_str!("../../../assets/icons/ui/wrench.svg"),
+            X => include_str!("../../../assets/icons/ui/x.svg"),
+            Zap => include_str!("../../../assets/icons/ui/zap.svg"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum VectorShape {
+    Polyline { points: Vec<(f32, f32)>, closed: bool },
+    Circle { cx: f32, cy: f32, r: f32 },
+}
+
+#[derive(Debug, Clone)]
+struct ParsedSvg {
+    shapes: Vec<VectorShape>,
+}
+
+static SVG_CACHE: OnceLock<HashMap<Icon, ParsedSvg>> = OnceLock::new();
+
+fn cached_svg(icon: Icon) -> &'static ParsedSvg {
+    let map = SVG_CACHE.get_or_init(|| {
+        let mut m = HashMap::new();
+        for &ic in Icon::all() {
+            m.insert(ic, parse_svg(ic.svg_source()));
+        }
+        m
+    });
+    map.get(&icon).expect("all Icon variants cached")
+}
+
+pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    let side = rect.width().min(rect.height()).max(1.0);
+    let ox = rect.center().x - side * 0.5;
+    let oy = rect.center().y - side * 0.5;
+    let scale = side / 24.0;
+    let stroke_w = (1.85 * scale).max(1.15);
+    let stroke = Stroke::new(stroke_w, color);
+
+    let map_pt = |x: f32, y: f32| Pos2::new(ox + x * scale, oy + y * scale);
+    let geom = cached_svg(icon);
+
+    for shape in &geom.shapes {
+        match shape {
+            VectorShape::Circle { cx, cy, r } => {
+                let rad = r * scale;
+                if rad < 0.8 {
+                    painter.circle_filled(map_pt(*cx, *cy), (stroke_w * 0.6).max(1.0), color);
+                } else {
+                    painter.circle_stroke(map_pt(*cx, *cy), rad, stroke);
+                }
+            }
+            VectorShape::Polyline { points, closed } => {
+                if points.is_empty() {
+                    continue;
+                }
+                if points.len() == 1 {
+                    painter.circle_filled(map_pt(points[0].0, points[0].1), stroke_w * 0.55, color);
+                    continue;
+                }
+                if points.len() == 2 {
+                    let (x0, y0) = points[0];
+                    let (x1, y1) = points[1];
+                    if (x0 - x1).hypot(y0 - y1) < 0.15 {
+                        painter.circle_filled(map_pt(x0, y0), (stroke_w * 0.65).max(1.1), color);
+                        continue;
+                    }
+                }
+                let mut pts: Vec<Pos2> = points.iter().map(|&(x, y)| map_pt(x, y)).collect();
+                if *closed && pts.len() >= 2 && pts.first() != pts.last() {
+                    pts.push(pts[0]);
+                }
+                painter.add(egui::Shape::line(pts, stroke));
+            }
+        }
+    }
+}
+
+pub fn allocate_icon(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        draw_icon(ui.painter(), rect, icon, color);
+    }
+    rect
+}
+
+pub fn icon_label(ui: &mut Ui, icon: Icon, icon_color: Color32, text: impl Into<egui::RichText>) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            draw_icon(ui.painter(), rect, icon, icon_color);
+        }
+        ui.label(text.into());
+    });
+}
+
+pub fn icon_heading(
+    ui: &mut Ui,
+    icon: Icon,
+    icon_color: Color32,
+    text: impl Into<egui::RichText>,
+    icon_size: f32,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(icon_size), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            draw_icon(ui.painter(), rect, icon, icon_color);
+        }
+        ui.label(text.into());
+    });
+}
+
+pub fn icon_text_button(
+    ui: &mut Ui,
+    icon: Icon,
+    icon_color: Color32,
+    label: &str,
+    height: f32,
+    font_size: f32,
+    fill_override: Option<Color32>,
+    text_color_override: Option<Color32>,
+) -> Response {
+    let default_text_color = ui.style().visuals.text_color();
+    let font_id = egui::FontId::proportional(font_size);
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        font_id,
+        text_color_override.unwrap_or(default_text_color),
+    );
+    let icon_sz = (font_size + 1.5).clamp(11.0, 18.0);
+    let pad_x = 9.0;
+    let gap = if label.is_empty() { 0.0 } else { 5.5 };
+    let desired_w = pad_x * 2.0 + icon_sz + gap + galley.size().x;
+    let desired = Vec2::new(desired_w.max(height), height);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let widget_vis = ui.style().interact(&resp);
+        let fill = fill_override.unwrap_or_else(|| {
+            if resp.hovered() {
+                widget_vis.bg_fill
+            } else {
+                ui.style().visuals.widgets.inactive.weak_bg_fill
+            }
+        });
+        let stroke = if resp.hovered() {
+            widget_vis.bg_stroke
+        } else {
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 38))
+        };
+        ui.painter()
+            .rect(rect, Rounding::same(7.0), fill, stroke);
+
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + pad_x + icon_sz * 0.5, rect.center().y),
+            Vec2::splat(icon_sz),
+        );
+        let effective_icon_color = if ui.is_enabled() {
+            icon_color
+        } else {
+            icon_color.linear_multiply(0.45)
+        };
+        draw_icon(ui.painter(), icon_rect, icon, effective_icon_color);
+
+        if !label.is_empty() {
+            let text_pos = Pos2::new(
+                icon_rect.right() + gap,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(
+                text_pos,
+                galley,
+                text_color_override.unwrap_or(widget_vis.text_color()),
+            );
+        }
+    }
+    resp
+}
+
+pub fn icon_button(ui: &mut Ui, icon: Icon, icon_color: Color32, label: &str) -> Response {
+    icon_text_button(ui, icon, icon_color, label, 24.0, 12.5, None, None)
+}
+
+pub fn icon_small_button(ui: &mut Ui, icon: Icon, icon_color: Color32, label: &str) -> Response {
+    icon_text_button(ui, icon, icon_color, label, 20.0, 11.5, None, None)
+}
+
+pub fn icon_only_button(
+    ui: &mut Ui,
+    icon: Icon,
+    icon_color: Color32,
+    btn_size: f32,
+    selected: bool,
+    hover_text: &str,
+) -> Response {
+    let icon_sz = (btn_size * 0.62).clamp(11.0, 18.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(btn_size), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = &ui.style().visuals;
+        let fill = if selected {
+            Color32::from_rgba_unmultiplied(59, 130, 246, 85)
+        } else if resp.hovered() {
+            Color32::from_rgba_unmultiplied(148, 163, 184, 52)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+        };
+        let stroke = if selected {
+            Stroke::new(1.0_f32, Color32::from_rgb(96, 165, 250))
+        } else if resp.hovered() {
+            visuals.widgets.hovered.bg_stroke
+        } else {
+            Stroke::NONE
+        };
+        ui.painter()
+            .rect(rect, Rounding::same(6.0), fill, stroke);
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_sz));
+        draw_icon(ui.painter(), icon_rect, icon, icon_color);
+    }
+    if hover_text.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(hover_text)
+    }
+}
+
+pub fn icon_checkbox(
+    ui: &mut Ui,
+    value: &mut bool,
+    icon: Icon,
+    icon_color: Color32,
+    label: &str,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let chk = ui.checkbox(value, "");
+        if chk.changed() {
+            changed = true;
+        }
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(13.5), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            draw_icon(ui.painter(), rect, icon, icon_color);
+        }
+        if ui
+            .add(egui::Label::new(label).sense(Sense::click()))
+            .clicked()
+        {
+            *value = !*value;
+            changed = true;
+        }
+    });
+    changed
+}
+
+pub fn status_dot_label(ui: &mut Ui, dot_color: Color32, text: impl Into<egui::RichText>) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            ui.painter().circle_filled(rect.center(), 3.6, dot_color);
+        }
+        ui.label(text.into());
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Pure-Rust SVG Path & Primitive Parser (supports M/m, L/l, H/h, V/v, C/c, S/s, Q/q, A/a, Z/z)
+// ---------------------------------------------------------------------------
+
+fn parse_svg(svg: &str) -> ParsedSvg {
+    let mut shapes = Vec::new();
+    let mut pos = 0;
+    while let Some(rel_lt) = svg[pos..].find('<') {
+        let start = pos + rel_lt;
+        let Some(rel_gt) = svg[start..].find('>') else {
+            break;
+        };
+        let end = start + rel_gt;
+        let tag = svg[start + 1..end].trim();
+        pos = end + 1;
+
+        if tag.starts_with('/') || tag.starts_with('!') || tag.starts_with('?') {
+            continue;
+        }
+        let name = tag.split_whitespace().next().unwrap_or("");
+        match name {
+            "path" => {
+                if let Some(d) = extract_attr(tag, "d") {
+                    shapes.extend(parse_path_d(d));
+                }
+            }
+            "circle" => {
+                let cx = extract_attr(tag, "cx").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let cy = extract_attr(tag, "cy").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let r = extract_attr(tag, "r").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                if r > 0.0 {
+                    shapes.push(VectorShape::Circle { cx, cy, r });
+                }
+            }
+            "line" => {
+                let x1 = extract_attr(tag, "x1").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let y1 = extract_attr(tag, "y1").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let x2 = extract_attr(tag, "x2").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let y2 = extract_attr(tag, "y2").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                shapes.push(VectorShape::Polyline {
+                    points: vec![(x1, y1), (x2, y2)],
+                    closed: false,
+                });
+            }
+            "rect" => {
+                let x = extract_attr(tag, "x").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let y = extract_attr(tag, "y").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let w: f32 = extract_attr(tag, "width").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let h: f32 = extract_attr(tag, "height").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let rx: f32 = extract_attr(tag, "rx")
+                    .or_else(|| extract_attr(tag, "ry"))
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0);
+                if w > 0.0 && h > 0.0 {
+                    shapes.push(rect_to_shape(x, y, w, h, rx));
+                }
+            }
+            "polyline" => {
+                if let Some(pts_str) = extract_attr(tag, "points") {
+                    let nums = tokenize_numbers(pts_str);
+                    let mut pts = Vec::new();
+                    for ch in nums.chunks_exact(2) {
+                        pts.push((ch[0], ch[1]));
+                    }
+                    if !pts.is_empty() {
+                        shapes.push(VectorShape::Polyline {
+                            points: pts,
+                            closed: false,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ParsedSvg { shapes }
+}
+
+fn extract_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let needle = format!("{attr}={quote}");
+        if let Some(idx) = tag.find(&needle) {
+            let val_start = idx + needle.len();
+            if let Some(rel_end) = tag[val_start..].find(quote) {
+                return Some(&tag[val_start..val_start + rel_end]);
+            }
+        }
+    }
+    None
+}
+
+fn rect_to_shape(x: f32, y: f32, w: f32, h: f32, rx: f32) -> VectorShape {
+    let r = rx.max(0.0).min(w * 0.5).min(h * 0.5);
+    if r < 0.05 {
+        return VectorShape::Polyline {
+            points: vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)],
+            closed: true,
+        };
+    }
+    let mut pts = Vec::new();
+    let corners = [
+        (x + w - r, y + r, -std::f32::consts::FRAC_PI_2, 0.0),
+        (x + w - r, y + h - r, 0.0, std::f32::consts::FRAC_PI_2),
+        (x + r, y + h - r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+        (x + r, y + r, std::f32::consts::PI, 3.0 * std::f32::consts::FRAC_PI_2),
+    ];
+    for (cx, cy, a0, a1) in corners {
+        for s in 0..=4 {
+            let a = a0 + (a1 - a0) * (s as f32 / 4.0);
+            pts.push((cx + r * a.cos(), cy + r * a.sin()));
+        }
+    }
+    VectorShape::Polyline { points: pts, closed: true }
+}
+
+enum PathTok {
+    Cmd(char),
+    Num(f32),
+}
+
+fn tokenize_numbers(s: &str) -> Vec<f32> {
+    tokenize_path(s)
+        .into_iter()
+        .filter_map(|t| match t {
+            PathTok::Num(n) => Some(n),
+            PathTok::Cmd(_) => None,
+        })
+        .collect()
+}
+
+fn tokenize_path(d: &str) -> Vec<PathTok> {
+    let bytes = d.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == b',' {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() {
+            toks.push(PathTok::Cmd(b as char));
+            i += 1;
+            continue;
+        }
+        let start = i;
+        if b == b'+' || b == b'-' {
+            i += 1;
+        }
+        let mut seen_dot = false;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c.is_ascii_digit() {
+                i += 1;
+            } else if c == b'.' && !seen_dot {
+                seen_dot = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i > start {
+            if let Ok(v) = d[start..i].parse::<f32>() {
+                toks.push(PathTok::Num(v));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    toks
+}
+
+fn parse_path_d(d: &str) -> Vec<VectorShape> {
+    let toks = tokenize_path(d);
+    let mut shapes = Vec::new();
+    let mut cur_pts: Vec<(f32, f32)> = Vec::new();
+    let mut cur = (0.0f32, 0.0f32);
+    let mut sub_start = (0.0f32, 0.0f32);
+    let mut cmd = '\0';
+    let mut prev_cmd = '\0';
+    let mut last_c2: Option<(f32, f32)> = None;
+    let mut idx = 0;
+
+    let read_num = |toks: &[PathTok], idx: &mut usize| -> Option<f32> {
+        if *idx < toks.len() {
+            if let PathTok::Num(v) = toks[*idx] {
+                *idx += 1;
+                return Some(v);
+            }
+        }
+        None
+    };
+
+    while idx < toks.len() {
+        if let PathTok::Cmd(c) = toks[idx] {
+            cmd = c;
+            idx += 1;
+            if cmd == 'Z' || cmd == 'z' {
+                if !cur_pts.is_empty() {
+                    shapes.push(VectorShape::Polyline {
+                        points: std::mem::take(&mut cur_pts),
+                        closed: true,
+                    });
+                }
+                cur = sub_start;
+                last_c2 = None;
+                prev_cmd = cmd;
+                continue;
+            }
+        } else if cmd == '\0' {
+            idx += 1;
+            continue;
+        }
+
+        match cmd {
+            'M' | 'm' => {
+                let Some(x) = read_num(&toks, &mut idx) else { break };
+                let Some(y) = read_num(&toks, &mut idx) else { break };
+                if !cur_pts.is_empty() {
+                    shapes.push(VectorShape::Polyline {
+                        points: std::mem::take(&mut cur_pts),
+                        closed: false,
+                    });
+                }
+                cur = if cmd == 'm' { (cur.0 + x, cur.1 + y) } else { (x, y) };
+                sub_start = cur;
+                cur_pts.push(cur);
+                cmd = if cmd == 'm' { 'l' } else { 'L' };
+                last_c2 = None;
+            }
+            'L' | 'l' => {
+                let Some(x) = read_num(&toks, &mut idx) else { continue };
+                let Some(y) = read_num(&toks, &mut idx) else { break };
+                cur = if cmd == 'l' { (cur.0 + x, cur.1 + y) } else { (x, y) };
+                cur_pts.push(cur);
+                last_c2 = None;
+            }
+            'H' | 'h' => {
+                let Some(x) = read_num(&toks, &mut idx) else { continue };
+                cur.0 = if cmd == 'h' { cur.0 + x } else { x };
+                cur_pts.push(cur);
+                last_c2 = None;
+            }
+            'V' | 'v' => {
+                let Some(y) = read_num(&toks, &mut idx) else { continue };
+                cur.1 = if cmd == 'v' { cur.1 + y } else { y };
+                cur_pts.push(cur);
+                last_c2 = None;
+            }
+            'Q' | 'q' => {
+                let (Some(cx), Some(cy), Some(x), Some(y)) = (
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                ) else {
+                    break;
+                };
+                let (cpx, cpy, nx, ny) = if cmd == 'q' {
+                    (cur.0 + cx, cur.1 + cy, cur.0 + x, cur.1 + y)
+                } else {
+                    (cx, cy, x, y)
+                };
+                for s in 1..=8 {
+                    let t = s as f32 / 8.0;
+                    let mt = 1.0 - t;
+                    let px = mt * mt * cur.0 + 2.0 * mt * t * cpx + t * t * nx;
+                    let py = mt * mt * cur.1 + 2.0 * mt * t * cpy + t * t * ny;
+                    cur_pts.push((px, py));
+                }
+                cur = (nx, ny);
+                last_c2 = None;
+            }
+            'C' | 'c' => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) = (
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                ) else {
+                    break;
+                };
+                let (c1x, c1y, c2x, c2y, nx, ny) = if cmd == 'c' {
+                    (cur.0 + x1, cur.1 + y1, cur.0 + x2, cur.1 + y2, cur.0 + x, cur.1 + y)
+                } else {
+                    (x1, y1, x2, y2, x, y)
+                };
+                for s in 1..=10 {
+                    let t = s as f32 / 10.0;
+                    let mt = 1.0 - t;
+                    let px = mt * mt * mt * cur.0
+                        + 3.0 * mt * mt * t * c1x
+                        + 3.0 * mt * t * t * c2x
+                        + t * t * t * nx;
+                    let py = mt * mt * mt * cur.1
+                        + 3.0 * mt * mt * t * c1y
+                        + 3.0 * mt * t * t * c2y
+                        + t * t * t * ny;
+                    cur_pts.push((px, py));
+                }
+                cur = (nx, ny);
+                last_c2 = Some((c2x, c2y));
+            }
+            'S' | 's' => {
+                let (Some(x2), Some(y2), Some(x), Some(y)) = (
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                ) else {
+                    break;
+                };
+                let (c1x, c1y) = if matches!(prev_cmd, 'C' | 'c' | 'S' | 's') {
+                    if let Some((lx, ly)) = last_c2 {
+                        (2.0 * cur.0 - lx, 2.0 * cur.1 - ly)
+                    } else {
+                        cur
+                    }
+                } else {
+                    cur
+                };
+                let (c2x, c2y, nx, ny) = if cmd == 's' {
+                    (cur.0 + x2, cur.1 + y2, cur.0 + x, cur.1 + y)
+                } else {
+                    (x2, y2, x, y)
+                };
+                for s in 1..=10 {
+                    let t = s as f32 / 10.0;
+                    let mt = 1.0 - t;
+                    let px = mt * mt * mt * cur.0
+                        + 3.0 * mt * mt * t * c1x
+                        + 3.0 * mt * t * t * c2x
+                        + t * t * t * nx;
+                    let py = mt * mt * mt * cur.1
+                        + 3.0 * mt * mt * t * c1y
+                        + 3.0 * mt * t * t * c2y
+                        + t * t * t * ny;
+                    cur_pts.push((px, py));
+                }
+                cur = (nx, ny);
+                last_c2 = Some((c2x, c2y));
+            }
+            'A' | 'a' => {
+                let (Some(rx), Some(ry), Some(xrot), Some(large), Some(sweep), Some(x), Some(y)) = (
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                    read_num(&toks, &mut idx),
+                ) else {
+                    break;
+                };
+                let (nx, ny) = if cmd == 'a' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
+                append_svg_arc(
+                    &mut cur_pts,
+                    cur.0,
+                    cur.1,
+                    rx,
+                    ry,
+                    xrot,
+                    large != 0.0,
+                    sweep != 0.0,
+                    nx,
+                    ny,
+                );
+                cur = (nx, ny);
+                last_c2 = None;
+            }
+            _ => {
+                last_c2 = None;
+                idx += 1;
+            }
+        }
+        prev_cmd = cmd;
+    }
+    if !cur_pts.is_empty() {
+        shapes.push(VectorShape::Polyline {
+            points: cur_pts,
+            closed: false,
+        });
+    }
+    shapes
+}
+
+fn append_svg_arc(
+    pts: &mut Vec<(f32, f32)>,
+    x1: f32,
+    y1: f32,
+    rx_in: f32,
+    ry_in: f32,
+    phi_deg: f32,
+    large_arc: bool,
+    sweep: bool,
+    x2: f32,
+    y2: f32,
+) {
+    if (x1 - x2).abs() < 1e-4 && (y1 - y2).abs() < 1e-4 {
+        return;
+    }
+    let mut rx = rx_in.abs();
+    let mut ry = ry_in.abs();
+    if rx < 1e-4 || ry < 1e-4 {
+        pts.push((x2, y2));
+        return;
+    }
+
+    let phi = phi_deg.to_radians();
+    let cos_p = phi.cos();
+    let sin_p = phi.sin();
+    let dx2 = (x1 - x2) * 0.5;
+    let dy2 = (y1 - y2) * 0.5;
+    let x1p = cos_p * dx2 + sin_p * dy2;
+    let y1p = -sin_p * dx2 + cos_p * dy2;
+
+    let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if lambda > 1.0 {
+        let s = lambda.sqrt();
+        rx *= s;
+        ry *= s;
+    }
+
+    let rx2 = rx * rx;
+    let ry2 = ry * ry;
+    let x1p2 = x1p * x1p;
+    let y1p2 = y1p * y1p;
+    let denom = (rx2 * y1p2 + ry2 * x1p2).max(1e-9);
+    let num = (rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2).max(0.0);
+    let factor = (num / denom).sqrt() * if large_arc == sweep { -1.0 } else { 1.0 };
+    let cxp = factor * (rx * y1p / ry);
+    let cyp = factor * (-ry * x1p / rx);
+
+    let cx = cos_p * cxp - sin_p * cyp + (x1 + x2) * 0.5;
+    let cy = sin_p * cxp + cos_p * cyp + (y1 + y2) * 0.5;
+
+    let angle = |ux: f32, uy: f32, vx: f32, vy: f32| -> f32 {
+        let dot = ux * vx + uy * vy;
+        let len = (ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt();
+        let cos_a = (dot / len.max(1e-9)).clamp(-1.0, 1.0);
+        let sign = if ux * vy - uy * vx < 0.0 { -1.0 } else { 1.0 };
+        sign * cos_a.acos()
+    };
+
+    let ux = (x1p - cxp) / rx;
+    let uy = (y1p - cyp) / ry;
+    let vx = (-x1p - cxp) / rx;
+    let vy = (-y1p - cyp) / ry;
+
+    let theta1 = angle(1.0, 0.0, ux, uy);
+    let mut dtheta = angle(ux, uy, vx, vy);
+    if !sweep && dtheta > 0.0 {
+        dtheta -= std::f32::consts::TAU;
+    } else if sweep && dtheta < 0.0 {
+        dtheta += std::f32::consts::TAU;
+    }
+
+    let steps = ((dtheta.abs() / (std::f32::consts::PI / 10.0)).ceil() as usize).clamp(4, 24);
+    for s in 1..=steps {
+        let t = theta1 + dtheta * (s as f32 / steps as f32);
+        let px = cos_p * (rx * t.cos()) - sin_p * (ry * t.sin()) + cx;
+        let py = sin_p * (rx * t.cos()) + cos_p * (ry * t.sin()) + cy;
+        pts.push((px, py));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_svg_icons_parse_and_render_cleanly() {
+        for &ic in Icon::all() {
+            let geom = cached_svg(ic);
+            assert!(!geom.shapes.is_empty(), "Icon {:?} produced 0 shapes", ic);
+            for s in &geom.shapes {
+                match s {
+                    VectorShape::Polyline { points, .. } => {
+                        assert!(!points.is_empty(), "Icon {:?} has empty polyline", ic);
+                        for &(x, y) in points {
+                            assert!(
+                                x >= -1.0 && x <= 25.0 && y >= -1.0 && y <= 25.0,
+                                "Icon {:?} out-of-bounds point ({x}, {y})",
+                                ic
+                            );
+                        }
+                    }
+                    VectorShape::Circle { cx, cy, r } => {
+                        assert!(*r > 0.0 && *cx >= 0.0 && *cx <= 24.0 && *cy >= 0.0 && *cy <= 24.0);
+                    }
+                }
+            }
+        }
+    }
+}
