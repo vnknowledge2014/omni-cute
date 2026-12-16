@@ -34,11 +34,33 @@ fn load_window_icon() -> Option<std::sync::Arc<egui::IconData>> {
     }))
 }
 
+fn parse_auto_connect_arg(args: &[String]) -> Option<String> {
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--connect" {
+            if let Some(val) = args.get(i + 1) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        } else if let Some(rest) = args[i].strip_prefix("--connect=") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(code) = cli::try_run_cli(&args) {
         std::process::exit(code);
     }
+    let auto_connect = parse_auto_connect_arg(&args);
 
     let prefs = DeviceStore::open_default().load_prefs();
     let power_preference = match prefs.gpu_preference.trim().to_ascii_lowercase().as_str() {
@@ -47,8 +69,8 @@ fn main() {
     };
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([580.0, 780.0])
-        .with_min_inner_size([400.0, 540.0])
+        .with_inner_size([620.0, 720.0])
+        .with_min_inner_size([480.0, 520.0])
         .with_title("Omni-Cute");
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
@@ -69,7 +91,7 @@ fn main() {
     if let Err(e) = eframe::run_native(
         "Omni-Cute",
         options,
-        Box::new(|cc| Ok(Box::new(app::PixelMirrorApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::PixelMirrorApp::new_with_connect(cc, auto_connect)))),
     ) {
         eprintln!("GUI failed to start: {e}");
         std::process::exit(1);

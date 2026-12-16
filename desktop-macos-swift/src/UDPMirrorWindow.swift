@@ -2818,6 +2818,7 @@ private final class VideoCanvasView: NSView {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = NSColor.black.cgColor
         configureRealTimeTimebase()
+        syncBackingScale()
         layer?.addSublayer(displayLayer)
 
         for dot in [pinchDot0, pinchDot1] {
@@ -2857,8 +2858,27 @@ private final class VideoCanvasView: NSView {
         }
     }
 
+    private func syncBackingScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        layer?.contentsScale = scale
+        displayLayer.contentsScale = scale
+        displayLayer.minificationFilter = .trilinear
+        displayLayer.magnificationFilter = .linear
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncBackingScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncBackingScale()
+    }
+
     override func layout() {
         super.layout()
+        syncBackingScale()
         applyRotationLayout()
     }
 
@@ -4834,6 +4854,10 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             textColor: telemColor
         ))
         telemetryLabel.lineBreakMode = .byTruncatingTail
+        telemetryLabel.usesSingleLineMode = true
+        telemetryLabel.maximumNumberOfLines = 1
+        telemetryLabel.cell?.truncatesLastVisibleLine = true
+        telemetryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         telemetryLabel.translatesAutoresizingMaskIntoConstraints = false
 
         healthPillLabel = NSTextField(labelWithString: "")
@@ -6242,7 +6266,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
                 let mbpsStr = String(format: "%.1fM", telem.mbps)
                 telemetryLabel?.attributedStringValue = SvgIcons.attributed(
                     icon: "radio",
-                    text: "MCAST \(telem.fps)fps • \(mbpsStr) • FEC +\(telem.fecRecovered) • NAK \(telem.nackRecovered) • J\(jit)ms",
+                    text: "MCAST \(telem.fps)fps • \(mbpsStr)",
                     size: 11.5,
                     font: telemFont,
                     tint: telemColor,
@@ -6252,7 +6276,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             } else {
                 telemetryLabel?.attributedStringValue = SvgIcons.attributed(
                     icon: "radio",
-                    text: "MCAST Chờ \(activeMulticastGroup):\(activeMulticastVideoPort)...",
+                    text: "MCAST \(activeMulticastVideoPort)...",
                     size: 11.5,
                     font: telemFont,
                     tint: telemColor,
@@ -6269,13 +6293,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             let prefixText = mActive ? "MCAST " : ""
             let abrMbps = latestTransportStats.appliedBitrateKbps > 0
                 ? latestTransportStats.mbps
-                : (lastTelemetry?.mbps ?? 5.0)
+                : (lastTelemetry?.mbps ?? 12.0)
             let abrStr = String(format: "%.1fM", abrMbps)
-            let fecStr = "\(latestTransportStats.fecLabel)\(currentFECRecovered > 0 ? "+\(currentFECRecovered)" : "")"
-            let nakVal = max(Int(currentNackRecovered), latestTransportStats.nackRetransmits)
             telemetryLabel?.attributedStringValue = SvgIcons.attributed(
                 icon: iconName,
-                text: "\(prefixText)\(lastMeasuredFPS)fps • ABR \(abrStr) • FEC \(fecStr) • NAK \(nakVal) • J\(jit)ms",
+                text: "\(prefixText)\(lastMeasuredFPS)fps • \(abrStr)",
                 size: 11.5,
                 font: telemFont,
                 tint: telemColor,
@@ -6322,11 +6344,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             maxSizeArg = 0
             bitrateArg = 28_000_000
         case .tcpWifiLocalStream:
-            maxSizeArg = 1920
-            bitrateArg = 12_000_000
+            maxSizeArg = 0
+            bitrateArg = 16_000_000
         case .udpWifi:
-            maxSizeArg = 1920
-            bitrateArg = 5_000_000
+            maxSizeArg = 0
+            bitrateArg = 12_000_000
         }
 
         let initMedia = prefs.enableAudio ? prefs.mediaAudioMode : 0
@@ -6348,15 +6370,16 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         }
         let extraSuffix = extraArgs.isEmpty ? "" : " " + extraArgs.joined(separator: " ")
 
-        let serverCmd = "CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server \(ipArg) \(vidPortArg) localabstract:\(sockName) \(maxSizeArg) \(bitrateArg) 60 \(turnOffArg) \(audioTransportArg) \(audioModeArg) \(orientArg)\(extraSuffix)"
+        let serverCmd = "CLASSPATH=/data/local/tmp/udp-mirror-server-swift.jar app_process / local.mike.udpmirror.Server \(ipArg) \(vidPortArg) localabstract:\(sockName) \(maxSizeArg) \(bitrateArg) 60 \(turnOffArg) \(audioTransportArg) \(audioModeArg) \(orientArg)\(extraSuffix)"
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             _ = runCommand(adbPath, ["-s", target, "shell", "input", "keyevent", "KEYCODE_WAKEUP"])
-            let pushRes = runCommand(adbPath, ["-s", target, "push", udpServerJarPath, "/data/local/tmp/udp-mirror-server.jar"])
+            _ = runCommand(adbPath, ["-s", target, "shell", "pkill -f '[u]dp-mirror-server-swift\\.jar' || true"])
+            let pushRes = runCommand(adbPath, ["-s", target, "push", udpServerJarPath, "/data/local/tmp/udp-mirror-server-swift.jar"])
             guard pushRes.status == 0 else {
                 DispatchQueue.main.async {
-                    self.onError?("Không đẩy được udp-mirror-server.jar: \(pushRes.output)")
+                    self.onError?("Không đẩy được udp-mirror-server-swift.jar: \(pushRes.output)")
                     self.closeMirror()
                 }
                 return

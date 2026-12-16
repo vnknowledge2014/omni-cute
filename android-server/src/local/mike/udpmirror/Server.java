@@ -1394,30 +1394,40 @@ public final class Server {
         return MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
     }
 
-    private static void configureVideoCodec(MediaCodec codec, int w, int h, int bitrateBps, int fps) {
+    private static MediaFormat buildBaseVideoFormat(int w, int h, int bitrateBps, int fps) {
         MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
         fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps);
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5);
         fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L);
-        if (Build.VERSION.SDK_INT >= 29) {
-            fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
-        }
-        fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
-        fmt.setInteger("low-latency", 1);
+        return fmt;
+    }
 
-        try {
-            codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-        } catch (Throwable t) {
-            MediaFormat fallback = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
-            fallback.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            fallback.setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps);
-            fallback.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
-            fallback.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5);
-            fallback.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L);
-            codec.configure(fallback, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+    private static void configureVideoCodec(MediaCodec codec, int w, int h, int bitrateBps, int fps) {
+        final int level = (w * h > 2_088_960)
+                ? MediaCodecInfo.CodecProfileLevel.AVCLevel51
+                : MediaCodecInfo.CodecProfileLevel.AVCLevel42;
+        final int[] profiles = {
+                MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+                MediaCodecInfo.CodecProfileLevel.AVCProfileMain
+        };
+        for (int profile : profiles) {
+            MediaFormat fmt = buildBaseVideoFormat(w, h, bitrateBps, fps);
+            fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
+            fmt.setInteger(MediaFormat.KEY_PROFILE, profile);
+            fmt.setInteger(MediaFormat.KEY_LEVEL, level);
+            fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+            if (Build.VERSION.SDK_INT >= 29) {
+                fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+            }
+            try {
+                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                return;
+            } catch (Throwable ignored) {}
         }
+
+        codec.configure(buildBaseVideoFormat(w, h, bitrateBps, fps), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
     }
 
     private static int[] computeAlignedVideoSize(int srcW, int srcH, int maxSize) {

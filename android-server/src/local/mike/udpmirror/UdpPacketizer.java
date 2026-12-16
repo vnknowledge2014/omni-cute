@@ -90,7 +90,7 @@ public final class UdpPacketizer {
 
     public void setPacingBitrateBps(int bitrateBps) {
         long target = (long) Math.max(2_000_000, bitrateBps);
-        this.pacingRateBps = Math.max(4_000_000L, (target * 145L) / 100L);
+        this.pacingRateBps = Math.max(24_000_000L, (target * 260L) / 100L);
     }
 
     public int getPacingUsPerPacket() {
@@ -277,12 +277,9 @@ public final class UdpPacketizer {
 
     private int selectFecCount(int dataCount, int profile) {
         if (profile == AeronRateController.FEC_LEAN) {
-            return (dataCount <= 4) ? 1 : (dataCount <= 12 ? 2 : 4);
+            return (dataCount <= 2) ? 1 : (dataCount <= 6 ? 2 : 4);
         }
-        if (profile == AeronRateController.FEC_HIGH) {
-            return (dataCount <= 1) ? 1 : (dataCount <= 4 ? 2 : 4);
-        }
-        return (dataCount <= 1) ? 1 : (dataCount <= 6 ? 2 : 4);
+        return (dataCount <= 1) ? 1 : (dataCount <= 2 ? 2 : 4);
     }
 
     private void recordIdrSlot(

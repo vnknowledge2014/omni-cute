@@ -102,6 +102,12 @@ impl HostAdbStream {
         guard.flush()
     }
 
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) {
+        if let Ok(guard) = self.rx_sock.lock() {
+            let _ = guard.set_read_timeout(timeout);
+        }
+    }
+
     pub fn close(&self) {
         if !self.closed.swap(true, Ordering::SeqCst) {
             let _ = self.shutdown_sock.shutdown(Shutdown::Both);
@@ -338,6 +344,7 @@ impl AdbHostClient {
 
     pub fn exec_shell(&self, command: &str, timeout: Duration) -> io::Result<String> {
         let stream = self.open_stream(&format!("shell:{command}"), timeout)?;
+        stream.set_read_timeout(Some(timeout));
         let wrapped = AdbByteStream::Host(stream);
         stream_exec_shell(&wrapped)
     }
@@ -350,9 +357,15 @@ impl AdbHostClient {
         let deadline = Instant::now() + timeout;
         let dest = format!("localabstract:{socket_name}");
         while Instant::now() < deadline && !self.closed.load(Ordering::SeqCst) {
-            if let Ok(stream) = self.open_stream(&dest, Duration::from_millis(1200)) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let attempt = rem.min(Duration::from_millis(1200));
+            if let Ok(stream) = self.open_stream(&dest, attempt) {
+                stream.set_read_timeout(Some(attempt));
                 match stream.read_be_u32() {
-                    Ok(0x5544_5041) => return Ok(stream), // "UDPA"
+                    Ok(0x5544_5041) => {
+                        stream.set_read_timeout(None);
+                        return Ok(stream); // "UDPA"
+                    }
                     _ => stream.close(),
                 }
             }
@@ -435,6 +448,33 @@ impl AdbHostClient {
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
     }
+}
+
+/// Connects to a Wi-Fi ADB target (`ip:port`), preferring the local `adb` host daemon (`127.0.0.1:5037`)
+/// to prevent TCP `:5555` contention with `adb`, falling back to direct `AdbTcpClient` for IPv4 `:5555`.
+pub fn connect_wifi_preferred(
+    ip: &str,
+    port: u16,
+    tcp_fallback_timeout: Duration,
+    on_waiting_auth: Option<&dyn Fn()>,
+) -> Result<AdbSession, String> {
+    let target = crate::discovery::format_host_port(ip, port);
+    let _ = adb_host_connect(&target);
+    if let Ok(c) = AdbHostClient::connect(&target) {
+        if c.exec_shell("echo ok", Duration::from_secs(2))
+            .map(|s| s.contains("ok"))
+            .unwrap_or(false)
+        {
+            return Ok(AdbSession::Usb(Arc::new(c)));
+        }
+        c.close();
+    }
+    if port == 5555 && !ip.contains(':') {
+        let (crypto, _) = crate::adb_crypto::AdbCrypto::load_default_or_create()?;
+        let c = AdbTcpClient::connect(ip, port, &crypto, tcp_fallback_timeout, on_waiting_auth)?;
+        return Ok(AdbSession::Tcp(Arc::new(c)));
+    }
+    Err(format!("Không kết nối được ADB tới {target}"))
 }
 
 pub fn list_usb_devices() -> io::Result<Vec<UsbAdbDevice>> {

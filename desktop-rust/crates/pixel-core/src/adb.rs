@@ -140,6 +140,14 @@ impl AdbStream {
     }
 
     pub fn read_bytes(&self, dst: &mut [u8]) -> io::Result<usize> {
+        self.read_bytes_inner(dst, None)
+    }
+
+    pub fn read_bytes_timeout(&self, dst: &mut [u8], deadline: Instant) -> io::Result<usize> {
+        self.read_bytes_inner(dst, Some(deadline))
+    }
+
+    fn read_bytes_inner(&self, dst: &mut [u8], deadline: Option<Instant>) -> io::Result<usize> {
         if dst.is_empty() {
             return Ok(0);
         }
@@ -160,7 +168,20 @@ impl AdbStream {
             if q.eof || self.client_closed.load(Ordering::SeqCst) {
                 return Ok(0);
             }
-            let res = self.rx_cv.wait_timeout(q, Duration::from_millis(400)).unwrap();
+            let wait_for = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "ADB stream read timeout",
+                        ));
+                    }
+                    rem.min(Duration::from_millis(250))
+                }
+                None => Duration::from_millis(400),
+            };
+            let res = self.rx_cv.wait_timeout(q, wait_for).unwrap();
             q = res.0;
         }
         let cur = q.cur.as_ref().unwrap();
@@ -182,9 +203,26 @@ impl AdbStream {
         Ok(())
     }
 
+    pub fn read_exact_timeout(&self, mut dst: &mut [u8], deadline: Instant) -> io::Result<()> {
+        while !dst.is_empty() {
+            let n = self.read_bytes_timeout(dst, deadline)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "ADB stream EOF"));
+            }
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    }
+
     pub fn read_be_u32(&self) -> io::Result<u32> {
         let mut b = [0u8; 4];
         self.read_exact(&mut b)?;
+        Ok(u32::from_be_bytes(b))
+    }
+
+    pub fn read_be_u32_timeout(&self, timeout: Duration) -> io::Result<u32> {
+        let mut b = [0u8; 4];
+        self.read_exact_timeout(&mut b, Instant::now() + timeout)?;
         Ok(u32::from_be_bytes(b))
     }
 
@@ -383,16 +421,18 @@ impl AdbTcpClient {
     }
 
     pub fn exec_shell(&self, command: &str, timeout: Duration) -> io::Result<String> {
-        let stream = crate::adb_usb::AdbByteStream::Tcp(self.open_stream(&format!("shell:{command}"), timeout)?);
-        stream_exec_shell(&stream)
+        let stream = self.open_stream(&format!("shell:{command}"), timeout)?;
+        stream_exec_shell_tcp_timeout(&stream, timeout)
     }
 
     pub fn open_localabstract_with_retry(&self, socket_name: &str, timeout: Duration) -> io::Result<Arc<AdbStream>> {
         let deadline = Instant::now() + timeout;
         let dest = format!("localabstract:{socket_name}");
         while Instant::now() < deadline && !self.closed.load(Ordering::SeqCst) {
-            if let Ok(stream) = self.open_stream(&dest, Duration::from_millis(1200)) {
-                match stream.read_be_u32() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let attempt = rem.min(Duration::from_millis(1200));
+            if let Ok(stream) = self.open_stream(&dest, attempt) {
+                match stream.read_be_u32_timeout(attempt) {
                     Ok(0x5544_5041) => return Ok(stream), // "UDPA"
                     _ => stream.close(),
                 }
@@ -478,6 +518,28 @@ impl Drop for AdbTcpClient {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+pub(crate) fn stream_exec_shell_tcp_timeout(stream: &AdbStream, timeout: Duration) -> io::Result<String> {
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read_bytes_timeout(&mut buf, deadline) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                stream.close();
+                return Err(e);
+            }
+            Err(e) => {
+                stream.close();
+                return Err(e);
+            }
+        }
+    }
+    stream.close();
+    Ok(String::from_utf8_lossy(&out).to_string())
 }
 
 pub(crate) fn stream_exec_shell(stream: &crate::adb_usb::AdbByteStream) -> io::Result<String> {

@@ -96,7 +96,7 @@ public final class VmSessionService extends Service {
     public static final String MIRRORED_TAG_PREFIX = "omni_m:";
     public static final int MIRRORED_NOTIF_BASE_ID = 4200;
     private static final int NOTIF_ID = 3001;
-    private static final String REMOTE_JAR_PATH = "/data/local/tmp/udp-mirror-server.jar";
+    private static final String REMOTE_JAR_PATH = "/data/local/tmp/udp-mirror-server-android.jar";
 
     public enum State {
         IDLE, CONNECTING, STREAMING, RECONNECTING, ERROR
@@ -1562,7 +1562,7 @@ public final class VmSessionService extends Service {
 
                 updateState(currentState, "Đang nạp engine Omni-Cute v6.0...", false);
                 try {
-                    client.execShellCommand("pkill -f local.mike.udpmirror.Server || true", 2000L);
+                    client.execShellCommand("pkill -f '[u]dp-mirror-server-android\\.jar' || true", 2000L);
                 } catch (Throwable ignored) {}
                 client.pushFileSync(jarBytes, REMOTE_JAR_PATH, 0644);
                 try {

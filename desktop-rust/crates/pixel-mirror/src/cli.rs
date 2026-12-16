@@ -1,10 +1,10 @@
 use crate::decoder::{GpuPreference, H264Decoder};
 use crate::gpu_video::enumerate_gpu_adapters;
 use crate::EMBEDDED_SERVER_JAR;
-use pixel_core::adb::AdbTcpClient;
 use pixel_core::adb_crypto::AdbCrypto;
 use pixel_core::adb_usb::{
-    adb_host_connect, list_adb_host_wireless_devices, list_usb_devices, AdbHostClient, AdbSession,
+    connect_wifi_preferred, list_adb_host_wireless_devices, list_usb_devices, AdbHostClient,
+    AdbSession,
 };
 use pixel_core::audio_proto::{
     AudioHeader, AudioListener, ImaAdpcm, StreamAudioReceiver, UdpAudioReceiver,
@@ -89,17 +89,7 @@ fn parse_host_port(spec: &str, default_port: u16) -> (String, u16) {
 
 fn connect_adb_session(spec: &str) -> Result<AdbSession, String> {
     let (ip, port) = parse_host_port(spec, 5555);
-    if port != 5555 || ip.contains(':') {
-        let target = format_host_port(&ip, port);
-        let _ = adb_host_connect(&target);
-        AdbHostClient::connect(&target)
-            .map(|c| AdbSession::Usb(Arc::new(c)))
-            .map_err(|e| format!("ADB host connect {target}: {e}"))
-    } else {
-        let (crypto, _) = AdbCrypto::load_default_or_create()?;
-        AdbTcpClient::connect(&ip, port, &crypto, Duration::from_secs(15), None)
-            .map(|c| AdbSession::Tcp(Arc::new(c)))
-    }
+    connect_wifi_preferred(&ip, port, Duration::from_secs(15), None)
 }
 
 fn cmd_check() -> i32 {
@@ -940,41 +930,22 @@ fn cmd_live_probe(args: &[String]) -> i32 {
             }
         };
         let (ip, port) = parse_host_port(&spec, 5555);
-        if port != 5555 || ip.contains(':') {
-            let target = format_host_port(&ip, port);
-            println!("[1/7] Connecting ADB host-daemon TLS/IPv6 to {target} (gpu={})...", gpu_pref.as_str());
-            if let Err(e) = adb_host_connect(&target) {
-                println!("      (adb host:connect note: {e})");
-            }
-            match AdbHostClient::connect(&target) {
-                Ok(c) => (AdbSession::Usb(Arc::new(c)), Some(ip)),
-                Err(e) => {
-                    eprintln!("FAIL ADB host connect {target}: {e}");
-                    return 1;
-                }
-            }
-        } else {
-            println!("[1/7] Connecting ADB TCP to {ip}:{port} (gpu={})...", gpu_pref.as_str());
-            let (crypto, key_path) = match AdbCrypto::load_default_or_create() {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("FAIL AdbCrypto: {e}");
-                    return 1;
-                }
-            };
-            println!("      Using RSA key: {}", key_path.display());
-            let client = match AdbTcpClient::connect(&ip, port, &crypto, Duration::from_secs(20), Some(&|| {
+        println!("[1/7] Connecting ADB to {} (gpu={})...", format_host_port(&ip, port), gpu_pref.as_str());
+        let session = match connect_wifi_preferred(
+            &ip,
+            port,
+            Duration::from_secs(20),
+            Some(&|| {
                 println!("      Waiting for RSA authorization popup on device...");
-            })) {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("FAIL ADB connect: {e}");
-                    return 1;
-                }
-            };
-            println!("      Banner: {}", client.device_banner);
-            (AdbSession::Tcp(Arc::new(client)), Some(ip))
-        }
+            }),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("FAIL ADB connect: {e}");
+                return 1;
+            }
+        };
+        (session, Some(ip))
     };
 
     let model = session
@@ -1024,9 +995,9 @@ fn cmd_live_probe(args: &[String]) -> i32 {
     let _ = session.exec_shell(&format!("rm -f {probe_path}"), Duration::from_secs(2));
     println!("      PASS sync SEND/LIST/RECV verified.");
 
-    println!("[3/7] Pushing embedded udp-mirror-server.jar & starting stream...");
-    let _ = session.exec_shell("pkill -f local.mike.udpmirror.Server || true", Duration::from_secs(3));
-    if let Err(e) = session.push_file_sync(EMBEDDED_SERVER_JAR, "/data/local/tmp/udp-mirror-server.jar", 0o644) {
+    println!("[3/7] Pushing embedded udp-mirror-server-rust.jar & starting stream...");
+    let _ = session.exec_shell("pkill -f '[u]dp-mirror-server-rust\\.jar' || true", Duration::from_secs(3));
+    if let Err(e) = session.push_file_sync(EMBEDDED_SERVER_JAR, "/data/local/tmp/udp-mirror-server-rust.jar", 0o644) {
         eprintln!("FAIL push server jar: {e}");
         return 1;
     }
@@ -1120,9 +1091,9 @@ fn cmd_live_probe(args: &[String]) -> i32 {
     let mut udp_aud_rx: Option<UdpAudioReceiver> = None;
 
     let shell_cmd = if use_tcp_stream {
-        let (max_sz, bps, pcm_flag) = if use_usb { (0, 28_000_000, 6) } else { (1920, 12_000_000, 6) };
+        let (max_sz, bps, pcm_flag) = if use_usb { (0, 28_000_000, 6) } else { (0, 16_000_000, 6) };
         format!(
-            "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server local 0 localabstract:{sock_name} {max_sz} {bps} 60 0 audio_mode={audio_mode},0,25,{pcm_flag}"
+            "shell:CLASSPATH=/data/local/tmp/udp-mirror-server-rust.jar app_process / local.mike.udpmirror.Server local 0 localabstract:{sock_name} {max_sz} {bps} 60 0 audio_mode={audio_mode},0,25,{pcm_flag}"
         )
     } else {
         let mut vr = match UdpVideoReceiver::bind(vl.clone()) {
@@ -1150,7 +1121,7 @@ fn cmd_live_probe(args: &[String]) -> i32 {
         let local_ip = local_ipv4_for_target(target_ip_opt.as_deref().unwrap_or(""));
         println!("      Target UDP stream: {local_ip} video={vid_port} audio={aud_port}");
         format!(
-            "shell:CLASSPATH=/data/local/tmp/udp-mirror-server.jar app_process / local.mike.udpmirror.Server {local_ip} {vid_port} localabstract:{sock_name} 1440 4000000 60 0 audio_port={aud_port} audio_mode={audio_mode},0,25,4 abr=1"
+            "shell:CLASSPATH=/data/local/tmp/udp-mirror-server-rust.jar app_process / local.mike.udpmirror.Server {local_ip} {vid_port} localabstract:{sock_name} 0 12000000 60 0 audio_port={aud_port} audio_mode={audio_mode},0,25,4 abr=1"
         )
     };
 
@@ -1400,7 +1371,7 @@ fn cmd_live_probe(args: &[String]) -> i32 {
     shell_stream.close();
     std::thread::sleep(Duration::from_millis(400));
     let ps = session
-        .exec_shell("ps -Af | grep udpmirror.Server | grep -v grep || true", Duration::from_secs(3))
+        .exec_shell("ps -Af | grep 'udp-mirror-server-rust.jar' | grep -v grep || true", Duration::from_secs(3))
         .unwrap_or_default();
     session.close();
     if !ps.trim().is_empty() {

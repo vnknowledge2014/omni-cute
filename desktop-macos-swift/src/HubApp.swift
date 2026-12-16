@@ -516,8 +516,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private let qrOnlyMode: Bool
     private let pairOnlyMode: Bool
     private let selfTestReportPath: String?
+    private let autoConnectTarget: String?
     private let interopPort: UInt16
     private let interopOutPath: String?
+    private var autoConnectController: UDPMirrorWindowController?
 
     private var statusItem: NSStatusItem?
     private var window: NSWindow!
@@ -566,12 +568,14 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         qrOnlyMode: Bool,
         pairOnlyMode: Bool,
         selfTestReportPath: String? = nil,
+        autoConnectTarget: String? = nil,
         interopPort: UInt16 = 0,
         interopOutPath: String? = nil
     ) {
         self.qrOnlyMode = qrOnlyMode
         self.pairOnlyMode = pairOnlyMode
         self.selfTestReportPath = selfTestReportPath
+        self.autoConnectTarget = autoConnectTarget
         self.interopPort = interopPort
         self.interopOutPath = interopOutPath
         super.init()
@@ -588,6 +592,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         if let reportPath = selfTestReportPath {
             runSelfTestLive(reportPath: reportPath)
+            return
+        }
+
+        if let target = autoConnectTarget {
+            runAutoConnect(target: target)
             return
         }
 
@@ -2701,6 +2710,46 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         statusLabel?.textColor = isError ? .systemRed : .secondaryLabelColor
     }
 
+    private func runAutoConnect(target: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            _ = runCommand(adbPath, ["start-server"])
+            _ = runCommand(adbPath, ["connect", target])
+            let devices = self.scanner.scan(activeModes: [:])
+            let parsed = splitHostPort(target)
+            let ip = parsed?.host ?? target
+            let port = (parsed?.port ?? 0) > 0 ? (parsed?.port ?? 5555) : 5555
+            let dev = devices.first(where: { $0.wifiTarget == target || $0.ip == ip })
+                ?? DisplayDevice(
+                    serial: "",
+                    model: "Android (\(ip))",
+                    androidVersion: "",
+                    hardware: "",
+                    ip: ip,
+                    port: port,
+                    usbTarget: nil,
+                    wifiTarget: target,
+                    wifiNeedsConnect: false,
+                    wifiTransport: .tcpip,
+                    lastSeen: "",
+                    pairedVia: "Direct",
+                    isSaved: false,
+                    activeMode: nil
+                )
+            let prefs = self.store.load().preferences
+            DispatchQueue.main.async {
+                let ctrl = UDPMirrorWindowController(device: dev, adbTarget: target, prefs: prefs)
+                self.autoConnectController = ctrl
+                ctrl.onClosed = { [weak self] _ in
+                    self?.autoConnectController = nil
+                    NSApp.terminate(nil)
+                }
+                _ = ctrl.start()
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
     private func runSelfTestLive(reportPath: String) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -2954,7 +3003,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                             ctrl.closeMirror()
                             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.6) {
                                 let fwdList = runCommand(adbPath, ["-s", adbTarget, "forward", "--list"]).output
-                                let psList = runCommand(adbPath, ["-s", adbTarget, "shell", "ps -A | grep app_process || true"]).output
+                                let psList = runCommand(adbPath, ["-s", adbTarget, "shell", "ps -Af | grep '[u]dp-mirror-server-swift\\.jar' || true"]).output
                                 DispatchQueue.main.async {
                                     let fwdClean = !fwdList.contains(sockName)
                                     let psClean = psList.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -3047,6 +3096,10 @@ struct MirrorHubEntry {
         if let idx = args.firstIndex(of: "--self-test-live"), idx + 1 < args.count {
             reportPath = args[idx + 1]
         }
+        var autoConnectTarget: String?
+        if let idx = args.firstIndex(of: "--connect"), idx + 1 < args.count {
+            autoConnectTarget = args[idx + 1]
+        }
         var interopPort: UInt16 = 0
         var interopOutPath: String?
         if let idx = args.firstIndex(of: "--continuity-interop-test"), idx + 2 < args.count {
@@ -3059,6 +3112,7 @@ struct MirrorHubEntry {
             qrOnlyMode: qrMode,
             pairOnlyMode: pairOnly,
             selfTestReportPath: reportPath,
+            autoConnectTarget: autoConnectTarget,
             interopPort: interopPort,
             interopOutPath: interopOutPath
         )

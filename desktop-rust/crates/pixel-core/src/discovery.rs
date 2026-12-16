@@ -83,10 +83,10 @@ fn default_true() -> bool {
     true
 }
 fn default_max_size() -> i32 {
-    1920
+    0
 }
 fn default_bitrate() -> i32 {
-    5_000_000
+    12_000_000
 }
 fn default_gpu_pref() -> String {
     "auto".to_string()
@@ -113,8 +113,8 @@ impl Default for StreamPrefs {
             turn_screen_off: true,
             auto_sync_clipboard: true,
             fit_vm_display: false,
-            max_size: 1920,
-            bitrate_bps: 5_000_000,
+            max_size: 0,
+            bitrate_bps: 12_000_000,
             gpu_preference: "auto".to_string(),
             connection_mode: "udp".to_string(),
             media_audio_mode: 0,
@@ -166,11 +166,147 @@ impl DeviceStore {
         Self::open_at(dir.join("devices.json"))
     }
 
+    fn endpoint_priority(d: &SavedDevice) -> (u8, u8, u128) {
+        let clean_ip = strip_ip_brackets(&d.ip);
+        let is_ipv4 = !clean_ip.is_empty() && !clean_ip.contains(':');
+        let is_5555 = d.port == 5555;
+        (if is_ipv4 { 1 } else { 0 }, if is_5555 { 1 } else { 0 }, d.last_seen_ms)
+    }
+
+    fn is_link_local_ipv6(ip: &str) -> bool {
+        let lower = strip_ip_brackets(ip).to_ascii_lowercase();
+        lower.starts_with("fe80:")
+    }
+
+    fn is_anonymous_ipv6_junk(ip: &str, name: &str, serial: &str) -> bool {
+        let clean = strip_ip_brackets(ip);
+        clean.contains(':')
+            && serial.trim().is_empty()
+            && (name.trim().is_empty() || name.trim().starts_with("Android ("))
+    }
+
+    fn merge_device_entry(existing: &mut SavedDevice, dev: SavedDevice) {
+        let take_new = Self::endpoint_priority(&dev) > Self::endpoint_priority(existing);
+        if take_new {
+            let fallback_name = existing.name.clone();
+            let fallback_ver = existing.android_version.clone();
+            let fallback_serial = existing.serial.clone();
+            let prev_seen = existing.last_seen_ms;
+            *existing = dev;
+            if existing.serial.is_empty() && !fallback_serial.is_empty() {
+                existing.serial = fallback_serial;
+            }
+            if (existing.name.is_empty() || existing.name.starts_with("Android ("))
+                && !fallback_name.is_empty()
+                && !fallback_name.starts_with("Android (")
+            {
+                existing.name = fallback_name;
+            }
+            if existing.android_version.is_empty() && !fallback_ver.is_empty() {
+                existing.android_version = fallback_ver;
+            }
+            existing.last_seen_ms = existing.last_seen_ms.max(prev_seen);
+        } else {
+            if existing.serial.is_empty() && !dev.serial.is_empty() {
+                existing.serial = dev.serial;
+            }
+            if (existing.name.is_empty() || existing.name.starts_with("Android ("))
+                && !dev.name.is_empty()
+                && !dev.name.starts_with("Android (")
+            {
+                existing.name = dev.name;
+            }
+            if existing.android_version.is_empty() && !dev.android_version.is_empty() {
+                existing.android_version = dev.android_version;
+            }
+            existing.last_seen_ms = existing.last_seen_ms.max(dev.last_seen_ms);
+        }
+    }
+
+    pub fn sanitize_devices(devices: &mut Vec<SavedDevice>) -> bool {
+        let before_len = devices.len();
+        let mut changed = false;
+
+        devices.retain(|d| {
+            let clean = strip_ip_brackets(&d.ip);
+            let ephemeral_ipv6_no_serial =
+                clean.contains(':') && d.serial.trim().is_empty() && d.port != 5555;
+            let keep = !clean.is_empty()
+                && !Self::is_link_local_ipv6(&d.ip)
+                && !Self::is_anonymous_ipv6_junk(&d.ip, &d.name, &d.serial)
+                && !ephemeral_ipv6_no_serial;
+            if !keep {
+                changed = true;
+            }
+            keep
+        });
+
+        let mut deduped: Vec<SavedDevice> = Vec::with_capacity(devices.len());
+        for dev in devices.drain(..) {
+            if !dev.serial.trim().is_empty() {
+                if let Some(existing) = deduped.iter_mut().find(|x| x.serial == dev.serial) {
+                    changed = true;
+                    Self::merge_device_entry(existing, dev);
+                    continue;
+                }
+            }
+            let clean_ip = strip_ip_brackets(&dev.ip);
+            if let Some(existing) = deduped
+                .iter_mut()
+                .find(|x| strip_ip_brackets(&x.ip) == clean_ip)
+            {
+                changed = true;
+                Self::merge_device_entry(existing, dev);
+                continue;
+            }
+            deduped.push(dev);
+        }
+
+        // If an IPv4 entry already represents the same named device, drop redundant
+        // no-serial IPv6 entries even if they sit on :5555.
+        let ipv4_names: Vec<String> = deduped
+            .iter()
+            .filter(|d| !strip_ip_brackets(&d.ip).contains(':'))
+            .map(|d| d.name.trim())
+            .filter(|n| !n.is_empty() && !n.starts_with("Android ("))
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+        let before_v6_prune = deduped.len();
+        deduped.retain(|d| {
+            let is_v6 = strip_ip_brackets(&d.ip).contains(':');
+            if is_v6 && d.serial.trim().is_empty() {
+                let n = d.name.trim().to_ascii_lowercase();
+                if !n.is_empty() && ipv4_names.iter().any(|vn| vn == &n) {
+                    return false;
+                }
+            }
+            true
+        });
+        if deduped.len() != before_v6_prune {
+            changed = true;
+        }
+
+        *devices = deduped;
+        changed || devices.len() != before_len
+    }
+
     fn load_state(&self) -> StoredState {
         if let Ok(raw) = fs::read_to_string(&self.path) {
             if let Ok(mut st) = serde_json::from_str::<StoredState>(&raw) {
+                let mut dirty = false;
                 if st.node_id.is_empty() {
                     st.node_id = gen_node_id();
+                    dirty = true;
+                }
+                if Self::sanitize_devices(&mut st.devices) {
+                    dirty = true;
+                }
+                if st.prefs.max_size == 1920 && st.prefs.bitrate_bps == 5_000_000 {
+                    st.prefs.max_size = 0;
+                    st.prefs.bitrate_bps = 12_000_000;
+                    dirty = true;
+                }
+                if dirty {
                     let _ = self.save_state(&st);
                 }
                 return st;
@@ -221,10 +357,15 @@ impl DeviceStore {
         serial: &str,
     ) {
         let clean_ip = strip_ip_brackets(ip);
-        if clean_ip.is_empty() {
+        if clean_ip.is_empty() || Self::is_link_local_ipv6(&clean_ip) {
             return;
         }
         let clean_serial = serial.trim();
+        if Self::is_anonymous_ipv6_junk(&clean_ip, name, clean_serial)
+            || (clean_ip.contains(':') && clean_serial.is_empty() && port != 5555)
+        {
+            return;
+        }
         let mut st = self.load_state();
         let now = now_ms();
         let id = format_host_port(&clean_ip, port);
@@ -233,19 +374,27 @@ impl DeviceStore {
             st.devices
                 .iter()
                 .position(|d| d.serial == clean_serial)
-                .or_else(|| st.devices.iter().position(|d| d.ip == clean_ip))
+                .or_else(|| st.devices.iter().position(|d| strip_ip_brackets(&d.ip) == clean_ip))
         } else {
             st.devices
                 .iter()
-                .position(|d| d.ip == clean_ip && d.port == port)
+                .position(|d| strip_ip_brackets(&d.ip) == clean_ip)
         };
 
         if let Some(idx) = existing_idx {
             let dev = &mut st.devices[idx];
-            dev.id = id;
-            dev.ip = clean_ip.clone();
-            if port > 0 {
-                dev.port = port;
+            let cur_prio = Self::endpoint_priority(dev);
+            let new_prio = (
+                if !clean_ip.contains(':') { 1u8 } else { 0u8 },
+                if port == 5555 { 1u8 } else { 0u8 },
+                now,
+            );
+            if dev.ip.is_empty() || new_prio >= cur_prio {
+                dev.id = id;
+                dev.ip = clean_ip.clone();
+                if port > 0 {
+                    dev.port = port;
+                }
             }
             if !clean_serial.is_empty() {
                 dev.serial = clean_serial.to_string();
@@ -259,23 +408,7 @@ impl DeviceStore {
                 dev.android_version = normalize_android_ver(android_ver);
             }
             dev.last_seen_ms = now;
-            if !clean_serial.is_empty() {
-                let keep_ip = dev.ip.clone();
-                let keep_port = dev.port;
-                let mut i = 0usize;
-                while i < st.devices.len() {
-                    if i != idx
-                        && ((st.devices[i].serial == clean_serial)
-                            || (st.devices[i].serial.is_empty()
-                                && st.devices[i].ip == keep_ip
-                                && st.devices[i].port == keep_port))
-                    {
-                        st.devices.remove(i);
-                        continue;
-                    }
-                    i += 1;
-                }
-            }
+            Self::sanitize_devices(&mut st.devices);
         } else {
             st.devices.insert(
                 0,
@@ -294,6 +427,7 @@ impl DeviceStore {
                     online: false,
                 },
             );
+            Self::sanitize_devices(&mut st.devices);
         }
         let _ = self.save_state(&st);
     }
@@ -525,10 +659,34 @@ pub fn start_mdns_discovery(on_found: Arc<dyn Fn(String, String, u16) + Send + S
                             Ok(ServiceEvent::ServiceResolved(info)) => {
                                 let port = info.get_port();
                                 let raw_name = info.get_fullname().to_string();
+                                let mut v4_pref: Option<String> = None;
+                                let mut v6_global: Option<String> = None;
                                 for ip in info.get_addresses() {
-                                    if !ip.is_loopback() && !ip.is_multicast() {
-                                        cb(raw_name.clone(), ip.to_string(), port);
+                                    if ip.is_loopback() || ip.is_multicast() {
+                                        continue;
                                     }
+                                    match ip {
+                                        IpAddr::V4(v4) => {
+                                            let s = v4.to_string();
+                                            if !s.starts_with("169.254.") {
+                                                v4_pref = Some(s);
+                                                break;
+                                            }
+                                            if v4_pref.is_none() {
+                                                v4_pref = Some(s);
+                                            }
+                                        }
+                                        IpAddr::V6(v6) => {
+                                            let s = v6.to_string();
+                                            let lower = s.to_ascii_lowercase();
+                                            if !lower.starts_with("fe80:") && v6_global.is_none() {
+                                                v6_global = Some(s);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(best_ip) = v4_pref.or(v6_global) {
+                                    cb(raw_name, best_ip, port);
                                 }
                             }
                             Ok(_) => {}
@@ -754,6 +912,70 @@ mod tests {
         assert_eq!(list[0].ip, "192.0.2.50");
         assert_eq!(list[0].port, 5555);
         assert_eq!(list[0].serial, "TESTSER123");
+
+        // Subsequent IPv6/ephemeral updates must not overwrite an existing IPv4 :5555 endpoint,
+        // and anonymous IPv6 / link-local fe80:: entries must be rejected/pruned.
+        store.upsert_device_with_serial("Pixel 3 XL", "2001:db8::9", 40999, "12", "TESTSER123");
+        store.upsert_device("", "fe80::1", 5555, "");
+        store.upsert_device("", "2001:db8::dead:beef", 5555, "");
+        let list_after = store.load_devices();
+        assert_eq!(list_after.len(), 1);
+        assert_eq!(list_after[0].ip, "192.0.2.50");
+        assert_eq!(list_after[0].port, 5555);
         let _ = fs::remove_file(&tmp);
+
+        // Exact observed pollution pattern: named no-serial IPv6 :40621 + same-IP IPv4 :40621 + IPv4 :5555
+        let tmp2 = std::env::temp_dir().join(format!("pm_store_test2_{}.json", std::process::id()));
+        let _ = fs::remove_file(&tmp2);
+        let store2 = DeviceStore::open_at(tmp2.clone());
+        let mut dirty_list = vec![
+            SavedDevice {
+                id: "[2001:db8::1]:40621".into(),
+                name: "Pixel 3 XL".into(),
+                ip: "2001:db8::1".into(),
+                port: 40621,
+                serial: String::new(),
+                android_version: String::new(),
+                last_seen_ms: 10,
+                online: false,
+            },
+            SavedDevice {
+                id: "[2001:db8::2]:40621".into(),
+                name: "Pixel 3 XL".into(),
+                ip: "2001:db8::2".into(),
+                port: 40621,
+                serial: String::new(),
+                android_version: String::new(),
+                last_seen_ms: 11,
+                online: false,
+            },
+            SavedDevice {
+                id: "192.0.2.206:40621".into(),
+                name: "Pixel 3 XL".into(),
+                ip: "192.0.2.206".into(),
+                port: 40621,
+                serial: String::new(),
+                android_version: String::new(),
+                last_seen_ms: 12,
+                online: false,
+            },
+            SavedDevice {
+                id: "192.0.2.206:5555".into(),
+                name: "Pixel 3 XL".into(),
+                ip: "192.0.2.206".into(),
+                port: 5555,
+                serial: "TESTSER9".into(),
+                android_version: "Android 12".into(),
+                last_seen_ms: 13,
+                online: false,
+            },
+        ];
+        assert!(DeviceStore::sanitize_devices(&mut dirty_list));
+        assert_eq!(dirty_list.len(), 1);
+        assert_eq!(dirty_list[0].ip, "192.0.2.206");
+        assert_eq!(dirty_list[0].port, 5555);
+        assert_eq!(dirty_list[0].serial, "TESTSER9");
+        let _ = store2;
+        let _ = fs::remove_file(&tmp2);
     }
 }

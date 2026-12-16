@@ -22,8 +22,8 @@ public final class AeronRateController {
 
     public AeronRateController(int initialBitrateBps) {
         this.initialBitrateBps = Math.max(1_500_000, initialBitrateBps);
-        this.minBitrateBps = 2_000_000;
-        this.maxBitrateBps = Math.max(14_000_000, this.initialBitrateBps);
+        this.minBitrateBps = Math.min(this.initialBitrateBps, Math.max(4_500_000, this.initialBitrateBps / 2));
+        this.maxBitrateBps = Math.max(20_000_000, this.initialBitrateBps);
         this.currentBitrateBps = this.initialBitrateBps;
         this.appliedBitrateBps = this.initialBitrateBps;
     }
@@ -64,22 +64,22 @@ public final class AeronRateController {
             return;
         }
 
-        if (lossPermille >= 20 || jitterMs >= 45 || nackDelta >= 3) {
+        if (lossPermille >= 20 || jitterMs >= 65 || nackDelta >= 3) {
             currentBitrateBps = Math.max(minBitrateBps, (int) ((long) currentBitrateBps * 75L / 100L));
             fecLevel = FEC_HIGH;
             cleanTicks = 0;
-        } else if (fecPermille >= 80 || lossPermille > 0 || jitterMs >= 25 || rttMs >= 120) {
+        } else if (fecPermille >= 80 || lossPermille > 0 || jitterMs >= 40 || rttMs >= 120) {
             if (fecPermille >= 200 || lossPermille >= 5) {
                 currentBitrateBps = Math.max(minBitrateBps, (int) ((long) currentBitrateBps * 92L / 100L));
             }
             fecLevel = FEC_NORMAL;
             cleanTicks = 0;
-        } else if (lossPermille == 0 && fecPermille < 20 && jitterMs < 18 && nackDelta == 0) {
+        } else if (lossPermille == 0 && fecPermille < 20 && jitterMs < 25 && nackDelta == 0) {
             cleanTicks++;
-            if (cleanTicks >= 5) {
-                currentBitrateBps = Math.min(maxBitrateBps, currentBitrateBps + 750_000);
+            if (cleanTicks >= 3) {
+                currentBitrateBps = Math.min(maxBitrateBps, currentBitrateBps + 1_250_000);
             }
-            if (cleanTicks >= 10) {
+            if (cleanTicks >= 6) {
                 fecLevel = FEC_LEAN;
             }
         } else {
