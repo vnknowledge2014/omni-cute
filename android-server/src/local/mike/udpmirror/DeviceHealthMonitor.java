@@ -27,6 +27,9 @@ public final class DeviceHealthMonitor {
         public final boolean screenOn;
         public final int androidSdk;
         public final int freeRamMb;
+        public final boolean keyguardLocked;
+        public final boolean secureScreen;
+        public final boolean interactive;
 
         public HealthSnapshot(
                 int batteryPct,
@@ -38,6 +41,34 @@ public final class DeviceHealthMonitor {
                 int androidSdk,
                 int freeRamMb
         ) {
+            this(
+                    batteryPct,
+                    isCharging,
+                    tempTenthsC,
+                    wifiRssiSigned,
+                    signalLevel0to4,
+                    screenOn,
+                    androidSdk,
+                    freeRamMb,
+                    false,
+                    false,
+                    screenOn
+            );
+        }
+
+        public HealthSnapshot(
+                int batteryPct,
+                boolean isCharging,
+                int tempTenthsC,
+                int wifiRssiSigned,
+                int signalLevel0to4,
+                boolean screenOn,
+                int androidSdk,
+                int freeRamMb,
+                boolean keyguardLocked,
+                boolean secureScreen,
+                boolean interactive
+        ) {
             this.batteryPct = batteryPct;
             this.isCharging = isCharging;
             this.tempTenthsC = tempTenthsC;
@@ -46,6 +77,9 @@ public final class DeviceHealthMonitor {
             this.screenOn = screenOn;
             this.androidSdk = androidSdk;
             this.freeRamMb = freeRamMb;
+            this.keyguardLocked = keyguardLocked;
+            this.secureScreen = secureScreen;
+            this.interactive = interactive;
         }
     }
 
@@ -74,6 +108,10 @@ public final class DeviceHealthMonitor {
     }
 
     public HealthSnapshot sample() {
+        return sample(false, false, true);
+    }
+
+    public HealthSnapshot sample(boolean keyguardLocked, boolean secureScreen, boolean interactive) {
         int battPct = readSysfsInt("/sys/class/power_supply/battery/capacity", -1);
         Boolean charging = parseChargingStatus(readSysfsLine("/sys/class/power_supply/battery/status"));
         int tempTenths = readSysfsInt("/sys/class/power_supply/battery/temp", Integer.MIN_VALUE);
@@ -160,7 +198,10 @@ public final class DeviceHealthMonitor {
                 signalLevel,
                 screenOn,
                 sdk,
-                freeRamMb
+                freeRamMb,
+                keyguardLocked,
+                secureScreen,
+                interactive
         );
     }
 

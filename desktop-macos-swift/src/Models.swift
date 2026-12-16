@@ -189,6 +189,9 @@ struct RemoteDeviceHealth: Equatable, Sendable {
     var wifiRssi: Int
     var signalLevel: Int
     var screenOn: Bool
+    var keyguardLocked: Bool = false
+    var secureScreen: Bool = false
+    var interactive: Bool = true
     var androidSdk: Int
     var freeRamMb: Int
 
@@ -216,6 +219,9 @@ struct RemoteDeviceHealth: Equatable, Sendable {
         let wifiRssi = Int(Int8(bitPattern: UInt8(w1 & 0xFF)))
         let signalLevel = Int((w1 >> 8) & 0x0F)
         let screenOn = ((w1 >> 12) & 0x01) != 0
+        let keyguardLocked = ((w1 >> 13) & 0x01) != 0
+        let secureScreen = ((w1 >> 14) & 0x01) != 0
+        let interactive = ((w1 >> 15) & 0x01) != 0
         let androidSdk = Int((w1 >> 16) & 0xFF)
         let freeRamMb = Int(w2)
 
@@ -226,10 +232,44 @@ struct RemoteDeviceHealth: Equatable, Sendable {
             wifiRssi: wifiRssi,
             signalLevel: signalLevel,
             screenOn: screenOn,
+            keyguardLocked: keyguardLocked,
+            secureScreen: secureScreen,
+            interactive: interactive,
             androidSdk: androidSdk,
             freeRamMb: freeRamMb
         )
     }
+}
+
+struct SecureUiNode: Codable, Equatable, Sendable {
+    var id: Int = 0
+    var k: String = ""
+    var t: String = ""
+    var h: String = ""
+    var r: String = ""
+    var f: Bool = false
+    var c: Bool = false
+    var e: Bool = false
+    var ck: Bool = false
+    var b: [Int] = [0, 0, 0, 0]
+
+    var displayLabel: String {
+        if !t.isEmpty { return t }
+        if !h.isEmpty { return h }
+        if !r.isEmpty { return r }
+        return "#\(id)"
+    }
+}
+
+struct SecureUiSnapshot: Codable, Equatable, Sendable {
+    var secure: Bool = false
+    var locked: Bool = false
+    var pkg: String = ""
+    var title: String = ""
+    var w: Int = 1440
+    var h: Int = 2960
+    var seq: Int64 = 0
+    var nodes: [SecureUiNode] = []
 }
 
 struct SavedDevice: Codable, Equatable, Sendable {

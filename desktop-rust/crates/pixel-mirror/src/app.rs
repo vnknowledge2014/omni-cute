@@ -17,7 +17,8 @@ use pixel_core::audio_proto::{
     AudioHeader, AudioListener, StreamAudioReceiver, UdpAudioReceiver,
 };
 use pixel_core::continuity::{
-    ContinuityEvent, ContinuityPeer, NotificationPayload, PeerInfo, CONTINUITY_DEFAULT_PORT,
+    ContinuityEvent, ContinuityPeer, NotificationPayload, PeerInfo, SecureUiSnapshot,
+    CONTINUITY_DEFAULT_PORT,
 };
 use pixel_core::control::{
     parse_ipv4_be, AudioStatus, ControlClient, ControlListener, DeviceHealth, HapticEvent,
@@ -381,6 +382,7 @@ enum UiEvent {
     SourceRotationUpdated(u8),
     DeviceHealthUpdated(DeviceHealth),
     HapticTriggered(HapticEvent),
+    SecureUiUpdated { from_ip: String, snapshot: SecureUiSnapshot },
     VmFiles { dir: String, files: Vec<RemoteFile> },
     VmApps(Vec<String>),
     RemoteClipboard(String),
@@ -489,6 +491,11 @@ struct ActiveMirror {
     audio_status: AudioStatus,
     device_health: Option<DeviceHealth>,
     last_haptic: Option<(HapticEvent, Instant)>,
+    secure_ui: Option<SecureUiSnapshot>,
+    secure_ui_pinned: bool,
+    last_health_sensitive: bool,
+    secure_secret_draft: String,
+    secure_target_node: i32,
     rtt_ms: u16,
     abr_enabled_atomic: Arc<AtomicBool>,
     ping_tracker: Arc<Mutex<PingTracker>>,
@@ -503,6 +510,8 @@ struct ActiveMirror {
     remote_files: Vec<RemoteFile>,
     vm_apps: Vec<String>,
     pointer_down: bool,
+    last_touch_nx: i32,
+    last_touch_ny: i32,
     pinch_active: bool,
     last_pinch_dist: f32,
     last_keepalive: Instant,
@@ -663,6 +672,9 @@ impl PixelMirrorApp {
                     ContinuityEvent::NotifActionReceived { .. }
                     | ContinuityEvent::GpsFixReceived { .. }
                     | ContinuityEvent::HapticReceived { .. } => {}
+                    ContinuityEvent::SecureUiUpdated { from_ip, snapshot, .. } => {
+                        g.push_back(UiEvent::SecureUiUpdated { from_ip, snapshot });
+                    }
                 }
                 ctx_c.request_repaint();
             }),
@@ -1215,6 +1227,11 @@ impl PixelMirrorApp {
             audio_status: AudioStatus::default(),
             device_health: None,
             last_haptic: None,
+            secure_ui: None,
+            secure_ui_pinned: false,
+            last_health_sensitive: false,
+            secure_secret_draft: String::new(),
+            secure_target_node: -1,
             rtt_ms: 0,
             abr_enabled_atomic,
             ping_tracker,
@@ -1229,6 +1246,8 @@ impl PixelMirrorApp {
             remote_files: Vec::new(),
             vm_apps: Vec::new(),
             pointer_down: false,
+            last_touch_nx: 32768,
+            last_touch_ny: 32768,
             pinch_active: false,
             last_pinch_dist: 100.0,
             last_keepalive: Instant::now(),
@@ -1241,6 +1260,47 @@ impl PixelMirrorApp {
             "Omni-Cute — Multicast {group}"
         )));
         self.set_toast(format!("Đã mở Xem Multicast {group}:{vport}/{aport}"));
+    }
+
+    fn dispatch_secure_ui_action(
+        &self,
+        device_ip: &str,
+        action: &str,
+        node_id: i32,
+        nx: f64,
+        ny: f64,
+        submit: bool,
+        global_action: i32,
+        secret: &str,
+    ) {
+        let Some(cp) = self.continuity.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let peers = cp.get_peers();
+        let target = peers
+            .iter()
+            .find(|p| !device_ip.is_empty() && p.ip == device_ip)
+            .or_else(|| peers.iter().find(|p| p.role.eq_ignore_ascii_case("agent")))
+            .map(|p| (p.ip.clone(), p.tcp_port))
+            .unwrap_or_else(|| (device_ip.to_string(), CONTINUITY_DEFAULT_PORT));
+        if target.0.is_empty() || target.0 == "127.0.0.1" {
+            return;
+        }
+        let action_s = action.to_string();
+        let secret_s = secret.to_string();
+        std::thread::spawn(move || {
+            let _ = cp.send_secure_ui_action(
+                &target.0,
+                target.1.max(1),
+                &action_s,
+                node_id,
+                nx,
+                ny,
+                submit,
+                global_action,
+                &secret_s,
+            );
+        });
     }
 
     fn toggle_session_multicast(&mut self, enable: bool) {
@@ -1548,6 +1608,11 @@ impl PixelMirrorApp {
             audio_status: AudioStatus::default(),
             device_health: None,
             last_haptic: None,
+            secure_ui: None,
+            secure_ui_pinned: false,
+            last_health_sensitive: false,
+            secure_secret_draft: String::new(),
+            secure_target_node: -1,
             rtt_ms: 0,
             abr_enabled_atomic: Arc::clone(&abr_enabled_atomic),
             ping_tracker: Arc::clone(&ping_tracker),
@@ -1562,6 +1627,8 @@ impl PixelMirrorApp {
             remote_files: Vec::new(),
             vm_apps: Vec::new(),
             pointer_down: false,
+            last_touch_nx: 32768,
+            last_touch_ny: 32768,
             pinch_active: false,
             last_pinch_dist: 100.0,
             last_keepalive: Instant::now(),
@@ -2265,8 +2332,45 @@ impl PixelMirrorApp {
                     }
                 }
                 UiEvent::DeviceHealthUpdated(health) => {
+                    let mut trigger_refresh = false;
+                    let mut peer_ip = String::new();
                     if let Some(m) = &mut self.active {
                         m.device_health = Some(health);
+                        let sensitive = health.keyguard_locked || health.secure_screen;
+                        if sensitive && !m.last_health_sensitive && !m.watch_only_multicast {
+                            trigger_refresh = true;
+                            peer_ip = m.device.ip.clone();
+                        }
+                        m.last_health_sensitive = sensitive;
+                    }
+                    if trigger_refresh {
+                        self.dispatch_secure_ui_action(&peer_ip, "refresh", -1, -1.0, -1.0, false, 0, "");
+                    }
+                }
+                UiEvent::SecureUiUpdated { from_ip, mut snapshot } => {
+                    if let Some(m) = &mut self.active {
+                        let target_matches = m.device.ip.is_empty()
+                            || from_ip.is_empty()
+                            || m.device.ip == from_ip
+                            || m.mode == ConnectionMode::Usb;
+                        if target_matches {
+                            for node in &snapshot.nodes {
+                                if node.e && node.f {
+                                    m.secure_target_node = node.id;
+                                    break;
+                                }
+                            }
+                            if !snapshot.secure && m.secure_ui.as_ref().map(|s| s.secure).unwrap_or(false) {
+                                m.secure_secret_draft.clear();
+                            }
+                            if snapshot.w <= 0 {
+                                snapshot.w = 1440;
+                            }
+                            if snapshot.h <= 0 {
+                                snapshot.h = 2960;
+                            }
+                            m.secure_ui = Some(snapshot);
+                        }
                     }
                 }
                 UiEvent::HapticTriggered(event) => {
@@ -3513,6 +3617,10 @@ impl PixelMirrorApp {
         let mut action_stop_pkg: Option<String> = None;
         let mut action_uninstall_pkg: Option<String> = None;
         let mut action_toggle_notif_hub = false;
+        let mut action_wake_unlock = false;
+        let mut action_type_secret: Option<String> = None;
+        let mut pending_secure_action: Option<(String, i32, f64, f64, bool, i32, String)> = None;
+        let device_ip_copy = m.device.ip.clone();
 
         if m.sidebar_open && !watch_only {
             egui::SidePanel::right("vm_sidebar")
@@ -4058,44 +4166,74 @@ impl PixelMirrorApp {
                 }
 
                 // Touch + Scroll + Pinch + Keyboard injection (with inverse rotation)
+                let show_secure_overlay = !watch_only
+                    && (m.secure_ui_pinned
+                        || m.device_health.map(|d| d.secure_screen).unwrap_or(false)
+                        || m.secure_ui.as_ref().map(|s| s.secure).unwrap_or(false));
                 let resp = ui.interact(avail, ui.id().with("video_touch"), egui::Sense::click_and_drag());
-                let over_overlay = ctx.is_pointer_over_area();
+                let over_overlay = show_secure_overlay || ctx.is_pointer_over_area();
                 if let Some(cc) = &m.ctrl {
-                    if let Some(pos) = resp.interact_pointer_pos() {
-                        if !over_overlay || m.pointer_down {
+                    let (primary_down, primary_pressed, press_origin, latest_pos) = ctx.input(|i| {
+                        (
+                            i.pointer.primary_down(),
+                            i.pointer.button_pressed(egui::PointerButton::Primary),
+                            i.pointer.press_origin(),
+                            i.pointer.latest_pos(),
+                        )
+                    });
+                    if !m.pointer_down && primary_pressed && !over_overlay {
+                        if let Some(pos) = resp.interact_pointer_pos().or(press_origin) {
+                            if avail.contains(pos) {
+                                let pt = map_touch_rotated(
+                                    pos.x - avail.min.x,
+                                    pos.y - avail.min.y,
+                                    avail.width(),
+                                    avail.height(),
+                                    src_aspect,
+                                    tol,
+                                    rot_quarter,
+                                );
+                                m.pointer_down = true;
+                                m.last_touch_nx = pt.nx.clamp(0, 65535);
+                                m.last_touch_ny = pt.ny.clamp(0, 65535);
+                                cc.send_touch(CMD_DOWN, m.last_touch_nx, m.last_touch_ny);
+                            }
+                        }
+                    } else if m.pointer_down && primary_down {
+                        if let Some(pos) = resp.interact_pointer_pos().or(latest_pos) {
+                            let cx = pos.x.clamp(avail.min.x, avail.max.x);
+                            let cy = pos.y.clamp(avail.min.y, avail.max.y);
                             let pt = map_touch_rotated(
-                                pos.x - avail.min.x,
-                                pos.y - avail.min.y,
+                                cx - avail.min.x,
+                                cy - avail.min.y,
                                 avail.width(),
                                 avail.height(),
                                 src_aspect,
                                 tol,
                                 rot_quarter,
                             );
-                            if resp.drag_started_by(egui::PointerButton::Primary) && !over_overlay {
-                                m.pointer_down = true;
-                                cc.send_touch(CMD_DOWN, pt.nx, pt.ny);
-                            } else if resp.dragged_by(egui::PointerButton::Primary) {
-                                if !m.pointer_down && !over_overlay {
-                                    m.pointer_down = true;
-                                    cc.send_touch(CMD_DOWN, pt.nx, pt.ny);
-                                } else if m.pointer_down {
-                                    cc.send_touch(CMD_MOVE, pt.nx, pt.ny);
-                                }
-                            } else if resp.drag_stopped_by(egui::PointerButton::Primary) && m.pointer_down {
-                                m.pointer_down = false;
-                                cc.send_touch(CMD_UP, pt.nx, pt.ny);
-                            } else if resp.clicked_by(egui::PointerButton::Primary)
-                                && !m.pointer_down
-                                && !over_overlay
-                            {
-                                cc.send_touch(CMD_DOWN, pt.nx, pt.ny);
-                                cc.send_touch(CMD_UP, pt.nx, pt.ny);
-                            }
+                            m.last_touch_nx = pt.nx.clamp(0, 65535);
+                            m.last_touch_ny = pt.ny.clamp(0, 65535);
+                            cc.send_touch(CMD_MOVE, m.last_touch_nx, m.last_touch_ny);
                         }
-                    } else if m.pointer_down && !ctx.input(|i| i.pointer.primary_down()) {
+                    } else if m.pointer_down && !primary_down {
                         m.pointer_down = false;
-                        cc.send_touch(CMD_UP, 32768, 32768);
+                        if let Some(pos) = resp.interact_pointer_pos().or(latest_pos) {
+                            let cx = pos.x.clamp(avail.min.x, avail.max.x);
+                            let cy = pos.y.clamp(avail.min.y, avail.max.y);
+                            let pt = map_touch_rotated(
+                                cx - avail.min.x,
+                                cy - avail.min.y,
+                                avail.width(),
+                                avail.height(),
+                                src_aspect,
+                                tol,
+                                rot_quarter,
+                            );
+                            m.last_touch_nx = pt.nx.clamp(0, 65535);
+                            m.last_touch_ny = pt.ny.clamp(0, 65535);
+                        }
+                        cc.send_touch(CMD_UP, m.last_touch_nx, m.last_touch_ny);
                     }
 
                     if !over_overlay && resp.secondary_clicked() {
@@ -4204,8 +4342,13 @@ impl PixelMirrorApp {
                                 egui::Event::Key {
                                     key,
                                     pressed: true,
+                                    modifiers,
                                     ..
                                 } => {
+                                    if (modifiers.mac_cmd || modifiers.ctrl) && key == egui::Key::U {
+                                        action_wake_unlock = true;
+                                        continue;
+                                    }
                                     let code = match key {
                                         egui::Key::Enter => Some(66),
                                         egui::Key::Backspace => Some(67),
@@ -4465,6 +4608,36 @@ impl PixelMirrorApp {
                                         }
                                     }
                                     if !watch_only {
+                                        let sec_active = m.secure_ui_pinned
+                                            || m.device_health.map(|d| d.secure_screen).unwrap_or(false)
+                                            || m.secure_ui.as_ref().map(|s| s.secure).unwrap_or(false);
+                                        if icons::icon_only_button(
+                                            ui,
+                                            Icon::Shield,
+                                            if sec_active {
+                                                egui::Color32::from_rgb(56, 189, 248)
+                                            } else {
+                                                egui::Color32::from_rgb(226, 232, 240)
+                                            },
+                                            24.0,
+                                            m.secure_ui_pinned,
+                                            "Màn hình bảo mật (FLAG_SECURE Accessibility Bridge)",
+                                        )
+                                        .clicked()
+                                        {
+                                            m.secure_ui_pinned = !m.secure_ui_pinned;
+                                            if m.secure_ui_pinned {
+                                                pending_secure_action = Some(("refresh".into(), -1, -1.0, -1.0, false, 0, String::new()));
+                                            }
+                                        }
+                                        let lock_tint = if m.device_health.map(|d| d.keyguard_locked || !d.interactive).unwrap_or(false) {
+                                            egui::Color32::from_rgb(45, 212, 191)
+                                        } else {
+                                            egui::Color32::from_rgb(226, 232, 240)
+                                        };
+                                        if icons::icon_only_button(ui, Icon::Lock, lock_tint, 24.0, false, "Đánh thức & Mở khóa (Cmd+U)").clicked() {
+                                            action_wake_unlock = true;
+                                        }
                                         if icons::icon_only_button(ui, Icon::Square, egui::Color32::from_rgb(226, 232, 240), 24.0, false, "Đa nhiệm").clicked() {
                                             if let Some(cc) = &m.ctrl {
                                                 cc.send_key_tap(187);
@@ -4567,6 +4740,224 @@ impl PixelMirrorApp {
                             });
                     });
             }
+
+            let show_secure_ui = !watch_only
+                && (m.secure_ui_pinned
+                    || m.device_health.map(|d| d.secure_screen).unwrap_or(false)
+                    || m.secure_ui.as_ref().map(|s| s.secure).unwrap_or(false));
+            let need_unlock_pill = !watch_only
+                && !show_secure_ui
+                && m.device_health
+                    .map(|d| d.keyguard_locked || !d.interactive)
+                    .unwrap_or(false);
+
+            if need_unlock_pill {
+                let dh = m.device_health.unwrap_or_default();
+                let pill_label = if dh.keyguard_locked {
+                    "Đánh thức & Mở khóa"
+                } else {
+                    "Đánh thức màn hình"
+                };
+                egui::Area::new(egui::Id::new("mirror_unlock_pill"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgba_unmultiplied(15, 118, 110, 235))
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 212, 191)))
+                            .rounding(18.0)
+                            .inner_margin(egui::Margin::symmetric(14.0, 6.0))
+                            .show(ui, |ui| {
+                                if icons::icon_text_button(
+                                    ui,
+                                    Icon::Lock,
+                                    egui::Color32::WHITE,
+                                    pill_label,
+                                    22.0,
+                                    12.5,
+                                    None,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    action_wake_unlock = true;
+                                }
+                            });
+                    });
+            }
+
+            if show_secure_ui {
+                let ov_size = egui::vec2(
+                    (avail_rect.width() - 20.0).clamp(300.0, 500.0),
+                    (avail_rect.height() - 68.0).clamp(360.0, 780.0),
+                );
+                let ov_pos = egui::pos2(
+                    avail_rect.center().x - ov_size.x * 0.5,
+                    (avail_rect.min.y + 54.0).min(avail_rect.max.y - ov_size.y - 10.0).max(avail_rect.min.y + 8.0),
+                );
+                egui::Area::new(egui::Id::new("mirror_secure_ui_overlay"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(ov_pos)
+                    .show(ctx, |ui| {
+                        ui.set_min_size(ov_size);
+                        ui.set_max_size(ov_size);
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgba_unmultiplied(11, 15, 23, 246))
+                            .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(56, 189, 248).linear_multiply(0.6)))
+                            .rounding(14.0)
+                            .inner_margin(12.0)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    icons::allocate_icon(ui, Icon::Shield, 16.0, egui::Color32::from_rgb(56, 189, 248));
+                                    let head = if let Some(s) = &m.secure_ui {
+                                        let kind = if s.secure { "FLAG_SECURE" } else if s.locked { "Màn hình khóa" } else { "Inspector" };
+                                        let ttl = if !s.title.is_empty() { &s.title } else if !s.pkg.is_empty() { &s.pkg } else { "Thiết bị gốc" };
+                                        format!("{kind} • {ttl} ({})", s.nodes.len())
+                                    } else {
+                                        "Màn hình bảo mật (Đang đồng bộ...)".to_string()
+                                    };
+                                    ui.label(egui::RichText::new(head).strong().size(13.0).color(egui::Color32::from_rgb(241, 245, 249)));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if icons::icon_only_button(ui, Icon::X, egui::Color32::from_rgb(148, 163, 184), 22.0, false, "Đóng").clicked() {
+                                            m.secure_ui_pinned = false;
+                                        }
+                                        if icons::icon_only_button(ui, Icon::RefreshCw, egui::Color32::from_rgb(56, 189, 248), 22.0, false, "Làm mới cây UI").clicked() {
+                                            pending_secure_action = Some(("refresh".into(), -1, -1.0, -1.0, false, 0, String::new()));
+                                        }
+                                    });
+                                });
+                                ui.label(
+                                    egui::RichText::new("Android ẩn hình FLAG_SECURE khi không root. Nếu hiện hộp thoại vân tay/khuôn mặt hãy bấm 'Use PIN' / 'Dùng mã PIN' bên dưới.")
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                );
+                                ui.add_space(6.0);
+
+                                let canvas_h = (ov_size.y - 160.0).max(160.0);
+                                if let Some(snap) = m.secure_ui.clone() {
+                                    let aspect = (snap.w.max(1) as f32) / (snap.h.max(1) as f32);
+                                    let avail_w = ui.available_width();
+                                    let mut box_w = avail_w;
+                                    let mut box_h = box_w / aspect.max(0.25);
+                                    if box_h > canvas_h {
+                                        box_h = canvas_h;
+                                        box_w = box_h * aspect;
+                                    }
+                                    let (canvas_rect, _) = ui.allocate_exact_size(egui::vec2(box_w.max(140.0), box_h.max(160.0)), egui::Sense::hover());
+                                    ui.painter().rect(
+                                        canvas_rect,
+                                        10.0,
+                                        egui::Color32::from_rgb(16, 22, 34),
+                                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(56, 189, 248, 60)),
+                                    );
+                                    if snap.nodes.is_empty() {
+                                        ui.painter().text(
+                                            canvas_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "Chưa có node tương tác.\nBấm Làm mới hoặc kiểm tra Accessibility trên Omni Agent.",
+                                            egui::FontId::proportional(12.5),
+                                            egui::Color32::from_rgb(148, 163, 184),
+                                        );
+                                    } else {
+                                        let sx = canvas_rect.width() / (snap.w.max(1) as f32);
+                                        let sy = canvas_rect.height() / (snap.h.max(1) as f32);
+                                        for node in &snap.nodes {
+                                            let l = canvas_rect.min.x + (node.b[0] as f32 * sx).clamp(0.0, canvas_rect.width() - 18.0);
+                                            let t = canvas_rect.min.y + (node.b[1] as f32 * sy).clamp(0.0, canvas_rect.height() - 16.0);
+                                            let r = canvas_rect.min.x + (node.b[2] as f32 * sx).clamp(l - canvas_rect.min.x + 26.0, canvas_rect.width());
+                                            let b = canvas_rect.min.y + (node.b[3] as f32 * sy).clamp(t - canvas_rect.min.y + 20.0, canvas_rect.height());
+                                            let nrect = egui::Rect::from_min_max(egui::pos2(l, t), egui::pos2(r, b));
+                                            let is_input = node.e || node.k == "password" || node.k == "input";
+                                            let interactive = node.c || is_input || node.k == "button" || node.k == "switch" || node.k == "check";
+                                            let label = node.display_label();
+                                            if interactive {
+                                                let fill = if is_input {
+                                                    egui::Color32::from_rgb(22, 34, 56)
+                                                } else if node.ck {
+                                                    egui::Color32::from_rgb(15, 76, 68)
+                                                } else {
+                                                    egui::Color32::from_rgb(30, 41, 59)
+                                                };
+                                                let stroke = if node.f || node.id == m.secure_target_node {
+                                                    egui::Color32::from_rgb(56, 189, 248)
+                                                } else {
+                                                    egui::Color32::from_rgb(71, 85, 105)
+                                                };
+                                                let display = if is_input {
+                                                    format!("[] {label}")
+                                                } else {
+                                                    label
+                                                };
+                                                let btn = egui::Button::new(
+                                                    egui::RichText::new(display)
+                                                        .size(11.0)
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(fill)
+                                                .stroke(egui::Stroke::new(1.0_f32, stroke))
+                                                .rounding(6.0);
+                                                if ui.put(nrect, btn).clicked() {
+                                                    if is_input {
+                                                        m.secure_target_node = node.id;
+                                                    }
+                                                    let cx = ((node.b[0] + node.b[2]) as f64 * 0.5) / (snap.w.max(1) as f64);
+                                                    let cy = ((node.b[1] + node.b[3]) as f64 * 0.5) / (snap.h.max(1) as f64);
+                                                    pending_secure_action = Some(("click".into(), node.id, cx, cy, false, 0, String::new()));
+                                                }
+                                            } else if !label.is_empty() {
+                                                ui.painter().text(
+                                                    egui::pos2(nrect.min.x + 2.0, nrect.center().y),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    label,
+                                                    egui::FontId::proportional(11.0),
+                                                    egui::Color32::from_rgb(203, 213, 225),
+                                                );
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    ui.allocate_ui(egui::vec2(ui.available_width(), canvas_h), |ui| {
+                                        ui.centered_and_justified(|ui| {
+                                            ui.label(egui::RichText::new("Đang đợi Omni Agent gửi giao diện qua :5567...").color(egui::Color32::from_rgb(148, 163, 184)));
+                                        });
+                                    });
+                                }
+
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if icons::icon_text_button(ui, Icon::Lock, egui::Color32::from_rgb(45, 212, 191), "Mở khóa", 24.0, 11.5, Some(egui::Color32::from_rgb(15, 76, 68)), None).clicked() {
+                                        action_wake_unlock = true;
+                                    }
+                                    if icons::icon_text_button(ui, Icon::ArrowLeft, egui::Color32::from_rgb(226, 232, 240), "Quay lại", 24.0, 11.5, None, None).clicked() {
+                                        pending_secure_action = Some(("global".into(), -1, -1.0, -1.0, false, 1, String::new()));
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    let edit_resp = ui.add(
+                                        egui::TextEdit::singleline(&mut m.secure_secret_draft)
+                                            .password(true)
+                                            .hint_text("PIN / Mật khẩu (ẩn cục bộ)...")
+                                            .desired_width((ui.available_width() - 170.0).max(110.0)),
+                                    );
+                                    let enter_submit = edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if (enter_submit
+                                        || icons::icon_text_button(ui, Icon::Key, egui::Color32::WHITE, "Gửi Agent", 24.0, 11.5, Some(egui::Color32::from_rgb(37, 99, 235)), None).clicked())
+                                        && !m.secure_secret_draft.is_empty()
+                                    {
+                                        let secret = std::mem::take(&mut m.secure_secret_draft);
+                                        pending_secure_action = Some(("set_text".into(), m.secure_target_node, -1.0, -1.0, true, 0, secret));
+                                    }
+                                    if icons::icon_text_button(ui, Icon::Keyboard, egui::Color32::from_rgb(226, 232, 240), "Phím cứng", 24.0, 11.5, None, None).clicked()
+                                        && !m.secure_secret_draft.is_empty()
+                                    {
+                                        let mut secret = std::mem::take(&mut m.secure_secret_draft);
+                                        secret.push('\n');
+                                        action_type_secret = Some(secret);
+                                    }
+                                });
+                            });
+                    });
+            }
         }
 
         if prefs_dirty {
@@ -4610,6 +5001,25 @@ impl PixelMirrorApp {
         }
         if let Some(enable) = action_toggle_mcast {
             self.toggle_session_multicast(enable);
+        }
+        if action_wake_unlock {
+            if let Some(m) = &self.active {
+                if let Some(cc) = &m.ctrl {
+                    cc.send_wake_unlock(true);
+                }
+            }
+            self.dispatch_secure_ui_action(&device_ip_copy, "wake_unlock", -1, -1.0, -1.0, false, 0, "");
+            self.dispatch_secure_ui_action(&device_ip_copy, "refresh", -1, -1.0, -1.0, false, 0, "");
+        }
+        if let Some(secret) = action_type_secret {
+            if let Some(m) = &self.active {
+                if let Some(cc) = &m.ctrl {
+                    cc.send_type_secret(&secret);
+                }
+            }
+        }
+        if let Some((act, node_id, nx, ny, submit, global_action, secret)) = pending_secure_action {
+            self.dispatch_secure_ui_action(&device_ip_copy, &act, node_id, nx, ny, submit, global_action, &secret);
         }
 
         // Post-UI async dispatches outside borrow of m

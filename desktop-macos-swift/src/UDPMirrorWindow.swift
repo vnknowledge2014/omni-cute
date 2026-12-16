@@ -49,6 +49,8 @@ private let cmdInjectLocation: UInt32 = 26
 private let cmdLaunchPackage: UInt32 = 27
 private let cmdDismissNotif: UInt32 = 29
 private let cmdCommitText: UInt32 = 30
+private let cmdWakeUnlock: UInt32 = 31
+private let cmdTypeSecret: UInt32 = 32
 
 private func isVarLenTextCommand(_ cmd: UInt32) -> Bool {
     cmd == cmdPaste
@@ -56,6 +58,7 @@ private func isVarLenTextCommand(_ cmd: UInt32) -> Bool {
         || cmd == cmdLaunchPackage
         || cmd == cmdDismissNotif
         || cmd == cmdCommitText
+        || cmd == cmdTypeSecret
 }
 
 // MARK: - Video-Rect Coordinate Mapping + Rotation + Check
@@ -2126,7 +2129,13 @@ func runProtocolV6Check() -> Bool {
     let tempPos = UInt32(UInt16(bitPattern: Int16(365))) // 36.5 C
     let hw0: UInt32 = UInt32(87) | (UInt32(1) << 8) | (tempPos << 16)
     let rssiByte = UInt32(UInt8(bitPattern: Int8(-62)))
-    let hw1: UInt32 = rssiByte | (UInt32(4) << 8) | (UInt32(1) << 12) | (UInt32(35) << 16)
+    let hw1: UInt32 = rssiByte
+        | (UInt32(4) << 8)
+        | (UInt32(1) << 12)
+        | (UInt32(1) << 13)
+        | (UInt32(1) << 14)
+        | (UInt32(1) << 15)
+        | (UInt32(35) << 16)
     let hw2: UInt32 = 1920
     let healthPayload: [UInt8] = [
         UInt8((hw0 >> 24) & 0xFF), UInt8((hw0 >> 16) & 0xFF), UInt8((hw0 >> 8) & 0xFF), UInt8(hw0 & 0xFF),
@@ -2141,6 +2150,9 @@ func runProtocolV6Check() -> Bool {
           health.wifiRssi == -62,
           health.signalLevel == 4,
           health.screenOn,
+          health.keyguardLocked,
+          health.secureScreen,
+          health.interactive,
           health.androidSdk == 35,
           health.freeRamMb == 1920 else {
         return false
@@ -2178,15 +2190,18 @@ func runProtocolV6Check() -> Bool {
         return false
     }
 
+    let secretBytes = Array("pin4321\n".utf8)
     let cmds = ContiguousArray<ControlEvent>([
         ControlEvent(seq: 1, cmd: cmdInjectLocation, p1: UInt32(bitPattern: latE6), p2: UInt32(bitPattern: lonE6), p3: p3Gps),
         ControlEvent(seq: 2, cmd: cmdLaunchPackage, p1: UInt32(launchBytes.count), p2: 0, p3: 0, textBytes: launchBytes),
         ControlEvent(seq: 3, cmd: cmdDismissNotif, p1: UInt32(dismissBytes.count), p2: 0, p3: 0, textBytes: dismissBytes),
         ControlEvent(seq: 4, cmd: cmdCommitText, p1: UInt32(commitBytes.count), p2: 0, p3: 0, textBytes: commitBytes),
         ControlEvent(seq: 5, cmd: cmdSetAudioConfig, p1: 2, p2: 0, p3: 25 | (UInt32(flagsKeep) << 16)),
+        ControlEvent(seq: 6, cmd: cmdWakeUnlock, p1: 0, p2: 0, p3: 0),
+        ControlEvent(seq: 7, cmd: cmdTypeSecret, p1: UInt32(secretBytes.count), p2: 0, p3: 0, textBytes: secretBytes),
     ])
-    var txBuf = [UInt8](repeating: 0, count: 256)
-    let expectedBytes = 24 + (16 + launchBytes.count) + (16 + dismissBytes.count) + (16 + commitBytes.count) + 24
+    var txBuf = [UInt8](repeating: 0, count: 512)
+    let expectedBytes = 24 + (16 + launchBytes.count) + (16 + dismissBytes.count) + (16 + commitBytes.count) + 24 + 24 + (16 + secretBytes.count)
     let txLen = ControlEventRing.serialize(cmds, into: &txBuf)
     guard txLen == expectedBytes,
           readUInt32BE(txBuf, 8) == cmdInjectLocation,
@@ -2195,7 +2210,13 @@ func runProtocolV6Check() -> Bool {
           readUInt32BE(txBuf, 20) == p3Gps,
           readUInt32BE(txBuf, 32) == cmdLaunchPackage,
           readUInt32BE(txBuf, 36) == UInt32(launchBytes.count),
-          Array(txBuf[40..<(40 + launchBytes.count)]) == launchBytes else {
+          Array(txBuf[40..<(40 + launchBytes.count)]) == launchBytes,
+          let uiData = #"{"secure":true,"locked":true,"pkg":"com.android.systemui","title":"Keyguard","w":1440,"h":2960,"seq":5,"nodes":[{"id":0,"k":"password","t":"","h":"PIN","r":"pinEntry","f":true,"c":true,"e":true,"ck":false,"b":[10,20,300,90]}]}"#.data(using: .utf8),
+          let uiSnap = try? JSONDecoder().decode(SecureUiSnapshot.self, from: uiData),
+          uiSnap.secure,
+          uiSnap.locked,
+          uiSnap.nodes.count == 1,
+          uiSnap.nodes[0].k == "password" else {
         return false
     }
 
@@ -2583,6 +2604,15 @@ final class ADBControlClient: @unchecked Sendable {
         sendTextPacket(cmd: cmdCommitText, text: text)
     }
 
+    func sendWakeUnlock(dismissKeyguard: Bool) {
+        sendPacket(cmd: cmdWakeUnlock, p1: dismissKeyguard ? 0 : 1, p2: 0, p3: 0)
+    }
+
+    func sendTypeSecret(_ secret: String) {
+        guard !secret.isEmpty else { return }
+        sendTextPacket(cmd: cmdTypeSecret, text: secret)
+    }
+
     func sendAudioSyncOffset(syncDelayMs: Int) {
         let d = UInt32(max(0, min(150, syncDelayMs)))
         sendPacket(cmd: cmdSetAudioSyncOffset, p1: d, p2: 0, p3: 0)
@@ -2768,6 +2798,8 @@ private final class VideoCanvasView: NSView {
     private var trackingArea: NSTrackingArea?
     private var isDragging = false
     private var isCtrlPinching = false
+    private var lastNormX = 32768
+    private var lastNormY = 32768
     private var trackpadPinchActive = false
     private var trackpadPinchAnchor: (Int, Int) = (32768, 32768)
     private var trackpadPinchSpread: CGFloat = 0.14
@@ -2918,7 +2950,9 @@ private final class VideoCanvasView: NSView {
         } else {
             isDragging = true
             isCtrlPinching = false
-            onPointerEvent?(cmdDown, mapped.nx, mapped.ny)
+            lastNormX = max(0, min(65535, mapped.nx))
+            lastNormY = max(0, min(65535, mapped.ny))
+            onPointerEvent?(cmdDown, lastNormX, lastNormY)
         }
     }
 
@@ -2930,7 +2964,9 @@ private final class VideoCanvasView: NSView {
             updatePinchDots(nx0: mapped.nx, ny0: mapped.ny, nx1: nx1, ny1: ny1, visible: true)
             onPinchEvent?(cmdPinchMove, mapped.nx, mapped.ny, nx1, ny1)
         } else if isDragging {
-            onPointerEvent?(cmdMove, mapped.nx, mapped.ny)
+            lastNormX = max(0, min(65535, mapped.nx))
+            lastNormY = max(0, min(65535, mapped.ny))
+            onPointerEvent?(cmdMove, lastNormX, lastNormY)
         }
     }
 
@@ -2944,7 +2980,9 @@ private final class VideoCanvasView: NSView {
             onPinchEvent?(cmdPinchUp, mapped.nx, mapped.ny, nx1, ny1)
         } else if isDragging {
             isDragging = false
-            onPointerEvent?(cmdUp, mapped.nx, mapped.ny)
+            let ux = mapped.inside ? max(0, min(65535, mapped.nx)) : lastNormX
+            let uy = mapped.inside ? max(0, min(65535, mapped.ny)) : lastNormY
+            onPointerEvent?(cmdUp, ux, uy)
         }
     }
 
@@ -2999,6 +3037,9 @@ private final class VideoCanvasView: NSView {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder is NSTextView {
+            return super.performKeyEquivalent(with: event)
+        }
         if window?.isKeyWindow == true, let handler = onKeyEquivalent, handler(event) {
             return true
         }
@@ -3006,6 +3047,10 @@ private final class VideoCanvasView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if window?.firstResponder is NSTextView {
+            super.keyDown(with: event)
+            return
+        }
         onKeyEvent?(event)
     }
 
@@ -3870,6 +3915,326 @@ private final class MirrorSettingsPopoverController: NSViewController {
     }
 }
 
+private final class FlippedSecureCanvasView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+private final class SecureUiOverlayView: NSView {
+    var onNodeClick: ((SecureUiNode, SecureUiSnapshot) -> Void)?
+    var onSubmitSecretAgent: ((Int, String, Bool) -> Void)?
+    var onSubmitSecretKeys: ((String) -> Void)?
+    var onGlobalAction: ((Int) -> Void)?
+    var onRefreshRequested: (() -> Void)?
+    var onWakeUnlockRequested: (() -> Void)?
+    var onCloseRequested: (() -> Void)?
+
+    private let titleLabel = NSTextField(labelWithString: "Màn hình bảo mật (Accessibility Bridge)")
+    private let hintLabel = NSTextField(wrappingLabelWithString: "Android ẩn hình FLAG_SECURE khi không root. Nếu hiện hộp thoại vân tay/khuôn mặt hãy bấm 'Use PIN' / 'Dùng mã PIN' bên dưới.")
+    private let canvasHost = NSView()
+    private let proportionalCanvas = FlippedSecureCanvasView()
+    private let secretField = NSSecureTextField()
+
+    private var currentSnapshot: SecureUiSnapshot?
+    private var renderedNodes: [SecureUiNode] = []
+    private var selectedInputNodeId: Int = -1
+    private var canvasWidthConstraint: NSLayoutConstraint?
+    private var canvasHeightConstraint: NSLayoutConstraint?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(srgbRed: 0.04, green: 0.06, blue: 0.09, alpha: 0.96).cgColor
+        layer?.cornerRadius = 14
+        layer?.borderWidth = 1.2
+        layer?.borderColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.55).cgColor
+
+        let header = NSStackView()
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 6
+        header.translatesAutoresizingMaskIntoConstraints = false
+
+        let shieldImg = NSImageView(image: SvgIcons.image("shield", size: 15, tint: .systemCyan))
+        shieldImg.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            shieldImg.widthAnchor.constraint(equalToConstant: 16),
+            shieldImg.heightAnchor.constraint(equalToConstant: 16),
+        ])
+
+        titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .bold)
+        titleLabel.textColor = .white
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let refreshBtn = makeFlatBtn(icon: "refresh-cw", title: "", tint: .systemCyan, action: #selector(onRefreshTapped))
+        let closeBtn = makeFlatBtn(icon: "x", title: "", tint: NSColor.white.withAlphaComponent(0.75), action: #selector(onCloseTapped))
+
+        header.addArrangedSubview(shieldImg)
+        header.addArrangedSubview(titleLabel)
+        header.addArrangedSubview(NSView())
+        header.addArrangedSubview(refreshBtn)
+        header.addArrangedSubview(closeBtn)
+
+        hintLabel.font = NSFont.systemFont(ofSize: 10.5)
+        hintLabel.textColor = NSColor(srgbRed: 0.58, green: 0.64, blue: 0.72, alpha: 1.0)
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        canvasHost.wantsLayer = true
+        canvasHost.translatesAutoresizingMaskIntoConstraints = false
+
+        proportionalCanvas.wantsLayer = true
+        proportionalCanvas.layer?.backgroundColor = NSColor(srgbRed: 0.06, green: 0.09, blue: 0.13, alpha: 1.0).cgColor
+        proportionalCanvas.layer?.cornerRadius = 10
+        proportionalCanvas.layer?.borderWidth = 1
+        proportionalCanvas.layer?.borderColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.25).cgColor
+        proportionalCanvas.translatesAutoresizingMaskIntoConstraints = false
+        canvasHost.addSubview(proportionalCanvas)
+
+        let cw = proportionalCanvas.widthAnchor.constraint(equalToConstant: 260)
+        let ch = proportionalCanvas.heightAnchor.constraint(equalToConstant: 360)
+        canvasWidthConstraint = cw
+        canvasHeightConstraint = ch
+        NSLayoutConstraint.activate([
+            proportionalCanvas.centerXAnchor.constraint(equalTo: canvasHost.centerXAnchor),
+            proportionalCanvas.centerYAnchor.constraint(equalTo: canvasHost.centerYAnchor),
+            cw,
+            ch,
+        ])
+
+        let quickRow = NSStackView()
+        quickRow.orientation = .horizontal
+        quickRow.spacing = 6
+        quickRow.translatesAutoresizingMaskIntoConstraints = false
+        let wakeBtn = makePillBtn(icon: "lock", title: "Mở khóa", fill: NSColor(srgbRed: 0.06, green: 0.46, blue: 0.43, alpha: 1.0), action: #selector(onWakeTapped))
+        let backBtn = makePillBtn(icon: "arrow-left", title: "Quay lại", fill: NSColor(srgbRed: 0.14, green: 0.18, blue: 0.25, alpha: 1.0), action: #selector(onGlobalBackTapped))
+        quickRow.addArrangedSubview(wakeBtn)
+        quickRow.addArrangedSubview(backBtn)
+        quickRow.addArrangedSubview(NSView())
+
+        secretField.placeholderString = "PIN / Mật khẩu (ẩn cục bộ)..."
+        secretField.font = NSFont.systemFont(ofSize: 12.5)
+        secretField.target = self
+        secretField.action = #selector(onSendAgentTapped)
+        secretField.translatesAutoresizingMaskIntoConstraints = false
+
+        let sendAgentBtn = makePillBtn(icon: "key", title: "Gửi Agent", fill: NSColor(srgbRed: 0.15, green: 0.39, blue: 0.92, alpha: 1.0), action: #selector(onSendAgentTapped))
+        let sendKeysBtn = makePillBtn(icon: "keyboard", title: "Phím cứng", fill: NSColor(srgbRed: 0.20, green: 0.25, blue: 0.33, alpha: 1.0), action: #selector(onSendKeysTapped))
+
+        let inputRow = NSStackView(views: [secretField, sendAgentBtn, sendKeysBtn])
+        inputRow.orientation = .horizontal
+        inputRow.alignment = .centerY
+        inputRow.spacing = 6
+        inputRow.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(header)
+        addSubview(hintLabel)
+        addSubview(canvasHost)
+        addSubview(quickRow)
+        addSubview(inputRow)
+
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+
+            hintLabel.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 4),
+            hintLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            hintLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+
+            canvasHost.topAnchor.constraint(equalTo: hintLabel.bottomAnchor, constant: 8),
+            canvasHost.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            canvasHost.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            canvasHost.bottomAnchor.constraint(equalTo: quickRow.topAnchor, constant: -8),
+
+            quickRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            quickRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            quickRow.bottomAnchor.constraint(equalTo: inputRow.topAnchor, constant: -6),
+
+            inputRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            inputRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            inputRow.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        relayoutNodes()
+    }
+
+    func updateSnapshot(_ snap: SecureUiSnapshot?) {
+        currentSnapshot = snap
+        if let s = snap {
+            let tag = s.secure ? "FLAG_SECURE" : (s.locked ? "Màn hình khóa" : "Inspector")
+            let ttl = !s.title.isEmpty ? s.title : (!s.pkg.isEmpty ? s.pkg : "Thiết bị gốc")
+            titleLabel.stringValue = "\(tag) • \(ttl) (\(s.nodes.count))"
+            if let focused = s.nodes.first(where: { $0.e && $0.f }) {
+                selectedInputNodeId = focused.id
+            }
+        } else {
+            titleLabel.stringValue = "Màn hình bảo mật (Đang đồng bộ...)"
+        }
+        relayoutNodes()
+    }
+
+    func focusSecretFieldIfShown() {
+        guard !isHidden else { return }
+        window?.makeFirstResponder(secretField)
+    }
+
+    private func relayoutNodes() {
+        for sub in proportionalCanvas.subviews {
+            sub.removeFromSuperview()
+        }
+        renderedNodes = []
+
+        let hostW = max(120, canvasHost.bounds.width - 8)
+        let hostH = max(140, canvasHost.bounds.height - 8)
+
+        guard let snap = currentSnapshot else {
+            canvasWidthConstraint?.constant = hostW
+            canvasHeightConstraint?.constant = hostH
+            addCenteredStatusLabel("Đang đợi Omni Agent gửi cây giao diện qua :5567...")
+            return
+        }
+
+        let aspect = CGFloat(max(1, snap.w)) / CGFloat(max(1, snap.h))
+        var boxW = hostW
+        var boxH = boxW / max(0.25, aspect)
+        if boxH > hostH {
+            boxH = hostH
+            boxW = boxH * aspect
+        }
+        boxW = max(120, boxW)
+        boxH = max(140, boxH)
+        canvasWidthConstraint?.constant = boxW
+        canvasHeightConstraint?.constant = boxH
+
+        if snap.nodes.isEmpty {
+            addCenteredStatusLabel("Chưa có node tương tác.\nBấm Làm mới hoặc kiểm tra Accessibility trên Omni Agent.")
+            return
+        }
+
+        let sx = boxW / CGFloat(max(1, snap.w))
+        let sy = boxH / CGFloat(max(1, snap.h))
+        for node in snap.nodes {
+            let lRaw = CGFloat(node.b.count > 0 ? node.b[0] : 0) * sx
+            let tRaw = CGFloat(node.b.count > 1 ? node.b[1] : 0) * sy
+            let rRaw = CGFloat(node.b.count > 2 ? node.b[2] : 100) * sx
+            let bRaw = CGFloat(node.b.count > 3 ? node.b[3] : 60) * sy
+
+            let l = max(0, min(boxW - 18, lRaw))
+            let t = max(0, min(boxH - 16, tRaw))
+            let r = max(l + 24, min(boxW, rRaw))
+            let b = max(t + 20, min(boxH, bRaw))
+            let frame = CGRect(x: l, y: t, width: r - l, height: b - t)
+
+            let isInput = node.e || node.k == "password" || node.k == "input"
+            let interactive = node.c || isInput || node.k == "button" || node.k == "switch" || node.k == "check"
+            let label = node.displayLabel
+
+            if interactive {
+                let tag = renderedNodes.count
+                renderedNodes.append(node)
+                let btn = NSButton(title: isInput ? "[] \(label)" : label, target: self, action: #selector(onCanvasNodeTapped(_:)))
+                btn.tag = tag
+                btn.isBordered = false
+                btn.wantsLayer = true
+                btn.layer?.cornerRadius = 6
+                btn.layer?.borderWidth = 1
+                if isInput {
+                    btn.layer?.backgroundColor = NSColor(srgbRed: 0.09, green: 0.13, blue: 0.22, alpha: 0.92).cgColor
+                    btn.layer?.borderColor = (node.f || node.id == selectedInputNodeId)
+                        ? NSColor.systemCyan.cgColor
+                        : NSColor.gray.withAlphaComponent(0.55).cgColor
+                } else if node.ck {
+                    btn.layer?.backgroundColor = NSColor(srgbRed: 0.06, green: 0.30, blue: 0.27, alpha: 0.92).cgColor
+                    btn.layer?.borderColor = NSColor.systemTeal.cgColor
+                } else {
+                    btn.layer?.backgroundColor = NSColor(srgbRed: 0.12, green: 0.16, blue: 0.23, alpha: 0.92).cgColor
+                    btn.layer?.borderColor = NSColor(srgbRed: 0.28, green: 0.33, blue: 0.41, alpha: 0.85).cgColor
+                }
+                btn.contentTintColor = .white
+                btn.font = NSFont.systemFont(ofSize: frame.width < 64 ? 10.5 : 11.5, weight: .semibold)
+                btn.frame = frame
+                proportionalCanvas.addSubview(btn)
+            } else if !label.isEmpty {
+                let lbl = NSTextField(labelWithString: label)
+                lbl.textColor = NSColor(srgbRed: 0.80, green: 0.84, blue: 0.88, alpha: 1.0)
+                lbl.font = NSFont.systemFont(ofSize: 11)
+                lbl.lineBreakMode = .byTruncatingTail
+                lbl.frame = frame
+                proportionalCanvas.addSubview(lbl)
+            }
+        }
+    }
+
+    private func addCenteredStatusLabel(_ text: String) {
+        let lbl = NSTextField(wrappingLabelWithString: text)
+        lbl.alignment = .center
+        lbl.textColor = NSColor(srgbRed: 0.58, green: 0.64, blue: 0.72, alpha: 1.0)
+        lbl.font = NSFont.systemFont(ofSize: 12)
+        lbl.frame = CGRect(x: 16, y: 80, width: max(80, (canvasWidthConstraint?.constant ?? 220) - 32), height: 80)
+        proportionalCanvas.addSubview(lbl)
+    }
+
+    private func makeFlatBtn(icon: String, title: String, tint: NSColor, action: Selector) -> NSButton {
+        let b = NSButton(title: title, target: self, action: action)
+        b.isBordered = false
+        b.image = SvgIcons.image(icon, size: 14, tint: tint)
+        b.contentTintColor = tint
+        b.translatesAutoresizingMaskIntoConstraints = false
+        return b
+    }
+
+    private func makePillBtn(icon: String, title: String, fill: NSColor, action: Selector) -> NSButton {
+        let b = NSButton(title: " \(title)", target: self, action: action)
+        b.isBordered = false
+        b.wantsLayer = true
+        b.layer?.backgroundColor = fill.cgColor
+        b.layer?.cornerRadius = 8
+        b.contentTintColor = .white
+        b.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        b.image = SvgIcons.image(icon, size: 12.5, tint: .white)
+        b.imagePosition = .imageLeading
+        b.translatesAutoresizingMaskIntoConstraints = false
+        b.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        return b
+    }
+
+    @objc private func onCanvasNodeTapped(_ sender: NSButton) {
+        guard sender.tag >= 0, sender.tag < renderedNodes.count, let snap = currentSnapshot else { return }
+        let node = renderedNodes[sender.tag]
+        if node.e || node.k == "password" || node.k == "input" {
+            selectedInputNodeId = node.id
+            window?.makeFirstResponder(secretField)
+        }
+        onNodeClick?(node, snap)
+    }
+
+    @objc private func onSendAgentTapped() {
+        let val = secretField.stringValue
+        guard !val.isEmpty else { return }
+        secretField.stringValue = ""
+        onSubmitSecretAgent?(selectedInputNodeId, val, true)
+    }
+
+    @objc private func onSendKeysTapped() {
+        let val = secretField.stringValue
+        guard !val.isEmpty else { return }
+        secretField.stringValue = ""
+        onSubmitSecretKeys?(val + "\n")
+    }
+
+    @objc private func onWakeTapped() { onWakeUnlockRequested?() }
+    @objc private func onGlobalBackTapped() { onGlobalAction?(1) }
+    @objc private func onRefreshTapped() { onRefreshRequested?() }
+    @objc private func onCloseTapped() { onCloseRequested?() }
+}
+
 // MARK: - Mirror Window Controller (UDP Wi-Fi + USB Native LMAX + Wi-Fi TCP + Multicast 1->N)
 
 final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDelegate {
@@ -3893,6 +4258,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     private var toastHideWorkItem: DispatchWorkItem?
     private var telemetryLabel: NSTextField!
     private var healthPillLabel: NSTextField!
+    private var lockBtn: NSButton!
+    private var secureUiBtn: NSButton!
     private var backBtn: NSButton!
     private var homeBtn: NSButton!
     private var recentBtn: NSButton!
@@ -3901,6 +4268,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     private var settingsBtn: NSButton!
     private var floatBtn: NSButton!
     private var fullScreenBtn: NSButton!
+    private var unlockPillBtn: NSButton!
+    private var secureUiOverlay: SecureUiOverlayView!
 
     private var audioPopover: NSPopover?
     private var audioPopoverVC: AudioControlPopoverController?
@@ -3913,6 +4282,9 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     private var isToolbarFadedOut = false
     private var isPointerInVideoViewport = false
     private var latestDeviceHealth: RemoteDeviceHealth?
+    private var latestSecureUi: SecureUiSnapshot?
+    private var secureUiPinned = false
+    private var lastHealthSensitive = false
     private var lastHapticPulseNs: UInt64 = 0
     private var pendingLaunchPackage: String?
     private var pendingLaunchNotifKey: String?
@@ -3977,6 +4349,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     var onControlReady: (() -> Void)?
     var onClipboardSynced: ((String) -> Void)?
     var onRemoteClipboardForContinuity: ((String) -> Void)?
+    var onSendSecureUiAction: ((String, String, Int, Double, Double, Bool, Int, String) -> Void)?
     var onPong: ((UInt32) -> Void)?
     var onPreferencesUpdated: ((MirrorPreferences) -> Void)?
     var onForwardDroppedFilesToContinuity: (([URL], String) -> Bool)?
@@ -4472,6 +4845,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         healthPillLabel.isHidden = true
         healthPillLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        lockBtn = makeHUDSvgButton("lock", tooltip: "Đánh thức & Mở khóa (⌘U)", action: #selector(onWakeUnlockClicked))
+        secureUiBtn = makeHUDSvgButton("shield", tooltip: "Màn hình bảo mật (FLAG_SECURE Accessibility)", action: #selector(onToggleSecureUiClicked))
         backBtn = makeHUDIconButton("chevron.left", tooltip: "Back (Chuột phải / ⌘B)", action: #selector(onBackClicked))
         homeBtn = makeHUDIconButton("circle", tooltip: "Home (⌘H)", action: #selector(onHomeClicked))
         recentBtn = makeHUDIconButton("square.on.square", tooltip: "Đa nhiệm (⌘S)", action: #selector(onRecentsClicked))
@@ -4490,13 +4865,13 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         )
 
         if watchOnlyMulticast {
-            for b in [backBtn, homeBtn, recentBtn] {
+            for b in [lockBtn, secureUiBtn, backBtn, homeBtn, recentBtn] {
                 b?.isHidden = true
             }
         }
 
         let btnStack = NSStackView(views: [
-            backBtn, homeBtn, recentBtn, audioBtn, rotateBtn, settingsBtn, floatBtn, fullScreenBtn
+            lockBtn, secureUiBtn, backBtn, homeBtn, recentBtn, audioBtn, rotateBtn, settingsBtn, floatBtn, fullScreenBtn
         ])
         btnStack.orientation = .horizontal
         btnStack.alignment = .centerY
@@ -4515,8 +4890,57 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         toastView = ToastView(frame: .zero)
         toastView.translatesAutoresizingMaskIntoConstraints = false
 
+        unlockPillBtn = NSButton(title: " Đánh thức & Mở khóa", target: self, action: #selector(onWakeUnlockClicked))
+        unlockPillBtn.isBordered = false
+        unlockPillBtn.wantsLayer = true
+        unlockPillBtn.layer?.backgroundColor = NSColor(srgbRed: 0.06, green: 0.46, blue: 0.43, alpha: 0.94).cgColor
+        unlockPillBtn.layer?.cornerRadius = 15
+        unlockPillBtn.layer?.borderWidth = 1
+        unlockPillBtn.layer?.borderColor = NSColor(srgbRed: 0.18, green: 0.83, blue: 0.75, alpha: 0.75).cgColor
+        unlockPillBtn.contentTintColor = .white
+        unlockPillBtn.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        unlockPillBtn.image = SvgIcons.image("lock", size: 13, tint: .white)
+        unlockPillBtn.imagePosition = .imageLeading
+        unlockPillBtn.isHidden = true
+        unlockPillBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        secureUiOverlay = SecureUiOverlayView(frame: .zero)
+        secureUiOverlay.isHidden = true
+        secureUiOverlay.translatesAutoresizingMaskIntoConstraints = false
+        secureUiOverlay.onNodeClick = { [weak self] node, snap in
+            guard let self else { return }
+            let cx = Double(node.b.count > 2 ? (node.b[0] + node.b[2]) : 0) * 0.5 / Double(max(1, snap.w))
+            let cy = Double(node.b.count > 3 ? (node.b[1] + node.b[3]) : 0) * 0.5 / Double(max(1, snap.h))
+            self.dispatchSecureUiAction(action: "click", nodeId: node.id, nx: cx, ny: cy, submit: false, globalAction: 0, secret: "")
+        }
+        secureUiOverlay.onSubmitSecretAgent = { [weak self] nodeId, secret, submit in
+            self?.dispatchSecureUiAction(action: "set_text", nodeId: nodeId, nx: -1.0, ny: -1.0, submit: submit, globalAction: 0, secret: secret)
+        }
+        secureUiOverlay.onSubmitSecretKeys = { [weak self] secret in
+            self?.ctrlClient?.sendTypeSecret(secret)
+        }
+        secureUiOverlay.onGlobalAction = { [weak self] gAct in
+            self?.dispatchSecureUiAction(action: "global", nodeId: -1, nx: -1.0, ny: -1.0, submit: false, globalAction: gAct, secret: "")
+        }
+        secureUiOverlay.onRefreshRequested = { [weak self] in
+            self?.dispatchSecureUiAction(action: "refresh", nodeId: -1, nx: -1.0, ny: -1.0, submit: false, globalAction: 0, secret: "")
+        }
+        secureUiOverlay.onWakeUnlockRequested = { [weak self] in
+            self?.triggerWakeUnlock()
+        }
+        secureUiOverlay.onCloseRequested = { [weak self] in
+            guard let self else { return }
+            self.secureUiPinned = false
+            self.secureUiOverlay.isHidden = true
+            self.window?.makeFirstResponder(self.canvas)
+            self.refreshLockStateUi()
+            self.refreshToolbarIcons()
+        }
+
         chassis.addSubview(toolbar)
         chassis.addSubview(canvas)
+        chassis.addSubview(secureUiOverlay)
+        chassis.addSubview(unlockPillBtn)
         chassis.addSubview(toastView)
 
         toolbarHeightConstraint = toolbar.heightAnchor.constraint(equalToConstant: topBarHeight)
@@ -4548,6 +4972,15 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             toastView.centerXAnchor.constraint(equalTo: chassis.centerXAnchor),
             toastView.bottomAnchor.constraint(equalTo: chassis.bottomAnchor, constant: -24),
             toastView.widthAnchor.constraint(lessThanOrEqualTo: chassis.widthAnchor, constant: -32),
+
+            unlockPillBtn.topAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: 12),
+            unlockPillBtn.centerXAnchor.constraint(equalTo: chassis.centerXAnchor),
+            unlockPillBtn.heightAnchor.constraint(equalToConstant: 30),
+
+            secureUiOverlay.topAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: 10),
+            secureUiOverlay.bottomAnchor.constraint(equalTo: chassis.bottomAnchor, constant: -10),
+            secureUiOverlay.leadingAnchor.constraint(equalTo: chassis.leadingAnchor, constant: 10),
+            secureUiOverlay.trailingAnchor.constraint(equalTo: chassis.trailingAnchor, constant: -10),
         ])
 
         refreshToolbarIcons()
@@ -4650,6 +5083,19 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         return btn
     }
 
+    private func makeHUDSvgButton(_ iconName: String, tooltip: String, action: Selector) -> NSButton {
+        let btn = NSButton()
+        btn.bezelStyle = .recessed
+        btn.isBordered = false
+        btn.image = SvgIcons.image(iconName, size: 13.5, tint: NSColor.white.withAlphaComponent(0.85))
+        btn.toolTip = tooltip
+        btn.target = self
+        btn.action = action
+        btn.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        btn.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        return btn
+    }
+
     private func refreshToolbarIcons() {
         if watchOnlyMulticast {
             if localAudioMuted {
@@ -4696,6 +5142,14 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         } else {
             settingsBtn?.contentTintColor = NSColor.white.withAlphaComponent(0.85)
         }
+
+        let lockNeedsAttn = latestDeviceHealth.map { $0.keyguardLocked || !$0.interactive } ?? false
+        let lockTint: NSColor = lockNeedsAttn ? .systemTeal : NSColor.white.withAlphaComponent(0.85)
+        lockBtn?.image = SvgIcons.image("lock", size: 13.5, tint: lockTint)
+
+        let secActive = secureUiPinned || (latestDeviceHealth?.secureScreen == true) || (latestSecureUi?.secure == true)
+        let secTint: NSColor = secActive ? .systemCyan : NSColor.white.withAlphaComponent(0.85)
+        secureUiBtn?.image = SvgIcons.image("shield", size: 13.5, tint: secTint)
     }
 
     private func wireCanvasEvents() {
@@ -4744,6 +5198,12 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         case "r":
             onQuickRotateShortcut()
             return true
+        case "u":
+            if !watchOnlyMulticast {
+                triggerWakeUnlock()
+                return true
+            }
+            return false
         case "g", "0":
             resetWindowToDefaultSize()
             return true
@@ -5263,10 +5723,81 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
                 textColor: pillColor
             )
             let chgLabel = health.isCharging ? "Đang sạc" : "Pin"
-            pill.toolTip = "Pin: \(health.batteryPct)% (\(chgLabel)) • Nhiệt độ: \(String(format: "%.1f°C", health.tempCelsius)) • RAM trống: \(health.freeRamMb) MB • Wi-Fi: \(health.wifiRssi) dBm (mức \(health.signalLevel)/4) • Android API \(health.androidSdk)"
+            let secTag = health.secureScreen ? " • FLAG_SECURE" : (health.keyguardLocked ? " • Đang khóa" : (!health.interactive ? " • Đang ngủ" : ""))
+            pill.toolTip = "Pin: \(health.batteryPct)% (\(chgLabel)) • Nhiệt độ: \(String(format: "%.1f°C", health.tempCelsius)) • RAM trống: \(health.freeRamMb) MB • Wi-Fi: \(health.wifiRssi) dBm (mức \(health.signalLevel)/4) • Android API \(health.androidSdk)\(secTag)"
             pill.isHidden = false
         }
+        let sensitive = health.keyguardLocked || health.secureScreen
+        if sensitive && !lastHealthSensitive && !watchOnlyMulticast {
+            dispatchSecureUiAction(action: "refresh", nodeId: -1, nx: -1.0, ny: -1.0, submit: false, globalAction: 0, secret: "")
+        }
+        lastHealthSensitive = sensitive
+        refreshLockStateUi()
+        refreshToolbarIcons()
         refreshSettingsPopover()
+    }
+
+    func handleSecureUiUpdate(_ snapshot: SecureUiSnapshot) {
+        latestSecureUi = snapshot
+        secureUiOverlay?.updateSnapshot(snapshot)
+        if !watchOnlyMulticast && (snapshot.secure || secureUiPinned) {
+            secureUiOverlay?.isHidden = false
+        } else if !secureUiPinned {
+            secureUiOverlay?.isHidden = true
+            window?.makeFirstResponder(canvas)
+        }
+        refreshLockStateUi()
+        refreshToolbarIcons()
+    }
+
+    private func refreshLockStateUi() {
+        let shouldShowOverlay = !watchOnlyMulticast
+            && (secureUiPinned || (latestDeviceHealth?.secureScreen == true) || (latestSecureUi?.secure == true))
+        secureUiOverlay?.isHidden = !shouldShowOverlay
+        let showPill = !watchOnlyMulticast
+            && !shouldShowOverlay
+            && (latestDeviceHealth.map { $0.keyguardLocked || !$0.interactive } ?? false)
+        if showPill, let h = latestDeviceHealth {
+            unlockPillBtn?.title = h.keyguardLocked ? " Đánh thức & Mở khóa" : " Đánh thức màn hình"
+        }
+        unlockPillBtn?.isHidden = !showPill
+    }
+
+    private func triggerWakeUnlock() {
+        ctrlClient?.sendWakeUnlock(dismissKeyguard: true)
+        dispatchSecureUiAction(action: "wake_unlock", nodeId: -1, nx: -1.0, ny: -1.0, submit: false, globalAction: 0, secret: "")
+        dispatchSecureUiAction(action: "refresh", nodeId: -1, nx: -1.0, ny: -1.0, submit: false, globalAction: 0, secret: "")
+        showToast("Đã gửi lệnh Đánh thức & Mở khóa tới \(device.model)", duration: 1.4)
+    }
+
+    private func dispatchSecureUiAction(
+        action: String,
+        nodeId: Int,
+        nx: Double,
+        ny: Double,
+        submit: Bool,
+        globalAction: Int,
+        secret: String
+    ) {
+        guard !watchOnlyMulticast else { return }
+        onSendSecureUiAction?(device.ip, action, nodeId, nx, ny, submit, globalAction, secret)
+    }
+
+    @objc private func onWakeUnlockClicked() {
+        triggerWakeUnlock()
+    }
+
+    @objc private func onToggleSecureUiClicked() {
+        secureUiPinned.toggle()
+        if secureUiPinned {
+            secureUiOverlay?.updateSnapshot(latestSecureUi)
+            dispatchSecureUiAction(action: "refresh", nodeId: -1, nx: -1.0, ny: -1.0, submit: false, globalAction: 0, secret: "")
+        }
+        refreshLockStateUi()
+        refreshToolbarIcons()
+        if secureUiPinned {
+            secureUiOverlay?.focusSecretFieldIfShown()
+        }
     }
 
     private func applyAudioConfig(

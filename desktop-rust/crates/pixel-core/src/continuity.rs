@@ -23,9 +23,12 @@ pub const KIND_NOTIF_REMOVE: u8 = 7;
 pub const KIND_NOTIF_ACTION: u8 = 8;
 pub const KIND_GPS_FIX: u8 = 9;
 pub const KIND_HAPTIC_EVENT: u8 = 10;
+pub const KIND_SECURE_UI: u8 = 11;
+pub const KIND_SECURE_UI_ACTION: u8 = 12;
 
 pub const MAX_CLIP_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
 pub const MAX_NOTIF_ICON_BYTES: u64 = 131_072;
+pub const MAX_SECURE_UI_LEN: u64 = 262_144;
 
 const PEER_TTL_MS: u128 = 15_000;
 const BEACON_INTERVAL_MS: u64 = 3_000;
@@ -124,6 +127,73 @@ pub struct ContinuityHaptic {
     pub intensity: u8,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecureUiNode {
+    #[serde(default)]
+    pub id: i32,
+    #[serde(default)]
+    pub k: String,
+    #[serde(default)]
+    pub t: String,
+    #[serde(default)]
+    pub h: String,
+    #[serde(default)]
+    pub r: String,
+    #[serde(default)]
+    pub f: bool,
+    #[serde(default)]
+    pub c: bool,
+    #[serde(default)]
+    pub e: bool,
+    #[serde(default)]
+    pub ck: bool,
+    #[serde(default)]
+    pub b: [i32; 4],
+}
+
+impl SecureUiNode {
+    pub fn display_label(&self) -> String {
+        if !self.t.is_empty() {
+            return self.t.clone();
+        }
+        if !self.h.is_empty() {
+            return self.h.clone();
+        }
+        if !self.r.is_empty() {
+            return self.r.clone();
+        }
+        format!("#{}", self.id)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecureUiSnapshot {
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub pkg: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default = "default_disp_w")]
+    pub w: i32,
+    #[serde(default = "default_disp_h")]
+    pub h: i32,
+    #[serde(default)]
+    pub seq: i64,
+    #[serde(default)]
+    pub nodes: Vec<SecureUiNode>,
+}
+
+fn default_disp_w() -> i32 {
+    1440
+}
+
+fn default_disp_h() -> i32 {
+    2960
+}
+
 #[derive(Debug, Clone)]
 pub enum ContinuityEvent {
     PeersChanged(Vec<PeerInfo>),
@@ -168,6 +238,11 @@ pub enum ContinuityEvent {
     HapticReceived {
         from_name: String,
         haptic: ContinuityHaptic,
+    },
+    SecureUiUpdated {
+        from_name: String,
+        from_ip: String,
+        snapshot: SecureUiSnapshot,
     },
 }
 
@@ -773,6 +848,41 @@ impl ContinuityPeer {
         send_frame_json(ip, port, KIND_PING, &meta, 0, &mut io::empty())
     }
 
+    pub fn send_secure_ui_action(
+        &self,
+        ip: &str,
+        port: u16,
+        action: &str,
+        node_id: i32,
+        nx: f64,
+        ny: f64,
+        submit: bool,
+        global_action: i32,
+        secret_text: &str,
+    ) -> io::Result<()> {
+        let payload = secret_text.as_bytes();
+        let meta = serde_json::json!({
+            "id": self.self_id,
+            "name": self.self_name,
+            "os": self.self_os,
+            "tcpPort": self.actual_tcp_port,
+            "action": action,
+            "nodeId": node_id,
+            "nx": nx,
+            "ny": ny,
+            "submit": submit,
+            "globalAction": global_action,
+        });
+        send_frame_json(
+            ip,
+            port,
+            KIND_SECURE_UI_ACTION,
+            &meta,
+            payload.len() as u64,
+            &mut &payload[..],
+        )
+    }
+
     pub fn download_dir(&self) -> &Path {
         &self.download_dir
     }
@@ -1034,6 +1144,26 @@ fn handle_incoming_tcp(
         }
         let haptic: ContinuityHaptic = serde_json::from_slice(&meta_bytes).unwrap_or_default();
         on_event(ContinuityEvent::HapticReceived { from_name, haptic });
+    } else if kind == KIND_SECURE_UI {
+        if data_len > 0 && data_len <= MAX_SECURE_UI_LEN {
+            let mut body = vec![0u8; data_len as usize];
+            stream.read_exact(&mut body)?;
+            if let Ok(mut snapshot) = serde_json::from_slice::<SecureUiSnapshot>(&body) {
+                if snapshot.w <= 0 {
+                    snapshot.w = 1440;
+                }
+                if snapshot.h <= 0 {
+                    snapshot.h = 2960;
+                }
+                on_event(ContinuityEvent::SecureUiUpdated {
+                    from_name,
+                    from_ip: peer_ip,
+                    snapshot,
+                });
+            }
+        } else if data_len > 0 {
+            drain_stream(&mut stream, data_len.min(1_048_576))?;
+        }
     } else if data_len > 0 && data_len <= 65_536 {
         drain_stream(&mut stream, data_len)?;
     }
@@ -1486,6 +1616,58 @@ mod tests {
             }
             other => panic!("Expected HapticReceived, got {other:?}"),
         }
+
+        // 9. KIND_SECURE_UI inbound + KIND_SECURE_UI_ACTION outbound wire verification
+        let ui_snap = SecureUiSnapshot {
+            secure: true,
+            locked: true,
+            pkg: "com.android.systemui".into(),
+            title: "Keyguard".into(),
+            w: 1440,
+            h: 2960,
+            seq: 9,
+            nodes: vec![SecureUiNode {
+                id: 0,
+                k: "password".into(),
+                t: "".into(),
+                h: "Enter PIN".into(),
+                r: "pinEntry".into(),
+                f: true,
+                c: true,
+                e: true,
+                ck: false,
+                b: [120, 400, 1320, 520],
+            }],
+        };
+        let ui_bytes = serde_json::to_vec(&ui_snap).unwrap();
+        let ui_meta = serde_json::json!({
+            "id": "agent_1",
+            "name": "Pixel 3 XL",
+            "os": "android",
+        });
+        send_frame_json(
+            "127.0.0.1",
+            b_port,
+            KIND_SECURE_UI,
+            &ui_meta,
+            ui_bytes.len() as u64,
+            &mut &ui_bytes[..],
+        )
+        .unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            ContinuityEvent::SecureUiUpdated {
+                from_name,
+                snapshot,
+                ..
+            } => {
+                assert_eq!(from_name, "Pixel 3 XL");
+                assert_eq!(snapshot, ui_snap);
+            }
+            other => panic!("Expected SecureUiUpdated, got {other:?}"),
+        }
+        peer_a
+            .send_secure_ui_action("127.0.0.1", b_port, "set_text", 0, 0.5, 0.25, true, 0, "4321")
+            .unwrap();
 
         // Confirm duplicate image was filtered and no stray events remain
         assert!(rx.try_recv().is_err());

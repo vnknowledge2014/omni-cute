@@ -12,8 +12,11 @@ import android.os.SystemClock;
 import android.view.Display;
 import android.view.Surface;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executor;
 
 public final class SurfaceControlCompat {
@@ -33,6 +36,7 @@ public final class SurfaceControlCompat {
     private static volatile boolean orientModified = false;
     private static volatile boolean forceIgnoreAppApplied = false;
     private static volatile boolean lastPowerModeOff = false;
+    private static volatile boolean virtualDisplaySecure = false;
 
     public static final class DisplayInfoData {
         public final int width;
@@ -230,6 +234,210 @@ public final class SurfaceControlCompat {
         return lastPowerModeOff;
     }
 
+    public static boolean isVirtualDisplaySecure() {
+        return virtualDisplaySecure;
+    }
+
+    public static boolean isInteractive() {
+        try {
+            FakeContext fc = FakeContext.get();
+            if (fc != null) {
+                android.os.PowerManager pm = (android.os.PowerManager) fc.getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    return pm.isInteractive();
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            IBinder binder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "power");
+            if (binder != null) {
+                Class<?> stubClass = Class.forName("android.os.IPowerManager$Stub");
+                Object ipm = stubClass.getMethod("asInterface", IBinder.class).invoke(null, binder);
+                if (ipm != null) {
+                    Object res = ipm.getClass().getMethod("isInteractive").invoke(ipm);
+                    if (res instanceof Boolean) {
+                        return (Boolean) res;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
+    public static boolean isKeyguardLocked() {
+        try {
+            FakeContext fc = FakeContext.get();
+            if (fc != null) {
+                android.app.KeyguardManager km = (android.app.KeyguardManager) fc.getSystemService(Context.KEYGUARD_SERVICE);
+                if (km != null) {
+                    return km.isKeyguardLocked();
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object wm = getWindowManagerInterface();
+            if (wm != null) {
+                Object res = wm.getClass().getMethod("isKeyguardLocked").invoke(wm);
+                if (res instanceof Boolean) {
+                    return (Boolean) res;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    public static boolean wakeDeviceAndPreservePanel(boolean keepPanelOff, InputInjector fallbackKeyInjector) {
+        if (isInteractive()) {
+            return false;
+        }
+        boolean woke = false;
+        try {
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            IBinder binder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "power");
+            if (binder != null) {
+                Class<?> stubClass = Class.forName("android.os.IPowerManager$Stub");
+                Object ipm = stubClass.getMethod("asInterface", IBinder.class).invoke(null, binder);
+                if (ipm != null) {
+                    long now = SystemClock.uptimeMillis();
+                    for (Method m : ipm.getClass().getMethods()) {
+                        if (!"wakeUp".equals(m.getName())) continue;
+                        Class<?>[] p = m.getParameterTypes();
+                        try {
+                            if (p.length == 4 && p[0] == long.class && p[1] == int.class && p[2] == String.class && p[3] == String.class) {
+                                m.invoke(ipm, now, 2, "omni-cute", FakeContext.PACKAGE_NAME);
+                                woke = true;
+                                break;
+                            } else if (p.length == 3 && p[0] == long.class && p[1] == String.class && p[2] == String.class) {
+                                m.invoke(ipm, now, "omni-cute", FakeContext.PACKAGE_NAME);
+                                woke = true;
+                                break;
+                            } else if (p.length == 5 && p[0] == long.class && p[1] == int.class && p[2] == String.class && p[3] == String.class) {
+                                m.invoke(ipm, now, 2, "omni-cute", FakeContext.PACKAGE_NAME, 0);
+                                woke = true;
+                                break;
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (!woke && fallbackKeyInjector != null) {
+            try {
+                fallbackKeyInjector.keyAction(224 /* KEYCODE_WAKEUP */, 2, 0);
+                woke = true;
+            } catch (Throwable ignored) {}
+        }
+        if (woke) {
+            try {
+                Thread.sleep(45L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (keepPanelOff) {
+                setDisplayPowerMode(POWER_MODE_OFF);
+            }
+        }
+        return woke;
+    }
+
+    public static void dismissKeyguardAsync() {
+        Thread t = new Thread(() -> {
+            try {
+                Object wm = getWindowManagerInterface();
+                if (wm != null) {
+                    for (Method m : wm.getClass().getMethods()) {
+                        if (!"dismissKeyguard".equals(m.getName())) continue;
+                        Class<?>[] p = m.getParameterTypes();
+                        Object[] args = new Object[p.length];
+                        m.invoke(wm, args);
+                        return;
+                    }
+                }
+            } catch (Throwable ignored) {}
+            execQuiet("wm", "dismiss-keyguard");
+        }, "dismiss-kg");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public static boolean detectVisibleSecureWindow() {
+        Process p = null;
+        try {
+            p = new ProcessBuilder("dumpsys", "window", "windows").redirectErrorStream(true).start();
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8), 4096)) {
+                String line;
+                String winName = "";
+                boolean hasSecureFlag = false;
+                boolean onScreen = false;
+                boolean visible = false;
+                boolean surfaceReady = false;
+                while ((line = br.readLine()) != null) {
+                    if (line.startsWith("  Window #")) {
+                        if (isRelevantSecureWindow(winName, hasSecureFlag, onScreen, visible, surfaceReady)) {
+                            return true;
+                        }
+                        winName = line;
+                        hasSecureFlag = false;
+                        onScreen = false;
+                        visible = false;
+                        surfaceReady = false;
+                        continue;
+                    }
+                    String trimmed = line.trim();
+                    if (trimmed.startsWith("fl=") && (hasFlagToken(trimmed, "SECURE") || hasFlagToken(trimmed, "FLAG_SECURE"))) {
+                        hasSecureFlag = true;
+                    } else if (trimmed.contains("isOnScreen=true")) {
+                        onScreen = true;
+                    } else if (trimmed.contains("isVisible=true")) {
+                        visible = true;
+                    } else if (trimmed.contains("mHasSurface=true")) {
+                        surfaceReady = true;
+                    }
+                }
+                if (isRelevantSecureWindow(winName, hasSecureFlag, onScreen, visible, surfaceReady)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (p != null) {
+                try { p.destroy(); } catch (Throwable ignored) {}
+            }
+        }
+        return false;
+    }
+
+    private static boolean isRelevantSecureWindow(
+            String winName, boolean hasSecureFlag, boolean onScreen, boolean visible, boolean surfaceReady) {
+        if (!hasSecureFlag || !(onScreen && (visible || surfaceReady))) {
+            return false;
+        }
+        if (winName == null || winName.isEmpty()) {
+            return false;
+        }
+        return !winName.contains("ScreenDecorOverlay")
+                && !winName.contains("NavigationBar")
+                && !winName.contains("StatusBar");
+    }
+
+    private static boolean hasFlagToken(String line, String token) {
+        int start = line.indexOf("fl=");
+        if (start < 0) return false;
+        int len = line.length();
+        int i = start + 3;
+        while (i < len) {
+            while (i < len && Character.isWhitespace(line.charAt(i))) i++;
+            int s = i;
+            while (i < len && !Character.isWhitespace(line.charAt(i))) i++;
+            if (i > s && token.equals(line.substring(s, i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static boolean isScreenOn() {
         if (lastPowerModeOff) {
             return false;
@@ -330,11 +538,16 @@ public final class SurfaceControlCompat {
         if (!hasSurfaceControlDisplayApi()) return null;
         try {
             IBinder display = null;
+            boolean secCreated = false;
             try {
                 display = (IBinder) createDisplayMethod.invoke(null, name, true);
+                if (display != null) {
+                    secCreated = true;
+                }
             } catch (Throwable ignored) {}
             if (display == null) {
                 display = (IBinder) createDisplayMethod.invoke(null, name, false);
+                secCreated = false;
             }
             if (display == null) return null;
 
@@ -346,6 +559,7 @@ public final class SurfaceControlCompat {
             } finally {
                 closeTransactionMethod.invoke(null);
             }
+            virtualDisplaySecure = secCreated && (android.os.Process.myUid() == 0 || Build.VERSION.SDK_INT <= 30);
             return new VirtualDisplayHandle(display, null);
         } catch (Throwable t) {
             System.err.println("SurfaceControl.createDisplay fallback needed: " + t);
@@ -359,6 +573,7 @@ public final class SurfaceControlCompat {
         int height = Math.max(16, dstRect != null ? dstRect.height() : 1280);
         int dpi = Math.max(120, getDisplayDensityDpi());
         int[] flagCandidates = new int[]{
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE | DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC | DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC | DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
@@ -381,6 +596,7 @@ public final class SurfaceControlCompat {
 
                     VirtualDisplay vd = invokeDmgCreateVirtualDisplay(ctx, cfg);
                     if (vd != null) {
+                        virtualDisplaySecure = (flags & DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE) != 0;
                         return new VirtualDisplayHandle(null, vd);
                     }
                 } catch (Throwable t) {
@@ -398,6 +614,7 @@ public final class SurfaceControlCompat {
                         try {
                             VirtualDisplay vd = dm.createVirtualDisplay(name, width, height, dpi, surface, flags);
                             if (vd != null) {
+                                virtualDisplaySecure = (flags & DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE) != 0;
                                 return new VirtualDisplayHandle(null, vd);
                             }
                         } catch (Throwable ignored) {}

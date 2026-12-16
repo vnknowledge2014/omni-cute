@@ -166,6 +166,9 @@ public final class ControlClient {
         public final boolean screenOn;
         public final int androidSdk;
         public final int freeRamMb;
+        public final boolean keyguardLocked;
+        public final boolean secureScreen;
+        public final boolean interactive;
 
         public DeviceHealth(
                 int batteryPct,
@@ -177,6 +180,22 @@ public final class ControlClient {
                 int androidSdk,
                 int freeRamMb
         ) {
+            this(batteryPct, charging, tempTenthsC, wifiRssi, signalLevel, screenOn, androidSdk, freeRamMb, false, false, screenOn);
+        }
+
+        public DeviceHealth(
+                int batteryPct,
+                boolean charging,
+                int tempTenthsC,
+                int wifiRssi,
+                int signalLevel,
+                boolean screenOn,
+                int androidSdk,
+                int freeRamMb,
+                boolean keyguardLocked,
+                boolean secureScreen,
+                boolean interactive
+        ) {
             this.batteryPct = batteryPct;
             this.charging = charging;
             this.tempTenthsC = tempTenthsC;
@@ -185,6 +204,9 @@ public final class ControlClient {
             this.screenOn = screenOn;
             this.androidSdk = androidSdk;
             this.freeRamMb = freeRamMb;
+            this.keyguardLocked = keyguardLocked;
+            this.secureScreen = secureScreen;
+            this.interactive = interactive;
         }
 
         public float tempCelsius() {
@@ -198,8 +220,11 @@ public final class ControlClient {
             int rssi = (byte) (w1 & 0xFF);
             int sig = (w1 >>> 8) & 0x0F;
             boolean scrOn = ((w1 >>> 12) & 0x01) != 0;
+            boolean keyguard = ((w1 >>> 13) & 0x01) != 0;
+            boolean secure = ((w1 >>> 14) & 0x01) != 0;
+            boolean inter = ((w1 >>> 15) & 0x01) != 0;
             int sdk = (w1 >>> 16) & 0xFF;
-            return new DeviceHealth(batt, charging, tempTenths, rssi, sig, scrOn, sdk, w2);
+            return new DeviceHealth(batt, charging, tempTenths, rssi, sig, scrOn, sdk, w2, keyguard, secure, inter);
         }
     }
 
@@ -350,6 +375,14 @@ public final class ControlClient {
 
     public void sendCommitText(String text) {
         sendTextCommand(ControlEventRing.CMD_COMMIT_TEXT, text);
+    }
+
+    public void sendWakeUnlock(boolean dismissKeyguard) {
+        enqueue(ControlEventRing.CMD_WAKE_UNLOCK, dismissKeyguard ? 0 : 1, 0, 0, null);
+    }
+
+    public void sendTypeSecret(String secret) {
+        sendTextCommand(ControlEventRing.CMD_TYPE_SECRET, secret);
     }
 
     public void sendAudioConfig(int mediaMode, int callMode, int syncDelayMs, int flags) {

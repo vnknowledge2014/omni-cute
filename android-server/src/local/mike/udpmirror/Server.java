@@ -43,6 +43,7 @@ public final class Server {
     private static final int AGENT_MAGIC_OGPS = 0x4F475053; // "OGPS"
     private static final int AGENT_MAGIC_OOPN = 0x4F4F504E; // "OOPN"
     private static final int AGENT_MAGIC_ODIS = 0x4F444953; // "ODIS"
+    private static final int AGENT_MAGIC_OSEC = 0x4F534543; // "OSEC"
 
     private static final int CMD_DOWN = 1;
     private static final int CMD_MOVE = 2;
@@ -73,6 +74,8 @@ public final class Server {
     private static final int CMD_LAUNCH_PACKAGE = 27;
     private static final int CMD_DISMISS_NOTIF = 29;
     private static final int CMD_COMMIT_TEXT = 30;
+    private static final int CMD_WAKE_UNLOCK = 31;
+    private static final int CMD_TYPE_SECRET = 32;
 
     private static final int DEFAULT_MCAST_GROUP_BE = 0xEFFF2A01; // 239.255.42.1
     private static final int DEFAULT_MCAST_VIDEO_PORT = 5600;
@@ -110,6 +113,14 @@ public final class Server {
     private static volatile DatagramSocket activeAgentRelaySocket = null;
     private static volatile InetAddress loopbackAddr = null;
     private static final AtomicBoolean cleanupRan = new AtomicBoolean(false);
+    private static final AtomicBoolean desiredPanelOff = new AtomicBoolean(false);
+    private static final AtomicBoolean cachedKeyguardLocked = new AtomicBoolean(false);
+    private static final AtomicBoolean cachedSecureScreen = new AtomicBoolean(false);
+    private static final AtomicBoolean cachedInteractive = new AtomicBoolean(true);
+    private static final AtomicLong lastUserPokeMs = new AtomicLong(0L);
+    private static final AtomicLong lastInteractiveCheckMs = new AtomicLong(0L);
+    private static final Object secureProbeSignal = new Object();
+    private static final AtomicLong nextEarlySecureProbeMs = new AtomicLong(0L);
 
     private static void stopServer() {
         running.set(false);
@@ -278,6 +289,7 @@ public final class Server {
         vibratorBridge.start();
 
         final boolean restoreScreenOff = initialScreenOff;
+        desiredPanelOff.set(initialScreenOff);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> cleanupResources(restoreScreenOff), "udp-shutdown"));
 
         final LocalServerSocket localServer;
@@ -350,6 +362,10 @@ public final class Server {
         Thread watchThread = new Thread(Server::runDisplayAndWatchdogLoop, "udp-watch");
         watchThread.setDaemon(true);
         watchThread.start();
+
+        Thread secWatchThread = new Thread(Server::runSecureAndKeyguardWatchLoop, "secure-watch");
+        secWatchThread.setDaemon(true);
+        secWatchThread.start();
 
         Thread netThread = new Thread(() -> runNetSenderLoop(packetizer, localVideoStreamMode), "udp-net");
         netThread.setDaemon(true);
@@ -537,10 +553,6 @@ public final class Server {
                     stopServer();
                     break;
                 }
-                if (ctrlConnected.get() && now - lastUserActivityPokeMs > 30000L) {
-                    lastUserActivityPokeMs = now;
-                    SurfaceControlCompat.pokeUserActivity();
-                }
                 if ((tickCount & 1) == 0 && ctrlConnected.get()) {
                     DataOutputStream cout = activeCtrlOut;
                     InputInjector inj = activeInputInjector;
@@ -560,6 +572,10 @@ public final class Server {
                     stopServer();
                     break;
                 }
+            }
+            if (ctrlConnected.get() && now - lastUserActivityPokeMs > 6000L) {
+                lastUserActivityPokeMs = now;
+                SurfaceControlCompat.pokeUserActivity();
             }
 
             SurfaceControlCompat.DisplayInfoData info = SurfaceControlCompat.getDisplayInfo();
@@ -725,6 +741,8 @@ public final class Server {
         try {
             switch (cmd) {
                 case CMD_DOWN:
+                    ensureAwakeBeforeInput(inputInjector);
+                    pokeActivityThrottled();
                     inputInjector.touchDown(p1, p2, w, h);
                     break;
                 case CMD_MOVE:
@@ -732,24 +750,32 @@ public final class Server {
                     break;
                 case CMD_UP:
                     inputInjector.touchUp(p1, p2, w, h);
+                    requestSecureProbeSoon();
                     break;
                 case CMD_SCROLL:
                     inputInjector.scroll(p1 & 0xFFFF, (p1 >>> 16) & 0xFFFF, p2, p3, w, h);
                     break;
                 case CMD_KEY:
+                    ensureAwakeBeforeInput(inputInjector);
+                    pokeActivityThrottled();
                     inputInjector.keyAction(p1, p2, p3);
+                    requestSecureProbeSoon();
                     break;
                 case CMD_REQUEST_IDR:
                     requestSyncFrameNow();
                     break;
                 case CMD_SCREEN_POWER:
+                    desiredPanelOff.set(p1 == 0);
                     SurfaceControlCompat.setDisplayPowerMode(
                             p1 == 0 ? SurfaceControlCompat.POWER_MODE_OFF : SurfaceControlCompat.POWER_MODE_NORMAL
                     );
+                    pushDeviceHealthNow();
                     break;
                 case CMD_KEEPALIVE:
                     break;
                 case CMD_PINCH_DOWN:
+                    ensureAwakeBeforeInput(inputInjector);
+                    pokeActivityThrottled();
                     inputInjector.pinchDown(p1 & 0xFFFF, (p1 >>> 16) & 0xFFFF, p2 & 0xFFFF, (p2 >>> 16) & 0xFFFF, w, h);
                     break;
                 case CMD_PINCH_MOVE:
@@ -757,6 +783,16 @@ public final class Server {
                     break;
                 case CMD_PINCH_UP:
                     inputInjector.pinchUp(p1 & 0xFFFF, (p1 >>> 16) & 0xFFFF, p2 & 0xFFFF, (p2 >>> 16) & 0xFFFF, w, h);
+                    requestSecureProbeSoon();
+                    break;
+                case CMD_WAKE_UNLOCK:
+                    SurfaceControlCompat.wakeDeviceAndPreservePanel(desiredPanelOff.get(), inputInjector);
+                    SurfaceControlCompat.pokeUserActivity();
+                    if (p1 == 0) {
+                        SurfaceControlCompat.dismissKeyguardAsync();
+                    }
+                    cachedInteractive.set(true);
+                    requestSecureProbeSoon();
                     break;
                 case CMD_ROTATE:
                     SurfaceControlCompat.toggleRotation(dispRot.get());
@@ -832,13 +868,16 @@ public final class Server {
                 || cmd == CMD_SET_CLIPBOARD
                 || cmd == CMD_LAUNCH_PACKAGE
                 || cmd == CMD_DISMISS_NOTIF
-                || cmd == CMD_COMMIT_TEXT;
+                || cmd == CMD_COMMIT_TEXT
+                || cmd == CMD_TYPE_SECRET;
     }
 
     private static void handleVariableTextCommand(int cmd, String text, InputInjector inputInjector) {
         try {
             switch (cmd) {
                 case CMD_TEXT_PASTE:
+                    ensureAwakeBeforeInput(inputInjector);
+                    pokeActivityThrottled();
                     lastSyncedClipboard.set(text);
                     inputInjector.pasteText(text);
                     break;
@@ -848,13 +887,23 @@ public final class Server {
                     inputInjector.setClipboardText(text);
                     break;
                 case CMD_LAUNCH_PACKAGE:
+                    SurfaceControlCompat.wakeDeviceAndPreservePanel(desiredPanelOff.get(), inputInjector);
                     handleLaunchPackage(text);
                     break;
                 case CMD_DISMISS_NOTIF:
                     handleDismissNotif(text);
                     break;
                 case CMD_COMMIT_TEXT:
+                    ensureAwakeBeforeInput(inputInjector);
+                    pokeActivityThrottled();
                     inputInjector.commitUnicodeText(text);
+                    requestSecureProbeSoon();
+                    break;
+                case CMD_TYPE_SECRET:
+                    ensureAwakeBeforeInput(inputInjector);
+                    pokeActivityThrottled();
+                    inputInjector.typeSecretText(text);
+                    requestSecureProbeSoon();
                     break;
                 default:
                     break;
@@ -1108,17 +1157,104 @@ public final class Server {
         } catch (IOException ignored) {}
     }
 
+    private static void ensureAwakeBeforeInput(InputInjector inj) {
+        long now = System.currentTimeMillis();
+        if (!cachedInteractive.get() || (now - lastInteractiveCheckMs.get() > 750L)) {
+            lastInteractiveCheckMs.set(now);
+            boolean interactive = SurfaceControlCompat.isInteractive();
+            if (!interactive) {
+                SurfaceControlCompat.wakeDeviceAndPreservePanel(desiredPanelOff.get(), inj);
+                cachedInteractive.set(true);
+            } else {
+                cachedInteractive.set(true);
+            }
+        }
+    }
+
+    private static void pokeActivityThrottled() {
+        long now = System.currentTimeMillis();
+        long prev = lastUserPokeMs.get();
+        if (now - prev >= 800L && lastUserPokeMs.compareAndSet(prev, now)) {
+            SurfaceControlCompat.pokeUserActivity();
+        }
+    }
+
+    private static void requestSecureProbeSoon() {
+        nextEarlySecureProbeMs.set(System.currentTimeMillis() + 180L);
+        synchronized (secureProbeSignal) {
+            secureProbeSignal.notifyAll();
+        }
+    }
+
+    private static void runSecureAndKeyguardWatchLoop() {
+        long lastAgentPulseMs = 0L;
+        while (running.get()) {
+            try {
+                boolean interactive = SurfaceControlCompat.isInteractive();
+                boolean locked = SurfaceControlCompat.isKeyguardLocked();
+                boolean secure = !SurfaceControlCompat.isVirtualDisplaySecure()
+                        && SurfaceControlCompat.detectVisibleSecureWindow();
+                boolean changed = (cachedInteractive.getAndSet(interactive) != interactive)
+                        | (cachedKeyguardLocked.getAndSet(locked) != locked)
+                        | (cachedSecureScreen.getAndSet(secure) != secure);
+                long now = System.currentTimeMillis();
+                if (changed && ctrlConnected.get()) {
+                    pushDeviceHealthNow();
+                }
+                if (changed || ((secure || locked) && (now - lastAgentPulseMs >= 2000L))) {
+                    lastAgentPulseMs = now;
+                    sendAgentOsecState(secure, locked, dispW.get(), dispH.get());
+                }
+            } catch (Throwable ignored) {}
+
+            long waitMs = 750L;
+            long early = nextEarlySecureProbeMs.getAndSet(0L);
+            if (early > 0L) {
+                long rem = early - System.currentTimeMillis();
+                if (rem > 10L && rem < waitMs) {
+                    waitMs = rem;
+                }
+            }
+            synchronized (secureProbeSignal) {
+                if (!running.get()) break;
+                try {
+                    secureProbeSignal.wait(waitMs);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+    }
+
+    private static void sendAgentOsecState(boolean secure, boolean locked, int w, int h) {
+        byte[] pkt = new byte[16];
+        int flags = (secure ? 1 : 0) | (locked ? 2 : 0);
+        writeIntBE(pkt, 0, AGENT_MAGIC_OSEC);
+        writeIntBE(pkt, 4, flags);
+        writeIntBE(pkt, 8, Math.max(1, w));
+        writeIntBE(pkt, 12, Math.max(1, h));
+        sendAgentDatagram(pkt, pkt.length);
+    }
+
     private static void pushDeviceHealthNow() {
         DataOutputStream out = activeCtrlOut;
         DeviceHealthMonitor mon = activeHealthMonitor;
         if (out == null || mon == null) return;
-        DeviceHealthMonitor.HealthSnapshot s = mon.sample();
+        DeviceHealthMonitor.HealthSnapshot s = mon.sample(
+                cachedKeyguardLocked.get(),
+                cachedSecureScreen.get(),
+                cachedInteractive.get()
+        );
         int w0 = (s.batteryPct & 0xFF)
                 | ((s.isCharging ? 1 : 0) << 8)
                 | ((s.tempTenthsC & 0xFFFF) << 16);
         int w1 = (s.wifiRssiSigned & 0xFF)
                 | ((s.signalLevel0to4 & 0x0F) << 8)
                 | ((s.screenOn ? 1 : 0) << 12)
+                | ((s.keyguardLocked ? 1 : 0) << 13)
+                | ((s.secureScreen ? 1 : 0) << 14)
+                | ((s.interactive ? 1 : 0) << 15)
                 | ((s.androidSdk & 0xFF) << 16);
         int w2 = s.freeRamMb;
         try {

@@ -1413,6 +1413,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 self.rebuildStatusMenu(devices: self.lastRenderedDevices)
             }
         }
+        cp.onSecureUiReceived = { [weak self] _, fromIP, snapshot in
+            DispatchQueue.main.async {
+                self?.findActiveMirrorController(forPeerIP: fromIP)?.handleSecureUiUpdate(snapshot)
+            }
+        }
 
         cp.start()
         self.continuity = cp
@@ -2496,6 +2501,29 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                         try? cp.sendImageClipboard(to: peer, pngData: pngData, width: w, height: h)
                     }
                     return true
+                }
+                ctrl.onSendSecureUiAction = { [weak self] devIP, action, nodeId, nx, ny, submit, globalAction, secret in
+                    guard let self, let cp = self.continuity else { return }
+                    let peers = cp.getPeers()
+                    let match = peers.first(where: { !$0.ip.isEmpty && !devIP.isEmpty && $0.ip == devIP })
+                        ?? peers.first(where: { $0.role.lowercased() == "agent" })
+                        ?? peers.first(where: { $0.os.lowercased() == "android" })
+                    let targetIP = match?.ip ?? devIP
+                    let targetPort = match?.tcpPort ?? ContinuityPeer.defaultPort
+                    guard !targetIP.isEmpty, targetIP != "127.0.0.1" else { return }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        try? cp.sendSecureUiAction(
+                            toIP: targetIP,
+                            port: targetPort,
+                            action: action,
+                            nodeId: nodeId,
+                            nx: nx,
+                            ny: ny,
+                            submit: submit,
+                            globalAction: globalAction,
+                            secretText: secret
+                        )
+                    }
                 }
 
                 self.procLock.lock()

@@ -41,6 +41,8 @@ public final class ControlEventRing {
     public static final int CMD_LAUNCH_PACKAGE = 27;
     public static final int CMD_DISMISS_NOTIF = 29;
     public static final int CMD_COMMIT_TEXT = 30;
+    public static final int CMD_WAKE_UNLOCK = 31;
+    public static final int CMD_TYPE_SECRET = 32;
 
     public static final class Event {
         public int seq;
@@ -174,12 +176,13 @@ public final class ControlEventRing {
         }
     }
 
-    private static boolean isVariablePayloadCmd(int cmd) {
+    public static boolean isVariablePayloadCmd(int cmd) {
         return cmd == CMD_TEXT_PASTE
                 || cmd == CMD_SET_CLIPBOARD
                 || cmd == CMD_LAUNCH_PACKAGE
                 || cmd == CMD_DISMISS_NOTIF
-                || cmd == CMD_COMMIT_TEXT;
+                || cmd == CMD_COMMIT_TEXT
+                || cmd == CMD_TYPE_SECRET;
     }
 
     public static int serialize(List<Event> events, byte[][] txBufRef) {

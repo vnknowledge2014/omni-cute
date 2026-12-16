@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_a11y_desc">Omni Secure UI Bridge — Extracts interactive UI nodes during lockscreen, password, and passkey prompts (FLAG_SECURE) for Pixel 3 XL remote control.</string>
+</resources>

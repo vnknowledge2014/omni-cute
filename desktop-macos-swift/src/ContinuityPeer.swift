@@ -128,8 +128,11 @@ final class ContinuityPeer: @unchecked Sendable {
     static let kindNotifAction: UInt8 = 8
     static let kindGpsFix: UInt8 = 9
     static let kindHapticEvent: UInt8 = 10
+    static let kindSecureUi: UInt8 = 11
+    static let kindSecureUiAction: UInt8 = 12
 
     static let maxClipImageBytes: UInt64 = 12 * 1024 * 1024
+    static let maxSecureUiBytes: UInt64 = 262_144
     static let peerTTLMs: UInt64 = 15_000
 
     let selfId: String
@@ -152,6 +155,7 @@ final class ContinuityPeer: @unchecked Sendable {
     var onNotifActionReceived: ((String, String, String, String, String) -> Void)?
     var onGpsFixReceived: ((String, GpsFixPayload) -> Void)?
     var onHapticEventReceived: ((HapticRelayEvent) -> Void)?
+    var onSecureUiReceived: ((String, String, SecureUiSnapshot) -> Void)?
 
     private let lock = NSLock()
     private var running = false
@@ -540,6 +544,38 @@ final class ContinuityPeer: @unchecked Sendable {
         )
     }
 
+    func sendSecureUiAction(
+        toIP ip: String,
+        port: UInt16,
+        action: String,
+        nodeId: Int,
+        nx: Double,
+        ny: Double,
+        submit: Bool,
+        globalAction: Int,
+        secretText: String
+    ) throws {
+        let payload = secretText.data(using: .utf8) ?? Data()
+        try Self.sendFrameRaw(
+            ip: ip,
+            port: port,
+            kind: Self.kindSecureUiAction,
+            selfId: selfId,
+            selfName: selfName,
+            selfOS: selfOS,
+            extraMeta: [
+                "tcpPort": Int(boundTcpPort),
+                "action": action,
+                "nodeId": nodeId,
+                "nx": nx,
+                "ny": ny,
+                "submit": submit,
+                "globalAction": globalAction,
+            ],
+            data: payload
+        )
+    }
+
     func sendFile(to peer: ContinuityPeerInfo, fileURL: URL) throws {
         let safe = Self.sanitizeFilename(fileURL.lastPathComponent)
         let fh = try FileHandle(forReadingFrom: fileURL)
@@ -794,6 +830,20 @@ final class ContinuityPeer: @unchecked Sendable {
                 intensity: (metaObj["intensity"] as? NSNumber)?.intValue ?? 0
             )
             onHapticEventReceived?(ev)
+
+        case Self.kindSecureUi:
+            guard dataLen > 0, dataLen <= Self.maxSecureUiBytes,
+                  let body = Self.readExact(fd: fd, count: Int(dataLen)) else { return }
+            if var snap = try? JSONDecoder().decode(SecureUiSnapshot.self, from: body) {
+                if snap.w <= 0 { snap.w = 1440 }
+                if snap.h <= 0 { snap.h = 2960 }
+                onSecureUiReceived?(fromName, peerIP, snap)
+            }
+
+        case Self.kindSecureUiAction:
+            if dataLen > 0 {
+                guard dataLen <= 65536, Self.readExact(fd: fd, count: Int(dataLen)) != nil else { return }
+            }
 
         default:
             return
@@ -1306,6 +1356,7 @@ func runContinuityLoopbackCheck() -> Bool {
     let notifActionSem = DispatchSemaphore(value: 0)
     let gpsSem = DispatchSemaphore(value: 0)
     let hapticSem = DispatchSemaphore(value: 0)
+    let secureUiSem = DispatchSemaphore(value: 0)
 
     var gotClip = ""
     var gotFileURL: URL?
@@ -1319,6 +1370,7 @@ func runContinuityLoopbackCheck() -> Bool {
     var gotAction: (key: String, pkg: String, act: String, reply: String) = ("", "", "", "")
     var gotGps: GpsFixPayload?
     var gotHaptic: HapticRelayEvent?
+    var gotSecureUi: SecureUiSnapshot?
 
     peerB.onClipboardReceived = { from, text in
         if from == "SwiftHostA" {
@@ -1376,6 +1428,10 @@ func runContinuityLoopbackCheck() -> Bool {
             gotHaptic = ev
             hapticSem.signal()
         }
+    }
+    peerB.onSecureUiReceived = { _, _, snap in
+        gotSecureUi = snap
+        secureUiSem.signal()
     }
 
     peerB.start()
@@ -1587,6 +1643,54 @@ func runContinuityLoopbackCheck() -> Bool {
           rHap.kind == 5,
           rHap.durationMs == 35,
           rHap.intensity == 200 else {
+        return false
+    }
+
+    // 11. KIND_SECURE_UI inbound + KIND_SECURE_UI_ACTION outbound
+    let expectedUi = SecureUiSnapshot(
+        secure: true,
+        locked: true,
+        pkg: "com.android.systemui",
+        title: "Keyguard",
+        w: 1440,
+        h: 2960,
+        seq: 12,
+        nodes: [
+            SecureUiNode(id: 0, k: "password", t: "", h: "PIN", r: "pinEntry", f: true, c: true, e: true, ck: false, b: [100, 300, 1340, 460])
+        ]
+    )
+    do {
+        let uiData = try JSONEncoder().encode(expectedUi)
+        try ContinuityPeer.sendFrameRaw(
+            ip: "127.0.0.1",
+            port: peerB.boundTcpPort,
+            kind: ContinuityPeer.kindSecureUi,
+            selfId: "agent_1",
+            selfName: "Pixel 3 XL",
+            selfOS: "android",
+            extraMeta: [:],
+            data: uiData
+        )
+    } catch {
+        return false
+    }
+    guard secureUiSem.wait(timeout: .now() + 3.0) == .success,
+          gotSecureUi == expectedUi else {
+        return false
+    }
+    do {
+        try peerA.sendSecureUiAction(
+            toIP: "127.0.0.1",
+            port: peerB.boundTcpPort,
+            action: "set_text",
+            nodeId: 0,
+            nx: 0.5,
+            ny: 0.2,
+            submit: true,
+            globalAction: 0,
+            secretText: "1234"
+        )
+    } catch {
         return false
     }
 

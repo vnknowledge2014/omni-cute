@@ -55,6 +55,9 @@ public final class ContinuityPeer {
     public static final byte KIND_NOTIF_ACTION = 8;
     public static final byte KIND_GPS_FIX = 9;
     public static final byte KIND_HAPTIC_EVENT = 10;
+    public static final byte KIND_SECURE_UI = 11;
+    public static final byte KIND_SECURE_UI_ACTION = 12;
+    public static final int MAX_SECURE_UI_LEN = 262_144;
 
     private static final long PEER_TTL_MS = 20_000L;
     private static final long BEACON_INTERVAL_MS = 3_000L;
@@ -181,6 +184,105 @@ public final class ContinuityPeer {
         }
     }
 
+    public static final class SecureUiNode {
+        public final int id;
+        public final String kind;
+        public final String text;
+        public final String hint;
+        public final String roleDesc;
+        public final boolean focused;
+        public final boolean clickable;
+        public final boolean editable;
+        public final boolean checked;
+        public final int left;
+        public final int top;
+        public final int right;
+        public final int bottom;
+
+        public SecureUiNode(
+                int id,
+                String kind,
+                String text,
+                String hint,
+                String roleDesc,
+                boolean focused,
+                boolean clickable,
+                boolean editable,
+                boolean checked,
+                int left,
+                int top,
+                int right,
+                int bottom
+        ) {
+            this.id = id;
+            this.kind = nonNull(kind);
+            this.text = nonNull(text);
+            this.hint = nonNull(hint);
+            this.roleDesc = nonNull(roleDesc);
+            this.focused = focused;
+            this.clickable = clickable;
+            this.editable = editable;
+            this.checked = checked;
+            this.left = left;
+            this.top = top;
+            this.right = right;
+            this.bottom = bottom;
+        }
+
+        public String displayLabel() {
+            if (!text.isEmpty()) return text;
+            if (!hint.isEmpty()) return hint;
+            if (!roleDesc.isEmpty()) return roleDesc;
+            return "#" + id;
+        }
+    }
+
+    public static final class SecureUiSnapshot {
+        public final boolean secure;
+        public final boolean locked;
+        public final String pkg;
+        public final String title;
+        public final int width;
+        public final int height;
+        public final long seq;
+        public final List<SecureUiNode> nodes;
+
+        public SecureUiSnapshot(
+                boolean secure,
+                boolean locked,
+                String pkg,
+                String title,
+                int width,
+                int height,
+                long seq,
+                List<SecureUiNode> nodes
+        ) {
+            this.secure = secure;
+            this.locked = locked;
+            this.pkg = nonNull(pkg);
+            this.title = nonNull(title);
+            this.width = Math.max(1, width);
+            this.height = Math.max(1, height);
+            this.seq = seq;
+            this.nodes = nodes != null ? Collections.unmodifiableList(new ArrayList<>(nodes)) : Collections.emptyList();
+        }
+
+        public static SecureUiSnapshot fromJson(String json) {
+            if (json == null || json.trim().isEmpty()) return null;
+            Map<String, String> top = parseFlatJsonObject(json);
+            if (top.isEmpty() && !json.contains("\"nodes\"")) return null;
+            boolean secure = jsonBool(top, "secure", false);
+            boolean locked = jsonBool(top, "locked", false);
+            String pkg = jsonStr(top, "pkg");
+            String title = jsonStr(top, "title");
+            int w = (int) jsonLong(top, "w", 1440L);
+            int h = (int) jsonLong(top, "h", 2960L);
+            long seq = jsonLong(top, "seq", 0L);
+            List<SecureUiNode> nodes = parseNodesArray(json);
+            return new SecureUiSnapshot(secure, locked, pkg, title, w, h, seq, nodes);
+        }
+    }
+
     public interface Listener {
         void onPeersChanged(List<PeerInfo> peers);
         void onClipboardReceived(String fromName, String text);
@@ -193,6 +295,7 @@ public final class ContinuityPeer {
         default void onNotifAction(String fromName, String notifKey, String pkg, String action, String replyText) {}
         default void onGpsFixReceived(String fromName, GpsFix fix) {}
         default void onHapticEventReceived(String fromName, int kind, int durationMs, int intensity) {}
+        default void onSecureUiReceived(String fromName, String fromIp, SecureUiSnapshot snapshot) {}
     }
 
     private final String selfId;
@@ -559,6 +662,34 @@ public final class ContinuityPeer {
         sendFrame(ip, port, KIND_HAPTIC_EVENT, extra, 0L, null, null);
     }
 
+    public void sendSecureUiAction(
+            String ip,
+            int port,
+            String action,
+            int nodeId,
+            double nx,
+            double ny,
+            boolean submit,
+            int globalAction,
+            String secretText
+    ) throws IOException {
+        if (ip == null || ip.isEmpty() || port <= 0) return;
+        byte[] payload = (secretText != null && !secretText.isEmpty())
+                ? secretText.getBytes(StandardCharsets.UTF_8)
+                : new byte[0];
+        if (payload.length > MAX_CLIP_TEXT_BYTES) {
+            throw new IOException("Secret text exceeds limit");
+        }
+        String extra = ",\"tcpPort\":" + actualTcpPort
+                + ",\"action\":\"" + escapeJson(action != null ? action : "click") + '"'
+                + ",\"nodeId\":" + nodeId
+                + ",\"nx\":" + String.format(Locale.US, "%.5f", nx)
+                + ",\"ny\":" + String.format(Locale.US, "%.5f", ny)
+                + ",\"submit\":" + submit
+                + ",\"globalAction\":" + globalAction;
+        sendFrame(ip, port, KIND_SECURE_UI_ACTION, extra, payload.length, payload, null);
+    }
+
     public void markClipboardImageSeen(byte[] pngBytes) {
         if (pngBytes != null && pngBytes.length > 0) {
             lastClipImageDigest = computeDigest(pngBytes);
@@ -803,6 +934,17 @@ public final class ContinuityPeer {
                 int inten = (int) jsonLong(meta, "intensity", 180L);
                 if (listener != null) {
                     listener.onHapticEventReceived(fromName, hKind, dur, inten);
+                }
+            } else if (kind == KIND_SECURE_UI) {
+                if (dataLen <= 0L || dataLen > MAX_SECURE_UI_LEN) {
+                    if (dataLen > 0L) new BoundedInputStream(in, dataLen).drainRemaining();
+                } else {
+                    byte[] raw = readBoundedBytes(in, (int) dataLen);
+                    String bodyJson = new String(raw, StandardCharsets.UTF_8);
+                    SecureUiSnapshot snap = SecureUiSnapshot.fromJson(bodyJson);
+                    if (snap != null && listener != null) {
+                        listener.onSecureUiReceived(fromName, senderIp, snap);
+                    }
                 }
             } else {
                 if (dataLen > 1_048_576L) return;
@@ -1089,6 +1231,104 @@ public final class ContinuityPeer {
                     out.put(key, raw);
                 }
             }
+        }
+        return out;
+    }
+
+    private static List<SecureUiNode> parseNodesArray(String json) {
+        List<SecureUiNode> list = new ArrayList<>();
+        if (json == null) return list;
+        int n = json.length();
+        int idx = findJsonArrayField(json, "nodes");
+        if (idx < 0 || idx >= n || json.charAt(idx) != '[') return list;
+        idx++;
+        while (idx < n) {
+            idx = skipWs(json, idx, n);
+            if (idx >= n || json.charAt(idx) == ']') break;
+            if (json.charAt(idx) == ',') {
+                idx++;
+                continue;
+            }
+            if (json.charAt(idx) == '{') {
+                int objEnd = skipJsonComposite(json, idx, n);
+                String objStr = json.substring(idx, objEnd);
+                Map<String, String> m = parseFlatJsonObject(objStr);
+                int[] bounds = parseBoundsField(objStr);
+                list.add(new SecureUiNode(
+                        (int) jsonLong(m, "id", list.size()),
+                        jsonStr(m, "k"),
+                        jsonStr(m, "t"),
+                        jsonStr(m, "h"),
+                        jsonStr(m, "r"),
+                        jsonBool(m, "f", false),
+                        jsonBool(m, "c", false),
+                        jsonBool(m, "e", false),
+                        jsonBool(m, "ck", false),
+                        bounds[0],
+                        bounds[1],
+                        bounds[2],
+                        bounds[3]
+                ));
+                idx = objEnd;
+            } else {
+                break;
+            }
+        }
+        return list;
+    }
+
+    private static int findJsonArrayField(String json, String fieldName) {
+        int n = json.length();
+        int i = skipWs(json, 0, n);
+        if (i >= n || json.charAt(i) != '{') return -1;
+        i++;
+        while (i < n) {
+            i = skipWs(json, i, n);
+            if (i >= n || json.charAt(i) == '}') break;
+            if (json.charAt(i) == ',') {
+                i++;
+                continue;
+            }
+            if (json.charAt(i) != '"') break;
+            int[] keyEnd = new int[1];
+            String key = readJsonString(json, i, keyEnd);
+            i = skipWs(json, keyEnd[0], n);
+            if (i >= n || json.charAt(i) != ':') break;
+            i = skipWs(json, i + 1, n);
+            if (i >= n) break;
+            char c = json.charAt(i);
+            if (fieldName.equals(key) && c == '[') {
+                return i;
+            }
+            if (c == '"') {
+                int[] valEnd = new int[1];
+                readJsonString(json, i, valEnd);
+                i = valEnd[0];
+            } else if (c == '{' || c == '[') {
+                i = skipJsonComposite(json, i, n);
+            } else {
+                while (i < n) {
+                    char ch = json.charAt(i);
+                    if (ch == ',' || ch == '}' || Character.isWhitespace(ch)) break;
+                    i++;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static int[] parseBoundsField(String objStr) {
+        int[] out = new int[]{0, 0, 0, 0};
+        int idx = findJsonArrayField(objStr, "b");
+        if (idx < 0 || idx >= objStr.length() || objStr.charAt(idx) != '[') return out;
+        int close = objStr.indexOf(']', idx);
+        if (close <= idx + 1) return out;
+        String inner = objStr.substring(idx + 1, close);
+        String[] parts = inner.split(",");
+        for (int k = 0; k < Math.min(4, parts.length); k++) {
+            try {
+                out[k] = (int) Math.round(Double.parseDouble(parts[k].trim()));
+            } catch (NumberFormatException ignored) {}
         }
         return out;
     }

@@ -218,14 +218,33 @@ public final class ControllerSelfTest {
                 "HapticEvent decode mismatch");
 
         int dhW0 = (83 & 0xFF) | (1 << 8) | (((-45) & 0xFFFF) << 16);
-        int dhW1 = ((-63) & 0xFF) | ((3 & 0x0F) << 8) | (1 << 12) | ((34 & 0xFF) << 16);
+        int dhW1 = ((-63) & 0xFF) | ((3 & 0x0F) << 8) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | ((34 & 0xFF) << 16);
         int dhW2 = 1792;
         ControlClient.DeviceHealth dh = ControlClient.DeviceHealth.fromWords(dhW0, dhW1, dhW2);
         assertTrue(dh.batteryPct == 83 && dh.charging && dh.tempTenthsC == -45
                 && Math.abs(dh.tempCelsius() - (-4.5f)) < 0.01f
                 && dh.wifiRssi == -63 && dh.signalLevel == 3 && dh.screenOn
+                && dh.keyguardLocked && dh.secureScreen && dh.interactive
                 && dh.androidSdk == 34 && dh.freeRamMb == 1792,
                 "DeviceHealth signed decode mismatch");
+
+        assertTrue(ControlEventRing.isVariablePayloadCmd(ControlEventRing.CMD_TYPE_SECRET),
+                "CMD_TYPE_SECRET must be variable text cmd");
+        assertTrue(!ControlEventRing.isVariablePayloadCmd(ControlEventRing.CMD_WAKE_UNLOCK),
+                "CMD_WAKE_UNLOCK must be fixed 24B cmd");
+
+        byte[] wakeBytes = new byte[128];
+        byte[] secretBytes = "s3cr3t!".getBytes(StandardCharsets.UTF_8);
+        r1.push(310, ControlEventRing.CMD_TYPE_SECRET, secretBytes.length, 0, 0, secretBytes);
+        r1.push(311, ControlEventRing.CMD_WAKE_UNLOCK, 0, 0, 0, null);
+        drained.clear();
+        r1.drain(drained);
+        ControlEventRing.coalesce(drained, coalesced);
+        int wakeLen = ControlEventRing.serialize(coalesced, new byte[][]{wakeBytes});
+        assertTrue(wakeLen == (16 + secretBytes.length) + 24
+                && readIntBE(wakeBytes, 8) == ControlEventRing.CMD_TYPE_SECRET
+                && readIntBE(wakeBytes, 16 + secretBytes.length + 8) == ControlEventRing.CMD_WAKE_UNLOCK,
+                "CMD_TYPE_SECRET / CMD_WAKE_UNLOCK serialize mismatch");
 
         drained.clear();
         int lat1 = (int) Math.round(10.7769 * 1_000_000.0);
@@ -898,10 +917,23 @@ public final class ControllerSelfTest {
 
             AdbTcpClient.AdbStream ctrlStream = client.openLocalAbstractWithRetry("udpmirror_mock", 3000);
             CountDownLatch pongLatch = new CountDownLatch(1);
-            CountDownLatch clipLatch = new CountDownLatch(1);
+            String secureJson = "{\"secure\":true,\"locked\":true,\"pkg\":\"com.android.systemui\",\"title\":\"Keyguard\",\"w\":1440,\"h\":2960,\"seq\":7,"
+                + "\"nodes\":[{\"id\":0,\"k\":\"password\",\"t\":\"\",\"h\":\"Enter PIN\",\"r\":\"pinEntry\",\"f\":true,\"c\":true,\"e\":true,\"ck\":false,\"b\":[120,400,1320,520]},"
+                + "{\"id\":1,\"k\":\"button\",\"t\":\"1\",\"h\":\"\",\"r\":\"key1\",\"f\":false,\"c\":true,\"e\":false,\"ck\":false,\"b\":[180,1200,420,1400]}]}";
+        ContinuityPeer.SecureUiSnapshot parsedUi = ContinuityPeer.SecureUiSnapshot.fromJson(secureJson);
+        assertTrue(parsedUi != null && parsedUi.secure && parsedUi.locked && parsedUi.width == 1440 && parsedUi.height == 2960
+                && parsedUi.seq == 7 && parsedUi.nodes.size() == 2
+                && "password".equals(parsedUi.nodes.get(0).kind)
+                && "Enter PIN".equals(parsedUi.nodes.get(0).hint)
+                && parsedUi.nodes.get(0).editable
+                && parsedUi.nodes.get(1).left == 180 && parsedUi.nodes.get(1).bottom == 1400,
+                "SecureUiSnapshot.fromJson mismatch");
+
+        CountDownLatch clipLatch = new CountDownLatch(1);
             CountDownLatch audioStatusLatch = new CountDownLatch(1);
             CountDownLatch transportStatsLatch = new CountDownLatch(1);
             CountDownLatch hapticLatch = new CountDownLatch(1);
+        CountDownLatch secureUiLatch = new CountDownLatch(1);
             CountDownLatch healthLatch = new CountDownLatch(1);
             AtomicInteger gotPong = new AtomicInteger(-1);
             AtomicReference<String> gotClip = new AtomicReference<>();
@@ -1372,6 +1404,18 @@ public final class ControllerSelfTest {
                 "agent_99", "RemotePhone", "android", "192.0.2.50", 5567, System.currentTimeMillis(), "agent", 5555);
         assertTrue(agentPeer.isAgent(), "PeerInfo.isAgent() should be true");
 
+        String secureJson = "{\"secure\":true,\"locked\":true,\"pkg\":\"com.android.systemui\",\"title\":\"Keyguard\",\"w\":1440,\"h\":2960,\"seq\":7,"
+                + "\"nodes\":[{\"id\":0,\"k\":\"password\",\"t\":\"\",\"h\":\"Enter PIN\",\"r\":\"pinEntry\",\"f\":true,\"c\":true,\"e\":true,\"ck\":false,\"b\":[120,400,1320,520]},"
+                + "{\"id\":1,\"k\":\"button\",\"t\":\"1\",\"h\":\"\",\"r\":\"key1\",\"f\":false,\"c\":true,\"e\":false,\"ck\":false,\"b\":[180,1200,420,1400]}]}";
+        ContinuityPeer.SecureUiSnapshot parsedUi = ContinuityPeer.SecureUiSnapshot.fromJson(secureJson);
+        assertTrue(parsedUi != null && parsedUi.secure && parsedUi.locked && parsedUi.width == 1440 && parsedUi.height == 2960
+                && parsedUi.seq == 7 && parsedUi.nodes.size() == 2
+                && "password".equals(parsedUi.nodes.get(0).kind)
+                && "Enter PIN".equals(parsedUi.nodes.get(0).hint)
+                && parsedUi.nodes.get(0).editable
+                && parsedUi.nodes.get(1).left == 180 && parsedUi.nodes.get(1).bottom == 1400,
+                "SecureUiSnapshot.fromJson mismatch");
+
         CountDownLatch clipLatch = new CountDownLatch(1);
         CountDownLatch fileLatch = new CountDownLatch(1);
         CountDownLatch imgClipLatch = new CountDownLatch(1);
@@ -1382,6 +1426,7 @@ public final class ControllerSelfTest {
         CountDownLatch notifActionOpenLatch = new CountDownLatch(1);
         CountDownLatch gpsLatch = new CountDownLatch(1);
         CountDownLatch hapticLatch = new CountDownLatch(1);
+        CountDownLatch secureUiLatch = new CountDownLatch(1);
 
         AtomicReference<String> gotClip = new AtomicReference<>();
         AtomicReference<String> gotFilename = new AtomicReference<>();
@@ -1397,6 +1442,7 @@ public final class ControllerSelfTest {
         AtomicReference<String> gotActionOpen = new AtomicReference<>();
         AtomicReference<ContinuityPeer.GpsFix> gotGps = new AtomicReference<>();
         AtomicReference<int[]> gotHapticEvt = new AtomicReference<>();
+        AtomicReference<ContinuityPeer.SecureUiSnapshot> gotSecureUi = new AtomicReference<>();
 
         ContinuityPeer peerB = new ContinuityPeer("node_b", "LinuxBox", "linux", 0, 0, null, new ContinuityPeer.Listener() {
             @Override
@@ -1467,6 +1513,12 @@ public final class ControllerSelfTest {
             public void onHapticEventReceived(String fromName, int kind, int durationMs, int intensity) {
                 gotHapticEvt.set(new int[]{kind, durationMs, intensity});
                 hapticLatch.countDown();
+            }
+
+            @Override
+            public void onSecureUiReceived(String fromName, String fromIp, ContinuityPeer.SecureUiSnapshot snapshot) {
+                gotSecureUi.set(snapshot);
+                secureUiLatch.countDown();
             }
         });
         ContinuityPeer peerA = new ContinuityPeer("node_a", "PixelFold", "android", 0, 0, null, null);
@@ -1558,6 +1610,44 @@ public final class ControllerSelfTest {
                     && gotHapticEvt.get()[1] == 45
                     && gotHapticEvt.get()[2] == 225,
                     "HAPTIC_EVENT mismatch");
+
+            // PXDR v2: KIND_SECURE_UI inbound + KIND_SECURE_UI_ACTION outbound (must return OKAY from dummy/self)
+            byte[] uiBody = secureJson.getBytes(StandardCharsets.UTF_8);
+            byte[] metaBytes = "{\"id\":\"agent_1\",\"name\":\"Pixel 3 XL\",\"os\":\"android\"}"
+                    .getBytes(StandardCharsets.UTF_8);
+            try (Socket s = new Socket("127.0.0.1", bPort)) {
+                OutputStream os = s.getOutputStream();
+                InputStream is = s.getInputStream();
+                byte[] hdr = new byte[9];
+                putIntBE(hdr, 0, ContinuityPeer.MAGIC_PXDR);
+                hdr[4] = ContinuityPeer.KIND_SECURE_UI;
+                putIntBE(hdr, 5, metaBytes.length);
+                os.write(hdr);
+                os.write(metaBytes);
+                byte[] len8 = new byte[8];
+                long dl = uiBody.length;
+                for (int bi = 7; bi >= 0; bi--) {
+                    len8[bi] = (byte) (dl & 0xFFL);
+                    dl >>>= 8;
+                }
+                os.write(len8);
+                os.write(uiBody);
+                os.flush();
+                byte[] ack = new byte[4];
+                int rTot = 0;
+                while (rTot < 4) {
+                    int n = is.read(ack, rTot, 4 - rTot);
+                    if (n < 0) break;
+                    rTot += n;
+                }
+                assertTrue(rTot == 4, "KIND_SECURE_UI ack short");
+            }
+            assertTrue(secureUiLatch.await(3, TimeUnit.SECONDS), "PXDR v2 KIND_SECURE_UI timeout");
+            ContinuityPeer.SecureUiSnapshot rxUi = gotSecureUi.get();
+            assertTrue(rxUi != null && rxUi.secure && rxUi.nodes.size() == 2
+                    && "1".equals(rxUi.nodes.get(1).text),
+                    "KIND_SECURE_UI loopback payload mismatch");
+            peerA.sendSecureUiAction("127.0.0.1", bPort, "set_text", 0, 0.5, 0.25, true, 0, "4321");
         } finally {
             peerA.stop();
             peerB.stop();

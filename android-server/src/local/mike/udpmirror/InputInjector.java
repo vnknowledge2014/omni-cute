@@ -117,14 +117,25 @@ public final class InputInjector {
     }
 
     private void sendTouch(int action, long eventTime, int normX, int normY, int dispW, int dispH, float pressure) {
+        if (action == MotionEvent.ACTION_UP && eventTime <= downTimeMs) {
+            eventTime = downTimeMs + 1;
+        }
         float x = (clamp(normX, 0, 65535) / 65535.0f) * Math.max(1, dispW - 1);
         float y = (clamp(normY, 0, 65535) / 65535.0f) * Math.max(1, dispH - 1);
 
         MotionEvent.PointerCoords c0 = fingerCoords1[0];
+        c0.clear();
         c0.x = x;
         c0.y = y;
         c0.pressure = pressure;
-        c0.size = 1.0f;
+        // Realistic finger contact footprint prevents BrightLineFalsingManager palm/accidental swipe rejection on Lockscreen
+        float footprint = (pressure > 0.0f) ? 0.04f : 0.0f;
+        float major = (pressure > 0.0f) ? 12.0f : 0.0f;
+        c0.size = footprint;
+        c0.touchMajor = major;
+        c0.touchMinor = major;
+        c0.toolMajor = major;
+        c0.toolMinor = major;
 
         MotionEvent ev = MotionEvent.obtain(
                 downTimeMs,
@@ -231,8 +242,76 @@ public final class InputInjector {
         }
     }
 
+    public static boolean isPureAsciiPrintable(String text) {
+        if (text == null || text.isEmpty()) return false;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < 32 || c > 126) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public boolean typeAsciiKeys(String text) {
+        if (text == null || text.isEmpty()) return false;
+        KeyEvent[] events = keyCharacterMap.getEvents(text.toCharArray());
+        if (events == null || events.length == 0) {
+            return false;
+        }
+        for (int i = 0; i < events.length; i++) {
+            KeyEvent ev = events[i];
+            inject(new KeyEvent(
+                    SystemClock.uptimeMillis(),
+                    SystemClock.uptimeMillis(),
+                    ev.getAction(),
+                    ev.getKeyCode(),
+                    ev.getRepeatCount(),
+                    ev.getMetaState(),
+                    KeyCharacterMap.VIRTUAL_KEYBOARD,
+                    ev.getScanCode(),
+                    0,
+                    InputDevice.SOURCE_KEYBOARD
+            ));
+            if (events.length > 2 && ev.getAction() == KeyEvent.ACTION_UP && i + 1 < events.length) {
+                try {
+                    Thread.sleep(3L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+        return true;
+    }
+
+    public void typeSecretText(String raw) {
+        if (raw == null || raw.isEmpty()) return;
+        boolean submitEnter = false;
+        String clean = raw;
+        while (clean.endsWith("\n") || clean.endsWith("\r")) {
+            if (clean.endsWith("\n")) submitEnter = true;
+            clean = clean.substring(0, clean.length() - 1);
+        }
+        if (!clean.isEmpty()) {
+            if (!isPureAsciiPrintable(clean) || !typeAsciiKeys(clean)) {
+                commitUnicodeText(clean);
+            }
+        }
+        if (submitEnter) {
+            try {
+                Thread.sleep(25L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            keyAction(KeyEvent.KEYCODE_ENTER, 2, 0);
+        }
+    }
+
     public void commitUnicodeText(String text) {
         if (text == null || text.isEmpty()) return;
+        if (isPureAsciiPrintable(text) && typeAsciiKeys(text)) {
+            return;
+        }
         final long mySeq;
         synchronized (commitLock) {
             mySeq = commitSeq.incrementAndGet();
@@ -412,19 +491,30 @@ public final class InputInjector {
     }
 
     private void sendMultiTouch(int action, long eventTime, int count, float x0, float y0, float x1, float y1, float pressure) {
+        if (action == MotionEvent.ACTION_UP && eventTime <= pinchDownTimeMs) {
+            eventTime = pinchDownTimeMs + 1;
+        }
         final MotionEvent.PointerProperties[] props = (count == 1) ? fingerProps1 : multiProps2;
         final MotionEvent.PointerCoords[] coords = (count == 1) ? fingerCoords1 : multiCoords2;
 
+        float footprint = (pressure > 0.0f) ? 0.04f : 0.0f;
+        float major = (pressure > 0.0f) ? 12.0f : 0.0f;
+        coords[0].clear();
         coords[0].x = x0;
         coords[0].y = y0;
         coords[0].pressure = pressure;
-        coords[0].size = 1.0f;
+        coords[0].size = footprint;
+        coords[0].touchMajor = major;
+        coords[0].toolMajor = major;
 
         if (count > 1) {
+            coords[1].clear();
             coords[1].x = x1;
             coords[1].y = y1;
             coords[1].pressure = pressure;
-            coords[1].size = 1.0f;
+            coords[1].size = footprint;
+            coords[1].touchMajor = major;
+            coords[1].toolMajor = major;
         }
 
         MotionEvent ev = MotionEvent.obtain(

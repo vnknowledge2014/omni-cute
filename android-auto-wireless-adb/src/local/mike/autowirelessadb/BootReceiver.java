@@ -46,6 +46,7 @@ public class BootReceiver extends BroadcastReceiver {
                 || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
                 || ACTION_ENABLE.equals(action)) {
             AdbAutoEnabler.tryEnableIfWifi(context);
+            AdbAutoEnabler.ensureSecureAccessibilityEnabled(context);
             AdbAutoEnabler.scheduleAllJobs(context);
             if (!Intent.ACTION_LOCKED_BOOT_COMPLETED.equals(action) && AdbAutoEnabler.isUserUnlocked(context)) {
                 AgentDaemonService.ensureStarted(context);

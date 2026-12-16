@@ -2,7 +2,9 @@ package local.mike.pixel3controller;
 
 import android.content.Context;
 import android.graphics.Matrix;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.HapticFeedbackConstants;
@@ -10,6 +12,9 @@ import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.ViewConfiguration;
+
+import java.util.Arrays;
+import java.util.List;
 
 import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.ControlEventRing;
@@ -40,6 +45,8 @@ public final class MirrorSurfaceView extends TextureView implements TextureView.
     private float downX = 0f;
     private float downY = 0f;
     private boolean movedBeyondSlop = false;
+    private int lastNormX = 32768;
+    private int lastNormY = 32768;
 
     private final Runnable longPressHapticRunnable = () -> {
         if (singleActive && !pinchActive && !movedBeyondSlop) {
@@ -158,6 +165,10 @@ public final class MirrorSurfaceView extends TextureView implements TextureView.
         }
     }
 
+    private static int clampNormCoord(int v) {
+        return Math.max(0, Math.min(65535, v));
+    }
+
     private void updateTransformMatrix() {
         int w = getWidth();
         int h = getHeight();
@@ -176,6 +187,29 @@ public final class MirrorSurfaceView extends TextureView implements TextureView.
             m.postScale((float) w / (float) h, (float) h / (float) w, cx, cy);
         }
         setTransform(m);
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        applySystemGestureExclusion(right - left, bottom - top);
+    }
+
+    private void applySystemGestureExclusion(int w, int h) {
+        if (Build.VERSION.SDK_INT < 29 || w <= 0 || h <= 0) return;
+        float density = getResources().getDisplayMetrics().density;
+        int maxVert = Math.round(180f * density);
+        int stripH = Math.min(Math.max(1, h / 3), maxVert);
+        int edgeW = Math.min(w / 4, Math.round(48f * density));
+        int topBand = Math.max(0, h - stripH);
+        List<Rect> rects = Arrays.asList(
+                new Rect(0, topBand, w, h),
+                new Rect(0, Math.max(0, h / 2 - stripH / 2), edgeW, Math.min(h, h / 2 + stripH / 2)),
+                new Rect(Math.max(0, w - edgeW), Math.max(0, h / 2 - stripH / 2), w, Math.min(h, h / 2 + stripH / 2))
+        );
+        try {
+            setSystemGestureExclusionRects(rects);
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -203,7 +237,9 @@ public final class MirrorSurfaceView extends TextureView implements TextureView.
                     }
                     mainHandler.postDelayed(longPressHapticRunnable, 430L);
                 }
-                cc.sendTouch(ControlEventRing.CMD_DOWN, p0.nx, p0.ny);
+                lastNormX = clampNormCoord(p0.nx);
+                lastNormY = clampNormCoord(p0.ny);
+                cc.sendTouch(ControlEventRing.CMD_DOWN, lastNormX, lastNormY);
                 break;
             }
             case MotionEvent.ACTION_POINTER_DOWN: {
@@ -228,7 +264,9 @@ public final class MirrorSurfaceView extends TextureView implements TextureView.
                     cc.sendPinch(ControlEventRing.CMD_PINCH_MOVE, p0.nx, p0.ny, p1.nx, p1.ny);
                 } else if (singleActive) {
                     CoordinateMapper.NormPoint p0 = mapPointer(ev, 0);
-                    cc.sendTouch(ControlEventRing.CMD_MOVE, p0.nx, p0.ny);
+                    lastNormX = clampNormCoord(p0.nx);
+                    lastNormY = clampNormCoord(p0.ny);
+                    cc.sendTouch(ControlEventRing.CMD_MOVE, lastNormX, lastNormY);
                 }
                 break;
             }
@@ -251,7 +289,9 @@ public final class MirrorSurfaceView extends TextureView implements TextureView.
                     cc.sendPinch(ControlEventRing.CMD_PINCH_UP, p0.nx, p0.ny, p1.nx, p1.ny);
                 } else if (singleActive) {
                     CoordinateMapper.NormPoint p0 = mapPointer(ev, 0);
-                    cc.sendTouch(ControlEventRing.CMD_UP, p0.nx, p0.ny);
+                    int ux = p0.inside ? clampNormCoord(p0.nx) : lastNormX;
+                    int uy = p0.inside ? clampNormCoord(p0.ny) : lastNormY;
+                    cc.sendTouch(ControlEventRing.CMD_UP, ux, uy);
                 }
                 pinchActive = false;
                 singleActive = false;

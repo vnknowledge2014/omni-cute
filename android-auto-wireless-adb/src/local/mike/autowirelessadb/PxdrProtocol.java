@@ -25,6 +25,7 @@ public final class PxdrProtocol {
     public static final int MAGIC_OGPS = 0x4F475053; // "OGPS"
     public static final int MAGIC_ODIS = 0x4F444953; // "ODIS"
     public static final int MAGIC_OOPN = 0x4F4F504E; // "OOPN"
+    public static final int MAGIC_OSEC = 0x4F534543; // "OSEC" (16B: magic, flags, w, h)
 
     public static final byte KIND_CLIP_TEXT = 1;
     public static final byte KIND_FILE_PUSH = 2;
@@ -36,12 +37,15 @@ public final class PxdrProtocol {
     public static final byte KIND_NOTIF_ACTION = 8;
     public static final byte KIND_GPS_FIX = 9;
     public static final byte KIND_HAPTIC_EVENT = 10;
+    public static final byte KIND_SECURE_UI = 11;
+    public static final byte KIND_SECURE_UI_ACTION = 12;
 
     public static final int MAX_META_LEN = 65_536;
     public static final int MAX_CLIP_TEXT_LEN = 1_048_576;
     public static final int MAX_CLIP_IMAGE_LEN = 12 * 1024 * 1024;
     public static final int MAX_NOTIF_ICON_LEN = 32 * 1024;
     public static final int MAX_SMALL_PAYLOAD_LEN = 65_536;
+    public static final int MAX_SECURE_UI_LEN = 262_144;
 
     private static final Pattern OTP_KEYWORD_PATTERN = Pattern.compile(
             "(?iu)(?:\\botp\\b|\\bcode\\b|\\bpin\\b|\\bpasscode\\b|\\btoken\\b|\\bverify\\b|\\bverification\\b|"
@@ -609,5 +613,85 @@ public final class PxdrProtocol {
                 if (n < 0) break;
             }
         }
+    }
+
+    public static final class OsecState {
+        public final boolean secureScreen;
+        public final boolean keyguardLocked;
+        public final int dispW;
+        public final int dispH;
+
+        public OsecState(boolean secureScreen, boolean keyguardLocked, int dispW, int dispH) {
+            this.secureScreen = secureScreen;
+            this.keyguardLocked = keyguardLocked;
+            this.dispW = dispW;
+            this.dispH = dispH;
+        }
+    }
+
+    public static OsecState parseOsecPacket(byte[] pkt, int len) {
+        if (pkt == null || len < 16) return null;
+        if (getIntBE(pkt, 0) != MAGIC_OSEC) return null;
+        int flags = getIntBE(pkt, 4);
+        int w = Math.max(0, getIntBE(pkt, 8));
+        int h = Math.max(0, getIntBE(pkt, 12));
+        return new OsecState((flags & 1) != 0, (flags & 2) != 0, w, h);
+    }
+
+    public static String shortComponentForm(String fullComponent) {
+        if (fullComponent == null) return "";
+        int slash = fullComponent.indexOf('/');
+        if (slash <= 0) return fullComponent;
+        String pkg = fullComponent.substring(0, slash);
+        String cls = fullComponent.substring(slash + 1);
+        if (cls.startsWith(pkg + ".")) {
+            return pkg + "/." + cls.substring(pkg.length() + 1);
+        }
+        return fullComponent;
+    }
+
+    public static boolean containsColonComponent(String enabledList, String component) {
+        if (enabledList == null || enabledList.trim().isEmpty() || component == null || component.isEmpty()) {
+            return false;
+        }
+        String shortForm = shortComponentForm(component);
+        for (String raw : enabledList.split(":")) {
+            String item = raw.trim();
+            if (item.isEmpty()) continue;
+            if (item.equals(component) || item.equals(shortForm)) {
+                return true;
+            }
+            if (shortComponentForm(item).equals(shortForm)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static String mergeColonComponent(String existing, String component) {
+        if (component == null || component.trim().isEmpty()) {
+            return existing == null ? "" : existing.trim();
+        }
+        String target = component.trim();
+        String targetShort = shortComponentForm(target);
+        StringBuilder sb = new StringBuilder();
+        boolean found = false;
+        if (existing != null && !existing.trim().isEmpty()) {
+            for (String raw : existing.split(":")) {
+                String item = raw.trim();
+                if (item.isEmpty()) continue;
+                if (item.equals(target) || item.equals(targetShort) || shortComponentForm(item).equals(targetShort)) {
+                    if (found) continue;
+                    found = true;
+                }
+                if (sb.length() > 0) sb.append(':');
+                sb.append(item);
+            }
+        }
+        if (!found) {
+            if (sb.length() > 0) sb.append(':');
+            sb.append(target);
+        }
+        return sb.toString();
     }
 }

@@ -12,6 +12,8 @@ public final class AgentProtocolTest {
         testOtpExtraction();
         testOgpsUnpacking();
         testFilenamesAndUrls();
+        testOsecAndSecureUiProtocol();
+        testAccessibilityServiceMerge();
         System.out.println("OK: AgentProtocolTest ALL PASSED");
     }
 
@@ -112,5 +114,83 @@ public final class AgentProtocolTest {
         assertTrue(PxdrProtocol.isSafeHttpUrl("https://example.com/a?b=1"), "valid https url");
         assertTrue(!PxdrProtocol.isSafeHttpUrl("javascript:alert(1)"), "reject javascript url");
         assertEquals("https://youtu.be/abc", PxdrProtocol.extractShareUrl("Check this https://youtu.be/abc"), "extract share url");
+    }
+
+    private static void testOsecAndSecureUiProtocol() throws Exception {
+        byte[] pkt = new byte[16];
+        PxdrProtocol.putIntBE(pkt, 0, PxdrProtocol.MAGIC_OSEC);
+        PxdrProtocol.putIntBE(pkt, 4, 0b11); // secureScreen + keyguardLocked
+        PxdrProtocol.putIntBE(pkt, 8, 1440);
+        PxdrProtocol.putIntBE(pkt, 12, 2960);
+        PxdrProtocol.OsecState osec = PxdrProtocol.parseOsecPacket(pkt, 16);
+        assertTrue(osec != null, "OSEC parsed");
+        assertTrue(osec.secureScreen, "OSEC secureScreen=true");
+        assertTrue(osec.keyguardLocked, "OSEC keyguardLocked=true");
+        assertEquals(1440, osec.dispW, "OSEC width");
+        assertEquals(2960, osec.dispH, "OSEC height");
+
+        PxdrProtocol.putIntBE(pkt, 4, 0b01);
+        PxdrProtocol.OsecState secureOnly = PxdrProtocol.parseOsecPacket(pkt, 16);
+        assertTrue(secureOnly != null && secureOnly.secureScreen && !secureOnly.keyguardLocked, "OSEC secure only");
+        assertTrue(PxdrProtocol.parseOsecPacket(pkt, 12) == null, "short OSEC ignored");
+        PxdrProtocol.putIntBE(pkt, 0, 0x12345678);
+        assertTrue(PxdrProtocol.parseOsecPacket(pkt, 16) == null, "bad OSEC magic ignored");
+
+        byte[] uiBody = "{\"secure\":true,\"locked\":true,\"nodes\":[]}".getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        PxdrProtocol.writeFrameHeader(bos, PxdrProtocol.KIND_SECURE_UI, "{\"id\":\"a1\",\"name\":\"Pixel 3 XL\",\"os\":\"android\"}", uiBody.length);
+        bos.write(uiBody);
+        PxdrProtocol.writeOkay(bos);
+
+        ByteArrayInputStream bis = new ByteArrayInputStream(bos.toByteArray());
+        PxdrProtocol.FrameHeader uiHdr = PxdrProtocol.readFrameHeader(bis);
+        assertEquals(PxdrProtocol.KIND_SECURE_UI, uiHdr.kind, "KIND_SECURE_UI == 11");
+        byte[] readBody = new byte[(int) uiHdr.dataLen];
+        PxdrProtocol.readExact(bis, readBody, 0, readBody.length);
+        assertTrue(new String(readBody, StandardCharsets.UTF_8).contains("\"secure\":true"), "KIND_SECURE_UI body");
+        byte[] ack = new byte[4];
+        PxdrProtocol.readExact(bis, ack, 0, 4);
+        assertEquals(PxdrProtocol.MAGIC_OKAY, PxdrProtocol.getIntBE(ack, 0), "KIND_SECURE_UI OKAY");
+
+        byte[] secret = "123456".getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream abos = new ByteArrayOutputStream();
+        PxdrProtocol.writeFrameHeader(
+                abos,
+                PxdrProtocol.KIND_SECURE_UI_ACTION,
+                "{\"id\":\"c1\",\"name\":\"Fold\",\"os\":\"android\",\"tcpPort\":5567,\"action\":\"set_text\",\"nodeId\":3,\"submit\":true}",
+                secret.length
+        );
+        abos.write(secret);
+        ByteArrayInputStream abis = new ByteArrayInputStream(abos.toByteArray());
+        PxdrProtocol.FrameHeader actHdr = PxdrProtocol.readFrameHeader(abis);
+        assertEquals(PxdrProtocol.KIND_SECURE_UI_ACTION, actHdr.kind, "KIND_SECURE_UI_ACTION == 12");
+        assertEquals("set_text", PxdrProtocol.jsonStr(actHdr.meta, "action", ""), "action meta");
+        assertEquals(3, PxdrProtocol.jsonInt(actHdr.meta, "nodeId", -1), "nodeId meta");
+        assertEquals(5567, PxdrProtocol.jsonInt(actHdr.meta, "tcpPort", 0), "tcpPort meta");
+        assertTrue(PxdrProtocol.jsonBool(actHdr.meta, "submit", false), "submit meta");
+    }
+
+    private static void testAccessibilityServiceMerge() {
+        String full = "local.mike.autowirelessadb/local.mike.autowirelessadb.SecureUiAccessibilityService";
+        String shortForm = PxdrProtocol.shortComponentForm(full);
+        assertEquals("local.mike.autowirelessadb/.SecureUiAccessibilityService", shortForm, "short form");
+
+        assertEquals(full, PxdrProtocol.mergeColonComponent("", full), "merge empty");
+        assertEquals(
+                "com.google.android.marvin.talkback/.TalkBackService:" + full,
+                PxdrProtocol.mergeColonComponent("com.google.android.marvin.talkback/.TalkBackService", full),
+                "preserve existing TalkBack"
+        );
+        assertEquals(
+                "com.google.android.marvin.talkback/.TalkBackService:" + shortForm,
+                PxdrProtocol.mergeColonComponent(
+                        "com.google.android.marvin.talkback/.TalkBackService:" + shortForm,
+                        full
+                ),
+                "deduplicate short equivalent"
+        );
+        assertTrue(PxdrProtocol.containsColonComponent(shortForm, full), "contains short");
+        assertTrue(PxdrProtocol.containsColonComponent("a/.A:" + full, full), "contains full");
+        assertTrue(!PxdrProtocol.containsColonComponent("com.other/.Svc", full), "does not match unrelated");
     }
 }

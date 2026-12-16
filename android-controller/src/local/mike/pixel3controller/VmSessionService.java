@@ -109,8 +109,9 @@ public final class VmSessionService extends Service {
         void onTelemetryUpdated(int fps, long fecRecovered);
         default void onAeronTelemetryUpdated(UdpVideoReceiver.Telemetry telemetry, int rttMs) {}
         default void onTransportStatsUpdated(ControlClient.TransportStats stats) {}
-        void onAudioStatusUpdated(ControlClient.AudioStatus status);
+        default void onAudioStatusUpdated(ControlClient.AudioStatus status) {}
         default void onDeviceHealthUpdated(ControlClient.DeviceHealth health) {}
+        default void onSecureUiUpdated(ContinuityPeer.SecureUiSnapshot snapshot) {}
         void onStatusNotice(String msg);
     }
 
@@ -368,6 +369,22 @@ public final class VmSessionService extends Service {
                             public void onHapticEventReceived(String fromName, int kind, int durationMs, int intensity) {
                                 triggerDeviceHaptic(appCtx, kind, durationMs, intensity);
                             }
+
+                            @Override
+                            public void onSecureUiReceived(String fromName, String fromIp, ContinuityPeer.SecureUiSnapshot snapshot) {
+                                if (snapshot == null) return;
+                                VmSessionService svc = activeService;
+                                if (svc == null) return;
+                                String tgt = svc.targetIp;
+                                if (tgt != null && !tgt.isEmpty() && fromIp != null && !fromIp.isEmpty() && !tgt.equals(fromIp)) {
+                                    return;
+                                }
+                                svc.lastSecureUi = snapshot;
+                                UiCallback cb = svc.uiCallback;
+                                if (cb != null) {
+                                    uiHandler.post(() -> cb.onSecureUiUpdated(snapshot));
+                                }
+                            }
                         }
                 );
                 for (DeviceStore.SavedDevice d : ds.loadDevices()) {
@@ -427,6 +444,8 @@ public final class VmSessionService extends Service {
     private volatile UdpVideoReceiver.Telemetry lastTelemetry;
     private volatile ControlClient.TransportStats lastTransportStats;
     private volatile ControlClient.DeviceHealth lastDeviceHealth;
+    private volatile ContinuityPeer.SecureUiSnapshot lastSecureUi;
+    private volatile boolean lastHealthSensitive = false;
     private volatile int lastPingSeq = -1;
     private volatile long lastPingSentNs = 0L;
     private volatile int lastRttMs = 0;
@@ -667,6 +686,10 @@ public final class VmSessionService extends Service {
                 if (dh != null) {
                     cb.onDeviceHealthUpdated(dh);
                 }
+                ContinuityPeer.SecureUiSnapshot su = lastSecureUi;
+                if (su != null) {
+                    cb.onSecureUiUpdated(su);
+                }
             });
         }
     }
@@ -735,6 +758,50 @@ public final class VmSessionService extends Service {
                 ContinuityPeer.PeerInfo match = cp.findPeerByIp(resolvedIp);
                 int pPort = (match != null && match.tcpPort > 0) ? match.tcpPort : port;
                 cp.sendNotifAction(resolvedIp, pPort, notifKey, pkg, "open", "");
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    public ContinuityPeer.SecureUiSnapshot getLastSecureUi() {
+        return lastSecureUi;
+    }
+
+    public void sendWakeUnlock(boolean dismissKeyguard) {
+        if (watchOnlyMulticast) return;
+        ControlClient cc = controlClient;
+        if (cc != null) {
+            cc.sendWakeUnlock(dismissKeyguard);
+        }
+        sendSecureUiAction("wake_unlock", -1, -1.0, -1.0, false, 0, "");
+        sendSecureUiAction("refresh", -1, -1.0, -1.0, false, 0, "");
+    }
+
+    public void sendTypeSecret(String secret) {
+        if (watchOnlyMulticast || secret == null || secret.isEmpty()) return;
+        ControlClient cc = controlClient;
+        if (cc != null) {
+            cc.sendTypeSecret(secret);
+        }
+    }
+
+    public void sendSecureUiAction(
+            String action,
+            int nodeId,
+            double nx,
+            double ny,
+            boolean submit,
+            int globalAction,
+            String secretText
+    ) {
+        if (watchOnlyMulticast) return;
+        final String destIp = targetIp;
+        if (destIp == null || destIp.isEmpty()) return;
+        bgPool.execute(() -> {
+            try {
+                ContinuityPeer cp = ensureContinuityStarted(this);
+                ContinuityPeer.PeerInfo match = cp.findPeerByIp(destIp);
+                int port = (match != null && match.tcpPort > 0) ? match.tcpPort : ContinuityPeer.DEFAULT_PORT;
+                cp.sendSecureUiAction(destIp, port, action, nodeId, nx, ny, submit, globalAction, secretText);
             } catch (Throwable ignored) {}
         });
     }
@@ -1611,6 +1678,11 @@ public final class VmSessionService extends Service {
                     public void onDeviceHealthReceived(ControlClient.DeviceHealth health) {
                         if (gen != connectGen || health == null) return;
                         lastDeviceHealth = health;
+                        boolean sensitive = health.keyguardLocked || health.secureScreen;
+                        if (sensitive && !lastHealthSensitive) {
+                            sendSecureUiAction("refresh", -1, -1.0, -1.0, false, 0, "");
+                        }
+                        lastHealthSensitive = sensitive;
                         UiCallback cb = uiCallback;
                         if (cb != null) {
                             mainHandler.post(() -> cb.onDeviceHealthUpdated(health));
@@ -1727,6 +1799,8 @@ public final class VmSessionService extends Service {
         lastTelemetry = null;
         lastTransportStats = null;
         lastDeviceHealth = null;
+        lastSecureUi = null;
+        lastHealthSensitive = false;
         lastPingSeq = -1;
         lastPingSentNs = 0L;
         lastRttMs = 0;

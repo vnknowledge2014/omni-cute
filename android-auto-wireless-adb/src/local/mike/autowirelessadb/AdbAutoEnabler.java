@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.job.JobInfo;
 import android.app.job.JobScheduler;
 import android.content.ComponentName;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
@@ -21,6 +22,8 @@ public final class AdbAutoEnabler {
     public static final int JOB_ON_WIFI = 1001;
     public static final int JOB_RETRY = 1002;
     public static final int JOB_PERIODIC = 1003;
+    public static final String SECURE_A11Y_SERVICE =
+            "local.mike.autowirelessadb/local.mike.autowirelessadb.SecureUiAccessibilityService";
 
     private static volatile long suppressAutoWatchUntilMs = 0L;
 
@@ -197,6 +200,56 @@ public final class AdbAutoEnabler {
             Thread.sleep(ms);
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    public static String shortComponentForm(String fullComponent) {
+        return PxdrProtocol.shortComponentForm(fullComponent);
+    }
+
+    public static boolean containsAccessibilityService(String enabledList, String component) {
+        return PxdrProtocol.containsColonComponent(enabledList, component);
+    }
+
+    public static String mergeAccessibilityService(String existing, String component) {
+        return PxdrProtocol.mergeColonComponent(existing, component);
+    }
+
+    public static boolean isSecureAccessibilityEnabled(Context context) {
+        if (context == null) return false;
+        try {
+            ContentResolver cr = context.getContentResolver();
+            int enabled = Settings.Secure.getInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 0);
+            if (enabled != 1) return false;
+            String list = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            return containsAccessibilityService(list, SECURE_A11Y_SERVICE);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static boolean ensureSecureAccessibilityEnabled(Context context) {
+        if (context == null) return false;
+        if (context.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS)
+                != PackageManager.PERMISSION_GRANTED) {
+            return isSecureAccessibilityEnabled(context);
+        }
+        try {
+            ContentResolver cr = context.getContentResolver();
+            String existing = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            String merged = mergeAccessibilityService(existing, SECURE_A11Y_SERVICE);
+            if (existing == null || !merged.equals(existing.trim())) {
+                Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, merged);
+            }
+            if (Settings.Secure.getInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 0) != 1) {
+                Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1);
+            }
+            boolean ok = isSecureAccessibilityEnabled(context);
+            Log.i(TAG, "SecureUiAccessibilityService auto-enable=" + ok + " services=" + merged);
+            return ok;
+        } catch (Throwable t) {
+            Log.w(TAG, "ensureSecureAccessibilityEnabled failed: " + t.getMessage());
+            return false;
         }
     }
 }

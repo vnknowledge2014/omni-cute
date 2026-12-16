@@ -40,6 +40,8 @@ pub const CMD_INJECT_LOCATION: i32 = 26;
 pub const CMD_LAUNCH_PACKAGE: i32 = 27;
 pub const CMD_DISMISS_NOTIF: i32 = 29;
 pub const CMD_COMMIT_TEXT: i32 = 30;
+pub const CMD_WAKE_UNLOCK: i32 = 31;
+pub const CMD_TYPE_SECRET: i32 = 32;
 
 pub const AUDIO_FLAG_MIC_UPLINK: u32 = 0x01;
 pub const AUDIO_FLAG_PREFER_PCM: u32 = 0x02;
@@ -197,6 +199,9 @@ pub struct DeviceHealth {
     pub wifi_rssi: i8,
     pub wifi_signal_level: u8,
     pub screen_on: bool,
+    pub keyguard_locked: bool,
+    pub secure_screen: bool,
+    pub interactive: bool,
     pub android_sdk: u8,
     pub free_ram_mb: u32,
 }
@@ -210,6 +215,9 @@ impl DeviceHealth {
             wifi_rssi: (w1 & 0xFF) as u8 as i8,
             wifi_signal_level: ((w1 >> 8) & 0x0F) as u8,
             screen_on: ((w1 >> 12) & 0x01) != 0,
+            keyguard_locked: ((w1 >> 13) & 0x01) != 0,
+            secure_screen: ((w1 >> 14) & 0x01) != 0,
+            interactive: ((w1 >> 15) & 0x01) != 0,
             android_sdk: ((w1 >> 16) & 0xFF) as u8,
             free_ram_mb: w2,
         }
@@ -319,6 +327,7 @@ impl ControlEventRing {
                     | CMD_LAUNCH_PACKAGE
                     | CMD_DISMISS_NOTIF
                     | CMD_COMMIT_TEXT
+                    | CMD_TYPE_SECRET
             ) {
                 let bytes = ev.text.as_deref().unwrap_or(&[]);
                 buf.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
@@ -743,6 +752,15 @@ impl ControlClient {
         self.send_text_cmd(CMD_COMMIT_TEXT, text);
     }
 
+    pub fn send_wake_unlock(&self, dismiss_keyguard: bool) {
+        let p1 = if dismiss_keyguard { 0 } else { 1 };
+        self.enqueue(CMD_WAKE_UNLOCK, p1, 0, 0, None);
+    }
+
+    pub fn send_type_secret(&self, secret: &str) {
+        self.send_text_cmd(CMD_TYPE_SECRET, secret);
+    }
+
     fn send_text_cmd(&self, cmd: i32, text: &str) {
         if text.is_empty() {
             return;
@@ -1055,5 +1073,43 @@ mod tests {
         assert_eq!(rx_p.recv_timeout(Duration::from_secs(2)).unwrap(), 99);
         drop(s_sock);
         client.send_stop_and_close();
+
+        // Test lockscreen/FLAG_SECURE bits 13/14/15 and CMD_WAKE_UNLOCK / CMD_TYPE_SECRET serialization
+        let w1_sec = ((-58i8) as u8 as u32)
+            | (4u32 << 8)
+            | (1u32 << 12)
+            | (1u32 << 13)
+            | (1u32 << 14)
+            | (1u32 << 15)
+            | (31u32 << 16);
+        let dh_sec = DeviceHealth::from_words(w0_neg, w1_sec, w2_ram);
+        assert!(dh_sec.screen_on && dh_sec.keyguard_locked && dh_sec.secure_screen && dh_sec.interactive);
+
+        let mut sec_wire = Vec::new();
+        let secret_bytes = b"pin9876\n".to_vec();
+        ControlEventRing::serialize(
+            &[
+                ControlEvent {
+                    seq: 201,
+                    cmd: CMD_WAKE_UNLOCK,
+                    p1: 0,
+                    p2: 0,
+                    p3: 0,
+                    text: None,
+                },
+                ControlEvent {
+                    seq: 202,
+                    cmd: CMD_TYPE_SECRET,
+                    p1: secret_bytes.len() as i32,
+                    p2: 0,
+                    p3: 0,
+                    text: Some(secret_bytes.clone()),
+                },
+            ],
+            &mut sec_wire,
+        );
+        assert_eq!(sec_wire.len(), 24 + 16 + secret_bytes.len());
+        assert_eq!(i32::from_be_bytes(sec_wire[8..12].try_into().unwrap()), CMD_WAKE_UNLOCK);
+        assert_eq!(i32::from_be_bytes(sec_wire[32..36].try_into().unwrap()), CMD_TYPE_SECRET);
     }
 }

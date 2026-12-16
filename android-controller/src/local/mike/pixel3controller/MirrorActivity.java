@@ -126,6 +126,11 @@ public final class MirrorActivity extends Activity {
     private UdpVideoReceiver.Telemetry lastTelemetry;
     private ControlClient.TransportStats lastTransportStats;
     private ControlClient.DeviceHealth lastDeviceHealth;
+    private ContinuityPeer.SecureUiSnapshot lastSecureUi;
+    private SecureUiOverlayView secureUiOverlay;
+    private Button unlockPillBtn;
+    private boolean manualSecureUiPinned = false;
+    private boolean lastHealthSecure = false;
     private int lastRttMs = 0;
 
     private String pendingLaunchPkg = "";
@@ -345,10 +350,37 @@ public final class MirrorActivity extends Activity {
             lastDeviceHealth = health;
             if (health != null) {
                 lastHealthSummary = formatDeviceHealth(health);
+                boolean secNow = health.secureScreen;
+                if (secNow && !lastHealthSecure && secureUiOverlay != null) {
+                    secureUiOverlay.setVisibility(View.VISIBLE);
+                    secureUiOverlay.updateSnapshot(lastSecureUi);
+                    if (boundService != null) {
+                        boundService.sendSecureUiAction("refresh", -1, -1.0, -1.0, false, 0, "");
+                    }
+                } else if (!secNow && lastHealthSecure && !manualSecureUiPinned && secureUiOverlay != null) {
+                    if (lastSecureUi == null || !lastSecureUi.secure) {
+                        secureUiOverlay.setVisibility(View.GONE);
+                    }
+                }
+                lastHealthSecure = secNow;
             }
+            refreshUnlockPill();
             if (sheetOverlay != null && sheetOverlay.getVisibility() == View.VISIBLE) {
                 refreshSheetHeaders();
             }
+        }
+
+        @Override
+        public void onSecureUiUpdated(ContinuityPeer.SecureUiSnapshot snapshot) {
+            lastSecureUi = snapshot;
+            if (secureUiOverlay == null) return;
+            secureUiOverlay.updateSnapshot(snapshot);
+            if (snapshot != null && snapshot.secure) {
+                secureUiOverlay.setVisibility(View.VISIBLE);
+            } else if (!manualSecureUiPinned) {
+                secureUiOverlay.setVisibility(View.GONE);
+            }
+            refreshUnlockPill();
         }
 
         @Override
@@ -381,6 +413,10 @@ public final class MirrorActivity extends Activity {
             if (boundService.getLastDeviceHealth() != null) {
                 lastDeviceHealth = boundService.getLastDeviceHealth();
                 lastHealthSummary = formatDeviceHealth(lastDeviceHealth);
+                refreshUnlockPill();
+            }
+            if (boundService.getLastSecureUi() != null) {
+                serviceCallback.onSecureUiUpdated(boundService.getLastSecureUi());
             }
             lastTelemetry = boundService.getLastTelemetry();
             lastTransportStats = boundService.getLastTransportStats();
@@ -808,6 +844,83 @@ public final class MirrorActivity extends Activity {
         lpIme.bottomMargin = dp(16);
         rootLayout.addView(imeBar, lpIme);
 
+        unlockPillBtn = new Button(this);
+        unlockPillBtn.setText("Mở khóa thiết bị");
+        unlockPillBtn.setAllCaps(false);
+        unlockPillBtn.setTextColor(Color.WHITE);
+        unlockPillBtn.setTextSize(12.5f);
+        unlockPillBtn.setPadding(dp(14), dp(7), dp(14), dp(7));
+        unlockPillBtn.setMinHeight(0);
+        unlockPillBtn.setMinimumHeight(0);
+        GradientDrawable unlockBg = new GradientDrawable();
+        unlockBg.setColor(0xE00F766E);
+        unlockBg.setCornerRadius(dp(18));
+        unlockBg.setStroke(dp(1), 0x882DD4BF);
+        unlockPillBtn.setBackground(unlockBg);
+        unlockPillBtn.setElevation(dp(5));
+        UiIcons.applyStartIcon(unlockPillBtn, R.drawable.ic_ui_lock, 15, Color.WHITE);
+        unlockPillBtn.setOnClickListener(v -> triggerRemoteWakeUnlock());
+        unlockPillBtn.setVisibility(View.GONE);
+        FrameLayout.LayoutParams lpUnlockPill = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        lpUnlockPill.topMargin = dp(20);
+        rootLayout.addView(unlockPillBtn, lpUnlockPill);
+
+        secureUiOverlay = new SecureUiOverlayView(this, new SecureUiOverlayView.ActionCallback() {
+            @Override
+            public void onNodeClick(ContinuityPeer.SecureUiNode node, ContinuityPeer.SecureUiSnapshot snapshot) {
+                if (boundService == null || node == null || snapshot == null) return;
+                double cx = ((node.left + node.right) * 0.5) / Math.max(1, snapshot.width);
+                double cy = ((node.top + node.bottom) * 0.5) / Math.max(1, snapshot.height);
+                boundService.sendSecureUiAction("click", node.id, cx, cy, false, 0, "");
+            }
+
+            @Override
+            public void onSubmitSecretViaAgent(int targetNodeId, String secret, boolean submit) {
+                if (boundService != null) {
+                    boundService.sendSecureUiAction("set_text", targetNodeId, -1.0, -1.0, submit, 0, secret);
+                }
+            }
+
+            @Override
+            public void onSubmitSecretViaHardwareKeys(String secret) {
+                if (boundService != null) {
+                    boundService.sendTypeSecret(secret);
+                }
+            }
+
+            @Override
+            public void onGlobalAction(int globalAction) {
+                if (boundService != null) {
+                    boundService.sendSecureUiAction("global", -1, -1.0, -1.0, false, globalAction, "");
+                }
+            }
+
+            @Override
+            public void onRefreshRequested() {
+                if (boundService != null) {
+                    boundService.sendSecureUiAction("refresh", -1, -1.0, -1.0, false, 0, "");
+                }
+            }
+
+            @Override
+            public void onWakeUnlockRequested() {
+                triggerRemoteWakeUnlock();
+            }
+
+            @Override
+            public void onCloseRequested() {
+                manualSecureUiPinned = false;
+                if (secureUiOverlay != null) {
+                    secureUiOverlay.setVisibility(View.GONE);
+                }
+                applyImmersiveFlags();
+            }
+        });
+        secureUiOverlay.setVisibility(View.GONE);
+        rootLayout.addView(secureUiOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         buildVmSheetOverlay();
         rootLayout.addView(sheetOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -1026,6 +1139,10 @@ public final class MirrorActivity extends Activity {
                 makeSheetButton("Thông báo", R.drawable.ic_ui_bell, 0xFF23293A, v -> { sendKey(83); closeVmSheet(); }),
                 makeSheetButton("Khóa / Mở", R.drawable.ic_ui_lock, 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_POWER); closeVmSheet(); })
         ));
+        body.addView(makeButtonRow(
+                makeSheetButton("Mở khóa", R.drawable.ic_ui_lock, 0xFF0F766E, v -> { triggerRemoteWakeUnlock(); closeVmSheet(); }),
+                makeSheetButton("Màn hình bảo mật", R.drawable.ic_ui_shield, 0xFF1D4ED8, v -> { openSecureUiInspector(); closeVmSheet(); })
+        ));
 
         body.addView(makeSectionTitle("Âm thanh (Media & Đàm thoại)", R.drawable.ic_ui_volume_2));
         body.addView(makeSubLabel("Media (Nhạc / Video / Game):"));
@@ -1200,6 +1317,10 @@ public final class MirrorActivity extends Activity {
             if (boundService.getLastDeviceHealth() != null) {
                 lastDeviceHealth = boundService.getLastDeviceHealth();
                 lastHealthSummary = formatDeviceHealth(lastDeviceHealth);
+                refreshUnlockPill();
+            }
+            if (boundService.getLastSecureUi() != null) {
+                serviceCallback.onSecureUiUpdated(boundService.getLastSecureUi());
             }
             lastTelemetry = boundService.getLastTelemetry();
             lastTransportStats = boundService.getLastTransportStats();
@@ -1255,11 +1376,51 @@ public final class MirrorActivity extends Activity {
         String chg = h.charging ? " (Đang sạc)" : "";
         String wifi = h.wifiRssi < 0 ? (" • Wi-Fi " + h.wifiRssi + " dBm") : "";
         String sdk = h.androidSdk > 0 ? (" • API " + h.androidSdk) : "";
+        String lockState = h.secureScreen
+                ? " • FLAG_SECURE"
+                : (h.keyguardLocked ? " • Đang khóa" : (!h.interactive ? " • Đang ngủ" : ""));
         return String.format(
                 Locale.US,
-                "Pin %d%%%s • %.1f°C • RAM trống: %d MB%s%s",
-                h.batteryPct, chg, h.tempCelsius(), h.freeRamMb, wifi, sdk
+                "Pin %d%%%s • %.1f°C • RAM trống: %d MB%s%s%s",
+                h.batteryPct, chg, h.tempCelsius(), h.freeRamMb, wifi, sdk, lockState
         );
+    }
+
+    private void refreshUnlockPill() {
+        if (unlockPillBtn == null) return;
+        boolean show = !watchOnlyMulticast
+                && lastDeviceHealth != null
+                && (lastDeviceHealth.keyguardLocked || !lastDeviceHealth.interactive)
+                && (secureUiOverlay == null || secureUiOverlay.getVisibility() != View.VISIBLE);
+        if (show) {
+            unlockPillBtn.setText(lastDeviceHealth.keyguardLocked ? "Đánh thức & Mở khóa" : "Đánh thức màn hình");
+            unlockPillBtn.setVisibility(View.VISIBLE);
+        } else {
+            unlockPillBtn.setVisibility(View.GONE);
+        }
+    }
+
+    private void triggerRemoteWakeUnlock() {
+        if (watchOnlyMulticast) return;
+        if (boundService != null) {
+            boundService.sendWakeUnlock(true);
+        }
+    }
+
+    private void openSecureUiInspector() {
+        if (watchOnlyMulticast) {
+            Toast.makeText(this, "Chế độ Xem Multicast (không điều khiển Agent)", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        manualSecureUiPinned = true;
+        if (secureUiOverlay != null) {
+            secureUiOverlay.setVisibility(View.VISIBLE);
+            secureUiOverlay.updateSnapshot(lastSecureUi);
+        }
+        refreshUnlockPill();
+        if (boundService != null) {
+            boundService.sendSecureUiAction("refresh", -1, -1.0, -1.0, false, 0, "");
+        }
     }
 
     private DeviceStore.Prefs loadCurrentPrefs() {

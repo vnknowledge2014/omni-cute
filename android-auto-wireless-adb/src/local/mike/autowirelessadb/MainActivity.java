@@ -48,6 +48,7 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
     private TextView adbStatusView;
     private TextView adbCommandHintView;
     private TextView notifStatusView;
+    private TextView a11yStatusView;
     private TextView gpsStatusView;
     private TextView pxdrStatusView;
     private TextView peersListView;
@@ -76,7 +77,7 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
 
         // Header
         TextView title = new TextView(this);
-        title.setText("Omni Agent  v6.0");
+        title.setText("Omni Agent  v6.1");
         title.setTextColor(0xFFE6EDF3);
         title.setTextSize(24);
         title.setTypeface(null, Typeface.BOLD);
@@ -114,6 +115,19 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
         notifCard.addView(notifStatusView);
         notifCard.addView(makeActionButton("Open Notification Access Settings", 0xFF0EA5E9, v -> openNotificationAccessSettings()));
         root.addView(notifCard);
+
+        // Card 2B: Secure UI Accessibility Bridge (FLAG_SECURE + Lockscreen)
+        LinearLayout a11yCard = makeCard();
+        a11yCard.addView(makeSectionTitle("Secure UI Accessibility Bridge (FLAG_SECURE)"));
+        a11yStatusView = makeBodyText();
+        a11yCard.addView(a11yStatusView);
+        a11yCard.addView(makeActionButton("Auto-Enable Secure UI Accessibility", 0xFF0EA5E9, v -> {
+            boolean ok = AdbAutoEnabler.ensureSecureAccessibilityEnabled(this);
+            refreshStatusText();
+            Toast.makeText(this, ok ? "Secure UI Bridge enabled" : "Grant WRITE_SECURE_SETTINGS or enable in Accessibility Settings", Toast.LENGTH_SHORT).show();
+        }));
+        a11yCard.addView(makeActionButton("Open Accessibility Settings", 0xFF1E293B, v -> openAccessibilitySettings()));
+        root.addView(a11yCard);
 
         // Card 3: Mock GPS Injection
         LinearLayout gpsCard = makeCard();
@@ -263,6 +277,16 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
                         + " • Action Cache: " + NotifBridgeService.getCachedCount()
         );
 
+        boolean a11yEnabled = AdbAutoEnabler.isSecureAccessibilityEnabled(this);
+        boolean a11yBound = SecureUiAccessibilityService.isConnected();
+        if (a11yStatusView != null) {
+            a11yStatusView.setText(
+                    "Secure Accessibility Setting: " + (a11yEnabled ? "ENABLED" : "NOT ENABLED") + "\n"
+                            + "Service Binding: " + (a11yBound ? "CONNECTED" : "WAITING") + "\n"
+                            + "Extracts UI nodes during PIN / Password / Passkey prompts without root."
+            );
+        }
+
         boolean fineLoc = MockLocationEngine.hasFineLocationPermission(this);
         boolean mockApp = MockLocationEngine.isMockLocationAllowed(this);
         boolean gpsActive = gps != null && gps.isActive();
@@ -326,6 +350,14 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
             startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
         } catch (Throwable t) {
             Toast.makeText(this, "Cannot open Notification Access settings", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void openAccessibilitySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        } catch (Throwable t) {
+            Toast.makeText(this, "Cannot open Accessibility settings", Toast.LENGTH_SHORT).show();
         }
     }
 

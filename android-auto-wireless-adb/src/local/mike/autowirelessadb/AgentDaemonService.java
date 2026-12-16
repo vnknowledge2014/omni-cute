@@ -171,6 +171,13 @@ public class AgentDaemonService extends Service {
 
         ensureMockLocationEngine(this);
         ensureContinuityPeer(this);
+        AdbAutoEnabler.ensureSecureAccessibilityEnabled(this);
+        SecureUiAccessibilityService.setStateListener((json, force) -> {
+            AgentContinuityPeer peer = ensureContinuityPeer(this);
+            if (peer != null) {
+                peer.broadcastSecureUi(json);
+            }
+        });
 
         startLocalUdpBridge();
         startPeriodicWatch();
@@ -230,6 +237,10 @@ public class AgentDaemonService extends Service {
                             && AdbAutoEnabler.hasWriteSecureSettings(this)
                             && !AdbAutoEnabler.isAdbWifiEnabled(this)) {
                         AdbAutoEnabler.setAdbWifiEnabled(this, true);
+                    }
+                    if (AdbAutoEnabler.hasWriteSecureSettings(this)
+                            && !AdbAutoEnabler.isSecureAccessibilityEnabled(this)) {
+                        AdbAutoEnabler.ensureSecureAccessibilityEnabled(this);
                     }
                 }
                 AgentContinuityPeer peer = sharedPeer;
@@ -317,17 +328,33 @@ public class AgentDaemonService extends Service {
                 String key = nl >= 0 ? raw.substring(nl + 1).trim() : "";
                 NotifBridgeService.openByKey(key, pkg);
             }
+        } else if (magic == PxdrProtocol.MAGIC_OSEC) {
+            PxdrProtocol.OsecState osec = PxdrProtocol.parseOsecPacket(buf, len);
+            if (osec != null) {
+                SecureUiAccessibilityService.updateServerOsecState(
+                        osec.secureScreen,
+                        osec.keyguardLocked,
+                        osec.dispW,
+                        osec.dispH
+                );
+            }
         }
     }
 
     private static AgentContinuityPeer.Listener createPeerListener(Context appCtx) {
         Handler main = new Handler(Looper.getMainLooper());
+        final int[] lastPeerCount = new int[]{0};
         return new AgentContinuityPeer.Listener() {
             @Override
             public void onPeersChanged(List<AgentContinuityPeer.PeerInfo> peers) {
                 AgentDaemonService svc = activeService;
                 if (svc != null) svc.updateDaemonNotification();
                 notifyStatusListeners();
+                int curCount = peers != null ? peers.size() : 0;
+                if (curCount > lastPeerCount[0] && SecureUiAccessibilityService.isConnected()) {
+                    SecureUiAccessibilityService.emitIfActiveOrLocked();
+                }
+                lastPeerCount[0] = curCount;
             }
 
             @Override
@@ -400,6 +427,28 @@ public class AgentDaemonService extends Service {
             @Override
             public void onHapticEvent(String fromName, int kind, int durationMs, int intensity) {
                 Log.d(TAG, "Haptic event from " + fromName + " kind=" + kind + " dur=" + durationMs);
+            }
+
+            @Override
+            public void onSecureUiAction(
+                    String fromName,
+                    String action,
+                    int nodeId,
+                    double nx,
+                    double ny,
+                    boolean submit,
+                    int globalAction,
+                    String secretText
+            ) {
+                SecureUiAccessibilityService.dispatchRemoteAction(
+                        action,
+                        nodeId,
+                        nx,
+                        ny,
+                        submit,
+                        globalAction,
+                        secretText
+                );
             }
         };
     }

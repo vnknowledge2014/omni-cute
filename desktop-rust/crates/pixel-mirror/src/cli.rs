@@ -10,13 +10,15 @@ use pixel_core::audio_proto::{
     AudioHeader, AudioListener, ImaAdpcm, StreamAudioReceiver, UdpAudioReceiver,
 };
 use pixel_core::continuity::{
-    ContinuityEvent, ContinuityPeer, GpsFix, NotificationPayload, CONTINUITY_DEFAULT_PORT,
+    ContinuityEvent, ContinuityPeer, GpsFix, NotificationPayload, SecureUiNode, SecureUiSnapshot,
+    CONTINUITY_DEFAULT_PORT,
 };
 use pixel_core::control::{
     parse_ipv4_be, AudioStatus, ControlClient, ControlEvent, ControlEventRing, ControlListener,
     DeviceHealth, HapticEvent, TransportStats, AUDIO_FLAG_KEEP_SYSTEM_ON_SOURCE, CMD_COMMIT_TEXT,
     CMD_DISMISS_NOTIF, CMD_INJECT_LOCATION, CMD_LAUNCH_PACKAGE, CMD_NACK_IDR, CMD_RECEIVER_STATUS,
-    CMD_SET_AUDIO_CONFIG, CMD_SET_MULTICAST, FEC_LEVEL_HIGH, HAPTIC_CLICK,
+    CMD_SET_AUDIO_CONFIG, CMD_SET_MULTICAST, CMD_TYPE_SECRET, CMD_WAKE_UNLOCK, FEC_LEVEL_HIGH,
+    HAPTIC_CLICK,
 };
 use pixel_core::coord::{
     compute_video_rect, map_touch_rotated, rotate_scroll_delta, DEFAULT_VM_SNAP_TOLERANCE,
@@ -290,9 +292,16 @@ fn cmd_check() -> i32 {
     }
     let neg_temp: i16 = -35;
     let neg_rssi: i8 = -61;
+    let w1_sec = ((neg_rssi as u8) as u32)
+        | (4u32 << 8)
+        | (1u32 << 12)
+        | (1u32 << 13)
+        | (1u32 << 14)
+        | (1u32 << 15)
+        | (35u32 << 16);
     let dh = DeviceHealth::from_words(
         92u32 | (1u32 << 8) | (((neg_temp as u16) as u32) << 16),
-        ((neg_rssi as u8) as u32) | (4u32 << 8) | (1u32 << 12) | (35u32 << 16),
+        w1_sec,
         4096,
     );
     if dh.battery_pct != 92
@@ -301,16 +310,46 @@ fn cmd_check() -> i32 {
         || dh.wifi_rssi != -61
         || dh.wifi_signal_level != 4
         || !dh.screen_on
+        || !dh.keyguard_locked
+        || !dh.secure_screen
+        || !dh.interactive
         || dh.android_sdk != 35
         || dh.free_ram_mb != 4096
     {
         eprintln!("FAIL v6.0 DeviceHealth decode");
         return 1;
     }
+    let ui_snap = SecureUiSnapshot {
+        secure: true,
+        locked: true,
+        pkg: "com.android.systemui".into(),
+        title: "Keyguard".into(),
+        w: 1440,
+        h: 2960,
+        seq: 42,
+        nodes: vec![SecureUiNode {
+            id: 0,
+            k: "password".into(),
+            t: "".into(),
+            h: "Enter PIN".into(),
+            r: "pinEntry".into(),
+            f: true,
+            c: true,
+            e: true,
+            ck: false,
+            b: [120, 400, 1320, 520],
+        }],
+    };
+    let ui_json = serde_json::to_string(&ui_snap).unwrap_or_default();
+    if serde_json::from_str::<SecureUiSnapshot>(&ui_json).ok().as_ref() != Some(&ui_snap) {
+        eprintln!("FAIL SecureUiSnapshot serde round-trip");
+        return 1;
+    }
     let mut v6_wire = Vec::new();
     let launch_payload = b"com.example.app\nkey1".to_vec();
     let dismiss_payload = b"key1".to_vec();
     let commit_payload = "Tiếng Việt v6.0".as_bytes().to_vec();
+    let secret_payload = b"4321\n".to_vec();
     ControlEventRing::serialize(
         &[
             ControlEvent {
@@ -353,6 +392,22 @@ fn cmd_check() -> i32 {
                 p3: (25u32 | (AUDIO_FLAG_KEEP_SYSTEM_ON_SOURCE << 16)) as i32,
                 text: None,
             },
+            ControlEvent {
+                seq: 15,
+                cmd: CMD_WAKE_UNLOCK,
+                p1: 0,
+                p2: 0,
+                p3: 0,
+                text: None,
+            },
+            ControlEvent {
+                seq: 16,
+                cmd: CMD_TYPE_SECRET,
+                p1: secret_payload.len() as i32,
+                p2: 0,
+                p3: 0,
+                text: Some(secret_payload.clone()),
+            },
         ],
         &mut v6_wire,
     );
@@ -360,7 +415,9 @@ fn cmd_check() -> i32 {
         + (16 + launch_payload.len())
         + (16 + dismiss_payload.len())
         + (16 + commit_payload.len())
-        + 24;
+        + 24
+        + 24
+        + (16 + secret_payload.len());
     if v6_wire.len() != expected_v6_len {
         eprintln!("FAIL v6.0 UDPC command serialization len={}", v6_wire.len());
         return 1;
@@ -1221,13 +1278,16 @@ fn cmd_live_probe(args: &[String]) -> i32 {
     }
     if let Some(h) = health_rx.try_iter().last() {
         println!(
-            "      DeviceHealth: batt={}% ({}) temp={:.1}C rssi={}dBm sig={}/4 screen={} sdk={} freeRam={}MB",
+            "      DeviceHealth: batt={}% ({}) temp={:.1}C rssi={}dBm sig={}/4 screen={} keyguard={} secure={} interactive={} sdk={} freeRam={}MB",
             h.battery_pct,
             if h.charging { "charging" } else { "discharging" },
             h.temp_celsius(),
             h.wifi_rssi,
             h.wifi_signal_level,
             if h.screen_on { "ON" } else { "OFF" },
+            h.keyguard_locked,
+            h.secure_screen,
+            h.interactive,
             h.android_sdk,
             h.free_ram_mb
         );
@@ -1317,13 +1377,16 @@ fn cmd_live_probe(args: &[String]) -> i32 {
     println!("[7/7] Clean shutdown & verifying no stale server process...");
     if let Some(h) = health_rx.try_iter().last() {
         println!(
-            "      Latest DeviceHealth: batt={}% ({}) temp={:.1}C rssi={}dBm sig={}/4 screen={} sdk={} freeRam={}MB haptics={}",
+            "      Latest DeviceHealth: batt={}% ({}) temp={:.1}C rssi={}dBm sig={}/4 screen={} keyguard={} secure={} interactive={} sdk={} freeRam={}MB haptics={}",
             h.battery_pct,
             if h.charging { "charging" } else { "discharging" },
             h.temp_celsius(),
             h.wifi_rssi,
             h.wifi_signal_level,
             if h.screen_on { "ON" } else { "OFF" },
+            h.keyguard_locked,
+            h.secure_screen,
+            h.interactive,
             h.android_sdk,
             h.free_ram_mb,
             haptic_count.load(Ordering::Relaxed)

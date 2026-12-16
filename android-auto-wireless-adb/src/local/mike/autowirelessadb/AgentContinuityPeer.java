@@ -129,6 +129,7 @@ public final class AgentContinuityPeer {
         default void onNotifAction(String fromName, String notifKey, String pkg, String action, String replyText) {}
         default void onGpsFix(String fromName, double lat, double lon, double alt, float acc, float speed, float bearing, boolean enabled) {}
         default void onHapticEvent(String fromName, int kind, int durationMs, int intensity) {}
+        default void onSecureUiAction(String fromName, String action, int nodeId, double nx, double ny, boolean submit, int globalAction, String secretText) {}
     }
 
     private final Context appContext;
@@ -363,6 +364,14 @@ public final class AgentContinuityPeer {
 
         String meta = buildBaseMetaJson().append('}').toString();
         broadcastFrameAsync(PxdrProtocol.KIND_CLIP_TEXT, meta, data);
+    }
+
+    public void broadcastSecureUi(String snapshotJson) {
+        if (!running.get() || snapshotJson == null || snapshotJson.isEmpty()) return;
+        byte[] data = snapshotJson.getBytes(StandardCharsets.UTF_8);
+        if (data.length > PxdrProtocol.MAX_SECURE_UI_LEN) return;
+        String meta = buildBaseMetaJson().append('}').toString();
+        broadcastFrameAsync(PxdrProtocol.KIND_SECURE_UI, meta, data);
     }
 
     public void sendClipboardTextTo(String ip, int port, String text) throws IOException {
@@ -637,6 +646,11 @@ public final class AgentContinuityPeer {
                     }
                     break;
 
+                case PxdrProtocol.KIND_SECURE_UI_ACTION:
+                    refreshPeerFromIncoming(meta, peerIp);
+                    handleIncomingSecureUiAction(in, meta, frame.dataLen, fromName);
+                    break;
+
                 default:
                     drainPayload(in, frame.dataLen);
                     break;
@@ -769,6 +783,27 @@ public final class AgentContinuityPeer {
         float bearing = (float) PxdrProtocol.jsonDouble(meta, "bearing", 0.0);
         boolean enabled = PxdrProtocol.jsonBool(meta, "enabled", true);
         listener.onGpsFix(fromName, lat, lon, alt, acc, speed, bearing, enabled);
+    }
+
+    private void handleIncomingSecureUiAction(InputStream in, Map<String, String> meta, long dataLen, String fromName) throws IOException {
+        if (dataLen > PxdrProtocol.MAX_SMALL_PAYLOAD_LEN) {
+            drainPayload(in, dataLen);
+            return;
+        }
+        String secretText = "";
+        if (dataLen > 0) {
+            byte[] bytes = readSmallPayload(in, (int) dataLen);
+            secretText = new String(bytes, StandardCharsets.UTF_8);
+        }
+        if (listener != null) {
+            String action = PxdrProtocol.jsonStr(meta, "action", "click");
+            int nodeId = PxdrProtocol.jsonInt(meta, "nodeId", -1);
+            double nx = PxdrProtocol.jsonDouble(meta, "nx", -1.0);
+            double ny = PxdrProtocol.jsonDouble(meta, "ny", -1.0);
+            boolean submit = PxdrProtocol.jsonBool(meta, "submit", false);
+            int globalAction = PxdrProtocol.jsonInt(meta, "globalAction", 0);
+            listener.onSecureUiAction(fromName, action, nodeId, nx, ny, submit, globalAction, secretText);
+        }
     }
 
     private static byte[] readSmallPayload(InputStream in, int len) throws IOException {
@@ -1023,6 +1058,24 @@ public final class AgentContinuityPeer {
                     prev.adbPort,
                     System.currentTimeMillis()
             ));
+        } else {
+            int tcpPort = PxdrProtocol.jsonInt(meta, "tcpPort", PxdrProtocol.DEFAULT_PORT);
+            if (tcpPort <= 0 || tcpPort > 65535) tcpPort = PxdrProtocol.DEFAULT_PORT;
+            String name = PxdrProtocol.jsonStr(meta, "name", "");
+            String os = PxdrProtocol.jsonStr(meta, "os", "");
+            String role = PxdrProtocol.jsonStr(meta, "role", "");
+            int peerAdbPort = PxdrProtocol.jsonInt(meta, "adbPort", 0);
+            peers.put(id, new PeerInfo(
+                    id,
+                    name.isEmpty() ? peerIp : name,
+                    os.isEmpty() ? "unknown" : os,
+                    peerIp,
+                    tcpPort,
+                    role,
+                    peerAdbPort,
+                    System.currentTimeMillis()
+            ));
+            notifyPeersChanged();
         }
     }
 
