@@ -28,8 +28,10 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
     <string>local.mike.pixel-mirror</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
+    <key>CFBundleDisplayName</key>
+    <string>Omni-Cute</string>
     <key>CFBundleName</key>
-    <string>Pixel Mirror</string>
+    <string>Omni-Cute</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -41,9 +43,9 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Pixel Mirror connects to your Android VM and Continuity peers over local Wi-Fi.</string>
+    <string>Omni-Cute connects to your Android device and Continuity peers over local Wi-Fi.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Pixel Mirror uses your microphone for optional call audio uplink to your Android device.</string>
+    <string>Omni-Cute uses your microphone for optional call audio uplink to your Android device.</string>
 </dict>
 </plist>
 EOF

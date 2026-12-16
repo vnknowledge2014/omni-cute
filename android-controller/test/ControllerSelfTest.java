@@ -28,6 +28,7 @@ import java.security.interfaces.RSAPublicKey;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -45,7 +46,7 @@ public final class ControllerSelfTest {
         testAudioStreamClientAndImaAdpcm();
         testAdbMockServerSyncAndControl();
         testContinuityPeerLoopback();
-        System.out.println("OK: Pixel3XL-Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Send/Recv/List+Ctrl v5.0, Aeron IDR-NAK+StatusReport+Multicast, AudioStreamClient+IMA-ADPCM+Jitter, ContinuityPeer, LMAX ControlEventRing, 16-slot XOR FEC, Sequence-Gap Gate, CoordinateMapper+4Rot)");
+        System.out.println("OK: Omni-Cute v6.0 Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Ctrl v6.0 REPLY_HAPTIC/REPLY_DEVICE_HEALTH/INJECT_LOCATION/LAUNCH_PKG/DISMISS_NOTIF/COMMIT_TEXT, Aeron IDR-NAK+StatusReport+Multicast, AudioStreamClient+IMA-ADPCM+Jitter, ContinuityPeer PXDR v2, LMAX ControlEventRing, 16-slot XOR FEC, Sequence-Gap Gate, CoordinateMapper+4Rot)");
     }
 
     private static void assertTrue(boolean cond, String msg) {
@@ -206,6 +207,54 @@ public final class ControllerSelfTest {
                 && readIntBE(txBufRef[0], 48 + 12) == 1
                 && readIntBE(txBufRef[0], 48 + 16) == ControlClient.DEFAULT_MCAST_GROUP_BE
                 && readIntBE(txBufRef[0], 48 + 20) == mcastPorts, "cmd 25 mismatch");
+
+        // 6. Omni-Cute v6.0 commands (26/27/29/30), audio flags 0x10, HapticEvent, DeviceHealth signed fields
+        assertTrue(ControlClient.buildAudioFlags(true, true, true, false) == 0x0D, "audio flags keepSys=false mismatch");
+        assertTrue(ControlClient.buildAudioFlags(true, true, true, true) == 0x1D, "audio flags keepSys=true mismatch");
+
+        ControlClient.HapticEvent he = ControlClient.HapticEvent.fromWords(
+                ControlClient.HAPTIC_HEAVY_CLICK, (32 & 0xFFFF) | ((220 & 0xFF) << 16));
+        assertTrue(he.kind == ControlClient.HAPTIC_HEAVY_CLICK && he.durationMs == 32 && he.intensity == 220,
+                "HapticEvent decode mismatch");
+
+        int dhW0 = (83 & 0xFF) | (1 << 8) | (((-45) & 0xFFFF) << 16);
+        int dhW1 = ((-63) & 0xFF) | ((3 & 0x0F) << 8) | (1 << 12) | ((34 & 0xFF) << 16);
+        int dhW2 = 1792;
+        ControlClient.DeviceHealth dh = ControlClient.DeviceHealth.fromWords(dhW0, dhW1, dhW2);
+        assertTrue(dh.batteryPct == 83 && dh.charging && dh.tempTenthsC == -45
+                && Math.abs(dh.tempCelsius() - (-4.5f)) < 0.01f
+                && dh.wifiRssi == -63 && dh.signalLevel == 3 && dh.screenOn
+                && dh.androidSdk == 34 && dh.freeRamMb == 1792,
+                "DeviceHealth signed decode mismatch");
+
+        drained.clear();
+        int lat1 = (int) Math.round(10.7769 * 1_000_000.0);
+        int lon1 = (int) Math.round(106.7009 * 1_000_000.0);
+        int locP3_1 = (12 & 0xFFFF) | ((90 & 0x1FF) << 16) | (1 << 31);
+        int lat2 = (int) Math.round(-33.8688 * 1_000_000.0);
+        int lon2 = (int) Math.round(151.2093 * 1_000_000.0);
+        int locP3_2 = (5 & 0xFFFF) | ((275 & 0x1FF) << 16) | (1 << 31);
+        r1.push(312, ControlEventRing.CMD_INJECT_LOCATION, lat1, lon1, locP3_1, null);
+        r1.push(313, ControlEventRing.CMD_INJECT_LOCATION, lat2, lon2, locP3_2, null);
+
+        byte[] pkgBytes = "com.example.chat\n0|com.example.chat|99".getBytes(StandardCharsets.UTF_8);
+        byte[] dismissBytes = "0|com.example.chat|99".getBytes(StandardCharsets.UTF_8);
+        byte[] commitBytes = "Xin chào Việt Nam 🇻🇳".getBytes(StandardCharsets.UTF_8);
+        r1.push(314, ControlEventRing.CMD_LAUNCH_PACKAGE, pkgBytes.length, 0, 0, pkgBytes);
+        r1.push(315, ControlEventRing.CMD_DISMISS_NOTIF, dismissBytes.length, 0, 0, dismissBytes);
+        r1.push(316, ControlEventRing.CMD_COMMIT_TEXT, commitBytes.length, 0, 0, commitBytes);
+        r1.drain(drained);
+        ControlEventRing.coalesce(drained, coalesced);
+        assertTrue(coalesced.size() == 4, "Expected CMD_INJECT_LOCATION coalescing -> 4 events, got " + coalesced.size());
+        int v6Len = ControlEventRing.serialize(coalesced, txBufRef);
+        int expectedV6Len = 24 + (16 + pkgBytes.length) + (16 + dismissBytes.length) + (16 + commitBytes.length);
+        assertTrue(v6Len == expectedV6Len, "v6 wire length mismatch: " + v6Len + " != " + expectedV6Len);
+        assertTrue(readIntBE(txBufRef[0], 8) == ControlEventRing.CMD_INJECT_LOCATION
+                && readIntBE(txBufRef[0], 12) == lat2
+                && readIntBE(txBufRef[0], 16) == lon2
+                && readIntBE(txBufRef[0], 20) == locP3_2, "coalesced CMD_INJECT_LOCATION mismatch");
+        assertTrue(readIntBE(txBufRef[0], 24 + 8) == ControlEventRing.CMD_LAUNCH_PACKAGE
+                && readIntBE(txBufRef[0], 24 + 12) == pkgBytes.length, "CMD_LAUNCH_PACKAGE wire mismatch");
     }
 
     private static void testXorFecAndSequenceGate() throws Exception {
@@ -815,6 +864,10 @@ public final class ControllerSelfTest {
         AtomicReference<int[]> gotRecvStatus = new AtomicReference<>();
         AtomicReference<int[]> gotNackIdr = new AtomicReference<>();
         AtomicReference<int[]> gotSetMcast = new AtomicReference<>();
+        AtomicReference<int[]> gotInjectLoc = new AtomicReference<>();
+        AtomicReference<String> gotLaunchPkg = new AtomicReference<>();
+        AtomicReference<String> gotDismissNotif = new AtomicReference<>();
+        AtomicReference<String> gotCommitText = new AtomicReference<>();
         CountDownLatch waitingAuthLatch = new CountDownLatch(1);
 
         try (ServerSocket ss = new ServerSocket(0)) {
@@ -822,7 +875,8 @@ public final class ControllerSelfTest {
             Thread serverThread = new Thread(() -> runMockAdbd(
                     ss, receivedJar, sawAuthPubKey, sawStopCmd,
                     gotAudioCfg, gotSyncOffset, gotOrient,
-                    gotRecvStatus, gotNackIdr, gotSetMcast));
+                    gotRecvStatus, gotNackIdr, gotSetMcast,
+                    gotInjectLoc, gotLaunchPkg, gotDismissNotif, gotCommitText));
             serverThread.setDaemon(true);
             serverThread.start();
 
@@ -847,10 +901,14 @@ public final class ControllerSelfTest {
             CountDownLatch clipLatch = new CountDownLatch(1);
             CountDownLatch audioStatusLatch = new CountDownLatch(1);
             CountDownLatch transportStatsLatch = new CountDownLatch(1);
+            CountDownLatch hapticLatch = new CountDownLatch(1);
+            CountDownLatch healthLatch = new CountDownLatch(1);
             AtomicInteger gotPong = new AtomicInteger(-1);
             AtomicReference<String> gotClip = new AtomicReference<>();
             AtomicReference<ControlClient.AudioStatus> gotAudioStatus = new AtomicReference<>();
             AtomicReference<ControlClient.TransportStats> gotTransportStats = new AtomicReference<>();
+            AtomicReference<ControlClient.HapticEvent> gotHaptic = new AtomicReference<>();
+            AtomicReference<ControlClient.DeviceHealth> gotHealth = new AtomicReference<>();
 
             ControlClient cc = new ControlClient(ctrlStream, new ControlClient.Listener() {
                 @Override
@@ -878,22 +936,49 @@ public final class ControllerSelfTest {
                 }
 
                 @Override
+                public void onHapticReceived(ControlClient.HapticEvent haptic) {
+                    gotHaptic.set(haptic);
+                    hapticLatch.countDown();
+                }
+
+                @Override
+                public void onDeviceHealthReceived(ControlClient.DeviceHealth health) {
+                    gotHealth.set(health);
+                    healthLatch.countDown();
+                }
+
+                @Override
                 public void onDisconnected() {}
             });
 
             int pSeq = cc.sendPing();
             cc.sendGetClipboard();
-            int flags = ControlClient.buildAudioFlags(true, true, true);
+            int flags = ControlClient.buildAudioFlags(true, true, true, true);
             cc.sendAudioConfig(1, 2, 45, flags);
             cc.sendAudioSyncOffset(80);
             cc.sendOrientation(ControlClient.ORIENT_FORCE_LANDSCAPE, true);
             cc.sendReceiverStatus(25, 120, 18, 12, 2, true);
             cc.sendNackIDR(42L, 3, 0x05);
             cc.sendSetMulticast(true, "239.255.42.1", 5600, 5601);
+            cc.sendInjectLocation(10.776900, 106.700900, 7f, 185f, true);
+            cc.sendLaunchPackage("com.zing.zalo", "0|com.zing.zalo|42");
+            cc.sendDismissNotif("0|com.zing.zalo|42");
+            cc.sendCommitText("Tiếng Việt chuẩn 100%");
             assertTrue(pongLatch.await(3, TimeUnit.SECONDS) && gotPong.get() == pSeq, "Ping pong failed over ADB stream");
             assertTrue(clipLatch.await(3, TimeUnit.SECONDS) && "clip_from_mock".equals(gotClip.get()), "Clipboard reply mismatch");
             assertTrue(audioStatusLatch.await(3, TimeUnit.SECONDS) && gotAudioStatus.get() != null, "REPLY_AUDIO_STATUS timeout");
             assertTrue(transportStatsLatch.await(3, TimeUnit.SECONDS) && gotTransportStats.get() != null, "REPLY_TRANSPORT_STATS timeout");
+            assertTrue(hapticLatch.await(3, TimeUnit.SECONDS) && gotHaptic.get() != null, "REPLY_HAPTIC timeout");
+            assertTrue(healthLatch.await(3, TimeUnit.SECONDS) && gotHealth.get() != null, "REPLY_DEVICE_HEALTH timeout");
+
+            ControlClient.HapticEvent he = gotHaptic.get();
+            assertTrue(he.kind == ControlClient.HAPTIC_NOTIF && he.durationMs == 65 && he.intensity == 210,
+                    "REPLY_HAPTIC wire mismatch");
+            ControlClient.DeviceHealth dh = gotHealth.get();
+            assertTrue(dh.batteryPct == 87 && dh.charging && dh.tempTenthsC == 345
+                    && dh.wifiRssi == -58 && dh.signalLevel == 3 && !dh.screenOn
+                    && dh.androidSdk == 34 && dh.freeRamMb == 1640,
+                    "REPLY_DEVICE_HEALTH wire mismatch");
 
             ControlClient.AudioStatus st = gotAudioStatus.get();
             assertTrue(st.mediaMode == 1 && st.callMode == 2 && st.inCall
@@ -921,7 +1006,7 @@ public final class ControllerSelfTest {
                     && gotAudioCfg.get()[0] == 1
                     && gotAudioCfg.get()[1] == 2
                     && (gotAudioCfg.get()[2] & 0xFFFF) == 45
-                    && ((gotAudioCfg.get()[2] >>> 16) & 0xFFFF) == 0x0D,
+                    && ((gotAudioCfg.get()[2] >>> 16) & 0xFFFF) == 0x1D,
                     "CMD_SET_AUDIO_CONFIG mismatch on mock server");
             assertTrue(gotSyncOffset.get() == 80, "CMD_SET_AUDIO_SYNC_OFFSET mismatch on mock server");
             assertTrue(gotOrient.get() != null
@@ -943,6 +1028,19 @@ public final class ControllerSelfTest {
                     && gotSetMcast.get()[1] == ControlClient.DEFAULT_MCAST_GROUP_BE
                     && gotSetMcast.get()[2] == (5600 | (5601 << 16)),
                     "CMD_SET_MULTICAST mismatch on mock server");
+            assertTrue(gotInjectLoc.get() != null
+                    && gotInjectLoc.get()[0] == 10_776_900
+                    && gotInjectLoc.get()[1] == 106_700_900
+                    && (gotInjectLoc.get()[2] & 0xFFFF) == 7
+                    && ((gotInjectLoc.get()[2] >>> 16) & 0x1FF) == 185
+                    && ((gotInjectLoc.get()[2] >>> 31) & 1) == 1,
+                    "CMD_INJECT_LOCATION mismatch on mock server");
+            assertTrue("com.zing.zalo\n0|com.zing.zalo|42".equals(gotLaunchPkg.get()),
+                    "CMD_LAUNCH_PACKAGE mismatch: " + gotLaunchPkg.get());
+            assertTrue("0|com.zing.zalo|42".equals(gotDismissNotif.get()),
+                    "CMD_DISMISS_NOTIF mismatch: " + gotDismissNotif.get());
+            assertTrue("Tiếng Việt chuẩn 100%".equals(gotCommitText.get()),
+                    "CMD_COMMIT_TEXT mismatch: " + gotCommitText.get());
         }
     }
 
@@ -956,7 +1054,11 @@ public final class ControllerSelfTest {
             AtomicReference<int[]> gotOrient,
             AtomicReference<int[]> gotRecvStatus,
             AtomicReference<int[]> gotNackIdr,
-            AtomicReference<int[]> gotSetMcast
+            AtomicReference<int[]> gotSetMcast,
+            AtomicReference<int[]> gotInjectLoc,
+            AtomicReference<String> gotLaunchPkg,
+            AtomicReference<String> gotDismissNotif,
+            AtomicReference<String> gotCommitText
     ) {
         try (Socket s = ss.accept()) {
             InputStream in = s.getInputStream();
@@ -1074,14 +1176,41 @@ public final class ControllerSelfTest {
                     ctrlAccum.write(data);
                     byte[] ca = ctrlAccum.toByteArray();
                     int off = 0;
-                    while (off + 24 <= ca.length) {
+                    while (off + 16 <= ca.length) {
                         int m = readIntBE(ca, off);
                         int seq = readIntBE(ca, off + 4);
                         int c = readIntBE(ca, off + 8);
                         int p1 = readIntBE(ca, off + 12);
+                        if (m != ControlEventRing.CTRL_MAGIC) break;
+                        boolean isVarLen = (c == ControlEventRing.CMD_TEXT_PASTE
+                                || c == ControlEventRing.CMD_SET_CLIPBOARD
+                                || c == ControlEventRing.CMD_LAUNCH_PACKAGE
+                                || c == ControlEventRing.CMD_DISMISS_NOTIF
+                                || c == ControlEventRing.CMD_COMMIT_TEXT);
+                        if (isVarLen) {
+                            if (p1 < 0 || p1 > 65536 || off + 16 + p1 > ca.length) break;
+                            String txt = new String(ca, off + 16, p1, StandardCharsets.UTF_8);
+                            if (c == ControlEventRing.CMD_LAUNCH_PACKAGE) {
+                                gotLaunchPkg.set(txt);
+                                byte[] dhRep = new byte[16];
+                                int w0 = (87 & 0xFF) | (1 << 8) | ((345 & 0xFFFF) << 16);
+                                int w1 = ((-58) & 0xFF) | ((3 & 0x0F) << 8) | (0 << 12) | ((34 & 0xFF) << 16);
+                                putIntBE(dhRep, 0, ControlClient.REPLY_DEVICE_HEALTH);
+                                putIntBE(dhRep, 4, w0);
+                                putIntBE(dhRep, 8, w1);
+                                putIntBE(dhRep, 12, 1640);
+                                writeAdbPkt(out, AdbTcpClient.A_WRTE, ctrlRemote, ctrlClientId, dhRep);
+                            } else if (c == ControlEventRing.CMD_DISMISS_NOTIF) {
+                                gotDismissNotif.set(txt);
+                            } else if (c == ControlEventRing.CMD_COMMIT_TEXT) {
+                                gotCommitText.set(txt);
+                            }
+                            off += 16 + p1;
+                            continue;
+                        }
+                        if (off + 24 > ca.length) break;
                         int p2 = readIntBE(ca, off + 16);
                         int p3 = readIntBE(ca, off + 20);
-                        if (m != ControlEventRing.CTRL_MAGIC) break;
                         if (c == ControlEventRing.CMD_PING) {
                             byte[] pong = new byte[8];
                             putIntBE(pong, 0, ControlClient.REPLY_PONG);
@@ -1127,6 +1256,13 @@ public final class ControllerSelfTest {
                             putIntBE(udptRep, 12, w2);
                             putIntBE(udptRep, 16, w3);
                             writeAdbPkt(out, AdbTcpClient.A_WRTE, ctrlRemote, ctrlClientId, udptRep);
+                        } else if (c == ControlEventRing.CMD_INJECT_LOCATION) {
+                            gotInjectLoc.set(new int[]{p1, p2, p3});
+                            byte[] hapRep = new byte[12];
+                            putIntBE(hapRep, 0, ControlClient.REPLY_HAPTIC);
+                            putIntBE(hapRep, 4, ControlClient.HAPTIC_NOTIF);
+                            putIntBE(hapRep, 8, (65 & 0xFFFF) | ((210 & 0xFF) << 16));
+                            writeAdbPkt(out, AdbTcpClient.A_WRTE, ctrlRemote, ctrlClientId, hapRep);
                         } else if (c == ControlEventRing.CMD_STOP) {
                             sawStopCmd.set(true);
                         }
@@ -1225,11 +1361,42 @@ public final class ControllerSelfTest {
     }
 
     private static void testContinuityPeerLoopback() throws Exception {
+        // Beacon JSON v2 + flat JSON parser edge-case check
+        String beaconJson = "{\"v\":2,\"id\":\"agent_99\",\"name\":\"Remote\\\"Phone\\\"\",\"os\":\"android\",\"tcpPort\":5567,\"role\":\"agent\",\"adbPort\":5555}";
+        Map<String, String> parsed = ContinuityPeer.parseFlatJsonObject(beaconJson);
+        assertTrue("agent_99".equals(parsed.get("id"))
+                && "Remote\"Phone\"".equals(parsed.get("name"))
+                && "agent".equals(parsed.get("role"))
+                && "5555".equals(parsed.get("adbPort")), "PXDR v2 beacon JSON parse mismatch: " + parsed);
+        ContinuityPeer.PeerInfo agentPeer = new ContinuityPeer.PeerInfo(
+                "agent_99", "RemotePhone", "android", "192.0.2.50", 5567, System.currentTimeMillis(), "agent", 5555);
+        assertTrue(agentPeer.isAgent(), "PeerInfo.isAgent() should be true");
+
         CountDownLatch clipLatch = new CountDownLatch(1);
         CountDownLatch fileLatch = new CountDownLatch(1);
+        CountDownLatch imgClipLatch = new CountDownLatch(1);
+        CountDownLatch urlLatch = new CountDownLatch(1);
+        CountDownLatch notifPostLatch = new CountDownLatch(1);
+        CountDownLatch notifRemoveLatch = new CountDownLatch(1);
+        CountDownLatch notifActionReplyLatch = new CountDownLatch(1);
+        CountDownLatch notifActionOpenLatch = new CountDownLatch(1);
+        CountDownLatch gpsLatch = new CountDownLatch(1);
+        CountDownLatch hapticLatch = new CountDownLatch(1);
+
         AtomicReference<String> gotClip = new AtomicReference<>();
         AtomicReference<String> gotFilename = new AtomicReference<>();
         AtomicReference<byte[]> gotFileData = new AtomicReference<>();
+        AtomicReference<byte[]> gotImgBytes = new AtomicReference<>();
+        AtomicReference<int[]> gotImgDims = new AtomicReference<>();
+        AtomicReference<String> gotUrl = new AtomicReference<>();
+        AtomicReference<String> gotUrlTitle = new AtomicReference<>();
+        AtomicBoolean gotUrlAuto = new AtomicBoolean(false);
+        AtomicReference<ContinuityPeer.NotificationPayload> gotNotif = new AtomicReference<>();
+        AtomicReference<String> gotRemovedKey = new AtomicReference<>();
+        AtomicReference<String> gotActionReply = new AtomicReference<>();
+        AtomicReference<String> gotActionOpen = new AtomicReference<>();
+        AtomicReference<ContinuityPeer.GpsFix> gotGps = new AtomicReference<>();
+        AtomicReference<int[]> gotHapticEvt = new AtomicReference<>();
 
         ContinuityPeer peerB = new ContinuityPeer("node_b", "LinuxBox", "linux", 0, 0, null, new ContinuityPeer.Listener() {
             @Override
@@ -1251,22 +1418,146 @@ public final class ControllerSelfTest {
                 gotFileData.set(bos.toByteArray());
                 fileLatch.countDown();
             }
+
+            @Override
+            public void onImageClipboardReceived(String fromName, byte[] pngBytes, int width, int height) {
+                gotImgBytes.set(pngBytes);
+                gotImgDims.set(new int[]{width, height});
+                imgClipLatch.countDown();
+            }
+
+            @Override
+            public void onUrlHandoffReceived(String fromName, String url, String title, boolean autoOpen) {
+                gotUrl.set(url);
+                gotUrlTitle.set(title);
+                gotUrlAuto.set(autoOpen);
+                urlLatch.countDown();
+            }
+
+            @Override
+            public void onNotifPosted(ContinuityPeer.NotificationPayload notif) {
+                gotNotif.set(notif);
+                notifPostLatch.countDown();
+            }
+
+            @Override
+            public void onNotifRemoved(String fromName, String notifKey) {
+                gotRemovedKey.set(notifKey);
+                notifRemoveLatch.countDown();
+            }
+
+            @Override
+            public void onNotifAction(String fromName, String notifKey, String pkg, String action, String replyText) {
+                if ("reply".equals(action)) {
+                    gotActionReply.set(notifKey + "|" + pkg + "|" + replyText);
+                    notifActionReplyLatch.countDown();
+                } else if ("open".equals(action)) {
+                    gotActionOpen.set(notifKey + "|" + pkg);
+                    notifActionOpenLatch.countDown();
+                }
+            }
+
+            @Override
+            public void onGpsFixReceived(String fromName, ContinuityPeer.GpsFix fix) {
+                gotGps.set(fix);
+                gpsLatch.countDown();
+            }
+
+            @Override
+            public void onHapticEventReceived(String fromName, int kind, int durationMs, int intensity) {
+                gotHapticEvt.set(new int[]{kind, durationMs, intensity});
+                hapticLatch.countDown();
+            }
         });
         ContinuityPeer peerA = new ContinuityPeer("node_a", "PixelFold", "android", 0, 0, null, null);
         peerB.start();
         peerA.start();
         try {
-            peerA.addOrUpdateManualPeer("node_b", "LinuxBox", "linux", "127.0.0.1", peerB.getBoundTcpPort());
-            peerA.broadcastClipboard("Xin chào Pixel 3 XL 🚀");
+            int bPort = peerB.getBoundTcpPort();
+            peerA.addOrUpdateManualPeer("node_b", "LinuxBox", "linux", "127.0.0.1", bPort);
+            peerA.broadcastClipboard("Xin chào Omni-Cute 🚀");
             assertTrue(clipLatch.await(3, TimeUnit.SECONDS), "Continuity clip timeout");
-            assertTrue("PixelFold:Xin chào Pixel 3 XL 🚀".equals(gotClip.get()), "Continuity clip mismatch: " + gotClip.get());
+            assertTrue("PixelFold:Xin chào Omni-Cute 🚀".equals(gotClip.get()), "Continuity clip mismatch: " + gotClip.get());
 
             byte[] payload = new byte[24576];
             for (int i = 0; i < payload.length; i++) payload[i] = (byte) ((i * 29 + 11) & 0xFF);
-            peerA.sendFile("127.0.0.1", peerB.getBoundTcpPort(), "../photo/test.jpg", payload.length, new ByteArrayInputStream(payload));
+            peerA.sendFile("127.0.0.1", bPort, "../photo/test.jpg", payload.length, new ByteArrayInputStream(payload));
             assertTrue(fileLatch.await(3, TimeUnit.SECONDS), "Continuity file timeout");
             assertTrue("test.jpg".equals(gotFilename.get()), "Continuity sanitized filename mismatch: " + gotFilename.get());
             assertTrue(Arrays.equals(payload, gotFileData.get()), "Continuity file bytes mismatch");
+
+            // PXDR v2: CLIP_IMAGE
+            byte[] fakePng = new byte[]{(byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4, 5, 6};
+            peerA.sendImageClipboard("127.0.0.1", bPort, fakePng, 320, 240);
+            assertTrue(imgClipLatch.await(3, TimeUnit.SECONDS), "PXDR v2 CLIP_IMAGE timeout");
+            assertTrue(Arrays.equals(fakePng, gotImgBytes.get())
+                    && gotImgDims.get()[0] == 320 && gotImgDims.get()[1] == 240, "CLIP_IMAGE mismatch");
+
+            // PXDR v2: URL_HANDOFF
+            peerA.sendUrlHandoff("127.0.0.1", bPort, "https://example.org/omni?q=1", "Omni Docs", true);
+            assertTrue(urlLatch.await(3, TimeUnit.SECONDS), "PXDR v2 URL_HANDOFF timeout");
+            assertTrue("https://example.org/omni?q=1".equals(gotUrl.get())
+                    && "Omni Docs".equals(gotUrlTitle.get()) && gotUrlAuto.get(), "URL_HANDOFF mismatch");
+
+            // PXDR v2: NOTIF_POST + OTP + icon PNG
+            byte[] iconPng = new byte[128];
+            for (int i = 0; i < iconPng.length; i++) iconPng[i] = (byte) (i ^ 0x5A);
+            ContinuityPeer.NotificationPayload np = new ContinuityPeer.NotificationPayload(
+                    "node_a", "PixelFold", "",
+                    "0|com.bank.app|77|null|1001",
+                    "com.bank.app", "BankApp",
+                    "Mã OTP giao dịch",
+                    "Mã xác thực của bạn là 482910. \"otp\":\"fake\" không được đánh lừa!",
+                    "Tài khoản chính",
+                    1734330000000L, true, "482910", true, "msg",
+                    "192.0.2.42", 5555, iconPng
+            );
+            peerA.sendNotifPost("127.0.0.1", bPort, np);
+            assertTrue(notifPostLatch.await(3, TimeUnit.SECONDS), "PXDR v2 NOTIF_POST timeout");
+            ContinuityPeer.NotificationPayload rxNotif = gotNotif.get();
+            assertTrue(rxNotif != null
+                    && "0|com.bank.app|77|null|1001".equals(rxNotif.notifKey)
+                    && "com.bank.app".equals(rxNotif.pkg)
+                    && "BankApp".equals(rxNotif.appName)
+                    && "482910".equals(rxNotif.otp)
+                    && rxNotif.canReply && rxNotif.vibrate
+                    && "192.0.2.42".equals(rxNotif.adbHost)
+                    && rxNotif.adbPort == 5555
+                    && Arrays.equals(iconPng, rxNotif.iconPng),
+                    "NOTIF_POST fields/icon/OTP mismatch");
+
+            // PXDR v2: NOTIF_REMOVE
+            peerA.sendNotifRemove("127.0.0.1", bPort, "0|com.bank.app|77|null|1001");
+            assertTrue(notifRemoveLatch.await(3, TimeUnit.SECONDS), "PXDR v2 NOTIF_REMOVE timeout");
+            assertTrue("0|com.bank.app|77|null|1001".equals(gotRemovedKey.get()), "NOTIF_REMOVE key mismatch");
+
+            // PXDR v2: NOTIF_ACTION ("reply" + "open")
+            peerA.sendNotifAction("127.0.0.1", bPort, "0|com.chat|88", "com.chat", "reply", "Ok bạn nhé!");
+            peerA.sendNotifAction("127.0.0.1", bPort, "0|com.chat|88", "com.chat", "open", "");
+            assertTrue(notifActionReplyLatch.await(3, TimeUnit.SECONDS), "PXDR v2 NOTIF_ACTION reply timeout");
+            assertTrue(notifActionOpenLatch.await(3, TimeUnit.SECONDS), "PXDR v2 NOTIF_ACTION open timeout");
+            assertTrue("0|com.chat|88|com.chat|Ok bạn nhé!".equals(gotActionReply.get()), "NOTIF_ACTION reply mismatch");
+            assertTrue("0|com.chat|88|com.chat".equals(gotActionOpen.get()), "NOTIF_ACTION open mismatch");
+
+            // PXDR v2: GPS_FIX
+            ContinuityPeer.GpsFix fix = new ContinuityPeer.GpsFix(10.7769, 106.7009, 12.5, 4.2f, 1.5f, 180.0f, true);
+            peerA.sendGpsFix("127.0.0.1", bPort, fix);
+            assertTrue(gpsLatch.await(3, TimeUnit.SECONDS), "PXDR v2 GPS_FIX timeout");
+            ContinuityPeer.GpsFix rxFix = gotGps.get();
+            assertTrue(rxFix != null
+                    && Math.abs(rxFix.lat - 10.7769) < 1e-5
+                    && Math.abs(rxFix.lon - 106.7009) < 1e-5
+                    && Math.abs(rxFix.acc - 4.2f) < 0.05f
+                    && rxFix.enabled,
+                    "GPS_FIX mismatch");
+
+            // PXDR v2: HAPTIC_EVENT
+            peerA.sendHapticEvent("127.0.0.1", bPort, ControlClient.HAPTIC_HEAVY_CLICK, 45, 225);
+            assertTrue(hapticLatch.await(3, TimeUnit.SECONDS), "PXDR v2 HAPTIC_EVENT timeout");
+            assertTrue(gotHapticEvt.get()[0] == ControlClient.HAPTIC_HEAVY_CLICK
+                    && gotHapticEvt.get()[1] == 45
+                    && gotHapticEvt.get()[2] == 225,
+                    "HAPTIC_EVENT mismatch");
         } finally {
             peerA.stop();
             peerB.stop();

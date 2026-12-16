@@ -8,6 +8,8 @@ pub const REPLY_CLIPBOARD: u32 = 0x55445052; // "UDPR"
 pub const REPLY_PONG: u32 = 0x55445050; // "UDPP"
 pub const REPLY_AUDIO_STATUS: u32 = 0x55445045; // "UDPE"
 pub const REPLY_TRANSPORT_STATS: u32 = 0x55445054; // "UDPT"
+pub const REPLY_HAPTIC: u32 = 0x5544_5048; // "UDPH"
+pub const REPLY_DEVICE_HEALTH: u32 = 0x5544_5042; // "UDPB"
 
 pub const CMD_DOWN: i32 = 1;
 pub const CMD_MOVE: i32 = 2;
@@ -34,6 +36,24 @@ pub const CMD_SET_ORIENTATION: i32 = 22;
 pub const CMD_RECEIVER_STATUS: i32 = 23;
 pub const CMD_NACK_IDR: i32 = 24;
 pub const CMD_SET_MULTICAST: i32 = 25;
+pub const CMD_INJECT_LOCATION: i32 = 26;
+pub const CMD_LAUNCH_PACKAGE: i32 = 27;
+pub const CMD_DISMISS_NOTIF: i32 = 29;
+pub const CMD_COMMIT_TEXT: i32 = 30;
+
+pub const AUDIO_FLAG_MIC_UPLINK: u32 = 0x01;
+pub const AUDIO_FLAG_PREFER_PCM: u32 = 0x02;
+pub const AUDIO_FLAG_AUTO_CALL_DETECT: u32 = 0x04;
+pub const AUDIO_FLAG_PREFER_BT_HFP: u32 = 0x08;
+pub const AUDIO_FLAG_KEEP_SYSTEM_ON_SOURCE: u32 = 0x10;
+
+pub const HAPTIC_OFF: u8 = 0;
+pub const HAPTIC_VIBRATE_ON: u8 = 1;
+pub const HAPTIC_CLICK: u8 = 2;
+pub const HAPTIC_TICK: u8 = 3;
+pub const HAPTIC_HEAVY_CLICK: u8 = 4;
+pub const HAPTIC_NOTIF: u8 = 5;
+pub const HAPTIC_RING: u8 = 6;
 
 pub const FEC_LEVEL_LEAN: u8 = 0;
 pub const FEC_LEVEL_NORMAL: u8 = 1;
@@ -139,6 +159,67 @@ impl TransportStats {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HapticEvent {
+    pub kind: u8,
+    pub duration_ms: u16,
+    pub intensity: u8,
+}
+
+impl HapticEvent {
+    pub fn from_words(kind_word: u32, w2: u32) -> Self {
+        Self {
+            kind: (kind_word & 0xFF) as u8,
+            duration_ms: (w2 & 0xFFFF) as u16,
+            intensity: ((w2 >> 16) & 0xFF) as u8,
+        }
+    }
+
+    pub fn kind_label(&self) -> &'static str {
+        match self.kind {
+            HAPTIC_OFF => "OFF",
+            HAPTIC_VIBRATE_ON => "VIBRATE",
+            HAPTIC_CLICK => "CLICK",
+            HAPTIC_TICK => "TICK",
+            HAPTIC_HEAVY_CLICK => "HEAVY",
+            HAPTIC_NOTIF => "NOTIF",
+            HAPTIC_RING => "RING",
+            _ => "HAPTIC",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeviceHealth {
+    pub battery_pct: u8,
+    pub charging: bool,
+    pub battery_temp_tenths_c: i16,
+    pub wifi_rssi: i8,
+    pub wifi_signal_level: u8,
+    pub screen_on: bool,
+    pub android_sdk: u8,
+    pub free_ram_mb: u32,
+}
+
+impl DeviceHealth {
+    pub fn from_words(w0: u32, w1: u32, w2: u32) -> Self {
+        Self {
+            battery_pct: (w0 & 0xFF) as u8,
+            charging: ((w0 >> 8) & 0x01) != 0,
+            battery_temp_tenths_c: ((w0 >> 16) & 0xFFFF) as u16 as i16,
+            wifi_rssi: (w1 & 0xFF) as u8 as i8,
+            wifi_signal_level: ((w1 >> 8) & 0x0F) as u8,
+            screen_on: ((w1 >> 12) & 0x01) != 0,
+            android_sdk: ((w1 >> 16) & 0xFF) as u8,
+            free_ram_mb: w2,
+        }
+    }
+
+    pub fn temp_celsius(&self) -> f32 {
+        self.battery_temp_tenths_c as f32 / 10.0
+    }
+}
+
 pub fn parse_ipv4_be(ip: &str) -> u32 {
     ip.trim()
         .parse::<Ipv4Addr>()
@@ -231,7 +312,14 @@ impl ControlEventRing {
             buf.extend_from_slice(&CTRL_MAGIC.to_be_bytes());
             buf.extend_from_slice(&ev.seq.to_be_bytes());
             buf.extend_from_slice(&ev.cmd.to_be_bytes());
-            if ev.cmd == CMD_TEXT_PASTE || ev.cmd == CMD_SET_CLIPBOARD {
+            if matches!(
+                ev.cmd,
+                CMD_TEXT_PASTE
+                    | CMD_SET_CLIPBOARD
+                    | CMD_LAUNCH_PACKAGE
+                    | CMD_DISMISS_NOTIF
+                    | CMD_COMMIT_TEXT
+            ) {
                 let bytes = ev.text.as_deref().unwrap_or(&[]);
                 buf.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
                 buf.extend_from_slice(bytes);
@@ -250,6 +338,8 @@ pub trait ControlListener: Send + Sync {
     fn on_disconnected(&self);
     fn on_audio_status(&self, _status: AudioStatus) {}
     fn on_transport_stats(&self, _stats: TransportStats) {}
+    fn on_haptic(&self, _event: HapticEvent) {}
+    fn on_device_health(&self, _health: DeviceHealth) {}
 }
 
 struct SharedState {
@@ -392,6 +482,29 @@ impl ControlClient {
                         if let Some(l) = &listener {
                             l.on_transport_stats(stats);
                         }
+                    } else if magic == REPLY_HAPTIC {
+                        let mut words = [0u8; 8];
+                        if r_stream.read_exact(&mut words).is_err() {
+                            break;
+                        }
+                        let kind_word = u32::from_be_bytes(words[0..4].try_into().unwrap());
+                        let w2 = u32::from_be_bytes(words[4..8].try_into().unwrap());
+                        let ev = HapticEvent::from_words(kind_word, w2);
+                        if let Some(l) = &listener {
+                            l.on_haptic(ev);
+                        }
+                    } else if magic == REPLY_DEVICE_HEALTH {
+                        let mut words = [0u8; 12];
+                        if r_stream.read_exact(&mut words).is_err() {
+                            break;
+                        }
+                        let w0 = u32::from_be_bytes(words[0..4].try_into().unwrap());
+                        let w1 = u32::from_be_bytes(words[4..8].try_into().unwrap());
+                        let w2 = u32::from_be_bytes(words[8..12].try_into().unwrap());
+                        let health = DeviceHealth::from_words(w0, w1, w2);
+                        if let Some(l) = &listener {
+                            l.on_device_health(health);
+                        }
                     } else {
                         break;
                     }
@@ -511,11 +624,13 @@ impl ControlClient {
         prefer_pcm: bool,
         auto_call_detect: bool,
         prefer_bt_hfp: bool,
+        keep_system_audio_on_source: bool,
     ) {
-        let flags: u32 = (if mic_uplink { 0x01 } else { 0 })
-            | (if prefer_pcm { 0x02 } else { 0 })
-            | (if auto_call_detect { 0x04 } else { 0 })
-            | (if prefer_bt_hfp { 0x08 } else { 0 });
+        let flags: u32 = (if mic_uplink { AUDIO_FLAG_MIC_UPLINK } else { 0 })
+            | (if prefer_pcm { AUDIO_FLAG_PREFER_PCM } else { 0 })
+            | (if auto_call_detect { AUDIO_FLAG_AUTO_CALL_DETECT } else { 0 })
+            | (if prefer_bt_hfp { AUDIO_FLAG_PREFER_BT_HFP } else { 0 })
+            | (if keep_system_audio_on_source { AUDIO_FLAG_KEEP_SYSTEM_ON_SOURCE } else { 0 });
         let p3 = ((sync_delay_ms.clamp(0, 150) as u32) & 0xFFFF) | ((flags & 0xFFFF) << 16);
         self.enqueue(
             CMD_SET_AUDIO_CONFIG,
@@ -583,6 +698,49 @@ impl ControlClient {
         let p2 = group_ipv4_be as i32;
         let p3 = ((video_port as u32) & 0xFFFF) | (((audio_port as u32) & 0xFFFF) << 16);
         self.enqueue(CMD_SET_MULTICAST, p1, p2, p3 as i32, None);
+    }
+
+    pub fn send_inject_location(
+        &self,
+        lat: f64,
+        lon: f64,
+        accuracy_m: f32,
+        bearing_deg: f32,
+        enabled: bool,
+    ) {
+        let lat_e6 = (lat * 1_000_000.0)
+            .round()
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        let lon_e6 = (lon * 1_000_000.0)
+            .round()
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        let acc = (accuracy_m.round().clamp(0.0, 65535.0) as u32) & 0xFFFF;
+        let brg = ((bearing_deg.rem_euclid(360.0).round() as u32) & 0x1FF) << 16;
+        let en = if enabled { 1u32 << 31 } else { 0 };
+        let p3 = (acc | brg | en) as i32;
+        self.enqueue(CMD_INJECT_LOCATION, lat_e6, lon_e6, p3, None);
+    }
+
+    pub fn send_launch_package(&self, pkg: &str, notif_key: Option<&str>) {
+        let clean_pkg = pkg.trim();
+        let clean_key = notif_key.map(str::trim).unwrap_or("");
+        if clean_pkg.is_empty() && clean_key.is_empty() {
+            return;
+        }
+        let payload = if !clean_key.is_empty() {
+            format!("{clean_pkg}\n{clean_key}")
+        } else {
+            clean_pkg.to_string()
+        };
+        self.send_text_cmd(CMD_LAUNCH_PACKAGE, &payload);
+    }
+
+    pub fn send_dismiss_notif(&self, notif_key: &str) {
+        self.send_text_cmd(CMD_DISMISS_NOTIF, notif_key);
+    }
+
+    pub fn send_commit_text(&self, text: &str) {
+        self.send_text_cmd(CMD_COMMIT_TEXT, text);
     }
 
     fn send_text_cmd(&self, cmd: i32, text: &str) {
@@ -780,6 +938,121 @@ mod tests {
         let client = ControlClient::start(AdbByteStream::Host(stream), Some(Arc::new(L { tx })));
         let got = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(got, ts);
+        drop(s_sock);
+        client.send_stop_and_close();
+    }
+
+    #[test]
+    fn v6_haptic_device_health_and_commands_roundtrip() {
+        // Test HapticEvent decode
+        let h_w2 = (35u32 & 0xFFFF) | ((180u32 & 0xFF) << 16);
+        let h = HapticEvent::from_words(HAPTIC_CLICK as u32, h_w2);
+        assert_eq!(h.kind, HAPTIC_CLICK);
+        assert_eq!(h.duration_ms, 35);
+        assert_eq!(h.intensity, 180);
+        assert_eq!(h.kind_label(), "CLICK");
+
+        // Test DeviceHealth decode including signed negative battery temp and signed Wi-Fi RSSI
+        let temp_neg: i16 = -45; // -4.5 C
+        let rssi_neg: i8 = -63;
+        let w0_neg = (87u32 & 0xFF) | (1u32 << 8) | (((temp_neg as u16) as u32) << 16);
+        let w1_neg = ((rssi_neg as u8) as u32) | ((3u32 & 0x0F) << 8) | (1u32 << 12) | (35u32 << 16);
+        let w2_ram = 4096u32;
+        let dh_neg = DeviceHealth::from_words(w0_neg, w1_neg, w2_ram);
+        assert_eq!(dh_neg.battery_pct, 87);
+        assert!(dh_neg.charging);
+        assert_eq!(dh_neg.battery_temp_tenths_c, -45);
+        assert!((dh_neg.temp_celsius() - (-4.5)).abs() < 0.01);
+        assert_eq!(dh_neg.wifi_rssi, -63);
+        assert_eq!(dh_neg.wifi_signal_level, 3);
+        assert!(dh_neg.screen_on);
+        assert_eq!(dh_neg.android_sdk, 35);
+        assert_eq!(dh_neg.free_ram_mb, 4096);
+
+        let temp_pos: i16 = 342; // 34.2 C
+        let w0_pos = (54u32 & 0xFF) | (((temp_pos as u16) as u32) << 16);
+        let dh_pos = DeviceHealth::from_words(w0_pos, w1_neg, 2048);
+        assert!(!dh_pos.charging);
+        assert!((dh_pos.temp_celsius() - 34.2).abs() < 0.01);
+
+        // Test wire serialization of CMD_INJECT_LOCATION, CMD_LAUNCH_PACKAGE, CMD_DISMISS_NOTIF, CMD_COMMIT_TEXT, and audio flag 0x10
+        let commit_bytes = "Xin chào Việt Nam 🇻🇳".as_bytes().to_vec();
+        let launch_bytes = "com.example.chat\n0|com.example.chat|42".as_bytes().to_vec();
+        let dismiss_bytes = "0|com.example.chat|42".as_bytes().to_vec();
+        let p3_loc = (12u32 & 0xFFFF) | ((90u32 & 0x1FF) << 16) | (1u32 << 31);
+        let p3_aud = (25u32 & 0xFFFF) | ((AUDIO_FLAG_KEEP_SYSTEM_ON_SOURCE & 0xFFFF) << 16);
+
+        let events = vec![
+            ControlEvent { seq: 1, cmd: CMD_INJECT_LOCATION, p1: 10_776_889, p2: 106_700_806, p3: p3_loc as i32, text: None },
+            ControlEvent { seq: 2, cmd: CMD_LAUNCH_PACKAGE, p1: launch_bytes.len() as i32, p2: 0, p3: 0, text: Some(launch_bytes.clone()) },
+            ControlEvent { seq: 3, cmd: CMD_DISMISS_NOTIF, p1: dismiss_bytes.len() as i32, p2: 0, p3: 0, text: Some(dismiss_bytes.clone()) },
+            ControlEvent { seq: 4, cmd: CMD_COMMIT_TEXT, p1: commit_bytes.len() as i32, p2: 0, p3: 0, text: Some(commit_bytes.clone()) },
+            ControlEvent { seq: 5, cmd: CMD_SET_AUDIO_CONFIG, p1: 2, p2: 0, p3: p3_aud as i32, text: None },
+        ];
+        let mut wire = Vec::new();
+        ControlEventRing::serialize(&events, &mut wire);
+        let expected_len = 24
+            + (16 + launch_bytes.len())
+            + (16 + dismiss_bytes.len())
+            + (16 + commit_bytes.len())
+            + 24;
+        assert_eq!(wire.len(), expected_len);
+        assert_eq!(i32::from_be_bytes(wire[8..12].try_into().unwrap()), CMD_INJECT_LOCATION);
+        assert_eq!(i32::from_be_bytes(wire[12..16].try_into().unwrap()), 10_776_889);
+        assert_eq!(i32::from_be_bytes(wire[16..20].try_into().unwrap()), 106_700_806);
+        assert_eq!(i32::from_be_bytes(wire[20..24].try_into().unwrap()), p3_loc as i32);
+
+        // Test reader loop parsing REPLY_HAPTIC (12B) + REPLY_DEVICE_HEALTH (16B) + REPLY_PONG (8B) back-to-back
+        let (c_sock, mut s_sock) = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = l.local_addr().unwrap();
+            let c = std::net::TcpStream::connect(a).unwrap();
+            let (s, _) = l.accept().unwrap();
+            (c, s)
+        };
+        use std::io::Write;
+        let mut stream_bytes = Vec::new();
+        stream_bytes.extend_from_slice(&REPLY_HAPTIC.to_be_bytes());
+        stream_bytes.extend_from_slice(&(HAPTIC_CLICK as u32).to_be_bytes());
+        stream_bytes.extend_from_slice(&h_w2.to_be_bytes());
+        stream_bytes.extend_from_slice(&REPLY_DEVICE_HEALTH.to_be_bytes());
+        stream_bytes.extend_from_slice(&w0_neg.to_be_bytes());
+        stream_bytes.extend_from_slice(&w1_neg.to_be_bytes());
+        stream_bytes.extend_from_slice(&w2_ram.to_be_bytes());
+        stream_bytes.extend_from_slice(&REPLY_PONG.to_be_bytes());
+        stream_bytes.extend_from_slice(&99i32.to_be_bytes());
+        s_sock.write_all(&stream_bytes).unwrap();
+        s_sock.flush().unwrap();
+
+        struct L6 {
+            tx_h: std::sync::mpsc::Sender<HapticEvent>,
+            tx_d: std::sync::mpsc::Sender<DeviceHealth>,
+            tx_p: std::sync::mpsc::Sender<i32>,
+        }
+        impl ControlListener for L6 {
+            fn on_clipboard(&self, _text: String) {}
+            fn on_pong(&self, seq: i32) {
+                let _ = self.tx_p.send(seq);
+            }
+            fn on_disconnected(&self) {}
+            fn on_haptic(&self, ev: HapticEvent) {
+                let _ = self.tx_h.send(ev);
+            }
+            fn on_device_health(&self, health: DeviceHealth) {
+                let _ = self.tx_d.send(health);
+            }
+        }
+        let (tx_h, rx_h) = std::sync::mpsc::channel();
+        let (tx_d, rx_d) = std::sync::mpsc::channel();
+        let (tx_p, rx_p) = std::sync::mpsc::channel();
+        let stream = crate::adb_usb::HostAdbStream::from_tcp(c_sock).unwrap();
+        let client = ControlClient::start(
+            AdbByteStream::Host(stream),
+            Some(Arc::new(L6 { tx_h, tx_d, tx_p })),
+        );
+        assert_eq!(rx_h.recv_timeout(Duration::from_secs(2)).unwrap(), h);
+        assert_eq!(rx_d.recv_timeout(Duration::from_secs(2)).unwrap(), dh_neg);
+        assert_eq!(rx_p.recv_timeout(Duration::from_secs(2)).unwrap(), 99);
         drop(s_sock);
         client.send_stop_and_close();
     }

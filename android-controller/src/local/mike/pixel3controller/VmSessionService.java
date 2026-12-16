@@ -4,6 +4,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.app.RemoteInput;
 import android.app.Service;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -14,17 +15,28 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Binder;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.view.Surface;
@@ -36,8 +48,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Random;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
@@ -54,9 +66,11 @@ import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.UdpVideoReceiver;
 
 /**
- * Foreground Service keeping the ADB + LMAX UDP mirror + Continuity ("PXDR") session alive
- * across Android Recents / app-switching on Pixel Fold, with silent auto-reconnect,
- * WifiLock, and 2-way Universal Clipboard + file transfer.
+ * Foreground Service keeping the ADB + LMAX UDP mirror + PXDR v2 Continuity session alive
+ * across Android Recents / app-switching, with silent auto-reconnect, WifiLock,
+ * 2-way Universal Clipboard (text + image), MediaStore OmniDrop gallery sync,
+ * mirrored Android notifications (Quick Reply / OTP / Dismiss / Open), GPS forwarding,
+ * and remote haptic forwarding.
  */
 public final class VmSessionService extends Service {
     public static final String ACTION_START_SESSION = "local.mike.pixel3controller.ACTION_START_SESSION";
@@ -76,6 +90,10 @@ public final class VmSessionService extends Service {
     public static final String EXTRA_MCAST_APORT = "mcast_aport";
 
     private static final String CHANNEL_ID = "pixel_vm_session";
+    public static final String MIRRORED_NOTIF_CHANNEL_ID = "omni_mirrored_notifs";
+    private static final String OMNIDROP_CHANNEL_ID = "omni_drop_alerts";
+    public static final String MIRRORED_TAG_PREFIX = "omni_m:";
+    public static final int MIRRORED_NOTIF_BASE_ID = 4200;
     private static final int NOTIF_ID = 3001;
     private static final String REMOTE_JAR_PATH = "/data/local/tmp/udp-mirror-server.jar";
 
@@ -91,6 +109,7 @@ public final class VmSessionService extends Service {
         default void onAeronTelemetryUpdated(UdpVideoReceiver.Telemetry telemetry, int rttMs) {}
         default void onTransportStatsUpdated(ControlClient.TransportStats stats) {}
         void onAudioStatusUpdated(ControlClient.AudioStatus status);
+        default void onDeviceHealthUpdated(ControlClient.DeviceHealth health) {}
         void onStatusNotice(String msg);
     }
 
@@ -116,47 +135,77 @@ public final class VmSessionService extends Service {
             ContentValues cv = new ContentValues();
             cv.put(MediaStore.Downloads.DISPLAY_NAME, displayName);
             cv.put(MediaStore.Downloads.MIME_TYPE, mime);
-            cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/PixelMirror");
+            cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/OmniDrop");
             cv.put(MediaStore.Downloads.IS_PENDING, 1);
             Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
             if (uri == null) throw new IOException("Không tạo được tệp Downloads");
+            writeAndPublish(cr, uri, MediaStore.Downloads.IS_PENDING, src, null);
+            return uri;
+        }
+
+        static Uri saveToPictures(Context ctx, String displayName, String mime, InputStream src, byte[] rawBytes) throws IOException {
+            ContentResolver cr = ctx.getContentResolver();
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Images.Media.DISPLAY_NAME, displayName);
+            cv.put(MediaStore.Images.Media.MIME_TYPE, mime);
+            cv.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/OmniDrop");
+            cv.put(MediaStore.Images.Media.IS_PENDING, 1);
+            Uri uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) throw new IOException("Không tạo được ảnh trong Pictures/OmniDrop");
+            writeAndPublish(cr, uri, MediaStore.Images.Media.IS_PENDING, src, rawBytes);
+            return uri;
+        }
+
+        static Uri saveToMovies(Context ctx, String displayName, String mime, InputStream src) throws IOException {
+            ContentResolver cr = ctx.getContentResolver();
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Video.Media.DISPLAY_NAME, displayName);
+            cv.put(MediaStore.Video.Media.MIME_TYPE, mime);
+            cv.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/OmniDrop");
+            cv.put(MediaStore.Video.Media.IS_PENDING, 1);
+            Uri uri = cr.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) throw new IOException("Không tạo được video trong Movies/OmniDrop");
+            writeAndPublish(cr, uri, MediaStore.Video.Media.IS_PENDING, src, null);
+            return uri;
+        }
+
+        private static void writeAndPublish(
+                ContentResolver cr,
+                Uri uri,
+                String pendingCol,
+                InputStream src,
+                byte[] rawBytes
+        ) throws IOException {
             try (OutputStream out = cr.openOutputStream(uri)) {
                 if (out == null) throw new IOException("Không mở được MediaStore stream");
-                byte[] buf = new byte[32 * 1024];
-                int n;
-                while ((n = src.read(buf)) != -1) {
-                    out.write(buf, 0, n);
+                if (rawBytes != null) {
+                    out.write(rawBytes);
+                } else if (src != null) {
+                    byte[] buf = new byte[32 * 1024];
+                    int n;
+                    while ((n = src.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                    }
                 }
             } catch (IOException | RuntimeException e) {
                 cr.delete(uri, null, null);
                 throw e;
             }
             ContentValues done = new ContentValues();
-            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            done.put(pendingCol, 0);
             cr.update(uri, done, null, null);
-            return uri;
         }
+    }
 
-        static Uri saveToPictures(Context ctx, String displayName, byte[] pngBytes) throws IOException {
-            ContentResolver cr = ctx.getContentResolver();
-            ContentValues cv = new ContentValues();
-            cv.put(MediaStore.Images.Media.DISPLAY_NAME, displayName);
-            cv.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
-            cv.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/PixelMirror");
-            cv.put(MediaStore.Images.Media.IS_PENDING, 1);
-            Uri uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
-            if (uri == null) throw new IOException("Không tạo được ảnh trong Pictures");
-            try (OutputStream out = cr.openOutputStream(uri)) {
-                if (out == null) throw new IOException("Không mở được MediaStore Image stream");
-                out.write(pngBytes);
-            } catch (IOException | RuntimeException e) {
-                cr.delete(uri, null, null);
-                throw e;
-            }
-            ContentValues done = new ContentValues();
-            done.put(MediaStore.Images.Media.IS_PENDING, 0);
-            cr.update(uri, done, null, null);
-            return uri;
+    private static final class SavedMediaResult {
+        final Uri uri;
+        final String displayPath;
+        final String mimeType;
+
+        SavedMediaResult(Uri uri, String displayPath, String mimeType) {
+            this.uri = uri;
+            this.displayPath = displayPath;
+            this.mimeType = mimeType;
         }
     }
 
@@ -166,6 +215,9 @@ public final class VmSessionService extends Service {
     private static volatile WifiNetworkHelper sharedWifiHelper;
     private static volatile VmSessionService activeService;
     private static volatile String lastSyncedClipboard = "";
+    private static volatile String lastReceivedClipImageUri = "";
+    private static volatile String lastAutoCopiedOtpSig = "";
+    private static volatile long lastHapticPulseMs = 0L;
     private static final CopyOnWriteArrayList<ContinuityUiListener> continuityListeners = new CopyOnWriteArrayList<>();
 
     public static VmSessionService getActiveInstance() {
@@ -193,13 +245,14 @@ public final class VmSessionService extends Service {
 
     public static ContinuityPeer ensureContinuityStarted(Context ctx) {
         final Context appCtx = ctx.getApplicationContext();
+        ensureChannelsStatic(appCtx);
         synchronized (sharedLock) {
             if (sharedWifiHelper == null) {
                 sharedWifiHelper = new WifiNetworkHelper(appCtx);
                 sharedWifiHelper.register();
             }
             if (sharedContinuity == null) {
-                DeviceStore ds = new DeviceStore(appCtx);
+                final DeviceStore ds = new DeviceStore(appCtx);
                 String nodeId = ds.getOrCreateNodeId();
                 String niceName = Build.MODEL != null && !Build.MODEL.isEmpty() ? Build.MODEL : "Android";
                 final Handler uiHandler = new Handler(Looper.getMainLooper());
@@ -213,6 +266,11 @@ public final class VmSessionService extends Service {
                         new ContinuityPeer.Listener() {
                             @Override
                             public void onPeersChanged(List<ContinuityPeer.PeerInfo> peers) {
+                                for (ContinuityPeer.PeerInfo p : peers) {
+                                    if (p.isAgent()) {
+                                        ds.upsertDiscoveredPeerDevice(p);
+                                    }
+                                }
                                 uiHandler.post(() -> {
                                     for (ContinuityUiListener l : continuityListeners) {
                                         l.onPeersUpdated(peers);
@@ -227,7 +285,7 @@ public final class VmSessionService extends Service {
                                 uiHandler.post(() -> {
                                     ClipboardManager cm = (ClipboardManager) appCtx.getSystemService(Context.CLIPBOARD_SERVICE);
                                     if (cm != null) {
-                                        cm.setPrimaryClip(ClipData.newPlainText("Continuity " + fromName, text));
+                                        cm.setPrimaryClip(ClipData.newPlainText("OmniDrop " + fromName, text));
                                     }
                                     Toast.makeText(appCtx, "📋 Đã chép clipboard từ " + fromName, Toast.LENGTH_SHORT).show();
                                 });
@@ -240,10 +298,74 @@ public final class VmSessionService extends Service {
 
                             @Override
                             public void onIncomingFile(String fromName, String filename, long size, InputStream stream) throws IOException {
-                                String savedWhere = saveDownloadedStream(appCtx, filename, "application/octet-stream", stream);
-                                uiHandler.post(() ->
-                                        Toast.makeText(appCtx, "📥 Đã nhận từ " + fromName + ": " + savedWhere, Toast.LENGTH_LONG).show()
-                                );
+                                SavedMediaResult res = saveOmniDropStream(appCtx, filename, null, stream);
+                                uiHandler.post(() -> {
+                                    postOmniDropReceivedNotification(appCtx, fromName, filename, res);
+                                    Toast.makeText(appCtx, "📥 Đã nhận từ " + fromName + ": " + res.displayPath, Toast.LENGTH_LONG).show();
+                                });
+                            }
+
+                            @Override
+                            public void onImageClipboardReceived(String fromName, byte[] pngBytes, int width, int height) {
+                                if (pngBytes == null || pngBytes.length == 0) return;
+                                try {
+                                    String name = "omnidrop_clip_" + System.currentTimeMillis() + ".png";
+                                    SavedMediaResult res = saveImageBytesWithMediaStore(appCtx, name, "image/png", pngBytes);
+                                    if (res.uri != null) {
+                                        lastReceivedClipImageUri = res.uri.toString();
+                                    }
+                                    uiHandler.post(() -> {
+                                        if (res.uri != null) {
+                                            ClipboardManager cm = (ClipboardManager) appCtx.getSystemService(Context.CLIPBOARD_SERVICE);
+                                            if (cm != null) {
+                                                cm.setPrimaryClip(ClipData.newUri(
+                                                        appCtx.getContentResolver(),
+                                                        "OmniDrop " + fromName,
+                                                        res.uri
+                                                ));
+                                            }
+                                        }
+                                        Toast.makeText(appCtx, "🖼 Đã chép ảnh clipboard từ " + fromName + " → " + res.displayPath, Toast.LENGTH_LONG).show();
+                                    });
+                                } catch (Throwable t) {
+                                    uiHandler.post(() ->
+                                            Toast.makeText(appCtx, "Lỗi lưu ảnh clipboard: " + t.getMessage(), Toast.LENGTH_SHORT).show());
+                                }
+                            }
+
+                            @Override
+                            public void onUrlHandoffReceived(String fromName, String url, String title, boolean autoOpen) {
+                                if (url == null || url.isEmpty()) return;
+                                String lower = url.toLowerCase(Locale.US);
+                                if (!lower.startsWith("http://") && !lower.startsWith("https://")) return;
+                                uiHandler.post(() -> {
+                                    postUrlHandoffNotification(appCtx, fromName, url, title);
+                                    boolean userAuto = ds.loadPrefs().autoOpenHandoffUrl;
+                                    if (autoOpen || userAuto) {
+                                        try {
+                                            Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                                            view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                            appCtx.startActivity(view);
+                                        } catch (Throwable ignored) {}
+                                    }
+                                    Toast.makeText(appCtx, "🔗 Liên kết từ " + fromName + ": " + url, Toast.LENGTH_SHORT).show();
+                                });
+                            }
+
+                            @Override
+                            public void onNotifPosted(ContinuityPeer.NotificationPayload notif) {
+                                handleIncomingMirroredNotif(appCtx, ds, notif, uiHandler);
+                            }
+
+                            @Override
+                            public void onNotifRemoved(String fromName, String notifKey) {
+                                if (notifKey == null || notifKey.isEmpty()) return;
+                                NotifActionReceiver.cancelLocalNotification(appCtx, MIRRORED_TAG_PREFIX + notifKey, MIRRORED_NOTIF_BASE_ID);
+                            }
+
+                            @Override
+                            public void onHapticEventReceived(String fromName, int kind, int durationMs, int intensity) {
+                                triggerDeviceHaptic(appCtx, kind, durationMs, intensity);
                             }
                         }
                 );
@@ -279,10 +401,13 @@ public final class VmSessionService extends Service {
     private WifiManager.MulticastLock multicastLock;
     private ClipboardManager clipboardManager;
     private ClipboardManager.OnPrimaryClipChangedListener clipListener;
+    private LocationManager locationManager;
+    private LocationListener gpsListener;
+    private volatile boolean gpsForwardRunning = false;
 
     private volatile State currentState = State.IDLE;
     private volatile String statusMessage = "Sẵn sàng";
-    private volatile String targetName = "Pixel 3 XL";
+    private volatile String targetName = "Thiết bị";
     private volatile String targetIp = "";
     private volatile int targetPort = 5555;
     private volatile boolean watchOnlyMulticast = false;
@@ -300,6 +425,7 @@ public final class VmSessionService extends Service {
     private volatile long lastFec = 0L;
     private volatile UdpVideoReceiver.Telemetry lastTelemetry;
     private volatile ControlClient.TransportStats lastTransportStats;
+    private volatile ControlClient.DeviceHealth lastDeviceHealth;
     private volatile int lastPingSeq = -1;
     private volatile long lastPingSentNs = 0L;
     private volatile int lastRttMs = 0;
@@ -307,6 +433,9 @@ public final class VmSessionService extends Service {
     private volatile int videoHeight = 0;
     private volatile int reconnectAttempt = 0;
     private final Object transportSwapLock = new Object();
+
+    private volatile String pendingLaunchPkg = "";
+    private volatile String pendingLaunchNotifKey = "";
 
     private volatile UiCallback uiCallback;
     private volatile Surface pendingSurface;
@@ -334,9 +463,10 @@ public final class VmSessionService extends Service {
         activeService = this;
         store = new DeviceStore(this);
         prefs = store.loadPrefs();
-        ensureNotificationChannel();
+        ensureChannelsStatic(this);
         ensureContinuityStarted(this);
 
+        locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
         clipboardManager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (clipboardManager != null) {
             clipListener = () -> {
@@ -422,18 +552,18 @@ public final class VmSessionService extends Service {
             this.watchOnlyMulticast = false;
             this.targetIp = newIp != null ? newIp : "";
             this.targetPort = newPort;
-            this.targetName = (newName != null && !newName.isEmpty()) ? newName : "Pixel 3 XL";
+            this.targetName = (newName != null && !newName.isEmpty()) ? newName : "Thiết bị";
             this.vmWidth = w;
             this.vmHeight = h;
             this.vmDpi = dpi;
             this.autoFitVm = af;
             this.pixelScreenOn = !soff;
-            this.prefs = store.loadPrefs();
+            this.prefs = store.loadPrefsForDevice(DeviceStore.deviceKey(this.targetIp, this.targetPort));
             this.mcastGroup = prefs.multicastGroup;
             this.mcastVideoPort = prefs.multicastVideoPort;
             this.mcastAudioPort = prefs.multicastAudioPort;
 
-            enterForeground("Đang chạy máy ảo " + this.targetName);
+            enterForeground("Omni-Cute đang kết nối " + this.targetName);
             acquireWifiLock();
             if (prefs.multicastEnabled) {
                 acquireMulticastLock();
@@ -458,6 +588,7 @@ public final class VmSessionService extends Service {
                 clipboardManager.removePrimaryClipChangedListener(clipListener);
             } catch (Throwable ignored) {}
         }
+        stopGpsForwarding(false);
         teardownTransportOnly();
         releaseMulticastLock();
         releaseWifiLock();
@@ -482,11 +613,30 @@ public final class VmSessionService extends Service {
     public long getLastFec() { return lastFec; }
     public UdpVideoReceiver.Telemetry getLastTelemetry() { return lastTelemetry; }
     public ControlClient.TransportStats getLastTransportStats() { return lastTransportStats; }
+    public ControlClient.DeviceHealth getLastDeviceHealth() { return lastDeviceHealth; }
     public int getLastRttMs() { return lastRttMs; }
-    public boolean isAutoClipboardEnabled() { return store == null || store.loadPrefs().autoSyncClipboard; }
+    public boolean isAutoClipboardEnabled() { return store == null || loadActivePrefs().autoSyncClipboard; }
     public ControlClient getControlClient() { return controlClient; }
     public AdbTcpClient getAdbClient() { return adbClient; }
     public ControlClient.AudioStatus getLastAudioStatus() { return lastAudioStatus; }
+
+    private DeviceStore.Prefs loadActivePrefs() {
+        if (store == null) return new DeviceStore.Prefs();
+        if (!watchOnlyMulticast && !targetIp.isEmpty()) {
+            return store.loadPrefsForDevice(DeviceStore.deviceKey(targetIp, targetPort));
+        }
+        return store.loadPrefs();
+    }
+
+    private void saveActivePrefs(DeviceStore.Prefs p) {
+        this.prefs = p;
+        if (store == null) return;
+        if (!watchOnlyMulticast && !targetIp.isEmpty()) {
+            store.savePrefsForDevice(DeviceStore.deviceKey(targetIp, targetPort), p);
+        } else {
+            store.savePrefs(p);
+        }
+    }
 
     public void setUiCallback(UiCallback cb) {
         this.uiCallback = cb;
@@ -511,6 +661,10 @@ public final class VmSessionService extends Service {
                 ControlClient.AudioStatus st = lastAudioStatus;
                 if (st != null) {
                     cb.onAudioStatusUpdated(st);
+                }
+                ControlClient.DeviceHealth dh = lastDeviceHealth;
+                if (dh != null) {
+                    cb.onDeviceHealthUpdated(dh);
                 }
             });
         }
@@ -554,11 +708,40 @@ public final class VmSessionService extends Service {
         startOrReconnectInternal(false);
     }
 
+    public void launchRemotePackage(String pkg, String notifKey) {
+        String p = pkg != null ? pkg.trim() : "";
+        String k = notifKey != null ? notifKey.trim() : "";
+        if (p.isEmpty() && k.isEmpty()) return;
+
+        ControlClient cc = controlClient;
+        if (cc != null && !watchOnlyMulticast && currentState == State.STREAMING) {
+            this.pendingLaunchPkg = "";
+            this.pendingLaunchNotifKey = "";
+            cc.sendLaunchPackage(p, k);
+        } else {
+            this.pendingLaunchPkg = p;
+            this.pendingLaunchNotifKey = k;
+        }
+    }
+
+    public void notifyAgentNotifOpened(String peerIp, int peerPort, String notifKey, String pkg) {
+        String resolvedIp = (peerIp != null && !peerIp.isEmpty()) ? peerIp : targetIp;
+        if (resolvedIp == null || resolvedIp.isEmpty()) return;
+        int port = peerPort > 0 ? peerPort : ContinuityPeer.DEFAULT_PORT;
+        bgPool.execute(() -> {
+            try {
+                ContinuityPeer cp = ensureContinuityStarted(this);
+                ContinuityPeer.PeerInfo match = cp.findPeerByIp(resolvedIp);
+                int pPort = (match != null && match.tcpPort > 0) ? match.tcpPort : port;
+                cp.sendNotifAction(resolvedIp, pPort, notifKey, pkg, "open", "");
+            } catch (Throwable ignored) {}
+        });
+    }
+
     public void setAdaptiveBitrateEnabled(boolean enabled) {
-        DeviceStore.Prefs p = store.loadPrefs();
+        DeviceStore.Prefs p = loadActivePrefs();
         p.adaptiveBitrate = enabled;
-        store.savePrefs(p);
-        this.prefs = p;
+        saveActivePrefs(p);
 
         ControlClient cc = controlClient;
         if (cc != null && !watchOnlyMulticast) {
@@ -572,10 +755,9 @@ public final class VmSessionService extends Service {
 
     public void setMulticastEnabled(boolean enable) {
         if (watchOnlyMulticast) return;
-        DeviceStore.Prefs p = store.loadPrefs();
+        DeviceStore.Prefs p = loadActivePrefs();
         p.multicastEnabled = enable;
-        store.savePrefs(p);
-        this.prefs = p;
+        saveActivePrefs(p);
         this.mcastGroup = p.multicastGroup;
         this.mcastVideoPort = p.multicastVideoPort;
         this.mcastAudioPort = p.multicastAudioPort;
@@ -609,10 +791,9 @@ public final class VmSessionService extends Service {
                         notifyUser("📡 Đã bật Multicast 1→N (" + mcastGroup + ":" + mcastVideoPort + ")");
                     } catch (Throwable t) {
                         releaseMulticastLock();
-                        DeviceStore.Prefs rev = store.loadPrefs();
+                        DeviceStore.Prefs rev = loadActivePrefs();
                         rev.multicastEnabled = false;
-                        store.savePrefs(rev);
-                        this.prefs = rev;
+                        saveActivePrefs(rev);
                         notifyUser("Lỗi bật Multicast: " + t.getMessage());
                     }
                 } else {
@@ -663,28 +844,39 @@ public final class VmSessionService extends Service {
     }
 
     public void updateAudioConfig(int mediaMode, int callMode, int syncDelayMs, boolean micUplink, boolean preferBtHfp) {
-        DeviceStore.Prefs p = store.loadPrefs();
+        DeviceStore.Prefs cur = loadActivePrefs();
+        updateAudioConfig(mediaMode, callMode, syncDelayMs, micUplink, preferBtHfp, cur.keepSystemAudioOnSource);
+    }
+
+    public void updateAudioConfig(
+            int mediaMode,
+            int callMode,
+            int syncDelayMs,
+            boolean micUplink,
+            boolean preferBtHfp,
+            boolean keepSystemAudioOnSource
+    ) {
+        DeviceStore.Prefs p = loadActivePrefs();
         p.mediaAudioMode = mediaMode;
         p.callAudioMode = callMode;
         p.audioSyncDelayMs = syncDelayMs;
         p.micUplinkEnabled = micUplink;
         p.preferBtHfp = preferBtHfp;
-        store.savePrefs(p);
-        this.prefs = p;
+        p.keepSystemAudioOnSource = keepSystemAudioOnSource;
+        saveActivePrefs(p);
 
         ControlClient cc = controlClient;
         if (cc != null) {
-            int flags = ControlClient.buildAudioFlags(micUplink, true, preferBtHfp);
+            int flags = ControlClient.buildAudioFlags(micUplink, true, preferBtHfp, keepSystemAudioOnSource);
             cc.sendAudioConfig(mediaMode, callMode, syncDelayMs, flags);
         }
         refreshMicUplinkLoopState();
     }
 
     public void updateAudioSyncOffset(int syncDelayMs) {
-        DeviceStore.Prefs p = store.loadPrefs();
+        DeviceStore.Prefs p = loadActivePrefs();
         p.audioSyncDelayMs = syncDelayMs;
-        store.savePrefs(p);
-        this.prefs = p;
+        saveActivePrefs(p);
 
         ControlClient cc = controlClient;
         if (cc != null) {
@@ -693,15 +885,33 @@ public final class VmSessionService extends Service {
     }
 
     public void updateOrientationMode(int mode, boolean forceIgnoreApp) {
-        DeviceStore.Prefs p = store.loadPrefs();
+        DeviceStore.Prefs p = loadActivePrefs();
         p.orientationMode = mode;
         p.forceIgnoreAppOrient = forceIgnoreApp;
-        store.savePrefs(p);
-        this.prefs = p;
+        saveActivePrefs(p);
 
         ControlClient cc = controlClient;
         if (cc != null) {
             cc.sendOrientation(mode, forceIgnoreApp);
+        }
+    }
+
+    public void setGpsForwardEnabled(boolean enabled) {
+        DeviceStore.Prefs p = loadActivePrefs();
+        p.gpsForwardEnabled = enabled;
+        saveActivePrefs(p);
+
+        if (enabled && !watchOnlyMulticast && sessionDesired.get()) {
+            startGpsForwardingIfPermitted();
+        } else {
+            stopGpsForwarding(true);
+        }
+    }
+
+    public void notifyLocationPermissionChanged() {
+        DeviceStore.Prefs p = loadActivePrefs();
+        if (p.gpsForwardEnabled && !watchOnlyMulticast && sessionDesired.get()) {
+            startGpsForwardingIfPermitted();
         }
     }
 
@@ -715,10 +925,75 @@ public final class VmSessionService extends Service {
             if (!clipboardManager.hasPrimaryClip()) return;
             ClipData clip = clipboardManager.getPrimaryClip();
             if (clip == null || clip.getItemCount() <= 0) return;
-            CharSequence cs = clip.getItemAt(0).coerceToText(this);
+            ClipData.Item item = clip.getItemAt(0);
+            Uri uri = item.getUri();
+            if (uri != null && isImageUri(this, uri)) {
+                if (!uri.toString().equals(lastReceivedClipImageUri)) {
+                    sendImageUriClipboardAsync(uri, false);
+                }
+                return;
+            }
+            CharSequence cs = item.coerceToText(this);
             if (cs == null) return;
             syncClipboardTextFromHost(cs.toString(), true);
         } catch (Throwable ignored) {}
+    }
+
+    public void sendClipboardImageNow() {
+        if (clipboardManager == null || !clipboardManager.hasPrimaryClip()) {
+            notifyUser("Clipboard máy này đang trống");
+            return;
+        }
+        try {
+            ClipData clip = clipboardManager.getPrimaryClip();
+            if (clip == null || clip.getItemCount() <= 0) {
+                notifyUser("Clipboard không có dữ liệu");
+                return;
+            }
+            Uri uri = clip.getItemAt(0).getUri();
+            if (uri == null || !isImageUri(this, uri)) {
+                notifyUser("Clipboard hiện không chứa ảnh (chỉ có văn bản)");
+                return;
+            }
+            sendImageUriClipboardAsync(uri, true);
+        } catch (Throwable t) {
+            notifyUser("Không đọc được ảnh Clipboard: " + t.getMessage());
+        }
+    }
+
+    private void sendImageUriClipboardAsync(Uri uri, boolean userInitiated) {
+        bgPool.execute(() -> {
+            try {
+                byte[][] encoded = encodeUriAsPng(this, uri, 2048);
+                if (encoded == null) {
+                    if (userInitiated) notifyUser("Không giải mã được ảnh từ Clipboard");
+                    return;
+                }
+                byte[] pngBytes = encoded[0];
+                int w = (encoded[1][0] & 0xFF) << 8 | (encoded[1][1] & 0xFF);
+                int h = (encoded[1][2] & 0xFF) << 8 | (encoded[1][3] & 0xFF);
+                ContinuityPeer cp = ensureContinuityStarted(this);
+                if (userInitiated) {
+                    List<ContinuityPeer.PeerInfo> peers = cp.getPeers();
+                    if (peers.isEmpty()) {
+                        notifyUser("Chưa thấy máy nào bật Omni-Cute / OmniDrop cùng Wi-Fi");
+                        return;
+                    }
+                    int sent = 0;
+                    for (ContinuityPeer.PeerInfo p : peers) {
+                        try {
+                            cp.sendImageClipboard(p, pngBytes, w, h);
+                            sent++;
+                        } catch (Throwable ignored) {}
+                    }
+                    notifyUser(sent > 0 ? ("🖼 Đã chia sẻ ảnh Clipboard tới " + sent + " máy") : "Không gửi được ảnh tới peer nào");
+                } else {
+                    cp.broadcastImageClipboard(pngBytes, w, h);
+                }
+            } catch (Throwable t) {
+                if (userInitiated) notifyUser("Lỗi gửi ảnh Clipboard: " + t.getMessage());
+            }
+        });
     }
 
     public void syncClipboardTextFromHost(String text, boolean forceRelayPeers) {
@@ -739,7 +1014,7 @@ public final class VmSessionService extends Service {
     public void listRemoteFiles(String dir, Callback<List<AdbTcpClient.RemoteFile>> cb) {
         final AdbTcpClient adb = adbClient;
         if (adb == null) {
-            mainHandler.post(() -> cb.onError("Chưa kết nối ADB tới VM"));
+            mainHandler.post(() -> cb.onError("Chưa kết nối ADB tới thiết bị"));
             return;
         }
         bgPool.execute(() -> {
@@ -755,7 +1030,7 @@ public final class VmSessionService extends Service {
     public void pullRemoteFileToHost(String remotePath, String filename) {
         final AdbTcpClient adb = adbClient;
         if (adb == null) {
-            notifyUser("Chưa kết nối ADB tới VM");
+            notifyUser("Chưa kết nối ADB tới thiết bị");
             return;
         }
         notifyUser("Đang tải " + filename + " về máy này...");
@@ -766,11 +1041,11 @@ public final class VmSessionService extends Service {
                     adb.pullFileSync(remotePath, fos);
                 }
                 String safeName = ContinuityPeer.sanitizeFilename(filename);
-                String savedDesc;
+                SavedMediaResult res;
                 try (InputStream fis = new java.io.FileInputStream(tmp)) {
-                    savedDesc = saveDownloadedStream(getApplicationContext(), safeName, "application/octet-stream", fis);
+                    res = saveOmniDropStream(getApplicationContext(), safeName, null, fis);
                 }
-                notifyUser("✓ Đã lưu " + safeName + " vào " + savedDesc);
+                notifyUser("✓ Đã lưu " + safeName + " vào " + res.displayPath);
             } catch (Throwable t) {
                 notifyUser("Lỗi tải tệp: " + t.getMessage());
             } finally {
@@ -783,12 +1058,12 @@ public final class VmSessionService extends Service {
     public void captureVmScreenshotToHost() {
         final AdbTcpClient adb = adbClient;
         if (adb == null) {
-            notifyUser("Chưa kết nối ADB tới VM");
+            notifyUser("Chưa kết nối ADB tới thiết bị");
             return;
         }
-        final String tmpRemote = "/data/local/tmp/vm_cap_" + System.currentTimeMillis() + ".png";
-        final String outName = "pixel_vm_" + System.currentTimeMillis() + ".png";
-        notifyUser("Đang chụp ảnh màn hình VM về máy này...");
+        final String tmpRemote = "/data/local/tmp/omni_cap_" + System.currentTimeMillis() + ".png";
+        final String outName = "omnicute_" + System.currentTimeMillis() + ".png";
+        notifyUser("Đang chụp ảnh màn hình về máy này...");
         bgPool.execute(() -> {
             try {
                 adb.execShellCommand("screencap -p '" + tmpRemote + "'", 6000L);
@@ -799,9 +1074,9 @@ public final class VmSessionService extends Service {
                     adb.execShellCommand("rm -f '" + tmpRemote + "'", 2000L);
                 } catch (Throwable ignored) {}
                 String savedWhere = saveScreenshotBytes(getApplicationContext(), outName, png);
-                notifyUser("✓ Đã lưu ảnh VM vào " + savedWhere);
+                notifyUser("✓ Đã lưu ảnh vào " + savedWhere);
             } catch (Throwable t) {
-                notifyUser("Lỗi chụp ảnh VM: " + t.getMessage());
+                notifyUser("Lỗi chụp ảnh: " + t.getMessage());
             }
         });
     }
@@ -809,18 +1084,18 @@ public final class VmSessionService extends Service {
     public void pushUriToVm(Uri uri, boolean installApk) {
         final AdbTcpClient adb = adbClient;
         if (adb == null) {
-            notifyUser("Chưa kết nối ADB tới VM");
+            notifyUser("Chưa kết nối ADB tới thiết bị");
             return;
         }
         String name = queryDisplayName(this, uri);
         String safeName = ContinuityPeer.sanitizeFilename(name);
-        notifyUser((installApk ? "Đang cài APK " : "Đang gửi ") + safeName + " sang VM...");
+        notifyUser((installApk ? "Đang cài APK " : "Đang gửi ") + safeName + " sang " + targetName + "...");
         bgPool.execute(() -> {
             try {
                 byte[] bytes = readUriBytes(this, uri);
                 if (installApk) {
-                    adb.pushFileSync(bytes, "/data/local/tmp/vm_install.apk", 0644);
-                    String out = adb.execShellCommand("pm install -r /data/local/tmp/vm_install.apk; rm -f /data/local/tmp/vm_install.apk", 60_000L);
+                    adb.pushFileSync(bytes, "/data/local/tmp/omni_install.apk", 0644);
+                    String out = adb.execShellCommand("pm install -r /data/local/tmp/omni_install.apk; rm -f /data/local/tmp/omni_install.apk", 60_000L);
                     notifyUser("Cài APK: " + out.trim());
                 } else {
                     String remotePath = "/sdcard/Download/" + safeName;
@@ -828,7 +1103,7 @@ public final class VmSessionService extends Service {
                     try {
                         adb.execShellCommand("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file://" + safeShellArg(remotePath) + "'", 3000L);
                     } catch (Throwable ignored) {}
-                    notifyUser("✓ Đã lưu sang VM: " + remotePath);
+                    notifyUser("✓ Đã lưu sang " + targetName + ": " + remotePath);
                 }
             } catch (Throwable t) {
                 notifyUser("Lỗi gửi tệp: " + t.getMessage());
@@ -841,12 +1116,133 @@ public final class VmSessionService extends Service {
         watchOnlyMulticast = false;
         mainHandler.removeCallbacks(reconnectRunnable);
         connectGen++;
+        stopGpsForwarding(true);
         teardownTransportOnly();
         releaseMulticastLock();
         releaseWifiLock();
         stopForeground(STOP_FOREGROUND_REMOVE);
-        updateState(State.IDLE, "Đã ngắt kết nối máy ảo.", false);
+        updateState(State.IDLE, "Đã ngắt kết nối.", false);
         stopSelf();
+    }
+
+    private synchronized void startGpsForwardingIfPermitted() {
+        if (gpsForwardRunning || watchOnlyMulticast || !sessionDesired.get()) return;
+        boolean fine = checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") == PackageManager.PERMISSION_GRANTED;
+        boolean coarse = checkSelfPermission("android.permission.ACCESS_COARSE_LOCATION") == PackageManager.PERMISSION_GRANTED;
+        if (!fine && !coarse) return;
+        if (locationManager == null) {
+            locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+        }
+        if (locationManager == null) return;
+
+        gpsListener = new LocationListener() {
+            @Override
+            public void onLocationChanged(Location loc) {
+                if (loc != null) forwardGpsFix(loc);
+            }
+
+            @Override
+            public void onStatusChanged(String provider, int status, Bundle extras) {}
+
+            @Override
+            public void onProviderEnabled(String provider) {}
+
+            @Override
+            public void onProviderDisabled(String provider) {}
+        };
+
+        mainHandler.post(() -> {
+            if (!sessionDesired.get() || watchOnlyMulticast) return;
+            try {
+                String[] providers = new String[]{
+                        LocationManager.GPS_PROVIDER,
+                        LocationManager.NETWORK_PROVIDER,
+                        LocationManager.PASSIVE_PROVIDER
+                };
+                Location bestLast = null;
+                boolean registeredAny = false;
+                for (String prov : providers) {
+                    try {
+                        if (locationManager.getProvider(prov) != null) {
+                            locationManager.requestLocationUpdates(prov, 1500L, 1.0f, gpsListener, Looper.getMainLooper());
+                            registeredAny = true;
+                            Location last = locationManager.getLastKnownLocation(prov);
+                            if (last != null && (bestLast == null || last.getTime() > bestLast.getTime())) {
+                                bestLast = last;
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                gpsForwardRunning = registeredAny;
+                if (bestLast != null) {
+                    forwardGpsFix(bestLast);
+                }
+            } catch (SecurityException se) {
+                gpsForwardRunning = false;
+            }
+        });
+    }
+
+    private synchronized void stopGpsForwarding(boolean sendDisableSignal) {
+        final LocationListener listener = gpsListener;
+        gpsListener = null;
+        final boolean wasRunning = gpsForwardRunning;
+        gpsForwardRunning = false;
+        if (listener != null && locationManager != null) {
+            mainHandler.post(() -> {
+                try {
+                    locationManager.removeUpdates(listener);
+                } catch (Throwable ignored) {}
+            });
+        }
+        if (sendDisableSignal && wasRunning) {
+            ControlClient cc = controlClient;
+            if (cc != null) {
+                cc.sendInjectLocation(0.0, 0.0, 0f, 0f, false);
+            }
+            final String destIp = targetIp;
+            if (destIp != null && !destIp.isEmpty()) {
+                bgPool.execute(() -> {
+                    try {
+                        ContinuityPeer cp = sharedContinuity;
+                        if (cp != null) {
+                            ContinuityPeer.PeerInfo match = cp.findPeerByIp(destIp);
+                            int port = (match != null && match.tcpPort > 0) ? match.tcpPort : ContinuityPeer.DEFAULT_PORT;
+                            cp.sendGpsFix(destIp, port, new ContinuityPeer.GpsFix(0, 0, 0, 0f, 0f, 0f, false));
+                        }
+                    } catch (Throwable ignored) {}
+                });
+            }
+        }
+    }
+
+    private void forwardGpsFix(Location loc) {
+        if (!sessionDesired.get() || watchOnlyMulticast || loc == null) return;
+        double lat = loc.getLatitude();
+        double lon = loc.getLongitude();
+        double alt = loc.hasAltitude() ? loc.getAltitude() : 0.0;
+        float acc = loc.hasAccuracy() ? loc.getAccuracy() : 5.0f;
+        float speed = loc.hasSpeed() ? loc.getSpeed() : 0.0f;
+        float bearing = loc.hasBearing() ? loc.getBearing() : 0.0f;
+
+        ControlClient cc = controlClient;
+        if (cc != null) {
+            cc.sendInjectLocation(lat, lon, acc, bearing, true);
+        }
+        final String destIp = targetIp;
+        if (destIp != null && !destIp.isEmpty()) {
+            final ContinuityPeer.GpsFix fix = new ContinuityPeer.GpsFix(lat, lon, alt, acc, speed, bearing, true);
+            bgPool.execute(() -> {
+                try {
+                    ContinuityPeer cp = sharedContinuity;
+                    if (cp != null) {
+                        ContinuityPeer.PeerInfo match = cp.findPeerByIp(destIp);
+                        int port = (match != null && match.tcpPort > 0) ? match.tcpPort : ContinuityPeer.DEFAULT_PORT;
+                        cp.sendGpsFix(destIp, port, fix);
+                    }
+                } catch (Throwable ignored) {}
+            });
+        }
     }
 
     private H264SurfaceDecoder createConfiguredDecoder(int gen) {
@@ -888,10 +1284,21 @@ public final class VmSessionService extends Service {
                 if (!isConfig && firstFrameDelivered.compareAndSet(false, true)) {
                     String msg = watchOnlyMulticast
                             ? ("Đang xem Multicast " + mcastGroup + ":" + mcastVideoPort)
-                            : ("Đang chạy " + targetName);
+                            : ("Đang kết nối " + targetName);
                     updateState(State.STREAMING, msg, false);
                     UiCallback cb = uiCallback;
                     if (cb != null) mainHandler.post(cb::onFirstFrameRendered);
+
+                    String pkg = pendingLaunchPkg;
+                    String nKey = pendingLaunchNotifKey;
+                    if (!pkg.isEmpty() || !nKey.isEmpty()) {
+                        pendingLaunchPkg = "";
+                        pendingLaunchNotifKey = "";
+                        ControlClient cc = controlClient;
+                        if (cc != null && !watchOnlyMulticast) {
+                            cc.sendLaunchPackage(pkg, nKey);
+                        }
+                    }
                 }
                 H264SurfaceDecoder activeDec = decoder;
                 if (activeDec != null) {
@@ -943,6 +1350,7 @@ public final class VmSessionService extends Service {
 
     private void startMulticastWatchInternal() {
         final int gen = ++connectGen;
+        stopGpsForwarding(false);
         teardownTransportOnly();
         firstFrameDelivered.set(false);
         prefs = store.loadPrefs();
@@ -998,7 +1406,7 @@ public final class VmSessionService extends Service {
         final int gen = ++connectGen;
         teardownTransportOnly();
         firstFrameDelivered.set(false);
-        prefs = store.loadPrefs();
+        prefs = loadActivePrefs();
         this.mcastGroup = prefs.multicastGroup;
         this.mcastVideoPort = prefs.multicastVideoPort;
         this.mcastAudioPort = prefs.multicastAudioPort;
@@ -1012,7 +1420,7 @@ public final class VmSessionService extends Service {
                 isAutoRetry ? State.RECONNECTING : State.CONNECTING,
                 isAutoRetry
                         ? ("Đang tự kết nối lại " + targetName + " (lần " + reconnectAttempt + ")...")
-                        : ("Đang khởi động máy ảo " + targetName + " (" + targetIp + ":" + targetPort + ")..."),
+                        : ("Đang kết nối " + targetName + " (" + targetIp + ":" + targetPort + ")..."),
                 false
         );
 
@@ -1059,7 +1467,7 @@ public final class VmSessionService extends Service {
                         releaseMulticastLock();
                         launchMulticast = false;
                         prefs.multicastEnabled = false;
-                        store.savePrefs(prefs);
+                        saveActivePrefs(prefs);
                         rx = new UdpVideoReceiver(udpPort, makeVideoListener(gen), wifi);
                         ac = new AudioStreamClient(audioPort, new AndroidAudioSink(), wifi);
                     }
@@ -1074,7 +1482,7 @@ public final class VmSessionService extends Service {
                 updateState(currentState, "Đang xác thực ADB tới " + targetName + " (" + targetIp + ":" + targetPort + ")...", false);
                 AdbTcpClient client = AdbTcpClient.connect(targetIp, targetPort, crypto, 45_000, () ->
                         updateState(currentState,
-                                "Đang chờ xác nhận RSA trên " + targetName + "...\nHãy bấm 'Luôn cho phép' trên Pixel 3 XL.",
+                                "Đang chờ xác nhận RSA trên " + targetName + "...\nHãy bấm 'Luôn cho phép' trên thiết bị nguồn.",
                                 false
                         ), wifi);
                 if (gen != connectGen || !sessionDesired.get()) {
@@ -1084,7 +1492,7 @@ public final class VmSessionService extends Service {
                 this.adbClient = client;
                 bgPool.execute(() -> queryDeviceMetadata(client));
 
-                updateState(currentState, "Đang nạp engine Aeron LMAX v5.0...", false);
+                updateState(currentState, "Đang nạp engine Omni-Cute v6.0...", false);
                 try {
                     client.execShellCommand("pkill -f local.mike.udpmirror.Server || true", 2000L);
                 } catch (Throwable ignored) {}
@@ -1095,7 +1503,8 @@ public final class VmSessionService extends Service {
 
                 String localIp = LanScanner.localIPv4ForTarget(targetIp);
                 String sockName = "udpmirror_" + (100000 + new Random().nextInt(899999));
-                int audioFlags = ControlClient.buildAudioFlags(prefs.micUplinkEnabled, true, prefs.preferBtHfp);
+                int audioFlags = ControlClient.buildAudioFlags(
+                        prefs.micUplinkEnabled, true, prefs.preferBtHfp, prefs.keepSystemAudioOnSource);
 
                 StringBuilder cmd = new StringBuilder();
                 cmd.append("CLASSPATH=").append(REMOTE_JAR_PATH)
@@ -1123,10 +1532,10 @@ public final class VmSessionService extends Service {
                             .append(":").append(mcastAudioPort);
                 }
 
-                updateState(currentState, "Đang khớp màn hình " + vmWidth + "×" + vmHeight + " & mở luồng LMAX v5.0...", false);
+                updateState(currentState, "Đang khớp màn hình " + vmWidth + "×" + vmHeight + " & mở luồng Omni-Cute...", false);
                 final AdbTcpClient.AdbStream shellStream = client.openStream("shell:" + cmd.toString(), 5000L);
                 if (shellStream == null) {
-                    throw new IOException("Không mở được shell server trên Pixel 3 XL.");
+                    throw new IOException("Không mở được shell server trên " + targetName + ".");
                 }
                 this.serverShellStream = shellStream;
 
@@ -1192,6 +1601,22 @@ public final class VmSessionService extends Service {
                     }
 
                     @Override
+                    public void onHapticReceived(ControlClient.HapticEvent haptic) {
+                        if (gen != connectGen || haptic == null) return;
+                        triggerDeviceHaptic(getApplicationContext(), haptic.kind, haptic.durationMs, haptic.intensity);
+                    }
+
+                    @Override
+                    public void onDeviceHealthReceived(ControlClient.DeviceHealth health) {
+                        if (gen != connectGen || health == null) return;
+                        lastDeviceHealth = health;
+                        UiCallback cb = uiCallback;
+                        if (cb != null) {
+                            mainHandler.post(() -> cb.onDeviceHealthUpdated(health));
+                        }
+                    }
+
+                    @Override
                     public void onDisconnected() {
                         if (gen == connectGen && sessionDesired.get()) {
                             handleUnexpectedDrop("Kết nối điều khiển bị gián đoạn");
@@ -1206,6 +1631,17 @@ public final class VmSessionService extends Service {
 
                 rx.start();
                 cc.sendRequestIDR();
+                if (!pendingLaunchPkg.isEmpty() || !pendingLaunchNotifKey.isEmpty()) {
+                    String lp = pendingLaunchPkg;
+                    String lk = pendingLaunchNotifKey;
+                    pendingLaunchPkg = "";
+                    pendingLaunchNotifKey = "";
+                    cc.sendLaunchPackage(lp, lk);
+                }
+                if (prefs.gpsForwardEnabled) {
+                    startGpsForwardingIfPermitted();
+                }
+
                 updateState(State.STREAMING, "Đang kết nối " + targetName, false);
                 updateNotificationText();
 
@@ -1225,7 +1661,7 @@ public final class VmSessionService extends Service {
                 }, 500L, 2000L, TimeUnit.MILLISECONDS);
             } catch (Throwable t) {
                 if (gen == connectGen && sessionDesired.get()) {
-                    handleUnexpectedDrop(t.getMessage() != null ? t.getMessage() : "Không kết nối được VM");
+                    handleUnexpectedDrop(t.getMessage() != null ? t.getMessage() : "Không kết nối được thiết bị");
                 }
             } finally {
                 connectionGenerationBusy.set(false);
@@ -1234,6 +1670,7 @@ public final class VmSessionService extends Service {
     }
 
     private void handleUnexpectedDrop(String reason) {
+        stopGpsForwarding(false);
         teardownTransportOnly();
         if (!sessionDesired.get()) return;
         reconnectAttempt++;
@@ -1243,7 +1680,7 @@ public final class VmSessionService extends Service {
             mainHandler.removeCallbacks(reconnectRunnable);
             mainHandler.postDelayed(reconnectRunnable, delayMs);
         } else {
-            updateState(State.ERROR, "Không thể kết nối lại VM: " + reason, true);
+            updateState(State.ERROR, "Không thể kết nối lại: " + reason, true);
         }
     }
 
@@ -1262,7 +1699,7 @@ public final class VmSessionService extends Service {
         } finally {
             if (gen == connectGen && sessionDesired.get()) {
                 String msg = tail.toString().trim();
-                handleUnexpectedDrop(msg.isEmpty() ? "Server trên Pixel đã dừng" : msg);
+                handleUnexpectedDrop(msg.isEmpty() ? "Server trên thiết bị nguồn đã dừng" : msg);
             }
         }
     }
@@ -1275,7 +1712,7 @@ public final class VmSessionService extends Service {
             String rel = parts.length > 1 ? parts[1].trim() : "";
             if (!model.isEmpty() || !rel.isEmpty()) {
                 store.updateDeviceMetadata(targetIp, targetPort, model, rel);
-                if (!model.isEmpty() && targetName.startsWith("Android (")) {
+                if (!model.isEmpty() && (targetName.startsWith("Android (") || "Thiết bị".equals(targetName))) {
                     targetName = model;
                     updateNotificationText();
                 }
@@ -1288,6 +1725,7 @@ public final class VmSessionService extends Service {
         lastAudioStatus = null;
         lastTelemetry = null;
         lastTransportStats = null;
+        lastDeviceHealth = null;
         lastPingSeq = -1;
         lastPingSentNs = 0L;
         lastRttMs = 0;
@@ -1438,7 +1876,9 @@ public final class VmSessionService extends Service {
             } else {
                 txt = statusMessage;
             }
-            nm.notify(NOTIF_ID, buildNotification(txt));
+            try {
+                nm.notify(NOTIF_ID, buildNotification(txt));
+            } catch (SecurityException ignored) {}
         }
     }
 
@@ -1467,25 +1907,326 @@ public final class VmSessionService extends Service {
         Notification.Builder b = (Build.VERSION.SDK_INT >= 26)
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
-        b.setContentTitle(targetName + " VM")
+        b.setContentTitle(targetName + " • Omni-Cute")
                 .setContentText(content)
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                 .setOngoing(true)
                 .setContentIntent(contentPi)
-                .addAction(new Notification.Action.Builder(null, "Ngắt VM", stopPi).build());
+                .addAction(new Notification.Action.Builder(null, "Ngắt kết nối", stopPi).build());
         return b.build();
     }
 
-    private void ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= 26) {
-            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
-                NotificationChannel ch = new NotificationChannel(
-                        CHANNEL_ID, "Máy ảo Pixel Mirror", NotificationManager.IMPORTANCE_LOW);
-                ch.setDescription("Giữ kết nối máy ảo & Universal Clipboard khi chuyển ứng dụng");
-                nm.createNotificationChannel(ch);
+    private static void ensureChannelsStatic(Context ctx) {
+        if (Build.VERSION.SDK_INT < 26) return;
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            NotificationChannel ch = new NotificationChannel(
+                    CHANNEL_ID, "Phiên điều khiển Omni-Cute", NotificationManager.IMPORTANCE_LOW);
+            ch.setDescription("Giữ kết nối Omni-Cute & Universal Clipboard khi chuyển ứng dụng");
+            nm.createNotificationChannel(ch);
+        }
+        if (nm.getNotificationChannel(MIRRORED_NOTIF_CHANNEL_ID) == null) {
+            NotificationChannel ch = new NotificationChannel(
+                    MIRRORED_NOTIF_CHANNEL_ID, "Thông báo phản chiếu (Omni-Cute)", NotificationManager.IMPORTANCE_HIGH);
+            ch.setDescription("Thông báo từ điện thoại từ xa kèm Trả lời nhanh & Copy OTP");
+            ch.enableVibration(true);
+            nm.createNotificationChannel(ch);
+        }
+        if (nm.getNotificationChannel(OMNIDROP_CHANNEL_ID) == null) {
+            NotificationChannel ch = new NotificationChannel(
+                    OMNIDROP_CHANNEL_ID, "OmniDrop (Ảnh / Tệp / Liên kết)", NotificationManager.IMPORTANCE_DEFAULT);
+            ch.setDescription("Thông báo khi nhận ảnh, video, tệp hoặc liên kết qua OmniDrop");
+            nm.createNotificationChannel(ch);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void handleIncomingMirroredNotif(
+            Context appCtx,
+            DeviceStore ds,
+            ContinuityPeer.NotificationPayload notif,
+            Handler uiHandler
+    ) {
+        if (notif == null) return;
+        if (Build.VERSION.SDK_INT >= 33
+                && appCtx.checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+
+        final String notifKey = !notif.notifKey.isEmpty()
+                ? notif.notifKey
+                : ("anon_" + notif.pkg + "_" + notif.postTime);
+        final String tag = MIRRORED_TAG_PREFIX + notifKey;
+        final String appLabel = !notif.appName.isEmpty() ? notif.appName : notif.pkg;
+        final String adbHost = !notif.adbHost.isEmpty() ? notif.adbHost : notif.fromIp;
+        final int adbPort = notif.adbPort > 0 ? notif.adbPort : 5555;
+        final String peerIp = notif.fromIp;
+        int resolvedPeerPort = ContinuityPeer.DEFAULT_PORT;
+        ContinuityPeer cp = sharedContinuity;
+        if (cp != null) {
+            ContinuityPeer.PeerInfo match = !notif.fromId.isEmpty()
+                    ? cp.findPeerById(notif.fromId)
+                    : cp.findPeerByIp(peerIp);
+            if (match != null && match.tcpPort > 0) {
+                resolvedPeerPort = match.tcpPort;
             }
         }
+        final int peerPort = resolvedPeerPort;
+
+        if (!adbHost.isEmpty() && notif.adbPort > 0) {
+            ds.upsertDevice(notif.fromName, adbHost, adbPort);
+        }
+
+        if (!notif.otp.isEmpty() && ds.loadPrefs().autoCopyOtp) {
+            String sig = notifKey + ":" + notif.otp;
+            if (!sig.equals(lastAutoCopiedOtpSig)) {
+                lastAutoCopiedOtpSig = sig;
+                uiHandler.post(() -> {
+                    ClipboardManager cm = (ClipboardManager) appCtx.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("Omni-Cute OTP", notif.otp));
+                    }
+                    Toast.makeText(appCtx, "📋 Đã tự copy OTP " + notif.otp + " (" + appLabel + ")", Toast.LENGTH_SHORT).show();
+                });
+            }
+        }
+
+        int reqBase = ((notifKey.hashCode() & 0x00FFFFFF) + 1) * 8;
+        int imFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+
+        Intent openIntent = new Intent(appCtx, MirrorActivity.class);
+        openIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        openIntent.putExtra(MirrorActivity.EXTRA_IP, adbHost);
+        openIntent.putExtra(MirrorActivity.EXTRA_PORT, adbPort);
+        openIntent.putExtra(MirrorActivity.EXTRA_NAME, notif.fromName.isEmpty() ? adbHost : notif.fromName);
+        openIntent.putExtra(MirrorActivity.EXTRA_LAUNCH_PKG, notif.pkg);
+        openIntent.putExtra(MirrorActivity.EXTRA_NOTIF_KEY, notifKey);
+        openIntent.putExtra(MirrorActivity.EXTRA_PEER_IP, peerIp);
+        openIntent.putExtra(MirrorActivity.EXTRA_PEER_PORT, peerPort);
+        openIntent.putExtra(MirrorActivity.EXTRA_NOTIF_TAG, tag);
+        openIntent.putExtra(MirrorActivity.EXTRA_LOCAL_NOTIF_ID, MIRRORED_NOTIF_BASE_ID);
+        PendingIntent openPi = PendingIntent.getActivity(appCtx, reqBase + 1, openIntent, imFlags);
+
+        Intent dismissIntent = new Intent(appCtx, NotifActionReceiver.class);
+        dismissIntent.setAction(NotifActionReceiver.ACTION_DISMISS_MIRRORED);
+        dismissIntent.putExtra(NotifActionReceiver.EXTRA_NOTIF_KEY, notifKey);
+        dismissIntent.putExtra(NotifActionReceiver.EXTRA_NOTIF_TAG, tag);
+        dismissIntent.putExtra(NotifActionReceiver.EXTRA_LOCAL_NOTIF_ID, MIRRORED_NOTIF_BASE_ID);
+        dismissIntent.putExtra(NotifActionReceiver.EXTRA_PKG, notif.pkg);
+        dismissIntent.putExtra(NotifActionReceiver.EXTRA_PEER_IP, peerIp);
+        dismissIntent.putExtra(NotifActionReceiver.EXTRA_PEER_PORT, peerPort);
+        dismissIntent.putExtra(NotifActionReceiver.EXTRA_ADB_HOST, adbHost);
+        dismissIntent.putExtra(NotifActionReceiver.EXTRA_ADB_PORT, adbPort);
+        PendingIntent dismissPi = PendingIntent.getBroadcast(appCtx, reqBase + 2, dismissIntent, imFlags);
+
+        String titleText = !notif.title.isEmpty() ? notif.title : (!appLabel.isEmpty() ? appLabel : "Thông báo");
+        String bodyText = notif.text;
+        String subLabel = appLabel.isEmpty()
+                ? notif.fromName
+                : (notif.fromName.isEmpty() ? appLabel : (appLabel + " • " + notif.fromName));
+
+        Notification.Builder b = (Build.VERSION.SDK_INT >= 26)
+                ? new Notification.Builder(appCtx, MIRRORED_NOTIF_CHANNEL_ID)
+                : new Notification.Builder(appCtx);
+        b.setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setContentTitle(titleText)
+                .setContentText(bodyText)
+                .setSubText(subLabel)
+                .setWhen(notif.postTime > 0 ? notif.postTime : System.currentTimeMillis())
+                .setShowWhen(true)
+                .setAutoCancel(true)
+                .setContentIntent(openPi)
+                .setDeleteIntent(dismissPi);
+
+        String bigText = (!notif.subText.isEmpty() && !bodyText.contains(notif.subText))
+                ? (bodyText + "\n" + notif.subText)
+                : bodyText;
+        if (!bigText.isEmpty()) {
+            b.setStyle(new Notification.BigTextStyle().bigText(bigText));
+        }
+
+        if (notif.iconPng != null && notif.iconPng.length > 0) {
+            try {
+                Bitmap iconBmp = BitmapFactory.decodeByteArray(notif.iconPng, 0, notif.iconPng.length);
+                if (iconBmp != null) {
+                    b.setLargeIcon(iconBmp);
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        if (!notif.otp.isEmpty()) {
+            Intent otpIntent = new Intent(appCtx, NotifActionReceiver.class);
+            otpIntent.setAction(NotifActionReceiver.ACTION_COPY_OTP);
+            otpIntent.putExtra(NotifActionReceiver.EXTRA_OTP, notif.otp);
+            otpIntent.putExtra(NotifActionReceiver.EXTRA_APP_NAME, appLabel);
+            otpIntent.putExtra(NotifActionReceiver.EXTRA_NOTIF_TAG, tag);
+            otpIntent.putExtra(NotifActionReceiver.EXTRA_LOCAL_NOTIF_ID, MIRRORED_NOTIF_BASE_ID);
+            PendingIntent otpPi = PendingIntent.getBroadcast(appCtx, reqBase + 3, otpIntent, imFlags);
+            b.addAction(new Notification.Action.Builder(null, "📋 Copy " + notif.otp, otpPi).build());
+        }
+
+        if (notif.canReply) {
+            RemoteInput remoteInput = new RemoteInput.Builder(NotifActionReceiver.EXTRA_REPLY_REMOTE_KEY)
+                    .setLabel("Trả lời qua " + (appLabel.isEmpty() ? "App" : appLabel) + "...")
+                    .build();
+            Intent replyIntent = new Intent(appCtx, NotifActionReceiver.class);
+            replyIntent.setAction(NotifActionReceiver.ACTION_REPLY_MIRRORED);
+            replyIntent.putExtra(NotifActionReceiver.EXTRA_NOTIF_KEY, notifKey);
+            replyIntent.putExtra(NotifActionReceiver.EXTRA_NOTIF_TAG, tag);
+            replyIntent.putExtra(NotifActionReceiver.EXTRA_LOCAL_NOTIF_ID, MIRRORED_NOTIF_BASE_ID);
+            replyIntent.putExtra(NotifActionReceiver.EXTRA_PKG, notif.pkg);
+            replyIntent.putExtra(NotifActionReceiver.EXTRA_APP_NAME, appLabel);
+            replyIntent.putExtra(NotifActionReceiver.EXTRA_PEER_IP, peerIp);
+            replyIntent.putExtra(NotifActionReceiver.EXTRA_PEER_PORT, peerPort);
+            int mutFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+            PendingIntent replyPi = PendingIntent.getBroadcast(appCtx, reqBase + 4, replyIntent, mutFlags);
+            b.addAction(new Notification.Action.Builder(null, "💬 Trả lời", replyPi)
+                    .addRemoteInput(remoteInput)
+                    .build());
+        }
+
+        if (!adbHost.isEmpty()) {
+            b.addAction(new Notification.Action.Builder(null, "📱 Mở app", openPi).build());
+        }
+
+        try {
+            nm.notify(tag, MIRRORED_NOTIF_BASE_ID, b.build());
+        } catch (SecurityException ignored) {}
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void postOmniDropReceivedNotification(
+            Context appCtx,
+            String fromName,
+            String filename,
+            SavedMediaResult res
+    ) {
+        if (res == null || res.uri == null) return;
+        if (Build.VERSION.SDK_INT >= 33
+                && appCtx.checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+
+        Intent viewIntent;
+        if ("content".equals(res.uri.getScheme())) {
+            viewIntent = new Intent(Intent.ACTION_VIEW);
+            viewIntent.setDataAndType(res.uri, res.mimeType);
+            viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } else {
+            viewIntent = new Intent(appCtx, MainActivity.class);
+            viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        }
+        int reqId = (int) (System.currentTimeMillis() & 0x7FFFFFFF);
+        PendingIntent pi = PendingIntent.getActivity(
+                appCtx, reqId, viewIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Notification.Builder b = (Build.VERSION.SDK_INT >= 26)
+                ? new Notification.Builder(appCtx, OMNIDROP_CHANNEL_ID)
+                : new Notification.Builder(appCtx);
+        b.setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("OmniDrop từ " + fromName)
+                .setContentText("Đã lưu " + filename + " (" + res.displayPath + ")")
+                .setAutoCancel(true)
+                .setContentIntent(pi);
+        try {
+            nm.notify("omnidrop:" + reqId, 4600, b.build());
+        } catch (SecurityException ignored) {}
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void postUrlHandoffNotification(Context appCtx, String fromName, String url, String title) {
+        if (Build.VERSION.SDK_INT >= 33
+                && appCtx.checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+
+        Intent viewIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+        viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        int reqId = (url.hashCode() & 0x0FFFFFFF) + 5000;
+        PendingIntent pi = PendingIntent.getActivity(
+                appCtx, reqId, viewIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        String displayTitle = (title != null && !title.isEmpty()) ? title : ("Liên kết từ " + fromName);
+        Notification.Builder b = (Build.VERSION.SDK_INT >= 26)
+                ? new Notification.Builder(appCtx, OMNIDROP_CHANNEL_ID)
+                : new Notification.Builder(appCtx);
+        b.setSmallIcon(android.R.drawable.ic_menu_share)
+                .setContentTitle("🔗 " + displayTitle)
+                .setContentText(url)
+                .setSubText("OmniDrop • " + fromName)
+                .setAutoCancel(true)
+                .setContentIntent(pi);
+        try {
+            nm.notify("omniurl:" + reqId, 4700, b.build());
+        } catch (SecurityException ignored) {}
+    }
+
+    @SuppressWarnings("deprecation")
+    public static void triggerDeviceHaptic(Context ctx, int kind, int durationMs, int intensity) {
+        if (ctx == null || kind == ControlClient.HAPTIC_OFF) return;
+        long now = SystemClock.elapsedRealtime();
+        boolean urgent = (kind == ControlClient.HAPTIC_HEAVY_CLICK
+                || kind == ControlClient.HAPTIC_NOTIF
+                || kind == ControlClient.HAPTIC_RING);
+        if (!urgent && (now - lastHapticPulseMs) < 14L) {
+            return;
+        }
+        lastHapticPulseMs = now;
+
+        try {
+            Vibrator vib;
+            if (Build.VERSION.SDK_INT >= 31) {
+                VibratorManager vm = (VibratorManager) ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                vib = (vm != null) ? vm.getDefaultVibrator() : null;
+            } else {
+                vib = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+            }
+            if (vib == null || !vib.hasVibrator()) return;
+
+            VibrationEffect effect;
+            if (Build.VERSION.SDK_INT >= 29 && kind == ControlClient.HAPTIC_CLICK) {
+                effect = VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK);
+            } else if (Build.VERSION.SDK_INT >= 29 && kind == ControlClient.HAPTIC_TICK) {
+                effect = VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK);
+            } else if (Build.VERSION.SDK_INT >= 29 && kind == ControlClient.HAPTIC_HEAVY_CLICK) {
+                effect = VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK);
+            } else {
+                int dur;
+                int amp;
+                if (kind == ControlClient.HAPTIC_TICK) {
+                    dur = 8;
+                    amp = 110;
+                } else if (kind == ControlClient.HAPTIC_CLICK) {
+                    dur = 14;
+                    amp = 170;
+                } else if (kind == ControlClient.HAPTIC_HEAVY_CLICK) {
+                    dur = 26;
+                    amp = 235;
+                } else if (kind == ControlClient.HAPTIC_NOTIF) {
+                    dur = clampInt(durationMs > 0 ? durationMs : 70, 35, 220);
+                    amp = clampInt(intensity > 0 ? intensity : 200, 90, 255);
+                } else if (kind == ControlClient.HAPTIC_RING) {
+                    dur = clampInt(durationMs > 0 ? durationMs : 160, 80, 380);
+                    amp = clampInt(intensity > 0 ? intensity : 230, 120, 255);
+                } else {
+                    dur = clampInt(durationMs > 0 ? durationMs : 18, 10, 120);
+                    amp = clampInt(intensity > 0 ? intensity : 170, 70, 255);
+                }
+                effect = VibrationEffect.createOneShot(dur, amp);
+            }
+            vib.vibrate(effect);
+        } catch (Throwable ignored) {}
+    }
+
+    private static int clampInt(int v, int min, int max) {
+        return Math.max(min, Math.min(max, v));
     }
 
     @SuppressWarnings("deprecation")
@@ -1563,6 +2304,55 @@ public final class VmSessionService extends Service {
         }
     }
 
+    public static boolean isImageUri(Context ctx, Uri uri) {
+        if (ctx == null || uri == null) return false;
+        try {
+            String mime = ctx.getContentResolver().getType(uri);
+            if (mime != null && mime.toLowerCase(Locale.US).startsWith("image/")) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        String name = queryDisplayName(ctx, uri).toLowerCase(Locale.US);
+        return isImageExtension(name);
+    }
+
+    private static byte[][] encodeUriAsPng(Context ctx, Uri uri, int maxDimPx) throws IOException {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+            if (in == null) return null;
+            BitmapFactory.decodeStream(in, null, bounds);
+        }
+        int sample = 1;
+        int w = bounds.outWidth;
+        int h = bounds.outHeight;
+        while (w / sample > maxDimPx || h / sample > maxDimPx) {
+            sample *= 2;
+        }
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        Bitmap bmp;
+        try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+            if (in == null) return null;
+            bmp = BitmapFactory.decodeStream(in, null, opts);
+        }
+        if (bmp == null) return null;
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, bos);
+            byte[] png = bos.toByteArray();
+            int bw = bmp.getWidth();
+            int bh = bmp.getHeight();
+            byte[] dims = new byte[]{
+                    (byte) ((bw >>> 8) & 0xFF), (byte) (bw & 0xFF),
+                    (byte) ((bh >>> 8) & 0xFF), (byte) (bh & 0xFF)
+            };
+            return new byte[][]{png, dims};
+        } finally {
+            bmp.recycle();
+        }
+    }
+
     public static String queryDisplayName(Context ctx, Uri uri) {
         try (Cursor c = ctx.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (c != null && c.moveToFirst()) {
@@ -1588,14 +2378,43 @@ public final class VmSessionService extends Service {
     }
 
     public static String saveDownloadedStream(Context ctx, String displayName, String mime, InputStream in) throws IOException {
+        return saveOmniDropStream(ctx, displayName, mime, in).displayPath;
+    }
+
+    private static SavedMediaResult saveOmniDropStream(
+            Context ctx,
+            String displayName,
+            String explicitMime,
+            InputStream in
+    ) throws IOException {
+        String safeName = ContinuityPeer.sanitizeFilename(displayName);
+        String lower = safeName.toLowerCase(Locale.US);
+        boolean isImg = isImageExtension(lower);
+        boolean isVid = isVideoExtension(lower);
+        String mime = (explicitMime != null && !explicitMime.isEmpty())
+                ? explicitMime
+                : inferMimeType(lower, isImg, isVid);
+
         if (Build.VERSION.SDK_INT >= 29) {
-            Api29MediaStore.saveToDownloads(ctx, displayName, mime, in);
-            return "Downloads/PixelMirror/" + displayName;
+            if (isImg) {
+                Uri uri = Api29MediaStore.saveToPictures(ctx, safeName, mime, in, null);
+                return new SavedMediaResult(uri, "Pictures/OmniDrop/" + safeName, mime);
+            }
+            if (isVid) {
+                Uri uri = Api29MediaStore.saveToMovies(ctx, safeName, mime, in);
+                return new SavedMediaResult(uri, "Movies/OmniDrop/" + safeName, mime);
+            }
+            Uri uri = Api29MediaStore.saveToDownloads(ctx, safeName, mime, in);
+            return new SavedMediaResult(uri, "Downloads/OmniDrop/" + safeName, mime);
         }
-        File dir = new File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "PixelMirror");
+
+        String envDir = isImg ? Environment.DIRECTORY_PICTURES
+                : (isVid ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_DOWNLOADS);
+        File base = ctx.getExternalFilesDir(envDir);
+        File dir = new File(base, "OmniDrop");
         if (!dir.exists()) //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();
-        File dst = new File(dir, displayName);
+        File dst = new File(dir, safeName);
         try (FileOutputStream out = new FileOutputStream(dst)) {
             byte[] buf = new byte[32 * 1024];
             int n;
@@ -1603,22 +2422,75 @@ public final class VmSessionService extends Service {
                 out.write(buf, 0, n);
             }
         }
-        return dst.getAbsolutePath();
+        MediaScannerConnection.scanFile(ctx, new String[]{dst.getAbsolutePath()}, new String[]{mime}, null);
+        return new SavedMediaResult(Uri.fromFile(dst), dst.getAbsolutePath(), mime);
     }
 
     public static String saveScreenshotBytes(Context ctx, String displayName, byte[] png) throws IOException {
+        return saveImageBytesWithMediaStore(ctx, displayName, "image/png", png).displayPath;
+    }
+
+    private static SavedMediaResult saveImageBytesWithMediaStore(
+            Context ctx,
+            String displayName,
+            String mime,
+            byte[] bytes
+    ) throws IOException {
+        String safeName = ContinuityPeer.sanitizeFilename(displayName);
         if (Build.VERSION.SDK_INT >= 29) {
-            Api29MediaStore.saveToPictures(ctx, displayName, png);
-            return "Pictures/PixelMirror/" + displayName;
+            Uri uri = Api29MediaStore.saveToPictures(ctx, safeName, mime, null, bytes);
+            return new SavedMediaResult(uri, "Pictures/OmniDrop/" + safeName, mime);
         }
-        File dir = new File(ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "PixelMirror");
+        File dir = new File(ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "OmniDrop");
         if (!dir.exists()) //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();
-        File dst = new File(dir, displayName);
+        File dst = new File(dir, safeName);
         try (FileOutputStream out = new FileOutputStream(dst)) {
-            out.write(png);
+            out.write(bytes);
         }
-        return dst.getAbsolutePath();
+        MediaScannerConnection.scanFile(ctx, new String[]{dst.getAbsolutePath()}, new String[]{mime}, null);
+        return new SavedMediaResult(Uri.fromFile(dst), dst.getAbsolutePath(), mime);
+    }
+
+    private static boolean isImageExtension(String lower) {
+        return lower.endsWith(".jpg")
+                || lower.endsWith(".jpeg")
+                || lower.endsWith(".png")
+                || lower.endsWith(".webp")
+                || lower.endsWith(".gif")
+                || lower.endsWith(".heic")
+                || lower.endsWith(".heif")
+                || lower.endsWith(".bmp");
+    }
+
+    private static boolean isVideoExtension(String lower) {
+        return lower.endsWith(".mp4")
+                || lower.endsWith(".mov")
+                || lower.endsWith(".mkv")
+                || lower.endsWith(".webm")
+                || lower.endsWith(".3gp");
+    }
+
+    private static String inferMimeType(String lower, boolean isImg, boolean isVid) {
+        if (isImg) {
+            if (lower.endsWith(".png")) return "image/png";
+            if (lower.endsWith(".webp")) return "image/webp";
+            if (lower.endsWith(".gif")) return "image/gif";
+            if (lower.endsWith(".heic") || lower.endsWith(".heif")) return "image/heic";
+            if (lower.endsWith(".bmp")) return "image/bmp";
+            return "image/jpeg";
+        }
+        if (isVid) {
+            if (lower.endsWith(".mov")) return "video/quicktime";
+            if (lower.endsWith(".mkv")) return "video/x-matroska";
+            if (lower.endsWith(".webm")) return "video/webm";
+            if (lower.endsWith(".3gp")) return "video/3gpp";
+            return "video/mp4";
+        }
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".apk")) return "application/vnd.android.package-archive";
+        if (lower.endsWith(".txt")) return "text/plain";
+        return "application/octet-stream";
     }
 
     public static String safeShellArg(String s) {

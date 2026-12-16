@@ -1,13 +1,20 @@
 package local.mike.udpmirror;
 
+import android.content.Context;
 import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.hardware.display.VirtualDisplayConfig;
+import android.os.Build;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.Display;
 import android.view.Surface;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.concurrent.Executor;
 
 public final class SurfaceControlCompat {
     public static final int POWER_MODE_OFF = 0;
@@ -25,18 +32,37 @@ public final class SurfaceControlCompat {
     private static volatile int origUserRotation = 0;
     private static volatile boolean orientModified = false;
     private static volatile boolean forceIgnoreAppApplied = false;
+    private static volatile boolean lastPowerModeOff = false;
 
     public static final class DisplayInfoData {
         public final int width;
         public final int height;
         public final int rotation;
         public final int layerStack;
+        public final int densityDpi;
+        public final int state;
 
         public DisplayInfoData(int width, int height, int rotation, int layerStack) {
+            this(width, height, rotation, layerStack, 320, Display.STATE_ON);
+        }
+
+        public DisplayInfoData(int width, int height, int rotation, int layerStack, int densityDpi, int state) {
             this.width = width;
             this.height = height;
             this.rotation = rotation;
             this.layerStack = layerStack;
+            this.densityDpi = densityDpi;
+            this.state = state;
+        }
+    }
+
+    public static final class VirtualDisplayHandle {
+        final IBinder scToken;
+        final VirtualDisplay virtualDisplay;
+
+        VirtualDisplayHandle(IBinder scToken, VirtualDisplay virtualDisplay) {
+            this.scToken = scToken;
+            this.virtualDisplay = virtualDisplay;
         }
     }
 
@@ -54,41 +80,108 @@ public final class SurfaceControlCompat {
     private static Method getPhysicalDisplayTokenMethod;
     private static Method getBuiltInDisplayMethod;
 
+    private static Method dcGetPhysicalDisplayIdsMethod;
+    private static Method dcGetPhysicalDisplayTokenMethod;
+    private static Method dcSetDisplayPowerModeMethod;
+    private static volatile boolean displayControlProbed = false;
+
+    private static Class<?> dmgClass;
     private static Object displayManagerGlobal;
     private static Method getDisplayInfoMethod;
 
     static {
         try {
             scClass = Class.forName("android.view.SurfaceControl");
-            openTransactionMethod = scClass.getMethod("openTransaction");
-            closeTransactionMethod = scClass.getMethod("closeTransaction");
-            createDisplayMethod = scClass.getMethod("createDisplay", String.class, boolean.class);
-            destroyDisplayMethod = scClass.getMethod("destroyDisplay", IBinder.class);
-            setDisplaySurfaceMethod = scClass.getMethod("setDisplaySurface", IBinder.class, Surface.class);
-            setDisplayProjectionMethod = scClass.getMethod("setDisplayProjection", IBinder.class, int.class, Rect.class, Rect.class);
-            setDisplayLayerStackMethod = scClass.getMethod("setDisplayLayerStack", IBinder.class, int.class);
-            setDisplayPowerModeMethod = scClass.getMethod("setDisplayPowerMode", IBinder.class, int.class);
+        } catch (Throwable ignored) {}
 
-            try {
-                getInternalDisplayTokenMethod = scClass.getMethod("getInternalDisplayToken");
-            } catch (NoSuchMethodException ignored) {}
-            try {
-                getPhysicalDisplayIdsMethod = scClass.getMethod("getPhysicalDisplayIds");
-                getPhysicalDisplayTokenMethod = scClass.getMethod("getPhysicalDisplayToken", long.class);
-            } catch (NoSuchMethodException ignored) {}
-            try {
-                getBuiltInDisplayMethod = scClass.getMethod("getBuiltInDisplay", int.class);
-            } catch (NoSuchMethodException ignored) {}
+        if (scClass != null) {
+            openTransactionMethod = findMethod(scClass, "openTransaction");
+            closeTransactionMethod = findMethod(scClass, "closeTransaction");
+            createDisplayMethod = findMethod(scClass, "createDisplay", String.class, boolean.class);
+            destroyDisplayMethod = findMethod(scClass, "destroyDisplay", IBinder.class);
+            setDisplaySurfaceMethod = findMethod(scClass, "setDisplaySurface", IBinder.class, Surface.class);
+            setDisplayProjectionMethod = findMethod(scClass, "setDisplayProjection", IBinder.class, int.class, Rect.class, Rect.class);
+            setDisplayLayerStackMethod = findMethod(scClass, "setDisplayLayerStack", IBinder.class, int.class);
+            setDisplayPowerModeMethod = findMethod(scClass, "setDisplayPowerMode", IBinder.class, int.class);
+            getInternalDisplayTokenMethod = findMethod(scClass, "getInternalDisplayToken");
+            getPhysicalDisplayIdsMethod = findMethod(scClass, "getPhysicalDisplayIds");
+            getPhysicalDisplayTokenMethod = findMethod(scClass, "getPhysicalDisplayToken", long.class);
+            getBuiltInDisplayMethod = findMethod(scClass, "getBuiltInDisplay", int.class);
+        }
 
-            Class<?> dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal");
+        try {
+            dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal");
             displayManagerGlobal = dmgClass.getMethod("getInstance").invoke(null);
             getDisplayInfoMethod = dmgClass.getMethod("getDisplayInfo", int.class);
-        } catch (Throwable t) {
-            throw new RuntimeException("Failed to initialize SurfaceControlCompat", t);
-        }
+        } catch (Throwable ignored) {}
     }
 
     private SurfaceControlCompat() {}
+
+    private static Method findMethod(Class<?> cls, String name, Class<?>... params) {
+        try {
+            return cls.getMethod(name, params);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static synchronized void ensureDisplayControlLoaded() {
+        if (displayControlProbed) return;
+        displayControlProbed = true;
+        Class<?> dcClass = null;
+        try {
+            dcClass = Class.forName("com.android.server.display.DisplayControl");
+        } catch (Throwable ignored) {}
+
+        if (dcClass == null) {
+            try {
+                String sysClasspath = System.getenv("SYSTEMSERVERCLASSPATH");
+                String jarPath = "/system/framework/services.jar";
+                if (sysClasspath != null && !sysClasspath.isEmpty()) {
+                    for (String entry : sysClasspath.split(":")) {
+                        if (entry.endsWith("services.jar")) {
+                            jarPath = entry;
+                            break;
+                        }
+                    }
+                }
+                ClassLoader cl = null;
+                try {
+                    Class<?> clfClass = Class.forName("com.android.internal.os.ClassLoaderFactory");
+                    Method createCl = clfClass.getDeclaredMethod(
+                            "createClassLoader",
+                            String.class, String.class, String.class,
+                            ClassLoader.class, int.class, boolean.class, String.class
+                    );
+                    cl = (ClassLoader) createCl.invoke(
+                            null, jarPath, null, null,
+                            ClassLoader.getSystemClassLoader(), 0, true, null
+                    );
+                } catch (Throwable ignored) {}
+
+                if (cl == null) {
+                    cl = new dalvik.system.PathClassLoader(jarPath, ClassLoader.getSystemClassLoader());
+                }
+                dcClass = cl.loadClass("com.android.server.display.DisplayControl");
+                try {
+                    Method loadLib0 = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
+                    loadLib0.setAccessible(true);
+                    loadLib0.invoke(Runtime.getRuntime(), dcClass, "android_servers");
+                } catch (Throwable t) {
+                    try {
+                        System.loadLibrary("android_servers");
+                    } catch (Throwable ignored2) {}
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        if (dcClass != null) {
+            dcGetPhysicalDisplayIdsMethod = findMethod(dcClass, "getPhysicalDisplayIds");
+            dcGetPhysicalDisplayTokenMethod = findMethod(dcClass, "getPhysicalDisplayToken", long.class);
+            dcSetDisplayPowerModeMethod = findMethod(dcClass, "setDisplayPowerMode", IBinder.class, int.class);
+        }
+    }
 
     @SuppressWarnings("deprecation")
     public static void ensureMainLooper() {
@@ -99,19 +192,28 @@ public final class SurfaceControlCompat {
 
     public static DisplayInfoData getDisplayInfo() {
         try {
-            Object info = getDisplayInfoMethod.invoke(displayManagerGlobal, 0);
-            if (info == null) {
-                return new DisplayInfoData(1440, 2960, 0, 0);
+            if (displayManagerGlobal != null && getDisplayInfoMethod != null) {
+                Object info = getDisplayInfoMethod.invoke(displayManagerGlobal, 0);
+                if (info != null) {
+                    Class<?> cls = info.getClass();
+                    int w = getIntField(cls, info, "logicalWidth", 1440);
+                    int h = getIntField(cls, info, "logicalHeight", 2960);
+                    int rot = getIntField(cls, info, "rotation", 0);
+                    int stack = getIntField(cls, info, "layerStack", 0);
+                    int dpi = getIntField(cls, info, "logicalDensityDpi", 320);
+                    int state = getIntField(cls, info, "state", Display.STATE_ON);
+                    return new DisplayInfoData(w, h, rot, stack, dpi, state);
+                }
             }
-            Class<?> cls = info.getClass();
-            int w = getIntField(cls, info, "logicalWidth", 1440);
-            int h = getIntField(cls, info, "logicalHeight", 2960);
-            int rot = getIntField(cls, info, "rotation", 0);
-            int stack = getIntField(cls, info, "layerStack", 0);
-            return new DisplayInfoData(w, h, rot, stack);
         } catch (Throwable t) {
-            throw new RuntimeException("Failed to read DisplayInfo", t);
+            System.err.println("getDisplayInfo warning: " + t);
         }
+        return new DisplayInfoData(1440, 2960, 0, 0, 320, Display.STATE_ON);
+    }
+
+    private static int getDisplayDensityDpi() {
+        DisplayInfoData info = getDisplayInfo();
+        return info.densityDpi > 0 ? info.densityDpi : 320;
     }
 
     private static int getIntField(Class<?> cls, Object obj, String name, int fallback) {
@@ -124,6 +226,44 @@ public final class SurfaceControlCompat {
         }
     }
 
+    public static boolean isLastPowerModeOff() {
+        return lastPowerModeOff;
+    }
+
+    public static boolean isScreenOn() {
+        if (lastPowerModeOff) {
+            return false;
+        }
+        try {
+            if (displayManagerGlobal != null && getDisplayInfoMethod != null) {
+                Object info = getDisplayInfoMethod.invoke(displayManagerGlobal, 0);
+                if (info != null) {
+                    int state = getIntField(info.getClass(), info, "state", -1);
+                    if (state == Display.STATE_OFF
+                            || state == Display.STATE_DOZE
+                            || state == Display.STATE_DOZE_SUSPEND) {
+                        return false;
+                    }
+                    if (state == Display.STATE_ON
+                            || state == Display.STATE_ON_SUSPEND
+                            || state == Display.STATE_VR) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            FakeContext fc = FakeContext.get();
+            if (fc != null) {
+                android.os.PowerManager pm = (android.os.PowerManager) fc.getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    return pm.isInteractive();
+                }
+            }
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
     public static IBinder getMainDisplayToken() {
         try {
             if (getInternalDisplayTokenMethod != null) {
@@ -134,6 +274,14 @@ public final class SurfaceControlCompat {
                 long[] ids = (long[]) getPhysicalDisplayIdsMethod.invoke(null);
                 if (ids != null && ids.length > 0) {
                     IBinder token = (IBinder) getPhysicalDisplayTokenMethod.invoke(null, ids[0]);
+                    if (token != null) return token;
+                }
+            }
+            ensureDisplayControlLoaded();
+            if (dcGetPhysicalDisplayIdsMethod != null && dcGetPhysicalDisplayTokenMethod != null) {
+                long[] ids = (long[]) dcGetPhysicalDisplayIdsMethod.invoke(null);
+                if (ids != null && ids.length > 0) {
+                    IBinder token = (IBinder) dcGetPhysicalDisplayTokenMethod.invoke(null, ids[0]);
                     if (token != null) return token;
                 }
             }
@@ -150,15 +298,36 @@ public final class SurfaceControlCompat {
         try {
             IBinder token = getMainDisplayToken();
             if (token == null) return false;
-            setDisplayPowerModeMethod.invoke(null, token, mode);
-            return true;
+            if (setDisplayPowerModeMethod != null) {
+                setDisplayPowerModeMethod.invoke(null, token, mode);
+                lastPowerModeOff = (mode == POWER_MODE_OFF);
+                return true;
+            }
+            ensureDisplayControlLoaded();
+            if (dcSetDisplayPowerModeMethod != null) {
+                dcSetDisplayPowerModeMethod.invoke(null, token, mode);
+                lastPowerModeOff = (mode == POWER_MODE_OFF);
+                return true;
+            }
+            return false;
         } catch (Throwable t) {
             System.err.println("setDisplayPowerMode error: " + t);
             return false;
         }
     }
 
-    public static IBinder createVirtualDisplay(String name, Surface surface, Rect srcRect, Rect dstRect, int layerStack) {
+    private static boolean hasSurfaceControlDisplayApi() {
+        return createDisplayMethod != null
+                && openTransactionMethod != null
+                && closeTransactionMethod != null
+                && setDisplaySurfaceMethod != null
+                && setDisplayProjectionMethod != null
+                && setDisplayLayerStackMethod != null;
+    }
+
+    private static VirtualDisplayHandle tryCreateViaSurfaceControl(
+            String name, Surface surface, Rect srcRect, Rect dstRect, int layerStack) {
+        if (!hasSurfaceControlDisplayApi()) return null;
         try {
             IBinder display = null;
             try {
@@ -167,6 +336,8 @@ public final class SurfaceControlCompat {
             if (display == null) {
                 display = (IBinder) createDisplayMethod.invoke(null, name, false);
             }
+            if (display == null) return null;
+
             openTransactionMethod.invoke(null);
             try {
                 setDisplaySurfaceMethod.invoke(null, display, surface);
@@ -175,35 +346,166 @@ public final class SurfaceControlCompat {
             } finally {
                 closeTransactionMethod.invoke(null);
             }
-            return display;
+            return new VirtualDisplayHandle(display, null);
         } catch (Throwable t) {
-            throw new RuntimeException("createVirtualDisplay failed", t);
+            System.err.println("SurfaceControl.createDisplay fallback needed: " + t);
+            return null;
         }
     }
 
-    public static void updateVirtualDisplay(IBinder display, Surface surface, Rect srcRect, Rect dstRect, int layerStack) {
-        if (display == null) return;
-        try {
-            openTransactionMethod.invoke(null);
+    private static VirtualDisplayHandle tryCreateViaDisplayManager(
+            String name, Surface surface, Rect dstRect) {
+        int width = Math.max(16, dstRect != null ? dstRect.width() : 720);
+        int height = Math.max(16, dstRect != null ? dstRect.height() : 1280);
+        int dpi = Math.max(120, getDisplayDensityDpi());
+        int[] flagCandidates = new int[]{
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC | DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+        };
+
+        FakeContext ctx = FakeContext.get();
+
+        // 1. DisplayManagerGlobal.createVirtualDisplay reflection (Android 14/15/16)
+        if (dmgClass != null && displayManagerGlobal != null) {
+            for (int flags : flagCandidates) {
+                try {
+                    VirtualDisplayConfig.Builder b = new VirtualDisplayConfig.Builder(name, width, height, dpi)
+                            .setFlags(flags)
+                            .setSurface(surface);
+                    try {
+                        Method setMirror = b.getClass().getMethod("setDisplayIdToMirror", int.class);
+                        setMirror.invoke(b, 0);
+                    } catch (Throwable ignored) {}
+                    VirtualDisplayConfig cfg = b.build();
+
+                    VirtualDisplay vd = invokeDmgCreateVirtualDisplay(ctx, cfg);
+                    if (vd != null) {
+                        return new VirtualDisplayHandle(null, vd);
+                    }
+                } catch (Throwable t) {
+                    System.err.println("DisplayManagerGlobal.createVirtualDisplay(flags=" + flags + ") error: " + t);
+                }
+            }
+        }
+
+        // 2. Public DisplayManager fallback via FakeContext
+        if (ctx != null) {
+            try {
+                DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+                if (dm != null) {
+                    for (int flags : flagCandidates) {
+                        try {
+                            VirtualDisplay vd = dm.createVirtualDisplay(name, width, height, dpi, surface, flags);
+                            if (vd != null) {
+                                return new VirtualDisplayHandle(null, vd);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            } catch (Throwable t) {
+                System.err.println("DisplayManager.createVirtualDisplay fallback error: " + t);
+            }
+        }
+
+        return null;
+    }
+
+    private static VirtualDisplay invokeDmgCreateVirtualDisplay(Context ctx, VirtualDisplayConfig cfg) throws Exception {
+        Executor directExec = Runnable::run;
+        for (Method m : dmgClass.getMethods()) {
+            if (!"createVirtualDisplay".equals(m.getName())) continue;
+            Class<?>[] params = m.getParameterTypes();
+            if (params.length < 4 || params[0] != Context.class || params[2] != VirtualDisplayConfig.class) {
+                continue;
+            }
+            Object[] args = new Object[params.length];
+            args[0] = ctx;
+            args[1] = null; // MediaProjection
+            args[2] = cfg;
+            for (int i = 3; i < params.length; i++) {
+                if (params[i] == Executor.class) {
+                    args[i] = directExec;
+                } else if (params[i] == boolean.class) {
+                    args[i] = false;
+                } else if (params[i] == int.class) {
+                    args[i] = 0;
+                } else {
+                    args[i] = null;
+                }
+            }
+            Object res = m.invoke(displayManagerGlobal, args);
+            if (res instanceof VirtualDisplay) {
+                return (VirtualDisplay) res;
+            }
+        }
+        return null;
+    }
+
+    public static VirtualDisplayHandle createVirtualDisplay(
+            String name, Surface surface, Rect srcRect, Rect dstRect, int layerStack) {
+        if (Build.VERSION.SDK_INT <= 33) {
+            VirtualDisplayHandle scHandle = tryCreateViaSurfaceControl(name, surface, srcRect, dstRect, layerStack);
+            if (scHandle != null) return scHandle;
+            VirtualDisplayHandle dmgHandle = tryCreateViaDisplayManager(name, surface, dstRect);
+            if (dmgHandle != null) return dmgHandle;
+        } else {
+            VirtualDisplayHandle dmgHandle = tryCreateViaDisplayManager(name, surface, dstRect);
+            if (dmgHandle != null) return dmgHandle;
+            VirtualDisplayHandle scHandle = tryCreateViaSurfaceControl(name, surface, srcRect, dstRect, layerStack);
+            if (scHandle != null) return scHandle;
+        }
+        throw new RuntimeException("createVirtualDisplay failed on SDK " + Build.VERSION.SDK_INT);
+    }
+
+    public static void updateVirtualDisplay(
+            VirtualDisplayHandle handle, Surface surface, Rect srcRect, Rect dstRect, int layerStack) {
+        if (handle == null) return;
+        if (handle.scToken != null) {
+            try {
+                openTransactionMethod.invoke(null);
+                try {
+                    if (surface != null) {
+                        setDisplaySurfaceMethod.invoke(null, handle.scToken, surface);
+                    }
+                    setDisplayProjectionMethod.invoke(null, handle.scToken, 0, srcRect, dstRect);
+                    setDisplayLayerStackMethod.invoke(null, handle.scToken, layerStack);
+                } finally {
+                    closeTransactionMethod.invoke(null);
+                }
+            } catch (Throwable t) {
+                System.err.println("updateVirtualDisplay error: " + t);
+            }
+        } else if (handle.virtualDisplay != null) {
             try {
                 if (surface != null) {
-                    setDisplaySurfaceMethod.invoke(null, display, surface);
+                    handle.virtualDisplay.setSurface(surface);
                 }
-                setDisplayProjectionMethod.invoke(null, display, 0, srcRect, dstRect);
-                setDisplayLayerStackMethod.invoke(null, display, layerStack);
-            } finally {
-                closeTransactionMethod.invoke(null);
+                if (dstRect != null) {
+                    handle.virtualDisplay.resize(
+                            Math.max(16, dstRect.width()),
+                            Math.max(16, dstRect.height()),
+                            Math.max(120, getDisplayDensityDpi())
+                    );
+                }
+            } catch (Throwable t) {
+                System.err.println("updateVirtualDisplay(VirtualDisplay) error: " + t);
             }
-        } catch (Throwable t) {
-            System.err.println("updateVirtualDisplay error: " + t);
         }
     }
 
-    public static void destroyVirtualDisplay(IBinder display) {
-        if (display == null) return;
-        try {
-            destroyDisplayMethod.invoke(null, display);
-        } catch (Throwable ignored) {}
+    public static void destroyVirtualDisplay(VirtualDisplayHandle handle) {
+        if (handle == null) return;
+        if (handle.scToken != null && destroyDisplayMethod != null) {
+            try {
+                destroyDisplayMethod.invoke(null, handle.scToken);
+            } catch (Throwable ignored) {}
+        }
+        if (handle.virtualDisplay != null) {
+            try {
+                handle.virtualDisplay.release();
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static Object getWindowManagerInterface() {

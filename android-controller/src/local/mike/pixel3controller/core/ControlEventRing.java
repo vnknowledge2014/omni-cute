@@ -37,6 +37,10 @@ public final class ControlEventRing {
     public static final int CMD_RECEIVER_STATUS = 23;
     public static final int CMD_NACK_IDR = 24;
     public static final int CMD_SET_MULTICAST = 25;
+    public static final int CMD_INJECT_LOCATION = 26;
+    public static final int CMD_LAUNCH_PACKAGE = 27;
+    public static final int CMD_DISMISS_NOTIF = 29;
+    public static final int CMD_COMMIT_TEXT = 30;
 
     public static final class Event {
         public int seq;
@@ -156,6 +160,13 @@ public final class ControlEventRing {
                     last.p3 = ev.p3;
                     continue;
                 }
+                if (ev.cmd == CMD_INJECT_LOCATION && last.cmd == CMD_INJECT_LOCATION) {
+                    last.seq = ev.seq;
+                    last.p1 = ev.p1;
+                    last.p2 = ev.p2;
+                    last.p3 = ev.p3;
+                    continue;
+                }
             }
             Event copy = new Event();
             copy.copyFrom(ev);
@@ -163,11 +174,19 @@ public final class ControlEventRing {
         }
     }
 
+    private static boolean isVariablePayloadCmd(int cmd) {
+        return cmd == CMD_TEXT_PASTE
+                || cmd == CMD_SET_CLIPBOARD
+                || cmd == CMD_LAUNCH_PACKAGE
+                || cmd == CMD_DISMISS_NOTIF
+                || cmd == CMD_COMMIT_TEXT;
+    }
+
     public static int serialize(List<Event> events, byte[][] txBufRef) {
         int needed = 0;
         for (int i = 0; i < events.size(); i++) {
             Event ev = events.get(i);
-            if ((ev.cmd == CMD_TEXT_PASTE || ev.cmd == CMD_SET_CLIPBOARD) && ev.textBytes != null) {
+            if (isVariablePayloadCmd(ev.cmd) && ev.textBytes != null) {
                 needed += 16 + Math.min(ev.textBytes.length, 16384);
             } else {
                 needed += 24;
@@ -188,7 +207,7 @@ public final class ControlEventRing {
             pos = putIntBE(txBuf, pos, CTRL_MAGIC);
             pos = putIntBE(txBuf, pos, ev.seq);
             pos = putIntBE(txBuf, pos, ev.cmd);
-            if ((ev.cmd == CMD_TEXT_PASTE || ev.cmd == CMD_SET_CLIPBOARD) && ev.textBytes != null) {
+            if (isVariablePayloadCmd(ev.cmd) && ev.textBytes != null) {
                 int take = Math.min(ev.textBytes.length, 16384);
                 pos = putIntBE(txBuf, pos, take);
                 if (take > 0) {

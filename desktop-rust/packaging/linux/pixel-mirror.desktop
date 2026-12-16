@@ -1,6 +1,6 @@
 [Desktop Entry]
-Name=Pixel Mirror + Continuity
-Comment=Remote Android VM, Pure-Rust ADB & LAN AirDrop/Universal Clipboard
+Name=Omni-Cute
+Comment=Remote Android Mirror, Pure-Rust ADB & OmniDrop Continuity
 Exec=pixel-mirror
 Terminal=false
 Type=Application

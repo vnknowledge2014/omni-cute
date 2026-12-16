@@ -3,19 +3,19 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>Pixel 3 XL</string>
+  <string>Omni-Cute</string>
   <key>CFBundleDisplayName</key>
-  <string>Pixel 3 XL</string>
+  <string>Omni-Cute</string>
   <key>CFBundleIdentifier</key>
   <string>local.mike.pixel3xl-mirror</string>
   <key>CFBundleVersion</key>
-  <string>5.0</string>
+  <string>6.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>5.0</string>
+  <string>6.0</string>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>Pixel 3 XL.app cần quyền mạng cục bộ để nhận luồng video độ trễ thấp và đồng bộ điều khiển với điện thoại Android trong cùng Wi-Fi.</string>
+  <string>Omni-Cute cần quyền mạng cục bộ để nhận luồng video độ trễ thấp, đồng bộ thông báo, OmniDrop và điều khiển thiết bị Android trong cùng Wi-Fi.</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Pixel 3 XL.app cần quyền micro để truyền giọng nói từ Mac lên cuộc gọi trên điện thoại Android (Mic Uplink).</string>
+  <string>Omni-Cute cần quyền micro để truyền giọng nói từ Mac lên cuộc gọi trên điện thoại Android (Mic Uplink).</string>
   <key>CFBundleExecutable</key>
   <string>mirror-hub</string>
   <key>CFBundlePackageType</key>

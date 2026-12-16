@@ -85,6 +85,7 @@ public final class AudioEngine {
     private volatile boolean preferPcm = false;
     private volatile boolean autoCallDetect = true;
     private volatile boolean preferBtHfp = false;
+    private volatile boolean keepSystemAudioOnSource = false;
 
     // Runtime state
     private volatile boolean inCallDetected = false;
@@ -97,6 +98,16 @@ public final class AudioEngine {
     private int savedVoiceCallVolume = -1;
     private boolean voiceCallMutedByUs = false;
     private boolean btScoStartedByUs = false;
+
+    private static final int[] AUX_STREAMS = {
+            AudioManager.STREAM_SYSTEM,
+            AudioManager.STREAM_NOTIFICATION,
+            AudioManager.STREAM_RING
+    };
+    private final Object auxMuteLock = new Object();
+    private final Object teardownLock = new Object();
+    private final int[] savedAuxVolumes = {-1, -1, -1};
+    private final boolean[] auxMutedByUs = {false, false, false};
 
     private Thread workerThread;
     private Thread monitorThread;
@@ -184,10 +195,15 @@ public final class AudioEngine {
         boolean pcm = (flags & 0x02) != 0;
         boolean autoCall = (flags & 0x04) != 0;
         boolean btHfp = (flags & 0x08) != 0;
+        boolean keepSys = (flags & 0x10) != 0;
 
         boolean reconfig = false;
+        boolean shouldRestoreIfIdle;
         synchronized (stateLock) {
-            if (this.mediaMode != mMode || this.callMode != cMode || this.autoCallDetect != autoCall) {
+            if (this.mediaMode != mMode
+                    || this.callMode != cMode
+                    || this.autoCallDetect != autoCall
+                    || this.keepSystemAudioOnSource != keepSys) {
                 reconfig = true;
             }
             this.mediaMode = mMode;
@@ -197,12 +213,20 @@ public final class AudioEngine {
             this.preferPcm = pcm;
             this.autoCallDetect = autoCall;
             this.preferBtHfp = btHfp;
+            this.keepSystemAudioOnSource = keepSys;
             this.syncFeedbackTripped = false;
             if (reconfig) {
                 this.configGeneration++;
             }
             refreshMicAndBtStateLocked();
+            boolean callActiveNow = autoCall && inCallDetected;
+            int effModeNow = callActiveNow ? cMode : mMode;
+            shouldRestoreIfIdle = captureBackend == BACKEND_NONE
+                    && (!running.get() || callActiveNow || effModeNow != MODE_REMOTE_ONLY || keepSys);
             stateLock.notifyAll();
+        }
+        if (shouldRestoreIfIdle) {
+            restoreAuxiliarySourceStreams();
         }
         notifyStatusChanged();
     }
@@ -221,6 +245,7 @@ public final class AudioEngine {
     public boolean isSyncFeedbackTripped() { return syncFeedbackTripped; }
     public int getCaptureBackend() { return captureBackend; }
     public int getSyncDelayMs() { return syncDelayMs; }
+    public boolean isKeepSystemAudioOnSource() { return keepSystemAudioOnSource; }
 
     public int getEffectiveMode() {
         return (autoCallDetect && inCallDetected) ? callMode : mediaMode;
@@ -235,7 +260,11 @@ public final class AudioEngine {
             stateLock.notifyAll();
         }
         teardownCaptureObjects();
+        if (workerThread != null && workerThread != Thread.currentThread()) {
+            try { workerThread.join(150L); } catch (InterruptedException ignored) {}
+        }
         restoreVoiceCallVolume();
+        restoreAuxiliarySourceStreams();
         stopBtScoIfStarted();
         if (localAudioClient != null) {
             try { localAudioClient.close(); } catch (Throwable ignored) {}
@@ -387,6 +416,7 @@ public final class AudioEngine {
                 while (running.get() && getEffectiveMode() == MODE_SOURCE_ONLY) {
                     captureBackend = BACKEND_NONE;
                     restoreVoiceCallVolume();
+                    restoreAuxiliarySourceStreams();
                     try {
                         stateLock.wait(500L);
                     } catch (InterruptedException ignored) {
@@ -412,6 +442,15 @@ public final class AudioEngine {
                 }
             } finally {
                 teardownCaptureObjects();
+                captureBackend = BACKEND_NONE;
+                boolean callNow = autoCallDetect && inCallDetected;
+                if (!running.get()
+                        || getEffectiveMode() != MODE_REMOTE_ONLY
+                        || callNow
+                        || keepSystemAudioOnSource) {
+                    restoreVoiceCallVolume();
+                    restoreAuxiliarySourceStreams();
+                }
             }
         }
     }
@@ -429,6 +468,8 @@ public final class AudioEngine {
         CaptureSetup setup = openBestCapture(effMode, callActive);
         if (setup == null || setup.record == null) {
             captureBackend = BACKEND_NONE;
+            restoreVoiceCallVolume();
+            restoreAuxiliarySourceStreams();
             notifyStatusChanged();
             synchronized (stateLock) {
                 if (running.get() && configGeneration == genSnapshot) {
@@ -446,6 +487,7 @@ public final class AudioEngine {
         // Manage source speaker volume when offloading/syncing
         boolean needLocalSpeakerLoopback = false;
         if (callActive) {
+            restoreAuxiliarySourceStreams();
             if (effMode == MODE_REMOTE_ONLY) {
                 muteVoiceCallVolume();
             } else {
@@ -453,6 +495,11 @@ public final class AudioEngine {
             }
         } else {
             restoreVoiceCallVolume();
+            if (effMode == MODE_REMOTE_ONLY && !keepSystemAudioOnSource) {
+                muteAuxiliarySourceStreams();
+            } else {
+                restoreAuxiliarySourceStreams();
+            }
             if (effMode == MODE_SYNC_BOTH && !setup.usingPolicyDup) {
                 needLocalSpeakerLoopback = true;
             }
@@ -853,29 +900,31 @@ public final class AudioEngine {
     }
 
     private void teardownCaptureObjects() {
-        AudioRecord rec = activeRecord;
-        activeRecord = null;
-        if (rec != null) {
-            try { rec.stop(); } catch (Throwable ignored) {}
-            try { rec.release(); } catch (Throwable ignored) {}
-        }
+        synchronized (teardownLock) {
+            AudioRecord rec = activeRecord;
+            activeRecord = null;
+            if (rec != null) {
+                try { rec.stop(); } catch (Throwable ignored) {}
+                try { rec.release(); } catch (Throwable ignored) {}
+            }
 
-        AudioTrack sync = activeSyncTrack;
-        activeSyncTrack = null;
-        if (sync != null) {
-            try { sync.stop(); } catch (Throwable ignored) {}
-            try { sync.release(); } catch (Throwable ignored) {}
-        }
+            AudioTrack sync = activeSyncTrack;
+            activeSyncTrack = null;
+            if (sync != null) {
+                try { sync.stop(); } catch (Throwable ignored) {}
+                try { sync.release(); } catch (Throwable ignored) {}
+            }
 
-        Object pol = activeAudioPolicy;
-        activeAudioPolicy = null;
-        if (pol != null) {
-            try {
-                Class<?> policyCls = Class.forName("android.media.audiopolicy.AudioPolicy");
-                Method unreg = policyCls.getDeclaredMethod("unregisterAudioPolicyAsync");
-                unreg.setAccessible(true);
-                unreg.invoke(pol);
-            } catch (Throwable ignored) {}
+            Object pol = activeAudioPolicy;
+            activeAudioPolicy = null;
+            if (pol != null) {
+                try {
+                    Class<?> policyCls = Class.forName("android.media.audiopolicy.AudioPolicy");
+                    Method unreg = policyCls.getDeclaredMethod("unregisterAudioPolicyAsync");
+                    unreg.setAccessible(true);
+                    unreg.invoke(pol);
+                } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -898,6 +947,58 @@ public final class AudioEngine {
         } catch (Throwable ignored) {}
         voiceCallMutedByUs = false;
         savedVoiceCallVolume = -1;
+    }
+
+    public void muteAuxiliarySourceStreams() {
+        if (audioManager == null) return;
+        synchronized (auxMuteLock) {
+            // Snapshot ALL stream volumes BEFORE muting any stream (Android 12 aliases STREAM_RING/NOTIFICATION/SYSTEM)
+            int[] snapshot = new int[AUX_STREAMS.length];
+            Arrays.fill(snapshot, -1);
+            for (int i = 0; i < AUX_STREAMS.length; i++) {
+                if (auxMutedByUs[i]) continue;
+                try {
+                    snapshot[i] = audioManager.getStreamVolume(AUX_STREAMS[i]);
+                } catch (Throwable ignored) {
+                    // Guard per-stream
+                }
+            }
+
+            for (int i = 0; i < AUX_STREAMS.length; i++) {
+                if (auxMutedByUs[i] || snapshot[i] <= 0) continue;
+                int stream = AUX_STREAMS[i];
+                try {
+                    audioManager.setStreamVolume(stream, 0, 0);
+                    savedAuxVolumes[i] = snapshot[i];
+                    auxMutedByUs[i] = true;
+                } catch (Throwable ignored) {
+                    // Guard per-stream (e.g., SecurityException under DND on STREAM_RING)
+                }
+            }
+        }
+    }
+
+    public void restoreAuxiliarySourceStreams() {
+        if (audioManager == null) return;
+        synchronized (auxMuteLock) {
+            // Restore in reverse order (STREAM_RING -> STREAM_NOTIFICATION -> STREAM_SYSTEM)
+            // so Android 12 stream aliasing restores full speaker volume cleanly.
+            for (int i = AUX_STREAMS.length - 1; i >= 0; i--) {
+                if (!auxMutedByUs[i]) continue;
+                int stream = AUX_STREAMS[i];
+                int saved = savedAuxVolumes[i];
+                try {
+                    if (saved >= 0 && audioManager.getStreamVolume(stream) != saved) {
+                        audioManager.setStreamVolume(stream, saved, 0);
+                    }
+                } catch (Throwable ignored) {
+                    // Guard per-stream so one failure doesn't block restoring other streams
+                } finally {
+                    auxMutedByUs[i] = false;
+                    savedAuxVolumes[i] = -1;
+                }
+            }
+        }
     }
 
     private synchronized void stopBtScoIfStarted() {

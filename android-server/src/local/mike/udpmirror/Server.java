@@ -9,7 +9,6 @@ import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.IBinder;
 import android.view.Surface;
 
 import java.io.BufferedInputStream;
@@ -37,6 +36,13 @@ public final class Server {
     private static final int REPLY_PONG = 0x55445050; // "UDPP"
     private static final int REPLY_AUDIO_STATUS = 0x55445045; // "UDPE"
     private static final int REPLY_TRANSPORT_STATS = 0x55445054; // "UDPT"
+    private static final int REPLY_HAPTIC = 0x55445048; // "UDPH"
+    private static final int REPLY_DEVICE_HEALTH = 0x55445042; // "UDPB"
+
+    private static final int AGENT_UDP_PORT = 5568;
+    private static final int AGENT_MAGIC_OGPS = 0x4F475053; // "OGPS"
+    private static final int AGENT_MAGIC_OOPN = 0x4F4F504E; // "OOPN"
+    private static final int AGENT_MAGIC_ODIS = 0x4F444953; // "ODIS"
 
     private static final int CMD_DOWN = 1;
     private static final int CMD_MOVE = 2;
@@ -63,6 +69,10 @@ public final class Server {
     private static final int CMD_RECEIVER_STATUS = 23;
     private static final int CMD_NACK_IDR = 24;
     private static final int CMD_SET_MULTICAST = 25;
+    private static final int CMD_INJECT_LOCATION = 26;
+    private static final int CMD_LAUNCH_PACKAGE = 27;
+    private static final int CMD_DISMISS_NOTIF = 29;
+    private static final int CMD_COMMIT_TEXT = 30;
 
     private static final int DEFAULT_MCAST_GROUP_BE = 0xEFFF2A01; // 239.255.42.1
     private static final int DEFAULT_MCAST_VIDEO_PORT = 5600;
@@ -95,6 +105,11 @@ public final class Server {
     private static volatile AudioEngine activeAudioEngine = null;
     private static volatile UdpPacketizer activePacketizer = null;
     private static volatile AeronRateController activeRateController = null;
+    private static volatile VibratorBridge activeVibratorBridge = null;
+    private static volatile DeviceHealthMonitor activeHealthMonitor = null;
+    private static volatile DatagramSocket activeAgentRelaySocket = null;
+    private static volatile InetAddress loopbackAddr = null;
+    private static final AtomicBoolean cleanupRan = new AtomicBoolean(false);
 
     private static void stopServer() {
         running.set(false);
@@ -248,6 +263,23 @@ public final class Server {
         final InputInjector inputInjector = new InputInjector();
         activeInputInjector = inputInjector;
 
+        try {
+            loopbackAddr = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+        } catch (Throwable ignored) {
+            loopbackAddr = InetAddress.getLoopbackAddress();
+        }
+        try {
+            activeAgentRelaySocket = new DatagramSocket();
+        } catch (Throwable ignored) {}
+
+        activeHealthMonitor = new DeviceHealthMonitor();
+        VibratorBridge vibratorBridge = new VibratorBridge(Server::pushHapticEvent);
+        activeVibratorBridge = vibratorBridge;
+        vibratorBridge.start();
+
+        final boolean restoreScreenOff = initialScreenOff;
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> cleanupResources(restoreScreenOff), "udp-shutdown"));
+
         final LocalServerSocket localServer;
         final DatagramSocket udpCtrlSocket;
         if (ctrlSpec.startsWith("localabstract:")) {
@@ -330,21 +362,7 @@ public final class Server {
         } finally {
             stopServer();
             try { netThread.join(250L); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
-            if (activeAudioEngine != null) {
-                activeAudioEngine.stopAndRestore();
-                activeAudioEngine = null;
-            }
-            if (activePacketizer != null) {
-                activePacketizer.clearMulticastTarget();
-                activePacketizer = null;
-            }
-            SurfaceControlCompat.restoreOriginalOrientation();
-            if (vmDisplayModified.getAndSet(false)) {
-                SurfaceControlCompat.resetVmDisplay();
-            }
-            if (initialScreenOff) {
-                SurfaceControlCompat.setDisplayPowerMode(SurfaceControlCompat.POWER_MODE_OFF);
-            }
+            cleanupResources(initialScreenOff);
             if (udpCtrlSocket != null) {
                 try { udpCtrlSocket.close(); } catch (Throwable ignored) {}
             }
@@ -359,6 +377,39 @@ public final class Server {
             }
         }
         System.exit(0);
+    }
+
+    private static void cleanupResources(boolean restoreInitialScreenOff) {
+        stopServer();
+        VibratorBridge vb = activeVibratorBridge;
+        activeVibratorBridge = null;
+        if (vb != null) {
+            try { vb.stop(); } catch (Throwable ignored) {}
+        }
+        AudioEngine ae = activeAudioEngine;
+        activeAudioEngine = null;
+        if (ae != null) {
+            try { ae.stopAndRestore(); } catch (Throwable ignored) {}
+        }
+        UdpPacketizer pkt = activePacketizer;
+        activePacketizer = null;
+        if (pkt != null) {
+            try { pkt.clearMulticastTarget(); } catch (Throwable ignored) {}
+        }
+        if (cleanupRan.compareAndSet(false, true)) {
+            try { SurfaceControlCompat.restoreOriginalOrientation(); } catch (Throwable ignored) {}
+            if (vmDisplayModified.getAndSet(false)) {
+                try { SurfaceControlCompat.resetVmDisplay(); } catch (Throwable ignored) {}
+            }
+            if (restoreInitialScreenOff) {
+                try { SurfaceControlCompat.setDisplayPowerMode(SurfaceControlCompat.POWER_MODE_OFF); } catch (Throwable ignored) {}
+            }
+        }
+        DatagramSocket agentSock = activeAgentRelaySocket;
+        activeAgentRelaySocket = null;
+        if (agentSock != null) {
+            try { agentSock.close(); } catch (Throwable ignored) {}
+        }
     }
 
     private static int parseIntSafe(String s, int fallback) {
@@ -493,7 +544,7 @@ public final class Server {
                 if ((tickCount & 1) == 0 && ctrlConnected.get()) {
                     DataOutputStream cout = activeCtrlOut;
                     InputInjector inj = activeInputInjector;
-                    if (cout != null && inj != null) {
+                    if (cout != null && inj != null && !inj.isCommitClipboardBusy()) {
                         try {
                             String clip = inj.getClipboardText();
                             if (clip != null && !clip.isEmpty() && !clip.equals(lastSyncedClipboard.get())) {
@@ -530,6 +581,9 @@ public final class Server {
             if ((tickCount % 5) == 0 && ctrlConnected.get()) {
                 pushTransportStatsNow();
             }
+            if ((tickCount % 25) == 0 && ctrlConnected.get()) {
+                pushDeviceHealthNow();
+            }
             if ((tickCount % 10) == 0 && multicastActive.get()) {
                 requestSyncFrameNow();
             }
@@ -553,6 +607,7 @@ public final class Server {
             activeCtrlOut = out;
             pushAudioStatusNow();
             pushTransportStatsNow();
+            pushDeviceHealthNow();
 
             while (running.get()) {
                 int magic = in.readInt();
@@ -564,23 +619,14 @@ public final class Server {
                 int p1 = in.readInt();
                 lastHeartbeatMs.set(System.currentTimeMillis());
 
-                if (cmd == CMD_TEXT_PASTE || cmd == CMD_SET_CLIPBOARD) {
+                if (isVariableTextCmd(cmd)) {
                     int textLen = Math.max(0, Math.min(p1, 65536));
                     byte[] tb = new byte[textLen];
                     if (textLen > 0) {
                         in.readFully(tb);
                     }
                     String text = new String(tb, StandardCharsets.UTF_8);
-                    try {
-                        lastSyncedClipboard.set(text);
-                        if (cmd == CMD_TEXT_PASTE) {
-                            inputInjector.pasteText(text);
-                        } else {
-                            inputInjector.setClipboardText(text);
-                        }
-                    } catch (Throwable t) {
-                        System.err.println("UDPMirror text error cmd=" + cmd + ": " + t);
-                    }
+                    handleVariableTextCommand(cmd, text, inputInjector);
                     continue;
                 }
 
@@ -647,20 +693,11 @@ public final class Server {
                 ringIdx = (ringIdx + 1) % recentDiscreteSeqs.length;
             }
 
-            if (cmd == CMD_TEXT_PASTE || cmd == CMD_SET_CLIPBOARD) {
+            if (isVariableTextCmd(cmd)) {
                 int textLen = Math.min(Math.max(0, p1), len - 16);
                 if (textLen > 0) {
                     String text = new String(buf, 16, textLen, StandardCharsets.UTF_8);
-                    try {
-                        lastSyncedClipboard.set(text);
-                        if (cmd == CMD_TEXT_PASTE) {
-                            inputInjector.pasteText(text);
-                        } else {
-                            inputInjector.setClipboardText(text);
-                        }
-                    } catch (Throwable t) {
-                        System.err.println("UDPMirror text error cmd=" + cmd + ": " + t);
-                    }
+                    handleVariableTextCommand(cmd, text, inputInjector);
                 }
                 continue;
             }
@@ -779,12 +816,128 @@ public final class Server {
                         applyMulticastConfig(p1 != 0, g, vp, ap);
                     }
                     break;
+                case CMD_INJECT_LOCATION:
+                    relayAgentGps(p1, p2, p3);
+                    break;
                 default:
                     break;
             }
         } catch (Throwable t) {
             System.err.println("UDPMirror ctrl error cmd=" + cmd + ": " + t);
         }
+    }
+
+    private static boolean isVariableTextCmd(int cmd) {
+        return cmd == CMD_TEXT_PASTE
+                || cmd == CMD_SET_CLIPBOARD
+                || cmd == CMD_LAUNCH_PACKAGE
+                || cmd == CMD_DISMISS_NOTIF
+                || cmd == CMD_COMMIT_TEXT;
+    }
+
+    private static void handleVariableTextCommand(int cmd, String text, InputInjector inputInjector) {
+        try {
+            switch (cmd) {
+                case CMD_TEXT_PASTE:
+                    lastSyncedClipboard.set(text);
+                    inputInjector.pasteText(text);
+                    break;
+                case CMD_SET_CLIPBOARD:
+                    inputInjector.cancelPendingClipboardRestore();
+                    lastSyncedClipboard.set(text);
+                    inputInjector.setClipboardText(text);
+                    break;
+                case CMD_LAUNCH_PACKAGE:
+                    handleLaunchPackage(text);
+                    break;
+                case CMD_DISMISS_NOTIF:
+                    handleDismissNotif(text);
+                    break;
+                case CMD_COMMIT_TEXT:
+                    inputInjector.commitUnicodeText(text);
+                    break;
+                default:
+                    break;
+            }
+        } catch (Throwable t) {
+            System.err.println("UDPMirror text error cmd=" + cmd + ": " + t);
+        }
+    }
+
+    private static void relayAgentGps(int latE6, int lonE6, int p3) {
+        byte[] pkt = new byte[16];
+        writeIntBE(pkt, 0, AGENT_MAGIC_OGPS);
+        writeIntBE(pkt, 4, latE6);
+        writeIntBE(pkt, 8, lonE6);
+        writeIntBE(pkt, 12, p3);
+        sendAgentDatagram(pkt, pkt.length);
+    }
+
+    private static void handleLaunchPackage(String payload) {
+        if (payload == null || payload.isEmpty()) return;
+        SurfaceControlCompat.pokeUserActivity();
+        byte[] utf8 = payload.getBytes(StandardCharsets.UTF_8);
+        boolean relayed = sendAgentTypedPayload(AGENT_MAGIC_OOPN, utf8);
+
+        int nl = payload.indexOf('\n');
+        String pkg = (nl >= 0 ? payload.substring(0, nl) : payload).trim();
+        String notifKey = (nl >= 0 && nl + 1 < payload.length()) ? payload.substring(nl + 1).trim() : "";
+        if (!pkg.isEmpty() && isSafePackageName(pkg) && (notifKey.isEmpty() || !relayed)) {
+            launchPackageViaMonkeyAsync(pkg);
+        }
+    }
+
+    private static void handleDismissNotif(String notifKey) {
+        if (notifKey == null || notifKey.isEmpty()) return;
+        byte[] utf8 = notifKey.getBytes(StandardCharsets.UTF_8);
+        sendAgentTypedPayload(AGENT_MAGIC_ODIS, utf8);
+    }
+
+    private static boolean sendAgentTypedPayload(int magic, byte[] utf8) {
+        byte[] pkt = new byte[8 + utf8.length];
+        writeIntBE(pkt, 0, magic);
+        writeIntBE(pkt, 4, utf8.length);
+        System.arraycopy(utf8, 0, pkt, 8, utf8.length);
+        return sendAgentDatagram(pkt, pkt.length);
+    }
+
+    private static boolean sendAgentDatagram(byte[] data, int len) {
+        DatagramSocket sock = activeAgentRelaySocket;
+        InetAddress addr = loopbackAddr;
+        if (sock == null || sock.isClosed() || addr == null) return false;
+        try {
+            synchronized (sock) {
+                sock.send(new DatagramPacket(data, len, addr, AGENT_UDP_PORT));
+            }
+            return true;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isSafePackageName(String pkg) {
+        for (int i = 0; i < pkg.length(); i++) {
+            char c = pkg.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.' || c == '_';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    private static void launchPackageViaMonkeyAsync(String pkg) {
+        Thread t = new Thread(() -> {
+            try {
+                Process p = new ProcessBuilder(
+                        "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"
+                ).redirectErrorStream(true).start();
+                p.waitFor();
+            } catch (Throwable ignored) {}
+        }, "launch-pkg");
+        t.setDaemon(true);
+        t.start();
     }
 
     private static void handleReceiverStatus(int p1, int p2, int p3) {
@@ -940,6 +1093,45 @@ public final class Server {
         }
     }
 
+    private static void pushHapticEvent(int kind, int durationMs, int intensity0to255) {
+        if (!running.get()) return;
+        DataOutputStream out = activeCtrlOut;
+        if (out == null) return;
+        int w2 = (durationMs & 0xFFFF) | ((intensity0to255 & 0xFF) << 16);
+        try {
+            synchronized (out) {
+                out.writeInt(REPLY_HAPTIC);
+                out.writeInt(kind);
+                out.writeInt(w2);
+                out.flush();
+            }
+        } catch (IOException ignored) {}
+    }
+
+    private static void pushDeviceHealthNow() {
+        DataOutputStream out = activeCtrlOut;
+        DeviceHealthMonitor mon = activeHealthMonitor;
+        if (out == null || mon == null) return;
+        DeviceHealthMonitor.HealthSnapshot s = mon.sample();
+        int w0 = (s.batteryPct & 0xFF)
+                | ((s.isCharging ? 1 : 0) << 8)
+                | ((s.tempTenthsC & 0xFFFF) << 16);
+        int w1 = (s.wifiRssiSigned & 0xFF)
+                | ((s.signalLevel0to4 & 0x0F) << 8)
+                | ((s.screenOn ? 1 : 0) << 12)
+                | ((s.androidSdk & 0xFF) << 16);
+        int w2 = s.freeRamMb;
+        try {
+            synchronized (out) {
+                out.writeInt(REPLY_DEVICE_HEALTH);
+                out.writeInt(w0);
+                out.writeInt(w1);
+                out.writeInt(w2);
+                out.flush();
+            }
+        } catch (IOException ignored) {}
+    }
+
     private static void runEncodeLoop(int maxSize, int bitrateBps, int fps) throws Exception {
         while (running.get()) {
             SurfaceControlCompat.DisplayInfoData info = SurfaceControlCompat.getDisplayInfo();
@@ -956,7 +1148,7 @@ public final class Server {
 
             MediaCodec codec = createVideoEncoder();
             Surface inputSurface = null;
-            IBinder virtualDisplay = null;
+            SurfaceControlCompat.VirtualDisplayHandle virtualDisplay = null;
 
             try {
                 configureVideoCodec(codec, vidW, vidH, currentBitrateBps.get(), fps);

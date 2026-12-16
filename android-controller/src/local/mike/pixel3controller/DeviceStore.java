@@ -3,6 +3,7 @@ package local.mike.pixel3controller;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
 
 import org.json.JSONArray;
@@ -10,14 +11,17 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
- * Persists known Wi-Fi ADB targets and streaming preferences in SharedPreferences.
+ * Persists known Wi-Fi ADB targets, peer discovery metadata, and global + per-device
+ * Omni-Cute streaming preferences in SharedPreferences.
  */
 public final class DeviceStore {
     private static final String PREFS_NAME = "pixel3_ctrl_prefs";
     private static final String KEY_DEVICES = "devices_json";
     private static final String KEY_SETTINGS = "settings_json";
+    private static final String KEY_DEVICE_SETTINGS_PREFIX = "device_settings_";
     private static final String KEY_NODE_ID = "continuity_node_id";
 
     public static final class SavedDevice {
@@ -27,19 +31,46 @@ public final class DeviceStore {
         public int port;
         public long lastSeenMs;
         public String androidVersion;
+        public String peerId;
+        public String role;
+        public String os;
+        public int continuityPort;
         public boolean online;
 
         public SavedDevice(String id, String name, String ip, int port, long lastSeenMs) {
-            this(id, name, ip, port, lastSeenMs, "");
+            this(id, name, ip, port, lastSeenMs, "", "", "", "", 0);
         }
 
         public SavedDevice(String id, String name, String ip, int port, long lastSeenMs, String androidVersion) {
+            this(id, name, ip, port, lastSeenMs, androidVersion, "", "", "", 0);
+        }
+
+        public SavedDevice(
+                String id,
+                String name,
+                String ip,
+                int port,
+                long lastSeenMs,
+                String androidVersion,
+                String peerId,
+                String role,
+                String os,
+                int continuityPort
+        ) {
             this.id = id;
             this.name = name;
             this.ip = ip;
             this.port = port;
             this.lastSeenMs = lastSeenMs;
             this.androidVersion = (androidVersion != null) ? androidVersion : "";
+            this.peerId = (peerId != null) ? peerId : "";
+            this.role = (role != null) ? role : "";
+            this.os = (os != null) ? os : "";
+            this.continuityPort = Math.max(0, continuityPort);
+        }
+
+        public boolean isDiscoveredAgent() {
+            return "agent".equalsIgnoreCase(role);
         }
     }
 
@@ -54,6 +85,7 @@ public final class DeviceStore {
         public int audioSyncDelayMs = 25;
         public boolean micUplinkEnabled = false;
         public boolean preferBtHfp = false;
+        public boolean keepSystemAudioOnSource = false;
         public int orientationMode = 0;
         public boolean forceIgnoreAppOrient = false;
         public int remoteLocalRot = 0;
@@ -63,12 +95,20 @@ public final class DeviceStore {
         public String multicastGroup = ControlClient.DEFAULT_MCAST_GROUP;
         public int multicastVideoPort = ControlClient.DEFAULT_MCAST_VIDEO_PORT;
         public int multicastAudioPort = ControlClient.DEFAULT_MCAST_AUDIO_PORT;
+        public boolean gpsForwardEnabled = false;
+        public boolean autoCopyOtp = true;
+        public boolean followHandOrient = false;
+        public boolean autoOpenHandoffUrl = false;
     }
 
     private final SharedPreferences prefs;
 
     public DeviceStore(Context ctx) {
         this.prefs = ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    public static String deviceKey(String ip, int port) {
+        return (ip != null ? ip.trim() : "") + ":" + port;
     }
 
     public List<SavedDevice> loadDevices() {
@@ -88,7 +128,11 @@ public final class DeviceStore {
                 String name = o.optString("name", "Android (" + ip + ")");
                 long seen = o.optLong("lastSeenMs", 0L);
                 String androidVer = o.optString("androidVersion", "");
-                list.add(new SavedDevice(id, name, ip, port, seen, androidVer));
+                String peerId = o.optString("peerId", "");
+                String role = o.optString("role", "");
+                String os = o.optString("os", "");
+                int cPort = o.optInt("continuityPort", 0);
+                list.add(new SavedDevice(id, name, ip, port, seen, androidVer, peerId, role, os, cPort));
             }
         } catch (Throwable ignored) {}
         return list;
@@ -105,6 +149,10 @@ public final class DeviceStore {
                 o.put("port", d.port);
                 o.put("lastSeenMs", d.lastSeenMs);
                 o.put("androidVersion", d.androidVersion != null ? d.androidVersion : "");
+                o.put("peerId", d.peerId != null ? d.peerId : "");
+                o.put("role", d.role != null ? d.role : "");
+                o.put("os", d.os != null ? d.os : "");
+                o.put("continuityPort", d.continuityPort);
                 arr.put(o);
             }
             prefs.edit().putString(KEY_DEVICES, arr.toString()).apply();
@@ -131,13 +179,53 @@ public final class DeviceStore {
         saveDevices(list);
     }
 
+    public synchronized void upsertDiscoveredPeerDevice(ContinuityPeer.PeerInfo peer) {
+        if (peer == null || !peer.isAgent() || peer.ip == null || peer.ip.isEmpty()) return;
+        int adbPort = peer.adbPort;
+        if (adbPort <= 0 || adbPort > 65535) return;
+
+        List<SavedDevice> list = loadDevices();
+        long now = peer.lastSeenMs > 0 ? peer.lastSeenMs : System.currentTimeMillis();
+        String id = peer.ip + ":" + adbPort;
+        boolean found = false;
+        for (SavedDevice d : list) {
+            boolean matchesAddr = d.ip.equals(peer.ip) && d.port == adbPort;
+            boolean matchesPeer = peer.id != null && !peer.id.isEmpty() && peer.id.equals(d.peerId);
+            if (matchesAddr || matchesPeer) {
+                d.ip = peer.ip;
+                d.port = adbPort;
+                if (peer.name != null && !peer.name.isEmpty()
+                        && (d.name == null || d.name.isEmpty() || d.name.startsWith("Android ("))) {
+                    d.name = peer.name;
+                }
+                d.peerId = peer.id != null ? peer.id : d.peerId;
+                d.role = peer.role != null ? peer.role : d.role;
+                d.os = peer.os != null ? peer.os : d.os;
+                d.continuityPort = peer.tcpPort;
+                d.lastSeenMs = now;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            String safeName = (peer.name != null && !peer.name.isEmpty())
+                    ? peer.name
+                    : ("Android (" + peer.ip + ")");
+            list.add(0, new SavedDevice(
+                    id, safeName, peer.ip, adbPort, now, "",
+                    peer.id, peer.role, peer.os, peer.tcpPort
+            ));
+        }
+        saveDevices(list);
+    }
+
     public synchronized void updateDeviceMetadata(String ip, int port, String modelName, String androidVersion) {
         if (ip == null || ip.isEmpty()) return;
         String normVer = "";
         if (androidVersion != null) {
             String trimmed = androidVersion.trim();
             if (!trimmed.isEmpty()) {
-                normVer = trimmed.toLowerCase(java.util.Locale.US).startsWith("android")
+                normVer = trimmed.toLowerCase(Locale.US).startsWith("android")
                         ? trimmed
                         : ("Android " + trimmed);
             }
@@ -171,6 +259,9 @@ public final class DeviceStore {
         List<SavedDevice> list = loadDevices();
         list.removeIf(d -> d.id.equals(id));
         saveDevices(list);
+        if (id != null && !id.isEmpty()) {
+            prefs.edit().remove(KEY_DEVICE_SETTINGS_PREFIX + id).apply();
+        }
     }
 
     public synchronized String getOrCreateNodeId() {
@@ -183,47 +274,74 @@ public final class DeviceStore {
     }
 
     public Prefs loadPrefs() {
-        Prefs p = new Prefs();
-        String raw = prefs.getString(KEY_SETTINGS, null);
+        return parsePrefsJson(prefs.getString(KEY_SETTINGS, null), new Prefs());
+    }
+
+    public void savePrefs(Prefs p) {
+        prefs.edit().putString(KEY_SETTINGS, serializePrefsJson(p).toString()).apply();
+    }
+
+    public Prefs loadPrefsForDevice(String deviceId) {
+        Prefs base = loadPrefs();
+        if (deviceId == null || deviceId.isEmpty()) return base;
+        String devRaw = prefs.getString(KEY_DEVICE_SETTINGS_PREFIX + deviceId, null);
+        if (devRaw == null || devRaw.isEmpty()) return base;
+        return parsePrefsJson(devRaw, base);
+    }
+
+    public void savePrefsForDevice(String deviceId, Prefs p) {
+        savePrefs(p);
+        if (deviceId != null && !deviceId.isEmpty()) {
+            prefs.edit().putString(KEY_DEVICE_SETTINGS_PREFIX + deviceId, serializePrefsJson(p).toString()).apply();
+        }
+    }
+
+    private static Prefs parsePrefsJson(String raw, Prefs defaults) {
+        Prefs p = copyPrefs(defaults);
         if (raw == null || raw.isEmpty()) return p;
         try {
             JSONObject o = new JSONObject(raw);
-            p.turnScreenOff = o.optBoolean("turnScreenOff", true);
-            p.autoFitVmDisplay = o.optBoolean("autoFitVmDisplay", true);
-            p.autoSyncClipboard = o.optBoolean("autoSyncClipboard", true);
-            p.maxSize = o.optInt("maxSize", 1920);
-            p.bitrateBps = o.optInt("bitrateBps", 5_000_000);
-            p.mediaAudioMode = clampRange(o.optInt("mediaAudioMode", 0), 0, 2);
-            p.callAudioMode = clampRange(o.optInt("callAudioMode", 0), 0, 2);
-            p.audioSyncDelayMs = clampRange(o.optInt("audioSyncDelayMs", 25), 0, 150);
-            p.micUplinkEnabled = o.optBoolean("micUplinkEnabled", false);
-            p.preferBtHfp = o.optBoolean("preferBtHfp", false);
-            p.orientationMode = clampRange(o.optInt("orientationMode", 0), 0, 5);
-            p.forceIgnoreAppOrient = o.optBoolean("forceIgnoreAppOrient", false);
-            p.remoteLocalRot = ((o.optInt("remoteLocalRot", 0) % 4) + 4) % 4;
+            p.turnScreenOff = o.optBoolean("turnScreenOff", p.turnScreenOff);
+            p.autoFitVmDisplay = o.optBoolean("autoFitVmDisplay", p.autoFitVmDisplay);
+            p.autoSyncClipboard = o.optBoolean("autoSyncClipboard", p.autoSyncClipboard);
+            p.maxSize = o.optInt("maxSize", p.maxSize);
+            p.bitrateBps = o.optInt("bitrateBps", p.bitrateBps);
+            p.mediaAudioMode = clampRange(o.optInt("mediaAudioMode", p.mediaAudioMode), 0, 2);
+            p.callAudioMode = clampRange(o.optInt("callAudioMode", p.callAudioMode), 0, 2);
+            p.audioSyncDelayMs = clampRange(o.optInt("audioSyncDelayMs", p.audioSyncDelayMs), 0, 150);
+            p.micUplinkEnabled = o.optBoolean("micUplinkEnabled", p.micUplinkEnabled);
+            p.preferBtHfp = o.optBoolean("preferBtHfp", p.preferBtHfp);
+            p.keepSystemAudioOnSource = o.optBoolean("keepSystemAudioOnSource", p.keepSystemAudioOnSource);
+            p.orientationMode = clampRange(o.optInt("orientationMode", p.orientationMode), 0, 5);
+            p.forceIgnoreAppOrient = o.optBoolean("forceIgnoreAppOrient", p.forceIgnoreAppOrient);
+            p.remoteLocalRot = ((o.optInt("remoteLocalRot", p.remoteLocalRot) % 4) + 4) % 4;
             Object lockRaw = o.opt("lockFoldRotation");
             if (lockRaw instanceof Boolean) {
                 p.lockFoldRotation = ((Boolean) lockRaw) ? 1 : 0;
             } else {
-                p.lockFoldRotation = clampRange(o.optInt("lockFoldRotation", 0), 0, 3);
+                p.lockFoldRotation = clampRange(o.optInt("lockFoldRotation", p.lockFoldRotation), 0, 3);
             }
-            p.adaptiveBitrate = o.optBoolean("adaptiveBitrate", true);
-            p.multicastEnabled = o.optBoolean("multicastEnabled", false);
-            String mGroup = o.optString("multicastGroup", ControlClient.DEFAULT_MCAST_GROUP);
+            p.adaptiveBitrate = o.optBoolean("adaptiveBitrate", p.adaptiveBitrate);
+            p.multicastEnabled = o.optBoolean("multicastEnabled", p.multicastEnabled);
+            String mGroup = o.optString("multicastGroup", p.multicastGroup);
             p.multicastGroup = (ControlClient.parseIpv4BE(mGroup) != 0)
                     ? mGroup.trim()
                     : ControlClient.DEFAULT_MCAST_GROUP;
-            int mVPort = o.optInt("multicastVideoPort", ControlClient.DEFAULT_MCAST_VIDEO_PORT);
+            int mVPort = o.optInt("multicastVideoPort", p.multicastVideoPort);
             p.multicastVideoPort = (mVPort > 0 && mVPort <= 65535) ? mVPort : ControlClient.DEFAULT_MCAST_VIDEO_PORT;
-            int mAPort = o.optInt("multicastAudioPort", ControlClient.DEFAULT_MCAST_AUDIO_PORT);
+            int mAPort = o.optInt("multicastAudioPort", p.multicastAudioPort);
             p.multicastAudioPort = (mAPort > 0 && mAPort <= 65535) ? mAPort : ControlClient.DEFAULT_MCAST_AUDIO_PORT;
+            p.gpsForwardEnabled = o.optBoolean("gpsForwardEnabled", p.gpsForwardEnabled);
+            p.autoCopyOtp = o.optBoolean("autoCopyOtp", p.autoCopyOtp);
+            p.followHandOrient = o.optBoolean("followHandOrient", p.followHandOrient);
+            p.autoOpenHandoffUrl = o.optBoolean("autoOpenHandoffUrl", p.autoOpenHandoffUrl);
         } catch (Throwable ignored) {}
         return p;
     }
 
-    public void savePrefs(Prefs p) {
+    private static JSONObject serializePrefsJson(Prefs p) {
+        JSONObject o = new JSONObject();
         try {
-            JSONObject o = new JSONObject();
             o.put("turnScreenOff", p.turnScreenOff);
             o.put("autoFitVmDisplay", p.autoFitVmDisplay);
             o.put("autoSyncClipboard", p.autoSyncClipboard);
@@ -234,6 +352,7 @@ public final class DeviceStore {
             o.put("audioSyncDelayMs", clampRange(p.audioSyncDelayMs, 0, 150));
             o.put("micUplinkEnabled", p.micUplinkEnabled);
             o.put("preferBtHfp", p.preferBtHfp);
+            o.put("keepSystemAudioOnSource", p.keepSystemAudioOnSource);
             o.put("orientationMode", clampRange(p.orientationMode, 0, 5));
             o.put("forceIgnoreAppOrient", p.forceIgnoreAppOrient);
             o.put("remoteLocalRot", ((p.remoteLocalRot % 4) + 4) % 4);
@@ -252,8 +371,42 @@ public final class DeviceStore {
                     : ControlClient.DEFAULT_MCAST_AUDIO_PORT;
             o.put("multicastVideoPort", safeVPort);
             o.put("multicastAudioPort", safeAPort);
-            prefs.edit().putString(KEY_SETTINGS, o.toString()).apply();
+            o.put("gpsForwardEnabled", p.gpsForwardEnabled);
+            o.put("autoCopyOtp", p.autoCopyOtp);
+            o.put("followHandOrient", p.followHandOrient);
+            o.put("autoOpenHandoffUrl", p.autoOpenHandoffUrl);
         } catch (Throwable ignored) {}
+        return o;
+    }
+
+    private static Prefs copyPrefs(Prefs src) {
+        Prefs p = new Prefs();
+        if (src == null) return p;
+        p.turnScreenOff = src.turnScreenOff;
+        p.autoFitVmDisplay = src.autoFitVmDisplay;
+        p.autoSyncClipboard = src.autoSyncClipboard;
+        p.maxSize = src.maxSize;
+        p.bitrateBps = src.bitrateBps;
+        p.mediaAudioMode = src.mediaAudioMode;
+        p.callAudioMode = src.callAudioMode;
+        p.audioSyncDelayMs = src.audioSyncDelayMs;
+        p.micUplinkEnabled = src.micUplinkEnabled;
+        p.preferBtHfp = src.preferBtHfp;
+        p.keepSystemAudioOnSource = src.keepSystemAudioOnSource;
+        p.orientationMode = src.orientationMode;
+        p.forceIgnoreAppOrient = src.forceIgnoreAppOrient;
+        p.remoteLocalRot = src.remoteLocalRot;
+        p.lockFoldRotation = src.lockFoldRotation;
+        p.adaptiveBitrate = src.adaptiveBitrate;
+        p.multicastEnabled = src.multicastEnabled;
+        p.multicastGroup = src.multicastGroup;
+        p.multicastVideoPort = src.multicastVideoPort;
+        p.multicastAudioPort = src.multicastAudioPort;
+        p.gpsForwardEnabled = src.gpsForwardEnabled;
+        p.autoCopyOtp = src.autoCopyOtp;
+        p.followHandOrient = src.followHandOrient;
+        p.autoOpenHandoffUrl = src.autoOpenHandoffUrl;
+        return p;
     }
 
     private static int clampRange(int v, int min, int max) {

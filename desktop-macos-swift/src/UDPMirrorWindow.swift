@@ -14,6 +14,8 @@ private let replyMagicHello: UInt32 = 0x55445041     // "UDPA"
 private let replyMagicClipboard: UInt32 = 0x55445052 // "UDPR"
 private let replyMagicPong: UInt32 = 0x55445050      // "UDPP"
 private let replyMagicAudioStatus: UInt32 = 0x55445045 // "UDPE"
+private let replyMagicHaptic: UInt32 = 0x55445048      // "UDPH"
+private let replyMagicDeviceHealth: UInt32 = 0x55445042 // "UDPB"
 
 let headerSize = 20
 private let streamVideoHeaderSize = 18
@@ -43,6 +45,18 @@ private let cmdSetClipboard: UInt32 = 18
 private let cmdSetAudioConfig: UInt32 = 20
 private let cmdSetAudioSyncOffset: UInt32 = 21
 private let cmdSetOrientation: UInt32 = 22
+private let cmdInjectLocation: UInt32 = 26
+private let cmdLaunchPackage: UInt32 = 27
+private let cmdDismissNotif: UInt32 = 29
+private let cmdCommitText: UInt32 = 30
+
+private func isVarLenTextCommand(_ cmd: UInt32) -> Bool {
+    cmd == cmdPaste
+        || cmd == cmdSetClipboard
+        || cmd == cmdLaunchPackage
+        || cmd == cmdDismissNotif
+        || cmd == cmdCommitText
+}
 
 // MARK: - Video-Rect Coordinate Mapping + Rotation + Check
 
@@ -1867,7 +1881,7 @@ final class ControlEventRing {
     static func serialize(_ events: ContiguousArray<ControlEvent>, into txBuf: inout [UInt8]) -> Int {
         var needed = 0
         for ev in events {
-            if (ev.cmd == cmdPaste || ev.cmd == cmdSetClipboard), let tb = ev.textBytes {
+            if isVarLenTextCommand(ev.cmd), let tb = ev.textBytes {
                 needed += 16 + min(tb.count, 16384)
             } else {
                 needed += 24
@@ -1892,7 +1906,7 @@ final class ControlEventRing {
             putU32(udpMagicCtrl)
             putU32(ev.seq)
             putU32(ev.cmd)
-            if (ev.cmd == cmdPaste || ev.cmd == cmdSetClipboard), let tb = ev.textBytes {
+            if isVarLenTextCommand(ev.cmd), let tb = ev.textBytes {
                 let takeLen = min(tb.count, 16384)
                 putU32(UInt32(takeLen))
                 if takeLen > 0 {
@@ -2087,7 +2101,115 @@ func runProtocolV4Check() -> Bool {
     return true
 }
 
-// MARK: - Loopback TCP Control Client (via adb forward)
+func runProtocolV6Check() -> Bool {
+    // 1. REPLY_HAPTIC (UDPH: 8B payload after magic = [kind:4][w2:4])
+    let hapticW2: UInt32 = UInt32(45) | (UInt32(210) << 16)
+    let hapticPayload: [UInt8] = [
+        0x00, 0x00, 0x00, 0x05, // kind = 5 (NOTIF)
+        UInt8((hapticW2 >> 24) & 0xFF), UInt8((hapticW2 >> 16) & 0xFF), UInt8((hapticW2 >> 8) & 0xFF), UInt8(hapticW2 & 0xFF),
+    ]
+    guard let haptic = RemoteHapticEvent.parse(payload8: hapticPayload),
+          haptic.kind == 5,
+          haptic.durationMs == 45,
+          haptic.intensity == 210,
+          haptic.isActive else {
+        return false
+    }
+    let hapticOffPayload: [UInt8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    guard let hapticOff = RemoteHapticEvent.parse(payload8: hapticOffPayload),
+          hapticOff.kind == 0,
+          !hapticOff.isActive else {
+        return false
+    }
+
+    // 2. REPLY_DEVICE_HEALTH (UDPB: 12B payload after magic = [w0:4][w1:4][w2:4])
+    let tempPos = UInt32(UInt16(bitPattern: Int16(365))) // 36.5 C
+    let hw0: UInt32 = UInt32(87) | (UInt32(1) << 8) | (tempPos << 16)
+    let rssiByte = UInt32(UInt8(bitPattern: Int8(-62)))
+    let hw1: UInt32 = rssiByte | (UInt32(4) << 8) | (UInt32(1) << 12) | (UInt32(35) << 16)
+    let hw2: UInt32 = 1920
+    let healthPayload: [UInt8] = [
+        UInt8((hw0 >> 24) & 0xFF), UInt8((hw0 >> 16) & 0xFF), UInt8((hw0 >> 8) & 0xFF), UInt8(hw0 & 0xFF),
+        UInt8((hw1 >> 24) & 0xFF), UInt8((hw1 >> 16) & 0xFF), UInt8((hw1 >> 8) & 0xFF), UInt8(hw1 & 0xFF),
+        UInt8((hw2 >> 24) & 0xFF), UInt8((hw2 >> 16) & 0xFF), UInt8((hw2 >> 8) & 0xFF), UInt8(hw2 & 0xFF),
+    ]
+    guard let health = RemoteDeviceHealth.parse(payload12: healthPayload),
+          health.batteryPct == 87,
+          health.isCharging,
+          health.tempTenthsC == 365,
+          abs(health.tempCelsius - 36.5) < 0.01,
+          health.wifiRssi == -62,
+          health.signalLevel == 4,
+          health.screenOn,
+          health.androidSdk == 35,
+          health.freeRamMb == 1920 else {
+        return false
+    }
+
+    // Verify signed negative battery temp tenths C
+    let negTemp = UInt32(UInt16(bitPattern: Int16(-50)))
+    let nw0: UInt32 = UInt32(15) | (negTemp << 16)
+    let negPayload: [UInt8] = [
+        UInt8((nw0 >> 24) & 0xFF), UInt8((nw0 >> 16) & 0xFF), UInt8((nw0 >> 8) & 0xFF), UInt8(nw0 & 0xFF),
+        0, 0, 0, 0,
+        0, 0, 0x02, 0x00,
+    ]
+    guard let negHealth = RemoteDeviceHealth.parse(payload12: negPayload),
+          negHealth.tempTenthsC == -50,
+          abs(negHealth.tempCelsius + 5.0) < 0.01,
+          !negHealth.isCharging,
+          negHealth.freeRamMb == 512 else {
+        return false
+    }
+
+    // 3. Commands 26 / 27 / 29 / 30 + CMD_SET_AUDIO_CONFIG flag 0x10 serialization
+    let latE6 = Int32(10_776_889)
+    let lonE6 = Int32(106_700_806)
+    let p3Gps: UInt32 = UInt32(12) | (UInt32(270) << 16) | (UInt32(1) << 31)
+    let launchBytes = Array("com.vng.zalo\nnotif_42".utf8)
+    let dismissBytes = Array("notif_42".utf8)
+    let commitBytes = Array("Tiếng Việt 🎯".utf8)
+
+    var prefsKeep = MirrorPreferences.default
+    let flagsDefault = prefsKeep.audioModeFlags(preferPcm: false)
+    prefsKeep.keepSystemAudioOnSource = true
+    let flagsKeep = prefsKeep.audioModeFlags(preferPcm: false)
+    guard (flagsDefault & 0x10) == 0, (flagsKeep & 0x10) == 0x10 else {
+        return false
+    }
+
+    let cmds = ContiguousArray<ControlEvent>([
+        ControlEvent(seq: 1, cmd: cmdInjectLocation, p1: UInt32(bitPattern: latE6), p2: UInt32(bitPattern: lonE6), p3: p3Gps),
+        ControlEvent(seq: 2, cmd: cmdLaunchPackage, p1: UInt32(launchBytes.count), p2: 0, p3: 0, textBytes: launchBytes),
+        ControlEvent(seq: 3, cmd: cmdDismissNotif, p1: UInt32(dismissBytes.count), p2: 0, p3: 0, textBytes: dismissBytes),
+        ControlEvent(seq: 4, cmd: cmdCommitText, p1: UInt32(commitBytes.count), p2: 0, p3: 0, textBytes: commitBytes),
+        ControlEvent(seq: 5, cmd: cmdSetAudioConfig, p1: 2, p2: 0, p3: 25 | (UInt32(flagsKeep) << 16)),
+    ])
+    var txBuf = [UInt8](repeating: 0, count: 256)
+    let expectedBytes = 24 + (16 + launchBytes.count) + (16 + dismissBytes.count) + (16 + commitBytes.count) + 24
+    let txLen = ControlEventRing.serialize(cmds, into: &txBuf)
+    guard txLen == expectedBytes,
+          readUInt32BE(txBuf, 8) == cmdInjectLocation,
+          Int32(bitPattern: readUInt32BE(txBuf, 12)) == latE6,
+          Int32(bitPattern: readUInt32BE(txBuf, 16)) == lonE6,
+          readUInt32BE(txBuf, 20) == p3Gps,
+          readUInt32BE(txBuf, 32) == cmdLaunchPackage,
+          readUInt32BE(txBuf, 36) == UInt32(launchBytes.count),
+          Array(txBuf[40..<(40 + launchBytes.count)]) == launchBytes else {
+        return false
+    }
+
+    // 4. Backward-compatible MirrorPreferences decode for v6 fields
+    let v5Json = #"{"engine":"udp","turnScreenOff":true,"smoothMode":false,"alwaysOnTop":true,"enableAudio":true,"adaptiveBitrate":true}"#
+    guard let v5Data = v5Json.data(using: .utf8),
+          let dec = try? JSONDecoder().decode(MirrorPreferences.self, from: v5Data),
+          dec.keepSystemAudioOnSource == false,
+          dec.autoCopyOtp == true else {
+        return false
+    }
+
+    return true
+}
 
 final class ADBControlClient: @unchecked Sendable {
     private let sockFD: Int32
@@ -2103,6 +2225,8 @@ final class ADBControlClient: @unchecked Sendable {
     var onPongReceived: ((UInt32) -> Void)?
     var onAudioStatusReceived: ((RemoteAudioStatus) -> Void)?
     var onTransportStatsReceived: ((AeronTransportStats) -> Void)?
+    var onHapticReceived: ((RemoteHapticEvent) -> Void)?
+    var onDeviceHealthReceived: ((RemoteDeviceHealth) -> Void)?
 
     private init(sockFD: Int32) {
         self.sockFD = sockFD
@@ -2242,6 +2366,14 @@ final class ADBControlClient: @unchecked Sendable {
                 guard let payload = readExact(count: 16),
                       let stats = AeronTransportStats.parse(payload16: payload) else { break }
                 onTransportStatsReceived?(stats)
+            } else if magic == replyMagicHaptic {
+                guard let payload = readExact(count: 8),
+                      let haptic = RemoteHapticEvent.parse(payload8: payload) else { break }
+                onHapticReceived?(haptic)
+            } else if magic == replyMagicDeviceHealth {
+                guard let payload = readExact(count: 12),
+                      let health = RemoteDeviceHealth.parse(payload12: payload) else { break }
+                onDeviceHealthReceived?(health)
             } else {
                 break
             }
@@ -2402,7 +2534,8 @@ final class ADBControlClient: @unchecked Sendable {
         micUplink: Bool,
         preferPcm: Bool,
         autoCallDetect: Bool = true,
-        preferBtHfp: Bool
+        preferBtHfp: Bool,
+        keepSystemAudioOnSource: Bool = false
     ) {
         let m = UInt32(max(0, min(2, mediaMode)))
         let c = UInt32(max(0, min(2, callMode)))
@@ -2412,8 +2545,42 @@ final class ADBControlClient: @unchecked Sendable {
         if preferPcm { flags |= 0x02 }
         if autoCallDetect { flags |= 0x04 }
         if preferBtHfp { flags |= 0x08 }
+        if keepSystemAudioOnSource { flags |= 0x10 }
         let p3 = d | (flags << 16)
         sendPacket(cmd: cmdSetAudioConfig, p1: m, p2: c, p3: p3)
+    }
+
+    func sendInjectLocation(lat: Double, lon: Double, accMeters: Int, bearingDeg: Int, enabled: Bool) {
+        let latE6 = Int32((lat * 1_000_000.0).rounded())
+        let lonE6 = Int32((lon * 1_000_000.0).rounded())
+        let acc = UInt32(max(0, min(65535, accMeters))) & 0xFFFF
+        let brg = UInt32(max(0, min(360, bearingDeg))) & 0x1FF
+        let en: UInt32 = enabled ? (UInt32(1) << 31) : 0
+        let p3 = acc | (brg << 16) | en
+        sendPacket(cmd: cmdInjectLocation, p1: UInt32(bitPattern: latE6), p2: UInt32(bitPattern: lonE6), p3: p3)
+    }
+
+    func sendLaunchPackage(_ pkg: String, notifKey: String? = nil) {
+        let trimmedPkg = pkg.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload: String
+        if let key = notifKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+            payload = trimmedPkg.isEmpty ? "\n\(key)" : "\(trimmedPkg)\n\(key)"
+        } else {
+            payload = trimmedPkg
+        }
+        guard !payload.isEmpty else { return }
+        sendTextPacket(cmd: cmdLaunchPackage, text: payload)
+    }
+
+    func sendDismissNotif(_ notifKey: String) {
+        let trimmed = notifKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        sendTextPacket(cmd: cmdDismissNotif, text: trimmed)
+    }
+
+    func sendCommitText(_ text: String) {
+        guard !text.isEmpty else { return }
+        sendTextPacket(cmd: cmdCommitText, text: text)
     }
 
     func sendAudioSyncOffset(syncDelayMs: Int) {
@@ -2593,6 +2760,7 @@ private final class VideoCanvasView: NSView {
     var onKeyEquivalent: ((NSEvent) -> Bool)?
     var onHoverChanged: ((Bool) -> Void)?
     var onFilesDropped: (([URL]) -> Void)?
+    var onImageDropped: ((Data, Int, Int) -> Void)?
 
     private let pinchDot0 = CAShapeLayer()
     private let pinchDot1 = CAShapeLayer()
@@ -2630,7 +2798,7 @@ private final class VideoCanvasView: NSView {
             layer?.addSublayer(dot)
         }
 
-        registerForDraggedTypes([.fileURL])
+        registerForDraggedTypes([.fileURL, .png, .tiff])
     }
 
     required init?(coder: NSCoder) {
@@ -2847,7 +3015,9 @@ private final class VideoCanvasView: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard let urls = extractFileURLs(from: sender), !urls.isEmpty else { return [] }
+        let hasFiles = !(extractFileURLs(from: sender)?.isEmpty ?? true)
+        let hasImage = PasteboardImageHelper.extractPNG(from: sender.draggingPasteboard) != nil
+        guard hasFiles || hasImage else { return [] }
         layer?.borderWidth = 2.5
         layer?.borderColor = NSColor.controlAccentColor.cgColor
         return .copy
@@ -2866,9 +3036,15 @@ private final class VideoCanvasView: NSView {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         layer?.borderWidth = 0
         layer?.borderColor = nil
-        guard let urls = extractFileURLs(from: sender), !urls.isEmpty else { return false }
-        onFilesDropped?(urls)
-        return true
+        if let urls = extractFileURLs(from: sender), !urls.isEmpty {
+            onFilesDropped?(urls)
+            return true
+        }
+        if let img = PasteboardImageHelper.extractPNG(from: sender.draggingPasteboard) {
+            onImageDropped?(img.data, img.width, img.height)
+            return true
+        }
+        return false
     }
 }
 
@@ -2878,7 +3054,7 @@ private final class AudioControlPopoverController: NSViewController {
     private var prefs: MirrorPreferences
     private var remoteStatus: RemoteAudioStatus
 
-    var onConfigChanged: ((Int, Int, Int, Bool, Bool) -> Void)? // media, call, delay, mic, btHfp
+    var onConfigChanged: ((Int, Int, Int, Bool, Bool, Bool) -> Void)? // media, call, delay, mic, btHfp, keepSourceSys
     var onDelayChanged: ((Int) -> Void)?
     var onResetFeedbackGuard: (() -> Void)?
 
@@ -2889,6 +3065,7 @@ private final class AudioControlPopoverController: NSViewController {
     private var delayValueLabel: NSTextField!
     private var micCheck: NSButton!
     private var btHfpCheck: NSButton!
+    private var keepSystemAudioCheck: NSButton!
     private var micStatusLabel: NSTextField!
     private var backendStatusLabel: NSTextField!
     private var feedbackBox: NSView!
@@ -2968,6 +3145,10 @@ private final class AudioControlPopoverController: NSViewController {
         btHfpCheck = NSButton(checkboxWithTitle: "🎧 Ưu tiên Bluetooth HFP (không cần root)", target: self, action: #selector(onMicOrBtToggled))
         btHfpCheck.controlSize = .small
 
+        keepSystemAudioCheck = NSButton(checkboxWithTitle: "🔔 Giữ âm hệ thống/bàn phím trên máy gốc", target: self, action: #selector(onMicOrBtToggled))
+        keepSystemAudioCheck.controlSize = .small
+        keepSystemAudioCheck.toolTip = "Mặc định tắt: tự tắt âm bàn phím, thông báo & chuông trên máy gốc khi phát qua Mac"
+
         micStatusLabel = NSTextField(wrappingLabelWithString: "")
         micStatusLabel.font = NSFont.systemFont(ofSize: 10.5)
         micStatusLabel.textColor = .secondaryLabelColor
@@ -3013,7 +3194,7 @@ private final class AudioControlPopoverController: NSViewController {
             callLbl, callSegment,
             delayHdr, delaySlider,
             sep2,
-            micCheck, btHfpCheck, micStatusLabel, backendStatusLabel,
+            micCheck, btHfpCheck, keepSystemAudioCheck, micStatusLabel, backendStatusLabel,
             feedbackBox
         ])
         stack.orientation = .vertical
@@ -3058,6 +3239,7 @@ private final class AudioControlPopoverController: NSViewController {
         delayValueLabel.stringValue = "\(prefs.audioSyncDelayMs) ms"
         micCheck.state = prefs.micUplinkEnabled ? .on : .off
         btHfpCheck.state = prefs.preferBtHfp ? .on : .off
+        keepSystemAudioCheck.state = prefs.keepSystemAudioOnSource ? .on : .off
 
         if remoteStatus.inCallDetected {
             statusBadge.stringValue = "📞 Đang đàm thoại"
@@ -3079,13 +3261,13 @@ private final class AudioControlPopoverController: NSViewController {
     @objc private func onMediaModeChanged() {
         let m = max(0, min(2, mediaSegment.selectedSegment))
         let c = max(0, min(2, callSegment.selectedSegment))
-        onConfigChanged?(m, c, delaySlider.integerValue, micCheck.state == .on, btHfpCheck.state == .on)
+        onConfigChanged?(m, c, delaySlider.integerValue, micCheck.state == .on, btHfpCheck.state == .on, keepSystemAudioCheck.state == .on)
     }
 
     @objc private func onCallModeChanged() {
         let m = max(0, min(2, mediaSegment.selectedSegment))
         let c = max(0, min(2, callSegment.selectedSegment))
-        onConfigChanged?(m, c, delaySlider.integerValue, micCheck.state == .on, btHfpCheck.state == .on)
+        onConfigChanged?(m, c, delaySlider.integerValue, micCheck.state == .on, btHfpCheck.state == .on, keepSystemAudioCheck.state == .on)
     }
 
     @objc private func onDelaySliderChanged() {
@@ -3097,7 +3279,7 @@ private final class AudioControlPopoverController: NSViewController {
     @objc private func onMicOrBtToggled() {
         let m = max(0, min(2, mediaSegment.selectedSegment))
         let c = max(0, min(2, callSegment.selectedSegment))
-        onConfigChanged?(m, c, delaySlider.integerValue, micCheck.state == .on, btHfpCheck.state == .on)
+        onConfigChanged?(m, c, delaySlider.integerValue, micCheck.state == .on, btHfpCheck.state == .on, keepSystemAudioCheck.state == .on)
     }
 
     @objc private func onResetGuardClicked() {
@@ -3280,47 +3462,109 @@ private final class OrientationControlPopoverController: NSViewController {
     }
 }
 
-private final class AeronTransportPopoverController: NSViewController {
+private final class ChassisTrackingView: NSView {
+    var onMouseMovedInChassis: ((NSPoint) -> Void)?
+    var onMouseExitedChassis: (() -> Void)?
+    private var trackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        onMouseMovedInChassis?(pt)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        onMouseMovedInChassis?(pt)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onMouseExitedChassis?()
+    }
+}
+
+private final class MirrorSettingsPopoverController: NSViewController {
     private var prefs: MirrorPreferences
     private var stats: AeronTransportStats
+    private var lastTelemetry: UDPTelemetry?
+    private var health: RemoteDeviceHealth?
+    private var remoteStatus: RemoteAudioStatus
     private var jitterMs: Int
     private var rttMs: Int
     private var nackRecovered: UInt64
     private var fecRecovered: UInt64
     private var multicastActive: Bool
+    private var isScreenOn: Bool
     private let watchOnly: Bool
     private let isUdpMode: Bool
 
+    var onToggleScreenPower: (() -> Void)?
+    var onPasteClipboard: (() -> Void)?
+    var onOpenFiles: (() -> Void)?
+    var onScreenshot: (() -> Void)?
+    var onMediaModeChanged: ((Int) -> Void)?
+    var onKeepSourceSysChanged: ((Bool) -> Void)?
+    var onOpenAudioMixer: (() -> Void)?
+    var onOrientationModeSelected: ((Int) -> Void)?
     var onAbrToggled: ((Bool) -> Void)?
     var onMulticastApply: ((Bool, String, Int, Int) -> Void)?
 
-    private var badgeLabel: NSTextField!
-    private var metricsLabel: NSTextField!
+    private var screenBtn: NSButton!
+    private var pasteBtn: NSButton!
+    private var filesBtn: NSButton!
+    private var shotBtn: NSButton!
+    private var mediaSegment: NSSegmentedControl!
+    private var keepSourceSysCheck: NSButton!
+    private var orientSegment: NSSegmentedControl!
     private var abrCheck: NSButton!
     private var multicastCheck: NSButton!
     private var groupField: NSTextField!
     private var vidPortField: NSTextField!
     private var audPortField: NSTextField!
-    private var applyBtn: NSButton!
+    private var applyMcastBtn: NSButton!
+    private var statsLabel: NSTextField!
+    private var healthLabel: NSTextField!
 
     init(
         prefs: MirrorPreferences,
         stats: AeronTransportStats,
+        lastTelemetry: UDPTelemetry?,
+        health: RemoteDeviceHealth?,
+        remoteStatus: RemoteAudioStatus,
         jitterMs: Int,
         rttMs: Int,
         nackRecovered: UInt64,
         fecRecovered: UInt64,
         multicastActive: Bool,
+        isScreenOn: Bool,
         watchOnly: Bool,
         isUdpMode: Bool
     ) {
         self.prefs = prefs
         self.stats = stats
+        self.lastTelemetry = lastTelemetry
+        self.health = health
+        self.remoteStatus = remoteStatus
         self.jitterMs = jitterMs
         self.rttMs = rttMs
         self.nackRecovered = nackRecovered
         self.fecRecovered = fecRecovered
         self.multicastActive = multicastActive
+        self.isScreenOn = isScreenOn
         self.watchOnly = watchOnly
         self.isUdpMode = isUdpMode
         super.init(nibName: nil, bundle: nil)
@@ -3331,38 +3575,81 @@ private final class AeronTransportPopoverController: NSViewController {
     }
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 344, height: 256))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 356, height: 390))
         self.view = root
 
-        let titleLabel = NSTextField(labelWithString: "🚀 Aeron Transport & 📡 Multicast")
-        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .bold)
+        let titleLbl = NSTextField(labelWithString: "⚙️ Cài đặt & Thao tác Omni-Cute")
+        titleLbl.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
 
-        badgeLabel = NSTextField(labelWithString: "")
-        badgeLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        badgeLabel.alignment = .right
+        screenBtn = NSButton(title: "📱 Màn hình", target: self, action: #selector(onScreenClicked))
+        pasteBtn = NSButton(title: "📋 Dán", target: self, action: #selector(onPasteClicked))
+        filesBtn = NSButton(title: "📁 Tệp 2 chiều", target: self, action: #selector(onFilesClicked))
+        shotBtn = NSButton(title: "📸 Chụp", target: self, action: #selector(onShotClicked))
+        for b in [screenBtn!, pasteBtn!, filesBtn!, shotBtn!] {
+            b.bezelStyle = .rounded
+            b.controlSize = .small
+        }
+        let toolsRow = NSStackView(views: [screenBtn, pasteBtn, filesBtn, shotBtn])
+        toolsRow.orientation = .horizontal
+        toolsRow.distribution = .fillEqually
+        toolsRow.spacing = 5
 
-        let hdrRow = NSStackView(views: [titleLabel, badgeLabel])
-        hdrRow.orientation = .horizontal
-        hdrRow.alignment = .centerY
-        hdrRow.distribution = .equalSpacing
+        let audioHdr = NSTextField(labelWithString: "🔊 Âm thanh Media & Máy gốc")
+        audioHdr.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        audioHdr.textColor = .secondaryLabelColor
 
-        metricsLabel = NSTextField(wrappingLabelWithString: "")
-        metricsLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        metricsLabel.textColor = .secondaryLabelColor
+        mediaSegment = NSSegmentedControl(
+            labels: ["Máy gốc", "Đồng bộ 2 máy", "Chỉ Mac"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(onMediaChanged)
+        )
+        mediaSegment.controlSize = .small
+        mediaSegment.segmentStyle = .rounded
 
-        abrCheck = NSButton(checkboxWithTitle: "🚀 ABR/FEC Tự động (AIMD + Dynamic FEC)", target: self, action: #selector(onAbrChanged))
+        keepSourceSysCheck = NSButton(
+            checkboxWithTitle: "Giữ âm bàn phím/thông báo trên máy gốc (Chỉ Mac)",
+            target: self,
+            action: #selector(onKeepSysToggled)
+        )
+        keepSourceSysCheck.controlSize = .small
+        keepSourceSysCheck.toolTip = "Mặc định tắt: tự tắt âm hệ thống/thông báo/chuông trên điện thoại khi phát qua Mac"
+
+        let mixerBtn = NSButton(title: "Bộ trộn Đàm thoại / Mic / Delay...", target: self, action: #selector(onMixerClicked))
+        mixerBtn.bezelStyle = .rounded
+        mixerBtn.controlSize = .small
+        mixerBtn.isEnabled = !watchOnly
+
+        let orientHdr = NSTextField(labelWithString: "⟳ Xoay màn hình")
+        orientHdr.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        orientHdr.textColor = .secondaryLabelColor
+
+        orientSegment = NSSegmentedControl(
+            labels: ["Theo gốc", "Độc lập", "Dọc", "Ngang"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(onOrientChanged)
+        )
+        orientSegment.controlSize = .small
+        orientSegment.segmentStyle = .rounded
+
+        let transHdr = NSTextField(labelWithString: "🚀 Bitrate, Aeron & Multicast 1→N")
+        transHdr.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        transHdr.textColor = .secondaryLabelColor
+
+        abrCheck = NSButton(checkboxWithTitle: "🚀 ABR/FEC Tự động (Điều chỉnh Bitrate linh hoạt)", target: self, action: #selector(onAbrToggledClicked))
         abrCheck.controlSize = .small
 
-        multicastCheck = NSButton(checkboxWithTitle: "📡 Multicast 1→N (Phát LAN không cần thêm ADB)", target: self, action: #selector(onMulticastToggled))
+        multicastCheck = NSButton(checkboxWithTitle: "📡 Multicast 1→N (Phát LAN nhiều máy)", target: self, action: #selector(onMulticastClicked))
         multicastCheck.controlSize = .small
 
-        let groupLbl = NSTextField(labelWithString: "Group:")
-        groupLbl.font = NSFont.systemFont(ofSize: 11)
-        groupLbl.textColor = .secondaryLabelColor
+        let gLbl = NSTextField(labelWithString: "Group:")
+        gLbl.font = NSFont.systemFont(ofSize: 11)
+        gLbl.textColor = .secondaryLabelColor
         groupField = NSTextField(string: prefs.multicastGroup)
         groupField.controlSize = .small
         groupField.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        groupField.widthAnchor.constraint(equalToConstant: 110).isActive = true
+        groupField.widthAnchor.constraint(equalToConstant: 108).isActive = true
 
         let vLbl = NSTextField(labelWithString: "V:")
         vLbl.font = NSFont.systemFont(ofSize: 11)
@@ -3370,7 +3657,7 @@ private final class AeronTransportPopoverController: NSViewController {
         vidPortField = NSTextField(string: "\(prefs.multicastVideoPort)")
         vidPortField.controlSize = .small
         vidPortField.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        vidPortField.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        vidPortField.widthAnchor.constraint(equalToConstant: 48).isActive = true
 
         let aLbl = NSTextField(labelWithString: "A:")
         aLbl.font = NSFont.systemFont(ofSize: 11)
@@ -3378,29 +3665,40 @@ private final class AeronTransportPopoverController: NSViewController {
         audPortField = NSTextField(string: "\(prefs.multicastAudioPort)")
         audPortField.controlSize = .small
         audPortField.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        audPortField.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        audPortField.widthAnchor.constraint(equalToConstant: 48).isActive = true
 
-        let cfgRow = NSStackView(views: [groupLbl, groupField, vLbl, vidPortField, aLbl, audPortField])
-        cfgRow.orientation = .horizontal
-        cfgRow.alignment = .centerY
-        cfgRow.spacing = 5
+        applyMcastBtn = NSButton(title: "Áp dụng", target: self, action: #selector(onApplyMcastClicked))
+        applyMcastBtn.bezelStyle = .rounded
+        applyMcastBtn.controlSize = .small
 
-        applyBtn = NSButton(title: "Áp dụng địa chỉ Multicast", target: self, action: #selector(onApplyMulticastClicked))
-        applyBtn.bezelStyle = .rounded
-        applyBtn.controlSize = .small
+        let mcastRow = NSStackView(views: [gLbl, groupField, vLbl, vidPortField, aLbl, audPortField, applyMcastBtn])
+        mcastRow.orientation = .horizontal
+        mcastRow.alignment = .centerY
+        mcastRow.spacing = 4
+
+        statsLabel = NSTextField(wrappingLabelWithString: "")
+        statsLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        statsLabel.textColor = .secondaryLabelColor
+
+        healthLabel = NSTextField(wrappingLabelWithString: "")
+        healthLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        healthLabel.textColor = .tertiaryLabelColor
 
         let sep1 = NSBox(); sep1.boxType = .separator
         let sep2 = NSBox(); sep2.boxType = .separator
+        let sep3 = NSBox(); sep3.boxType = .separator
+        let sep4 = NSBox(); sep4.boxType = .separator
 
         let stack = NSStackView(views: [
-            hdrRow, sep1,
-            metricsLabel,
-            sep2,
-            abrCheck, multicastCheck, cfgRow, applyBtn
+            titleLbl, toolsRow, sep1,
+            audioHdr, mediaSegment, keepSourceSysCheck, mixerBtn, sep2,
+            orientHdr, orientSegment, sep3,
+            transHdr, abrCheck, multicastCheck, mcastRow, sep4,
+            statsLabel, healthLabel
         ])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 8
+        stack.spacing = 7
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
 
@@ -3409,11 +3707,17 @@ private final class AeronTransportPopoverController: NSViewController {
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-            stack.widthAnchor.constraint(equalToConstant: 316),
-            hdrRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            metricsLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            stack.widthAnchor.constraint(equalToConstant: 332),
+            toolsRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            mediaSegment.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            orientSegment.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            mcastRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            statsLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            healthLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
             sep1.widthAnchor.constraint(equalTo: stack.widthAnchor),
             sep2.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep3.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep4.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
 
         syncUI()
@@ -3422,73 +3726,87 @@ private final class AeronTransportPopoverController: NSViewController {
     func updateState(
         prefs: MirrorPreferences,
         stats: AeronTransportStats,
+        lastTelemetry: UDPTelemetry?,
+        health: RemoteDeviceHealth?,
+        remoteStatus: RemoteAudioStatus,
         jitterMs: Int,
         rttMs: Int,
         nackRecovered: UInt64,
         fecRecovered: UInt64,
-        multicastActive: Bool
+        multicastActive: Bool,
+        isScreenOn: Bool
     ) {
         self.prefs = prefs
         self.stats = stats
+        self.lastTelemetry = lastTelemetry
+        self.health = health
+        self.remoteStatus = remoteStatus
         self.jitterMs = jitterMs
         self.rttMs = rttMs
         self.nackRecovered = nackRecovered
         self.fecRecovered = fecRecovered
         self.multicastActive = multicastActive
+        self.isScreenOn = isScreenOn
         if isViewLoaded {
             syncUI()
         }
     }
 
     private func syncUI() {
-        let mActive = watchOnly || multicastActive || stats.multicastActive
-        if watchOnly {
-            badgeLabel.stringValue = "📡 Watch-Only"
-            badgeLabel.textColor = .systemCyan
-        } else if mActive {
-            badgeLabel.stringValue = "📡 MCAST 1→N"
-            badgeLabel.textColor = .systemCyan
-        } else if prefs.adaptiveBitrate && isUdpMode {
-            badgeLabel.stringValue = "🚀 ABR Bật"
-            badgeLabel.textColor = .systemGreen
-        } else {
-            badgeLabel.stringValue = isUdpMode ? "Cố định" : "Local Stream"
-            badgeLabel.textColor = .secondaryLabelColor
+        screenBtn.title = isScreenOn ? "📱 Tắt màn" : "📱 Bật màn"
+        for b in [screenBtn!, pasteBtn!, filesBtn!, shotBtn!] {
+            b.isEnabled = !watchOnly
         }
+        mediaSegment.selectedSegment = prefs.enableAudio ? max(0, min(2, prefs.mediaAudioMode)) : 0
+        mediaSegment.isEnabled = !watchOnly
+        keepSourceSysCheck.state = prefs.keepSystemAudioOnSource ? .on : .off
+        keepSourceSysCheck.isEnabled = !watchOnly
 
-        let abrText = stats.appliedBitrateKbps > 0 ? String(format: "%.2f Mbps", stats.mbps) : "--"
-        let pacingText = stats.pacingUsPerPkt > 0 ? "\(stats.pacingUsPerPkt) µs/pkt" : "--"
-        let mcastText = mActive ? "\(stats.multicastGroupString):\(stats.mcastVPort > 0 ? stats.mcastVPort : prefs.multicastVideoPort)" : "Tắt"
-        metricsLabel.stringValue = [
-            "ABR: \(abrText)  •  FEC: \(stats.fecLabel) (+\(fecRecovered))  •  Pacing: \(pacingText)",
-            "NAK Retx/Rec: \(stats.nackRetransmits)/\(nackRecovered)  •  Jitter: \(jitterMs) ms  •  RTT: \(rttMs) ms",
-            "Multicast: \(mcastText)"
-        ].joined(separator: "\n")
+        let oMode = watchOnly ? OrientationMode.independentRemote.rawValue : prefs.orientationMode
+        orientSegment.selectedSegment = (oMode >= 0 && oMode <= 3) ? oMode : -1
+        orientSegment.isEnabled = !watchOnly
 
+        let mActive = watchOnly || multicastActive || stats.multicastActive
         abrCheck.state = prefs.adaptiveBitrate ? .on : .off
         abrCheck.isEnabled = !watchOnly && isUdpMode
-
         multicastCheck.state = mActive ? .on : .off
         multicastCheck.isEnabled = !watchOnly && isUdpMode
         groupField.isEnabled = isUdpMode
         vidPortField.isEnabled = isUdpMode
         audPortField.isEnabled = isUdpMode
-        applyBtn.isEnabled = isUdpMode
+        applyMcastBtn.isEnabled = isUdpMode
+
+        let fps = lastTelemetry?.fps ?? 0
+        let rxMbps = lastTelemetry?.mbps ?? stats.mbps
+        let abrText = stats.appliedBitrateKbps > 0 ? String(format: "%.2f Mbps", stats.mbps) : String(format: "%.2f Mbps", rxMbps)
+        statsLabel.stringValue = "Stats: \(fps) fps • Bitrate \(abrText) • FEC \(stats.fecLabel)(+\(fecRecovered)) • NAK \(nackRecovered) • Jitter \(jitterMs)ms • RTT \(rttMs)ms"
+
+        if let h = health {
+            let ramText = h.freeRamMb >= 1024 ? String(format: "%.1f GB", Double(h.freeRamMb) / 1024.0) : "\(h.freeRamMb) MB"
+            let chg = h.isCharging ? "Đang sạc" : "Pin"
+            healthLabel.stringValue = "Thiết bị: \(h.batteryPct)% (\(chg)) • \(String(format: "%.1f°C", h.tempCelsius)) • RAM trống \(ramText) • Wi-Fi \(h.wifiRssi)dBm • API \(h.androidSdk)"
+            healthLabel.isHidden = false
+        } else {
+            healthLabel.isHidden = true
+        }
     }
 
-    @objc private func onAbrChanged() {
-        onAbrToggled?(abrCheck.state == .on)
+    @objc private func onScreenClicked() { onToggleScreenPower?() }
+    @objc private func onPasteClicked() { onPasteClipboard?() }
+    @objc private func onFilesClicked() { onOpenFiles?() }
+    @objc private func onShotClicked() { onScreenshot?() }
+    @objc private func onMediaChanged() { onMediaModeChanged?(max(0, min(2, mediaSegment.selectedSegment))) }
+    @objc private func onKeepSysToggled() { onKeepSourceSysChanged?(keepSourceSysCheck.state == .on) }
+    @objc private func onMixerClicked() { onOpenAudioMixer?() }
+    @objc private func onOrientChanged() {
+        let idx = orientSegment.selectedSegment
+        if idx >= 0 && idx <= 3 { onOrientationModeSelected?(idx) }
     }
+    @objc private func onAbrToggledClicked() { onAbrToggled?(abrCheck.state == .on) }
+    @objc private func onMulticastClicked() { triggerMcast(enable: multicastCheck.state == .on) }
+    @objc private func onApplyMcastClicked() { triggerMcast(enable: watchOnly ? true : (multicastCheck.state == .on)) }
 
-    @objc private func onMulticastToggled() {
-        triggerMulticastApply(enable: multicastCheck.state == .on)
-    }
-
-    @objc private func onApplyMulticastClicked() {
-        triggerMulticastApply(enable: watchOnly ? true : (multicastCheck.state == .on))
-    }
-
-    private func triggerMulticastApply(enable: Bool) {
+    private func triggerMcast(enable: Bool) {
         let g = groupField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let vp = Int(vidPortField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? prefs.multicastVideoPort
         let ap = Int(audPortField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? prefs.multicastAudioPort
@@ -3498,7 +3816,7 @@ private final class AeronTransportPopoverController: NSViewController {
 
 // MARK: - Mirror Window Controller (UDP Wi-Fi + USB Native LMAX + Wi-Fi TCP + Multicast 1->N)
 
-final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
+final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDelegate {
     private let device: DisplayDevice
     private let adbTarget: String
     private var prefs: MirrorPreferences
@@ -3512,31 +3830,36 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     private let bezelPad: CGFloat = 2
 
     private var window: MirrorWindow!
-    private var chassisView: NSView!
+    private var chassisView: ChassisTrackingView!
     private var toolbarView: NSView!
     private var canvas: VideoCanvasView!
     private var toastView: ToastView!
     private var toastHideWorkItem: DispatchWorkItem?
     private var telemetryLabel: NSTextField!
+    private var healthPillLabel: NSTextField!
     private var backBtn: NSButton!
     private var homeBtn: NSButton!
     private var recentBtn: NSButton!
     private var audioBtn: NSButton!
     private var rotateBtn: NSButton!
-    private var transportBtn: NSButton!
-    private var screenPowerBtn: NSButton!
+    private var settingsBtn: NSButton!
     private var floatBtn: NSButton!
     private var fullScreenBtn: NSButton!
-    private var pasteBtn: NSButton!
-    private var filesBtn: NSButton!
-    private var shotBtn: NSButton!
 
     private var audioPopover: NSPopover?
     private var audioPopoverVC: AudioControlPopoverController?
     private var orientPopover: NSPopover?
     private var orientPopoverVC: OrientationControlPopoverController?
-    private var transportPopover: NSPopover?
-    private var transportPopoverVC: AeronTransportPopoverController?
+    private var settingsPopover: NSPopover?
+    private var settingsPopoverVC: MirrorSettingsPopoverController?
+
+    private var toolbarAutoHideTimer: Timer?
+    private var isToolbarFadedOut = false
+    private var isPointerInVideoViewport = false
+    private var latestDeviceHealth: RemoteDeviceHealth?
+    private var lastHapticPulseNs: UInt64 = 0
+    private var pendingLaunchPackage: String?
+    private var pendingLaunchNotifKey: String?
 
     private var toolbarHeightConstraint: NSLayoutConstraint!
     private var canvasBottomConstraint: NSLayoutConstraint!
@@ -3600,12 +3923,27 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     var onRemoteClipboardForContinuity: ((String) -> Void)?
     var onPong: ((UInt32) -> Void)?
     var onPreferencesUpdated: ((MirrorPreferences) -> Void)?
+    var onForwardDroppedFilesToContinuity: (([URL], String) -> Bool)?
+    var onForwardDroppedImageToContinuity: ((Data, Int, Int, String) -> Bool)?
 
     var connectionMode: ConnectionMode { transportMode.connectionMode }
 
     func pushClipboardFromHost(_ text: String) {
         guard !text.isEmpty else { return }
         ctrlClient?.sendSetClipboard(text)
+    }
+
+    func sendLaunchPackage(_ pkg: String, notifKey: String? = nil) {
+        if let client = ctrlClient {
+            client.sendLaunchPackage(pkg, notifKey: notifKey)
+        } else {
+            pendingLaunchPackage = pkg
+            pendingLaunchNotifKey = notifKey
+        }
+    }
+
+    func sendDismissNotif(_ notifKey: String) {
+        ctrlClient?.sendDismissNotif(notifKey)
     }
 
     var currentWindowFrame: NSRect { window?.frame ?? .zero }
@@ -3653,7 +3991,9 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         adbTarget: String,
         prefs: MirrorPreferences,
         transportMode: MirrorTransportMode = .udpWifi,
-        store: HistoryStore? = nil
+        store: HistoryStore? = nil,
+        pendingLaunchPackage: String? = nil,
+        pendingLaunchNotifKey: String? = nil
     ) {
         self.device = device
         self.adbTarget = adbTarget
@@ -3661,6 +4001,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         self.transportMode = transportMode
         self.watchOnlyMulticast = false
         self.store = store
+        self.pendingLaunchPackage = pendingLaunchPackage
+        self.pendingLaunchNotifKey = pendingLaunchNotifKey
         self.macIP = transportMode.isLocalStream ? "127.0.0.1" : localIPv4ForTarget(device.ip)
         self.controlSocketName = "udpmirror_\(UInt32.random(in: 100000...999999))"
         self.adaptiveAbrFlag = prefs.adaptiveBitrate
@@ -3926,8 +4268,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     func windowWillEnterFullScreen(_ notification: Notification) {
         audioPopover?.performClose(nil)
         orientPopover?.performClose(nil)
-        transportPopover?.performClose(nil)
+        settingsPopover?.performClose(nil)
+        toolbarAutoHideTimer?.invalidate()
+        toolbarAutoHideTimer = nil
         isFullScreen = true
+        setToolbarFadedOut(false, animated: false)
         toolbarView?.isHidden = true
         toolbarHeightConstraint?.constant = 0
         canvasBottomConstraint?.constant = 0
@@ -3946,6 +4291,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     func windowDidExitFullScreen(_ notification: Notification) {
         isFullScreen = false
         toolbarView?.isHidden = false
+        setToolbarFadedOut(false, animated: false)
         toolbarHeightConstraint?.constant = topBarHeight
         canvasBottomConstraint?.constant = -bezelPad
         canvasLeadingConstraint?.constant = bezelPad
@@ -4028,9 +4374,15 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             y: (vis.midY - winH * 0.5).rounded()
         ))
 
-        let chassis = NSView(frame: NSRect(x: 0, y: 0, width: winW, height: winH))
+        let chassis = ChassisTrackingView(frame: NSRect(x: 0, y: 0, width: winW, height: winH))
         chassis.wantsLayer = true
         chassis.layer?.backgroundColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 1.0).cgColor
+        chassis.onMouseMovedInChassis = { [weak self] pt in
+            self?.handleChassisMouseMoved(pt)
+        }
+        chassis.onMouseExitedChassis = { [weak self] in
+            self?.handleChassisMouseExited()
+        }
         window.contentView = chassis
         self.chassisView = chassis
 
@@ -4047,17 +4399,21 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         telemetryLabel.lineBreakMode = .byTruncatingTail
         telemetryLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        healthPillLabel = NSTextField(labelWithString: "")
+        healthPillLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        healthPillLabel.textColor = NSColor.white.withAlphaComponent(0.86)
+        healthPillLabel.wantsLayer = true
+        healthPillLabel.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        healthPillLabel.layer?.cornerRadius = 7
+        healthPillLabel.isHidden = true
+        healthPillLabel.translatesAutoresizingMaskIntoConstraints = false
+
         backBtn = makeHUDIconButton("chevron.left", tooltip: "Back (Chuột phải / ⌘B)", action: #selector(onBackClicked))
         homeBtn = makeHUDIconButton("circle", tooltip: "Home (⌘H)", action: #selector(onHomeClicked))
         recentBtn = makeHUDIconButton("square.on.square", tooltip: "Đa nhiệm (⌘S)", action: #selector(onRecentsClicked))
         audioBtn = makeHUDIconButton("speaker.wave.2", tooltip: watchOnlyMulticast ? "Bật/tắt tiếng Multicast" : "Âm thanh 3 chế độ & Mic Uplink", action: #selector(onAudioPopoverClicked))
         rotateBtn = makeHUDIconButton("rotate.right", tooltip: "Chế độ xoay & Xoay độc lập (⌘R xoay nhanh)", action: #selector(onRotatePopoverClicked))
-        transportBtn = makeHUDIconButton("antenna.radiowaves.left.and.right", tooltip: "🚀 ABR/FEC & 📡 Multicast 1→N", action: #selector(onTransportPopoverClicked))
-        screenPowerBtn = makeHUDIconButton(
-            isScreenOn ? "iphone" : "iphone.slash",
-            tooltip: "Bật/tắt màn hình vật lý (⌘O)",
-            action: #selector(onToggleScreenClicked)
-        )
+        settingsBtn = makeHUDIconButton("gearshape", tooltip: "Cài đặt, Bitrate, Tệp & Sức khỏe thiết bị", action: #selector(onSettingsPopoverClicked))
         floatBtn = makeHUDIconButton(
             isFloating ? "pin.fill" : "pin",
             tooltip: "Ghim nổi cửa sổ",
@@ -4068,25 +4424,23 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             tooltip: "Toàn màn hình (⌘F)",
             action: #selector(onToggleFullScreenClicked)
         )
-        pasteBtn = makeHUDIconButton("doc.on.clipboard", tooltip: "Dán Clipboard từ Mac (⌘V)", action: #selector(onPasteClicked))
-        filesBtn = makeHUDIconButton("folder", tooltip: "Duyệt tệp 2 chiều (Lấy tệp VM về Mac)", action: #selector(onFilesClicked))
-        shotBtn = makeHUDIconButton("camera", tooltip: "Chụp ảnh màn hình Pixel về Mac", action: #selector(onScreenshotClicked))
 
         if watchOnlyMulticast {
-            for b in [backBtn, homeBtn, recentBtn, screenPowerBtn, pasteBtn, filesBtn, shotBtn] {
+            for b in [backBtn, homeBtn, recentBtn] {
                 b?.isHidden = true
             }
         }
 
         let btnStack = NSStackView(views: [
-            backBtn, homeBtn, recentBtn, audioBtn, rotateBtn, transportBtn, screenPowerBtn, floatBtn, fullScreenBtn, pasteBtn, filesBtn, shotBtn
+            backBtn, homeBtn, recentBtn, audioBtn, rotateBtn, settingsBtn, floatBtn, fullScreenBtn
         ])
         btnStack.orientation = .horizontal
         btnStack.alignment = .centerY
-        btnStack.spacing = 1
+        btnStack.spacing = 2
         btnStack.translatesAutoresizingMaskIntoConstraints = false
 
         toolbar.addSubview(telemetryLabel)
+        toolbar.addSubview(healthPillLabel)
         toolbar.addSubview(btnStack)
 
         canvas = VideoCanvasView(frame: .zero)
@@ -4114,7 +4468,10 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
 
             telemetryLabel.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 68),
             telemetryLabel.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-            telemetryLabel.trailingAnchor.constraint(lessThanOrEqualTo: btnStack.leadingAnchor, constant: -4),
+            telemetryLabel.trailingAnchor.constraint(lessThanOrEqualTo: healthPillLabel.leadingAnchor, constant: -5),
+
+            healthPillLabel.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+            healthPillLabel.trailingAnchor.constraint(lessThanOrEqualTo: btnStack.leadingAnchor, constant: -6),
 
             btnStack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -6),
             btnStack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
@@ -4134,6 +4491,84 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(canvas)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func anyPopoverShown() -> Bool {
+        (audioPopover?.isShown == true)
+            || (orientPopover?.isShown == true)
+            || (settingsPopover?.isShown == true)
+    }
+
+    private func setToolbarFadedOut(_ faded: Bool, animated: Bool = true) {
+        if faded && (isFullScreen || anyPopoverShown()) {
+            return
+        }
+        isToolbarFadedOut = faded
+        let targetAlpha: CGFloat = faded ? 0.0 : 1.0
+        let trafficButtons: [NSView] = [
+            window?.standardWindowButton(.closeButton),
+            window?.standardWindowButton(.miniaturizeButton),
+            window?.standardWindowButton(.zoomButton),
+        ].compactMap { $0 }
+
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = faded ? 0.24 : 0.14
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                toolbarView?.animator().alphaValue = targetAlpha
+                for btn in trafficButtons {
+                    btn.animator().alphaValue = targetAlpha
+                }
+            }
+        } else {
+            toolbarView?.alphaValue = targetAlpha
+            for btn in trafficButtons {
+                btn.alphaValue = targetAlpha
+            }
+        }
+    }
+
+    private func scheduleToolbarAutoHide() {
+        toolbarAutoHideTimer?.invalidate()
+        toolbarAutoHideTimer = nil
+        guard !isFullScreen, !anyPopoverShown(), isPointerInVideoViewport else { return }
+        toolbarAutoHideTimer = Timer.scheduledTimer(withTimeInterval: 2.2, repeats: false) { [weak self] _ in
+            guard let self, self.isPointerInVideoViewport, !self.anyPopoverShown(), !self.isFullScreen else { return }
+            self.setToolbarFadedOut(true, animated: true)
+        }
+    }
+
+    private func handleChassisMouseMoved(_ pt: NSPoint) {
+        guard !isFullScreen, let chassis = chassisView else { return }
+        let distFromTop = chassis.bounds.height - pt.y
+        if distFromTop <= 48.0 {
+            isPointerInVideoViewport = false
+            toolbarAutoHideTimer?.invalidate()
+            toolbarAutoHideTimer = nil
+            if isToolbarFadedOut {
+                setToolbarFadedOut(false, animated: true)
+            }
+        } else {
+            isPointerInVideoViewport = true
+            if !anyPopoverShown() && !isToolbarFadedOut && toolbarAutoHideTimer == nil {
+                scheduleToolbarAutoHide()
+            }
+        }
+    }
+
+    private func handleChassisMouseExited() {
+        isPointerInVideoViewport = false
+        toolbarAutoHideTimer?.invalidate()
+        toolbarAutoHideTimer = nil
+        if isToolbarFadedOut {
+            setToolbarFadedOut(false, animated: true)
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if isPointerInVideoViewport && !anyPopoverShown() {
+            scheduleToolbarAutoHide()
+        }
     }
 
     private func makeHUDIconButton(_ symbolName: String, tooltip: String, action: Selector) -> NSButton {
@@ -4165,7 +4600,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             } else {
                 rotateBtn?.contentTintColor = NSColor.white.withAlphaComponent(0.85)
             }
-            transportBtn?.contentTintColor = .systemCyan
+            settingsBtn?.contentTintColor = .systemCyan
             return
         }
 
@@ -4191,11 +4626,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         }
 
         if isMulticastActiveLocal || latestTransportStats.multicastActive {
-            transportBtn?.contentTintColor = .systemCyan
+            settingsBtn?.contentTintColor = .systemCyan
         } else if transportMode == .udpWifi && prefs.adaptiveBitrate {
-            transportBtn?.contentTintColor = .systemGreen
+            settingsBtn?.contentTintColor = .systemGreen
         } else {
-            transportBtn?.contentTintColor = NSColor.white.withAlphaComponent(0.75)
+            settingsBtn?.contentTintColor = NSColor.white.withAlphaComponent(0.85)
         }
     }
 
@@ -4227,6 +4662,9 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         }
         canvas.onFilesDropped = { [weak self] urls in
             self?.handleDroppedFiles(urls)
+        }
+        canvas.onImageDropped = { [weak self] pngData, w, h in
+            self?.handleDroppedImage(pngData: pngData, width: w, height: h)
         }
     }
 
@@ -4290,8 +4728,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             let turnOn = mods.contains(.shift)
             isScreenOn = turnOn
             ctrlClient?.sendScreenPower(on: isScreenOn)
-            screenPowerBtn?.image = NSImage(systemSymbolName: isScreenOn ? "iphone" : "iphone.slash", accessibilityDescription: nil)
-            showToast(turnOn ? "Đã bật màn hình Pixel" : "Đã tắt màn hình Pixel", duration: 1.5)
+            refreshSettingsPopover()
+            showToast(turnOn ? "Đã bật màn hình \(device.model)" : "Đã tắt màn hình \(device.model)", duration: 1.5)
             return true
         case "p":
             ctrlClient?.sendKey(keyCode: 26) // POWER
@@ -4341,7 +4779,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             if let mapped = mapBasicASCIIToAndroidKey(chars) {
                 ctrlClient?.sendKey(keyCode: mapped.code, actionMode: 2, metaState: mapped.shift ? 1 : 0, duplicate: 1)
             } else if chars.unicodeScalars.allSatisfy({ $0.value >= 32 }) {
-                ctrlClient?.sendPasteText(chars)
+                ctrlClient?.sendCommitText(chars)
             }
         }
     }
@@ -4405,14 +4843,25 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             return
         }
         orientPopover?.performClose(nil)
-        transportPopover?.performClose(nil)
+        settingsPopover?.performClose(nil)
         if let pop = audioPopover, pop.isShown {
             pop.performClose(nil)
             return
         }
+        toolbarAutoHideTimer?.invalidate()
+        toolbarAutoHideTimer = nil
+        setToolbarFadedOut(false, animated: true)
+
         let vc = AudioControlPopoverController(prefs: prefs, remoteStatus: remoteAudioStatus)
-        vc.onConfigChanged = { [weak self] media, call, delay, mic, btHfp in
-            self?.applyAudioConfig(mediaMode: media, callMode: call, syncDelayMs: delay, micUplink: mic, preferBtHfp: btHfp)
+        vc.onConfigChanged = { [weak self] media, call, delay, mic, btHfp, keepSourceSys in
+            self?.applyAudioConfig(
+                mediaMode: media,
+                callMode: call,
+                syncDelayMs: delay,
+                micUplink: mic,
+                preferBtHfp: btHfp,
+                keepSystemAudioOnSource: keepSourceSys
+            )
         }
         vc.onDelayChanged = { [weak self] delay in
             self?.applyAudioSyncDelay(delay)
@@ -4424,7 +4873,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                 callMode: self.prefs.callAudioMode,
                 syncDelayMs: self.prefs.audioSyncDelayMs,
                 micUplink: self.prefs.micUplinkEnabled,
-                preferBtHfp: self.prefs.preferBtHfp
+                preferBtHfp: self.prefs.preferBtHfp,
+                keepSystemAudioOnSource: self.prefs.keepSystemAudioOnSource
             )
             self.showToast("Đã đặt lại Feedback Safety Guard", duration: 1.6)
         }
@@ -4433,6 +4883,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         pop.contentViewController = vc
         pop.behavior = .transient
         pop.animates = true
+        pop.delegate = self
         pop.show(relativeTo: audioBtn.bounds, of: audioBtn, preferredEdge: .minY)
         self.audioPopoverVC = vc
         self.audioPopover = pop
@@ -4440,11 +4891,15 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
 
     @objc private func onRotatePopoverClicked() {
         audioPopover?.performClose(nil)
-        transportPopover?.performClose(nil)
+        settingsPopover?.performClose(nil)
         if let pop = orientPopover, pop.isShown {
             pop.performClose(nil)
             return
         }
+        toolbarAutoHideTimer?.invalidate()
+        toolbarAutoHideTimer = nil
+        setToolbarFadedOut(false, animated: true)
+
         let vc = OrientationControlPopoverController(prefs: prefs, sourceRotation: remoteAudioStatus.sourceRotation, watchOnly: watchOnlyMulticast)
         vc.onModeSelected = { [weak self] mode, forceIgnore in
             self?.applyOrientationChange(mode: mode, forceIgnoreApp: forceIgnore, localRot: nil)
@@ -4463,34 +4918,89 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         pop.contentViewController = vc
         pop.behavior = .transient
         pop.animates = true
+        pop.delegate = self
         pop.show(relativeTo: rotateBtn.bounds, of: rotateBtn, preferredEdge: .minY)
         self.orientPopoverVC = vc
         self.orientPopover = pop
     }
 
-    @objc private func onTransportPopoverClicked() {
+    @objc private func onSettingsPopoverClicked() {
         audioPopover?.performClose(nil)
         orientPopover?.performClose(nil)
-        if let pop = transportPopover, pop.isShown {
+        if let pop = settingsPopover, pop.isShown {
             pop.performClose(nil)
             return
         }
+        toolbarAutoHideTimer?.invalidate()
+        toolbarAutoHideTimer = nil
+        setToolbarFadedOut(false, animated: true)
+
         statsLock.lock()
         let jit = latestJitterMs
         let rtt = latestRttMs
         statsLock.unlock()
 
-        let vc = AeronTransportPopoverController(
+        let vc = MirrorSettingsPopoverController(
             prefs: prefs,
             stats: latestTransportStats,
+            lastTelemetry: lastTelemetry,
+            health: latestDeviceHealth,
+            remoteStatus: remoteAudioStatus,
             jitterMs: jit,
             rttMs: rtt,
             nackRecovered: currentNackRecovered,
             fecRecovered: currentFECRecovered,
             multicastActive: isMulticastActiveLocal,
+            isScreenOn: isScreenOn,
             watchOnly: watchOnlyMulticast,
             isUdpMode: transportMode == .udpWifi
         )
+        vc.onToggleScreenPower = { [weak self] in
+            self?.onToggleScreenClicked()
+        }
+        vc.onPasteClipboard = { [weak self] in
+            self?.onPasteClicked()
+        }
+        vc.onOpenFiles = { [weak self] in
+            self?.settingsPopover?.performClose(nil)
+            self?.onFilesClicked()
+        }
+        vc.onScreenshot = { [weak self] in
+            self?.settingsPopover?.performClose(nil)
+            self?.onScreenshotClicked()
+        }
+        vc.onMediaModeChanged = { [weak self] media in
+            guard let self else { return }
+            self.applyAudioConfig(
+                mediaMode: media,
+                callMode: self.prefs.callAudioMode,
+                syncDelayMs: self.prefs.audioSyncDelayMs,
+                micUplink: self.prefs.micUplinkEnabled,
+                preferBtHfp: self.prefs.preferBtHfp,
+                keepSystemAudioOnSource: self.prefs.keepSystemAudioOnSource
+            )
+        }
+        vc.onKeepSourceSysChanged = { [weak self] keep in
+            guard let self else { return }
+            self.applyAudioConfig(
+                mediaMode: self.prefs.mediaAudioMode,
+                callMode: self.prefs.callAudioMode,
+                syncDelayMs: self.prefs.audioSyncDelayMs,
+                micUplink: self.prefs.micUplinkEnabled,
+                preferBtHfp: self.prefs.preferBtHfp,
+                keepSystemAudioOnSource: keep
+            )
+        }
+        vc.onOpenAudioMixer = { [weak self] in
+            self?.settingsPopover?.performClose(nil)
+            DispatchQueue.main.async {
+                self?.onAudioPopoverClicked()
+            }
+        }
+        vc.onOrientationModeSelected = { [weak self] mode in
+            guard let self else { return }
+            self.applyOrientationChange(mode: mode, forceIgnoreApp: self.prefs.forceIgnoreAppOrient, localRot: nil)
+        }
         vc.onAbrToggled = { [weak self] enabled in
             self?.applyAbrEnabled(enabled)
         }
@@ -4502,9 +5012,10 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         pop.contentViewController = vc
         pop.behavior = .transient
         pop.animates = true
-        pop.show(relativeTo: transportBtn.bounds, of: transportBtn, preferredEdge: .minY)
-        self.transportPopoverVC = vc
-        self.transportPopover = pop
+        pop.delegate = self
+        pop.show(relativeTo: settingsBtn.bounds, of: settingsBtn, preferredEdge: .minY)
+        self.settingsPopoverVC = vc
+        self.settingsPopover = pop
     }
 
     private func applyAbrEnabled(_ enabled: Bool) {
@@ -4622,32 +5133,82 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     }
 
     private func refreshTransportPopover() {
+        refreshSettingsPopover()
+    }
+
+    private func refreshSettingsPopover() {
         statsLock.lock()
         let jit = latestJitterMs
         let rtt = latestRttMs
         statsLock.unlock()
-        transportPopoverVC?.updateState(
+        settingsPopoverVC?.updateState(
             prefs: prefs,
             stats: latestTransportStats,
+            lastTelemetry: lastTelemetry,
+            health: latestDeviceHealth,
+            remoteStatus: remoteAudioStatus,
             jitterMs: jit,
             rttMs: rtt,
             nackRecovered: currentNackRecovered,
             fecRecovered: currentFECRecovered,
-            multicastActive: isMulticastActiveLocal
+            multicastActive: isMulticastActiveLocal,
+            isScreenOn: isScreenOn
         )
     }
 
     private func handleTransportStats(_ stats: AeronTransportStats) {
         latestTransportStats = stats
-        refreshTransportPopover()
+        refreshSettingsPopover()
         refreshToolbarIcons()
         refreshTelemetryLabel()
     }
 
-    private func applyAudioConfig(mediaMode: Int, callMode: Int, syncDelayMs: Int, micUplink: Bool, preferBtHfp: Bool) {
+    private func handleRemoteHaptic(_ ev: RemoteHapticEvent) {
+        guard ev.isActive else { return }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        guard nowNs &- lastHapticPulseNs >= 20_000_000 else { return }
+        lastHapticPulseNs = nowNs
+        let pattern: NSHapticFeedbackManager.FeedbackPattern = (ev.kind == 3) ? .alignment : .generic
+        NSHapticFeedbackManager.defaultPerformer.perform(pattern, performanceTime: .now)
+    }
+
+    private func handleDeviceHealth(_ health: RemoteDeviceHealth) {
+        latestDeviceHealth = health
+        if let pill = healthPillLabel {
+            let bolt = health.isCharging ? "⚡" : "🔋"
+            let tempStr = String(format: "%.0f°C", health.tempCelsius)
+            let ramStr = health.freeRamMb >= 1024
+                ? String(format: "%.1fG", Double(health.freeRamMb) / 1024.0)
+                : "\(health.freeRamMb)M"
+            pill.stringValue = " \(bolt) \(health.batteryPct)% • \(tempStr) • \(ramStr) "
+            if health.batteryPct <= 15 && !health.isCharging {
+                pill.textColor = .systemRed
+            } else if health.tempCelsius >= 43.0 || (health.batteryPct <= 25 && !health.isCharging) {
+                pill.textColor = .systemOrange
+            } else if health.isCharging {
+                pill.textColor = .systemGreen
+            } else {
+                pill.textColor = NSColor.white.withAlphaComponent(0.88)
+            }
+            let chgLabel = health.isCharging ? "Đang sạc" : "Pin"
+            pill.toolTip = "Pin: \(health.batteryPct)% (\(chgLabel)) • Nhiệt độ: \(String(format: "%.1f°C", health.tempCelsius)) • RAM trống: \(health.freeRamMb) MB • Wi-Fi: \(health.wifiRssi) dBm (mức \(health.signalLevel)/4) • Android API \(health.androidSdk)"
+            pill.isHidden = false
+        }
+        refreshSettingsPopover()
+    }
+
+    private func applyAudioConfig(
+        mediaMode: Int,
+        callMode: Int,
+        syncDelayMs: Int,
+        micUplink: Bool,
+        preferBtHfp: Bool,
+        keepSystemAudioOnSource: Bool? = nil
+    ) {
         let m = max(0, min(2, mediaMode))
         let c = max(0, min(2, callMode))
         let d = max(0, min(150, syncDelayMs))
+        let keepSrc = keepSystemAudioOnSource ?? prefs.keepSystemAudioOnSource
 
         var requestedMic = micUplink
         if requestedMic && !prefs.micUplinkEnabled {
@@ -4660,9 +5221,9 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                     DispatchQueue.main.async {
                         guard let self else { return }
                         if granted {
-                            self.applyAudioConfig(mediaMode: m, callMode: c, syncDelayMs: d, micUplink: true, preferBtHfp: preferBtHfp)
+                            self.applyAudioConfig(mediaMode: m, callMode: c, syncDelayMs: d, micUplink: true, preferBtHfp: preferBtHfp, keepSystemAudioOnSource: keepSrc)
                         } else {
-                            self.applyAudioConfig(mediaMode: m, callMode: c, syncDelayMs: d, micUplink: false, preferBtHfp: preferBtHfp)
+                            self.applyAudioConfig(mediaMode: m, callMode: c, syncDelayMs: d, micUplink: false, preferBtHfp: preferBtHfp, keepSystemAudioOnSource: keepSrc)
                             self.showToast("Chưa cấp quyền Micro — Mic Uplink đã tắt", duration: 2.2)
                         }
                     }
@@ -4676,6 +5237,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         prefs.audioSyncDelayMs = d
         prefs.micUplinkEnabled = requestedMic
         prefs.preferBtHfp = preferBtHfp
+        prefs.keepSystemAudioOnSource = keepSrc
         prefs.enableAudio = (m > 0 || c > 0 || requestedMic)
 
         persistPrefs()
@@ -4688,7 +5250,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             micUplink: requestedMic,
             preferPcm: preferPcm,
             autoCallDetect: true,
-            preferBtHfp: preferBtHfp
+            preferBtHfp: preferBtHfp,
+            keepSystemAudioOnSource: keepSrc
         )
 
         if requestedMic {
@@ -4699,6 +5262,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         }
 
         audioPopoverVC?.updateState(prefs: prefs, remoteStatus: remoteAudioStatus)
+        refreshSettingsPopover()
         refreshToolbarIcons()
     }
 
@@ -4748,6 +5312,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                 p.audioSyncDelayMs = snapshot.audioSyncDelayMs
                 p.micUplinkEnabled = snapshot.micUplinkEnabled
                 p.preferBtHfp = snapshot.preferBtHfp
+                p.keepSystemAudioOnSource = snapshot.keepSystemAudioOnSource
                 p.orientationMode = snapshot.orientationMode
                 p.forceIgnoreAppOrient = snapshot.forceIgnoreAppOrient
                 p.remoteLocalRot = snapshot.remoteLocalRot
@@ -4778,6 +5343,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
         remoteAudioStatus = status
         audioPopoverVC?.updateState(prefs: prefs, remoteStatus: status)
         orientPopoverVC?.updateState(prefs: prefs, sourceRotation: status.sourceRotation)
+        refreshSettingsPopover()
         refreshToolbarIcons()
         if newlyTripped {
             showToast("⚠️ Feedback Safety Guard đã tự ngắt loa máy gốc để chống hú âm!", duration: 3.5)
@@ -4812,8 +5378,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     @objc private func onToggleScreenClicked() {
         isScreenOn.toggle()
         ctrlClient?.sendScreenPower(on: isScreenOn)
-        screenPowerBtn?.image = NSImage(systemSymbolName: isScreenOn ? "iphone" : "iphone.slash", accessibilityDescription: nil)
-        showToast(isScreenOn ? "Đã bật màn hình Pixel" : "Đã tắt màn hình Pixel", duration: 1.5)
+        refreshSettingsPopover()
+        showToast(isScreenOn ? "Đã bật màn hình \(device.model)" : "Đã tắt màn hình \(device.model)", duration: 1.5)
     }
 
     @objc private func onToggleFloatClicked() {
@@ -4833,7 +5399,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     @objc private func onPasteClicked() {
         if let str = NSPasteboard.general.string(forType: .string), !str.isEmpty {
             ctrlClient?.sendPasteText(str)
-            showToast("Đã dán vào Pixel", duration: 1.2)
+            showToast("Đã dán vào \(device.model)", duration: 1.2)
         }
     }
 
@@ -4845,7 +5411,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func onScreenshotClicked() {
-        showToast("Đang chụp màn hình Pixel...", duration: 1.5)
+        showToast("Đang chụp màn hình \(device.model)...", duration: 1.5)
         VMFileExplorerController.captureVMScreenshot(adbTarget: adbTarget) { [weak self] result in
             switch result {
             case .success(let url):
@@ -4860,8 +5426,17 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     private func handleDroppedFiles(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         let target = self.adbTarget
-        let apkCount = urls.filter { $0.pathExtension.lowercased() == "apk" }.count
-        showToast(apkCount > 0 ? "Đang cài \(urls.count) tệp..." : "Đang gửi \(urls.count) tệp vào /sdcard/Download/...", duration: 3.0)
+        let apkUrls = urls.filter { $0.pathExtension.lowercased() == "apk" }
+        let regularUrls = urls.filter { $0.pathExtension.lowercased() != "apk" }
+
+        if !regularUrls.isEmpty && apkUrls.isEmpty,
+           let forwarder = onForwardDroppedFilesToContinuity,
+           forwarder(regularUrls, device.ip) {
+            showToast("📥 Đang gửi \(regularUrls.count) tệp qua OmniDrop...", duration: 2.2)
+            return
+        }
+
+        showToast(!apkUrls.isEmpty ? "Đang cài \(urls.count) tệp..." : "Đang gửi \(urls.count) tệp vào /sdcard/Download/...", duration: 3.0)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var okCount = 0
@@ -4875,6 +5450,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                 let res = runCommand(adbPath, args)
                 if res.status == 0 {
                     okCount += 1
+                    if !isAPK {
+                        let remotePath = "/sdcard/Download/\(ContinuityPeer.sanitizeFilename(url.lastPathComponent))"
+                        let escaped = remotePath.replacingOccurrences(of: "'", with: "'\\''")
+                        _ = runCommand(adbPath, ["-s", target, "shell", "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file://\(escaped)'"])
+                    }
                 } else {
                     lastErr = res.output
                 }
@@ -4882,12 +5462,40 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 if okCount == urls.count {
-                    let noun = (apkCount == urls.count) ? "APK" : "tệp"
+                    let noun = (apkUrls.count == urls.count) ? "APK" : "tệp"
                     self.showToast("✓ Đã gửi/cài xong \(okCount) \(noun)", duration: 2.5)
                 } else {
                     let tail = lastErr.split(whereSeparator: \.isNewline).last.map(String.init) ?? lastErr
                     self.showToast("Lỗi gửi tệp (\(okCount)/\(urls.count)): \(tail)", duration: 3.5)
                 }
+            }
+        }
+    }
+
+    private func handleDroppedImage(pngData: Data, width: Int, height: Int) {
+        if let forwarder = onForwardDroppedImageToContinuity,
+           forwarder(pngData, width, height, device.ip) {
+            showToast("🖼 Đã gửi ảnh \(width)×\(height) qua OmniDrop", duration: 2.0)
+            return
+        }
+        let target = self.adbTarget
+        guard !target.isEmpty else { return }
+        showToast("🖼 Đang đẩy ảnh \(width)×\(height) sang \(device.model)...", duration: 2.0)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("omnidrop_\(Int(Date().timeIntervalSince1970)).png")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            do {
+                try pngData.write(to: tmp)
+            } catch {
+                return
+            }
+            let remote = "/sdcard/Pictures/OmniDrop_\(Int(Date().timeIntervalSince1970)).png"
+            let res = runCommand(adbPath, ["-s", target, "push", tmp.path, remote])
+            if res.status == 0 {
+                _ = runCommand(adbPath, ["-s", target, "shell", "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file://\(remote)'"])
+            }
+            DispatchQueue.main.async {
+                self?.showToast(res.status == 0 ? "✓ Đã gửi ảnh vào \(remote)" : "Lỗi gửi ảnh: \(res.output)", duration: 2.4)
             }
         }
     }
@@ -5224,6 +5832,16 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                     self?.handleTransportStats(stats)
                 }
             }
+            client.onHapticReceived = { [weak self] ev in
+                DispatchQueue.main.async {
+                    self?.handleRemoteHaptic(ev)
+                }
+            }
+            client.onDeviceHealthReceived = { [weak self] health in
+                DispatchQueue.main.async {
+                    self?.handleDeviceHealth(health)
+                }
+            }
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else {
@@ -5257,6 +5875,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
                 if mode == .udpWifi {
                     self.sendRttPing()
                 }
+                if let pkg = self.pendingLaunchPackage, !pkg.isEmpty {
+                    client.sendLaunchPackage(pkg, notifKey: self.pendingLaunchNotifKey)
+                    self.pendingLaunchPackage = nil
+                    self.pendingLaunchNotifKey = nil
+                }
                 self.onControlReady?()
             }
         }
@@ -5265,13 +5888,15 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate {
     private func shutdown() {
         guard !didNotifyClose else { return }
         didNotifyClose = true
+        toolbarAutoHideTimer?.invalidate()
+        toolbarAutoHideTimer = nil
         keepaliveTimer?.invalidate()
         keepaliveTimer = nil
         rttPingTimer?.invalidate()
         rttPingTimer = nil
         audioPopover?.performClose(nil)
         orientPopover?.performClose(nil)
-        transportPopover?.performClose(nil)
+        settingsPopover?.performClose(nil)
 
         micRecorder?.stop()
         micRecorder = nil

@@ -20,6 +20,7 @@ public class BootReceiver extends BroadcastReceiver {
         if (ACTION_TEST_SELF_HEAL.equals(action)) {
             final Context appCtx = context.getApplicationContext();
             final PendingResult pending = goAsync();
+            AdbAutoEnabler.suppressAutoWatchForMs(10_000L);
             new Thread(() -> {
                 try {
                     Log.i(AdbAutoEnabler.TAG, "SELF_HEAL_START");
@@ -46,6 +47,9 @@ public class BootReceiver extends BroadcastReceiver {
                 || ACTION_ENABLE.equals(action)) {
             AdbAutoEnabler.tryEnableIfWifi(context);
             AdbAutoEnabler.scheduleAllJobs(context);
+            if (!Intent.ACTION_LOCKED_BOOT_COMPLETED.equals(action) && AdbAutoEnabler.isUserUnlocked(context)) {
+                AgentDaemonService.ensureStarted(context);
+            }
         }
     }
 }

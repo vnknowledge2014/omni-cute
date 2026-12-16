@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="local.mike.pixel3controller"
-    android:versionCode="6"
-    android:versionName="5.0">
+    android:versionCode="7"
+    android:versionName="6.0">
 
     <uses-sdk
         android:minSdkVersion="26"
@@ -17,11 +17,14 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <application
         android:allowBackup="false"
         android:icon="@drawable/ic_launcher"
-        android:label="Pixel Mirror"
+        android:label="Omni-Cute"
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="true">
 
@@ -48,10 +51,14 @@
             android:theme="@style/MirrorTheme"
             android:windowSoftInputMode="adjustResize|stateHidden" />
 
+        <receiver
+            android:name=".NotifActionReceiver"
+            android:exported="false" />
+
         <activity
             android:name=".ShareReceiveActivity"
             android:exported="true"
-            android:label="Gửi sang Pixel Mirror / VM"
+            android:label="OmniDrop (Gửi sang máy khác / PC)"
             android:theme="@style/AppTheme">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

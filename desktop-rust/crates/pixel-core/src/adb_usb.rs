@@ -891,7 +891,7 @@ mod tests {
 
         let pseq = cc.send_ping();
         assert_eq!(pong_rx.recv_timeout(Duration::from_secs(2)).unwrap(), pseq);
-        cc.send_audio_config(1, 2, 35, true, true, true, false);
+        cc.send_audio_config(1, 2, 35, true, true, true, false, false);
         std::thread::sleep(Duration::from_millis(50));
         cc.send_stop_and_close();
 

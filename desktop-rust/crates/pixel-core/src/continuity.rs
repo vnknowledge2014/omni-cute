@@ -16,9 +16,27 @@ pub const MAGIC_OKAY: u32 = 0x4F4B_4159; // "OKAY"
 pub const KIND_CLIP_TEXT: u8 = 1;
 pub const KIND_FILE_PUSH: u8 = 2;
 pub const KIND_PING: u8 = 3;
+pub const KIND_CLIP_IMAGE: u8 = 4;
+pub const KIND_URL_HANDOFF: u8 = 5;
+pub const KIND_NOTIF_POST: u8 = 6;
+pub const KIND_NOTIF_REMOVE: u8 = 7;
+pub const KIND_NOTIF_ACTION: u8 = 8;
+pub const KIND_GPS_FIX: u8 = 9;
+pub const KIND_HAPTIC_EVENT: u8 = 10;
+
+pub const MAX_CLIP_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
+pub const MAX_NOTIF_ICON_BYTES: u64 = 131_072;
 
 const PEER_TTL_MS: u128 = 15_000;
 const BEACON_INTERVAL_MS: u64 = 3_000;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_png_mime() -> String {
+    "image/png".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerInfo {
@@ -28,18 +46,132 @@ pub struct PeerInfo {
     pub ip: String,
     #[serde(rename = "tcpPort")]
     pub tcp_port: u16,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default, rename = "adbPort")]
+    pub adb_port: u16,
     #[serde(skip)]
     pub last_seen_ms: u128,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationPayload {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default, rename = "notifKey")]
+    pub notif_key: String,
+    #[serde(default)]
+    pub pkg: String,
+    #[serde(default, rename = "appName")]
+    pub app_name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, rename = "subText")]
+    pub sub_text: String,
+    #[serde(default, rename = "postTime")]
+    pub post_time: u64,
+    #[serde(default, rename = "canReply")]
+    pub can_reply: bool,
+    #[serde(default)]
+    pub otp: String,
+    #[serde(default = "default_true")]
+    pub vibrate: bool,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default, rename = "adbHost")]
+    pub adb_host: String,
+    #[serde(default, rename = "adbPort")]
+    pub adb_port: u16,
+    #[serde(skip)]
+    pub icon_png: Vec<u8>,
+    #[serde(skip)]
+    pub from_name: String,
+    #[serde(skip)]
+    pub from_ip: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpsFix {
+    #[serde(default)]
+    pub lat: f64,
+    #[serde(default)]
+    pub lon: f64,
+    #[serde(default)]
+    pub alt: f64,
+    #[serde(default)]
+    pub acc: f32,
+    #[serde(default)]
+    pub speed: f32,
+    #[serde(default)]
+    pub bearing: f32,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContinuityHaptic {
+    #[serde(default)]
+    pub kind: u8,
+    #[serde(default, rename = "durationMs", alias = "duration_ms")]
+    pub duration_ms: u16,
+    #[serde(default)]
+    pub intensity: u8,
 }
 
 #[derive(Debug, Clone)]
 pub enum ContinuityEvent {
     PeersChanged(Vec<PeerInfo>),
-    ClipboardReceived { from_name: String, text: String },
-    FileReceived { from_name: String, path: PathBuf, size: u64 },
+    ClipboardReceived {
+        from_name: String,
+        text: String,
+    },
+    FileReceived {
+        from_name: String,
+        path: PathBuf,
+        size: u64,
+    },
+    ImageClipboardReceived {
+        from_name: String,
+        mime: String,
+        width: u32,
+        height: u32,
+        png_bytes: Vec<u8>,
+    },
+    UrlHandoffReceived {
+        from_name: String,
+        url: String,
+        title: String,
+        auto_open: bool,
+    },
+    NotifPosted(NotificationPayload),
+    NotifRemoved {
+        from_name: String,
+        notif_key: String,
+    },
+    NotifActionReceived {
+        from_name: String,
+        notif_key: String,
+        pkg: String,
+        action: String,
+        reply_text: String,
+    },
+    GpsFixReceived {
+        from_name: String,
+        fix: GpsFix,
+    },
+    HapticReceived {
+        from_name: String,
+        haptic: ContinuityHaptic,
+    },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 #[allow(dead_code)]
 struct FrameMeta {
     #[serde(default)]
@@ -50,6 +182,22 @@ struct FrameMeta {
     os: String,
     #[serde(default)]
     filename: Option<String>,
+    #[serde(default = "default_png_mime")]
+    mime: String,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
+    #[serde(default)]
+    title: String,
+    #[serde(default, rename = "autoOpen", alias = "auto_open")]
+    auto_open: bool,
+    #[serde(default, rename = "notifKey")]
+    notif_key: String,
+    #[serde(default)]
+    pkg: String,
+    #[serde(default)]
+    action: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -60,6 +208,10 @@ struct BeaconPacket {
     os: String,
     #[serde(rename = "tcpPort")]
     tcp_port: u16,
+    #[serde(default)]
+    role: String,
+    #[serde(default, rename = "adbPort")]
+    adb_port: u16,
 }
 
 pub struct ContinuityPeer {
@@ -74,6 +226,7 @@ pub struct ContinuityPeer {
     peers: Arc<Mutex<HashMap<String, PeerInfo>>>,
     hint_ips: Arc<Mutex<HashSet<String>>>,
     last_clip: Arc<Mutex<String>>,
+    last_image_hash: Arc<Mutex<u64>>,
     udp_tx: Option<Arc<UdpSocket>>,
     on_event: Arc<dyn Fn(ContinuityEvent) + Send + Sync>,
 }
@@ -93,7 +246,7 @@ impl ContinuityPeer {
         let base = dirs::download_dir()
             .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("PixelDrop")
+        base.join("OmniDrop")
     }
 
     pub fn start(
@@ -119,6 +272,7 @@ impl ContinuityPeer {
         let peers: Arc<Mutex<HashMap<String, PeerInfo>>> = Arc::new(Mutex::new(HashMap::new()));
         let hint_ips: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let last_clip = Arc::new(Mutex::new(String::new()));
+        let last_image_hash = Arc::new(Mutex::new(0u64));
 
         let self_os = Self::default_os_name().to_string();
 
@@ -126,6 +280,7 @@ impl ContinuityPeer {
         {
             let run = Arc::clone(&running);
             let lc = Arc::clone(&last_clip);
+            let lih = Arc::clone(&last_image_hash);
             let dl = download_dir.clone();
             let ev_cb = Arc::clone(&on_event);
             let _ = tcp_listener.set_nonblocking(false);
@@ -138,10 +293,11 @@ impl ContinuityPeer {
                             Ok((stream, _)) => {
                                 let _ = stream.set_nonblocking(false);
                                 let lc2 = Arc::clone(&lc);
+                                let lih2 = Arc::clone(&lih);
                                 let dl2 = dl.clone();
                                 let cb2 = Arc::clone(&ev_cb);
                                 std::thread::spawn(move || {
-                                    let _ = handle_incoming_tcp(stream, &lc2, &dl2, &*cb2);
+                                    let _ = handle_incoming_tcp(stream, &lc2, &lih2, &dl2, &*cb2);
                                 });
                             }
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -186,11 +342,19 @@ impl ContinuityPeer {
                                             os: if beacon.os.is_empty() { "unknown".into() } else { beacon.os },
                                             ip,
                                             tcp_port: beacon.tcp_port,
+                                            role: beacon.role,
+                                            adb_port: beacon.adb_port,
                                             last_seen_ms: now,
                                         };
                                         let changed = match prev {
                                             None => true,
-                                            Some(p) => p.ip != next.ip || p.tcp_port != next.tcp_port || p.name != next.name,
+                                            Some(p) => {
+                                                p.ip != next.ip
+                                                    || p.tcp_port != next.tcp_port
+                                                    || p.name != next.name
+                                                    || p.role != next.role
+                                                    || p.adb_port != next.adb_port
+                                            }
                                         };
                                         guard.insert(beacon.id, next);
                                         let snapshot = if changed { Some(sorted_peers(&guard)) } else { None };
@@ -250,6 +414,7 @@ impl ContinuityPeer {
             peers,
             hint_ips,
             last_clip,
+            last_image_hash,
             udp_tx: Some(udp_tx),
             on_event,
         })
@@ -304,6 +469,8 @@ impl ContinuityPeer {
                     os,
                     ip,
                     tcp_port,
+                    role: String::new(),
+                    adb_port: 0,
                     last_seen_ms: now_ms(),
                 },
             );
@@ -400,6 +567,212 @@ impl ContinuityPeer {
         )
     }
 
+    pub fn broadcast_image_clipboard(&self, png_bytes: &[u8], width: u32, height: u32) {
+        if !self.running.load(Ordering::Relaxed)
+            || png_bytes.is_empty()
+            || (png_bytes.len() as u64) > MAX_CLIP_IMAGE_BYTES
+        {
+            return;
+        }
+        let h = fnv1a64(png_bytes);
+        {
+            let mut lh = self.last_image_hash.lock().unwrap();
+            if *lh == h {
+                return;
+            }
+            *lh = h;
+        }
+        let peers = self.get_peers();
+        for p in peers {
+            let sid = self.self_id.clone();
+            let sname = self.self_name.clone();
+            let sos = self.self_os.clone();
+            let data = png_bytes.to_vec();
+            std::thread::spawn(move || {
+                let meta = serde_json::json!({
+                    "id": sid,
+                    "name": sname,
+                    "os": sos,
+                    "mime": "image/png",
+                    "width": width,
+                    "height": height,
+                });
+                let _ = send_frame_json(&p.ip, p.tcp_port, KIND_CLIP_IMAGE, &meta, data.len() as u64, &mut &data[..]);
+            });
+        }
+    }
+
+    pub fn send_image_clipboard(
+        &self,
+        ip: &str,
+        port: u16,
+        png_bytes: &[u8],
+        width: u32,
+        height: u32,
+    ) -> io::Result<()> {
+        if png_bytes.is_empty() || (png_bytes.len() as u64) > MAX_CLIP_IMAGE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PNG image clipboard empty or exceeds 12MB limit",
+            ));
+        }
+        *self.last_image_hash.lock().unwrap() = fnv1a64(png_bytes);
+        let meta = serde_json::json!({
+            "id": self.self_id,
+            "name": self.self_name,
+            "os": self.self_os,
+            "mime": "image/png",
+            "width": width,
+            "height": height,
+        });
+        send_frame_json(ip, port, KIND_CLIP_IMAGE, &meta, png_bytes.len() as u64, &mut &png_bytes[..])
+    }
+
+    pub fn record_local_image_hash(&self, png_bytes: &[u8]) {
+        if !png_bytes.is_empty() {
+            *self.last_image_hash.lock().unwrap() = fnv1a64(png_bytes);
+        }
+    }
+
+    pub fn send_url_handoff(
+        &self,
+        ip: &str,
+        port: u16,
+        url: &str,
+        title: &str,
+        auto_open: bool,
+    ) -> io::Result<()> {
+        let bytes = url.as_bytes();
+        let meta = serde_json::json!({
+            "id": self.self_id,
+            "name": self.self_name,
+            "os": self.self_os,
+            "title": title,
+            "autoOpen": auto_open,
+        });
+        send_frame_json(ip, port, KIND_URL_HANDOFF, &meta, bytes.len() as u64, &mut &bytes[..])
+    }
+
+    pub fn send_notif_post(&self, ip: &str, port: u16, notif: &NotificationPayload) -> io::Result<()> {
+        let mut n = notif.clone();
+        if n.id.is_empty() {
+            n.id = self.self_id.clone();
+        }
+        if n.name.is_empty() {
+            n.name = self.self_name.clone();
+        }
+        if n.os.is_empty() {
+            n.os = self.self_os.clone();
+        }
+        let meta = serde_json::to_value(&n)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let icon = n.icon_png.as_slice();
+        send_frame_json(ip, port, KIND_NOTIF_POST, &meta, icon.len() as u64, &mut &icon[..])
+    }
+
+    pub fn send_notif_remove(&self, ip: &str, port: u16, notif_key: &str) -> io::Result<()> {
+        let meta = serde_json::json!({
+            "id": self.self_id,
+            "name": self.self_name,
+            "os": self.self_os,
+            "notifKey": notif_key,
+        });
+        send_frame_json(ip, port, KIND_NOTIF_REMOVE, &meta, 0, &mut io::empty())
+    }
+
+    pub fn broadcast_notif_remove(&self, notif_key: &str) {
+        if !self.running.load(Ordering::Relaxed) || notif_key.is_empty() {
+            return;
+        }
+        for p in self.get_peers() {
+            let sid = self.self_id.clone();
+            let sname = self.self_name.clone();
+            let sos = self.self_os.clone();
+            let key = notif_key.to_string();
+            std::thread::spawn(move || {
+                let meta = serde_json::json!({
+                    "id": sid,
+                    "name": sname,
+                    "os": sos,
+                    "notifKey": key,
+                });
+                let _ = send_frame_json(&p.ip, p.tcp_port, KIND_NOTIF_REMOVE, &meta, 0, &mut io::empty());
+            });
+        }
+    }
+
+    pub fn send_notif_action(
+        &self,
+        ip: &str,
+        port: u16,
+        notif_key: &str,
+        pkg: &str,
+        action: &str,
+        reply_text: Option<&str>,
+    ) -> io::Result<()> {
+        let meta = serde_json::json!({
+            "id": self.self_id,
+            "name": self.self_name,
+            "os": self.self_os,
+            "notifKey": notif_key,
+            "pkg": pkg,
+            "action": action,
+        });
+        let payload = reply_text.unwrap_or("").as_bytes();
+        send_frame_json(
+            ip,
+            port,
+            KIND_NOTIF_ACTION,
+            &meta,
+            payload.len() as u64,
+            &mut &payload[..],
+        )
+    }
+
+    pub fn send_gps_fix(&self, ip: &str, port: u16, fix: GpsFix) -> io::Result<()> {
+        let meta = serde_json::json!({
+            "id": self.self_id,
+            "name": self.self_name,
+            "os": self.self_os,
+            "lat": fix.lat,
+            "lon": fix.lon,
+            "alt": fix.alt,
+            "acc": fix.acc,
+            "speed": fix.speed,
+            "bearing": fix.bearing,
+            "enabled": fix.enabled,
+        });
+        send_frame_json(ip, port, KIND_GPS_FIX, &meta, 0, &mut io::empty())
+    }
+
+    pub fn send_haptic_event(
+        &self,
+        ip: &str,
+        port: u16,
+        kind: u8,
+        duration_ms: u16,
+        intensity: u8,
+    ) -> io::Result<()> {
+        let meta = serde_json::json!({
+            "id": self.self_id,
+            "name": self.self_name,
+            "os": self.self_os,
+            "kind": kind,
+            "durationMs": duration_ms,
+            "intensity": intensity,
+        });
+        send_frame_json(ip, port, KIND_HAPTIC_EVENT, &meta, 0, &mut io::empty())
+    }
+
+    pub fn send_ping(&self, ip: &str, port: u16) -> io::Result<()> {
+        let meta = serde_json::json!({
+            "id": self.self_id,
+            "name": self.self_name,
+            "os": self.self_os,
+        });
+        send_frame_json(ip, port, KIND_PING, &meta, 0, &mut io::empty())
+    }
+
     pub fn download_dir(&self) -> &Path {
         &self.download_dir
     }
@@ -426,14 +799,6 @@ pub fn send_frame_raw(
     data_len: u64,
     reader: &mut dyn Read,
 ) -> io::Result<()> {
-    let addr: SocketAddr = format!("{ip}:{port}")
-        .parse()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("Bad peer addr: {e}")))?;
-    let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(4))?;
-    let _ = sock.set_nodelay(true);
-    let _ = sock.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = sock.set_write_timeout(Some(Duration::from_secs(30)));
-
     let mut meta_obj = serde_json::json!({
         "id": self_id,
         "name": self_name,
@@ -442,6 +807,25 @@ pub fn send_frame_raw(
     if let Some(f) = filename {
         meta_obj["filename"] = serde_json::Value::String(f.to_string());
     }
+    send_frame_json(ip, port, kind, &meta_obj, data_len, reader)
+}
+
+pub fn send_frame_json(
+    ip: &str,
+    port: u16,
+    kind: u8,
+    meta_obj: &serde_json::Value,
+    data_len: u64,
+    reader: &mut dyn Read,
+) -> io::Result<()> {
+    let addr: SocketAddr = format!("{ip}:{port}")
+        .parse()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("Bad peer addr: {e}")))?;
+    let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(4))?;
+    let _ = sock.set_nodelay(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(30)));
+
     let meta_bytes = meta_obj.to_string().into_bytes();
 
     let mut hdr = Vec::with_capacity(9 + meta_bytes.len() + 8);
@@ -480,6 +864,7 @@ pub fn send_frame_raw(
 fn handle_incoming_tcp(
     mut stream: TcpStream,
     last_clip: &Mutex<String>,
+    last_image_hash: &Mutex<u64>,
     download_dir: &Path,
     on_event: &(dyn Fn(ContinuityEvent) + Send + Sync),
 ) -> io::Result<()> {
@@ -501,13 +886,12 @@ fn handle_incoming_tcp(
     if meta_len > 0 {
         stream.read_exact(&mut meta_bytes)?;
     }
-    let meta: FrameMeta = serde_json::from_slice(&meta_bytes).unwrap_or(FrameMeta {
-        id: String::new(),
-        name: peer_ip.clone(),
-        os: String::new(),
-        filename: None,
-    });
-    let from_name = if meta.name.is_empty() { peer_ip } else { meta.name };
+    let meta: FrameMeta = serde_json::from_slice(&meta_bytes).unwrap_or_default();
+    let from_name = if meta.name.is_empty() {
+        peer_ip.clone()
+    } else {
+        meta.name.clone()
+    };
 
     let mut len_bytes = [0u8; 8];
     stream.read_exact(&mut len_bytes)?;
@@ -558,11 +942,127 @@ fn handle_incoming_tcp(
             path: dst_path,
             size: data_len,
         });
+    } else if kind == KIND_CLIP_IMAGE {
+        if data_len > 0 && data_len <= MAX_CLIP_IMAGE_BYTES {
+            let mut body = vec![0u8; data_len as usize];
+            stream.read_exact(&mut body)?;
+            let h = fnv1a64(&body);
+            let emit = {
+                let mut lh = last_image_hash.lock().unwrap();
+                if *lh != h {
+                    *lh = h;
+                    true
+                } else {
+                    false
+                }
+            };
+            if emit {
+                on_event(ContinuityEvent::ImageClipboardReceived {
+                    from_name,
+                    mime: if meta.mime.is_empty() {
+                        "image/png".to_string()
+                    } else {
+                        meta.mime
+                    },
+                    width: meta.width,
+                    height: meta.height,
+                    png_bytes: body,
+                });
+            }
+        }
+    } else if kind == KIND_URL_HANDOFF {
+        if data_len <= 65_536 {
+            let mut body = vec![0u8; data_len as usize];
+            if !body.is_empty() {
+                stream.read_exact(&mut body)?;
+            }
+            let url = String::from_utf8_lossy(&body).trim().to_string();
+            if !url.is_empty() {
+                on_event(ContinuityEvent::UrlHandoffReceived {
+                    from_name,
+                    url,
+                    title: meta.title,
+                    auto_open: meta.auto_open,
+                });
+            }
+        }
+    } else if kind == KIND_NOTIF_POST {
+        let mut notif: NotificationPayload = serde_json::from_slice(&meta_bytes).unwrap_or_default();
+        notif.from_name = from_name;
+        notif.from_ip = peer_ip;
+        if data_len > 0 && data_len <= MAX_NOTIF_ICON_BYTES {
+            let mut icon = vec![0u8; data_len as usize];
+            stream.read_exact(&mut icon)?;
+            notif.icon_png = icon;
+        } else if data_len > 0 {
+            drain_stream(&mut stream, data_len.min(1_048_576))?;
+        }
+        on_event(ContinuityEvent::NotifPosted(notif));
+    } else if kind == KIND_NOTIF_REMOVE {
+        if data_len > 0 && data_len <= 65_536 {
+            drain_stream(&mut stream, data_len)?;
+        }
+        if !meta.notif_key.is_empty() {
+            on_event(ContinuityEvent::NotifRemoved {
+                from_name,
+                notif_key: meta.notif_key,
+            });
+        }
+    } else if kind == KIND_NOTIF_ACTION {
+        let mut reply_text = String::new();
+        if data_len > 0 && data_len <= 65_536 {
+            let mut body = vec![0u8; data_len as usize];
+            stream.read_exact(&mut body)?;
+            reply_text = String::from_utf8_lossy(&body).to_string();
+        }
+        on_event(ContinuityEvent::NotifActionReceived {
+            from_name,
+            notif_key: meta.notif_key,
+            pkg: meta.pkg,
+            action: meta.action,
+            reply_text,
+        });
+    } else if kind == KIND_GPS_FIX {
+        if data_len > 0 && data_len <= 65_536 {
+            drain_stream(&mut stream, data_len)?;
+        }
+        let fix: GpsFix = serde_json::from_slice(&meta_bytes).unwrap_or_default();
+        on_event(ContinuityEvent::GpsFixReceived { from_name, fix });
+    } else if kind == KIND_HAPTIC_EVENT {
+        if data_len > 0 && data_len <= 65_536 {
+            drain_stream(&mut stream, data_len)?;
+        }
+        let haptic: ContinuityHaptic = serde_json::from_slice(&meta_bytes).unwrap_or_default();
+        on_event(ContinuityEvent::HapticReceived { from_name, haptic });
+    } else if data_len > 0 && data_len <= 65_536 {
+        drain_stream(&mut stream, data_len)?;
     }
 
     stream.write_all(&MAGIC_OKAY.to_be_bytes())?;
     stream.flush()?;
     Ok(())
+}
+
+fn drain_stream(stream: &mut TcpStream, mut rem: u64) -> io::Result<()> {
+    let mut buf = [0u8; 4096];
+    while rem > 0 {
+        let take = buf.len().min(rem as usize);
+        let n = stream.read(&mut buf[..take])?;
+        if n == 0 {
+            break;
+        }
+        rem -= n as u64;
+    }
+    Ok(())
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 fn send_beacon(
@@ -575,11 +1075,13 @@ fn send_beacon(
     hints: &Mutex<HashSet<String>>,
 ) {
     let pkt = BeaconPacket {
-        v: 1,
+        v: 2,
         id: sid.to_string(),
         name: sname.to_string(),
         os: sos.to_string(),
         tcp_port,
+        role: "desktop".to_string(),
+        adb_port: 0,
     };
     let Ok(bytes) = serde_json::to_vec(&pkt) else {
         return;
@@ -753,7 +1255,7 @@ mod tests {
                 ContinuityEvent::FileReceived { from_name, path, size } => {
                     let _ = tx_file.send((from_name, path, size));
                 }
-                ContinuityEvent::PeersChanged(_) => {}
+                _ => {}
             }),
         )
         .unwrap();
@@ -789,6 +1291,204 @@ mod tests {
         assert_eq!(size, payload.len() as u64);
         assert_eq!(path.file_name().unwrap().to_str().unwrap(), "photo.png");
         assert_eq!(std::fs::read(&path).unwrap(), payload);
+
+        peer_a.stop();
+        peer_b.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn continuity_pxdr_v2_all_kinds_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("pxdr-v2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (tx, rx) = mpsc::channel::<ContinuityEvent>();
+
+        let peer_b = ContinuityPeer::start(
+            "node_b_v2".into(),
+            "DesktopB".into(),
+            0,
+            0,
+            tmp.clone(),
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        )
+        .unwrap();
+
+        let peer_a = ContinuityPeer::start(
+            "node_a_v2".into(),
+            "AgentPhone".into(),
+            0,
+            0,
+            tmp.join("a"),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+
+        let b_port = peer_b.bound_tcp_port();
+
+        // Verify beacon camelCase JSON schema
+        let beacon_json = serde_json::to_string(&BeaconPacket {
+            v: 2,
+            id: "agent-1".into(),
+            name: "AndroidPhone".into(),
+            os: "android".into(),
+            tcp_port: 5567,
+            role: "agent".into(),
+            adb_port: 5555,
+        })
+        .unwrap();
+        assert!(beacon_json.contains("\"tcpPort\":5567"));
+        assert!(beacon_json.contains("\"adbPort\":5555"));
+        assert!(beacon_json.contains("\"role\":\"agent\""));
+
+        // 1. KIND_PING
+        peer_a.send_ping("127.0.0.1", b_port).unwrap();
+
+        // 2. KIND_CLIP_IMAGE
+        let fake_png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        peer_a.send_image_clipboard("127.0.0.1", b_port, &fake_png, 128, 64).unwrap();
+        // Loop guard: identical image sent again should be deduplicated on peer_b
+        peer_a.send_image_clipboard("127.0.0.1", b_port, &fake_png, 128, 64).unwrap();
+
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            ContinuityEvent::ImageClipboardReceived { from_name, mime, width, height, png_bytes } => {
+                assert_eq!(from_name, "AgentPhone");
+                assert_eq!(mime, "image/png");
+                assert_eq!(width, 128);
+                assert_eq!(height, 64);
+                assert_eq!(png_bytes, fake_png);
+            }
+            other => panic!("Expected ImageClipboardReceived, got {other:?}"),
+        }
+
+        // 3. KIND_URL_HANDOFF (plus snake_case alias check)
+        peer_a
+            .send_url_handoff("127.0.0.1", b_port, "https://example.org/docs", "Docs", true)
+            .unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            ContinuityEvent::UrlHandoffReceived { from_name, url, title, auto_open } => {
+                assert_eq!(from_name, "AgentPhone");
+                assert_eq!(url, "https://example.org/docs");
+                assert_eq!(title, "Docs");
+                assert!(auto_open);
+            }
+            other => panic!("Expected UrlHandoffReceived, got {other:?}"),
+        }
+        let alias_meta: FrameMeta = serde_json::from_str(r#"{"title":"Alias","auto_open":true}"#).unwrap();
+        assert!(alias_meta.auto_open);
+
+        // 4. KIND_NOTIF_POST (with camelCase fields & 48x48 PNG icon bytes)
+        let notif = NotificationPayload {
+            notif_key: "0|com.msg|101".into(),
+            pkg: "com.msg".into(),
+            app_name: "Messages".into(),
+            title: "OTP Verification".into(),
+            text: "Your code is 482910".into(),
+            sub_text: "SMS".into(),
+            post_time: 1_700_000_123_000,
+            can_reply: true,
+            otp: "482910".into(),
+            vibrate: true,
+            category: "msg".into(),
+            adb_host: "192.0.2.77".into(),
+            adb_port: 5555,
+            icon_png: fake_png.clone(),
+            ..Default::default()
+        };
+        let serialized_notif = serde_json::to_string(&notif).unwrap();
+        for key in ["notifKey", "appName", "subText", "postTime", "canReply", "adbHost", "adbPort"] {
+            assert!(serialized_notif.contains(key), "missing camelCase key {key} in {serialized_notif}");
+        }
+        peer_a.send_notif_post("127.0.0.1", b_port, &notif).unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            ContinuityEvent::NotifPosted(got) => {
+                assert_eq!(got.from_name, "AgentPhone");
+                assert_eq!(got.notif_key, "0|com.msg|101");
+                assert_eq!(got.pkg, "com.msg");
+                assert_eq!(got.app_name, "Messages");
+                assert_eq!(got.sub_text, "SMS");
+                assert_eq!(got.post_time, 1_700_000_123_000);
+                assert!(got.can_reply);
+                assert_eq!(got.otp, "482910");
+                assert_eq!(got.adb_host, "192.0.2.77");
+                assert_eq!(got.adb_port, 5555);
+                assert_eq!(got.icon_png, fake_png);
+            }
+            other => panic!("Expected NotifPosted, got {other:?}"),
+        }
+
+        // 5. KIND_NOTIF_REMOVE
+        peer_a.send_notif_remove("127.0.0.1", b_port, "0|com.msg|101").unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            ContinuityEvent::NotifRemoved { from_name, notif_key } => {
+                assert_eq!(from_name, "AgentPhone");
+                assert_eq!(notif_key, "0|com.msg|101");
+            }
+            other => panic!("Expected NotifRemoved, got {other:?}"),
+        }
+
+        // 6. KIND_NOTIF_ACTION ("reply" and "open")
+        peer_a
+            .send_notif_action("127.0.0.1", b_port, "0|com.msg|101", "com.msg", "reply", Some("Đang tới nhé!"))
+            .unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            ContinuityEvent::NotifActionReceived { from_name, notif_key, pkg, action, reply_text } => {
+                assert_eq!(from_name, "AgentPhone");
+                assert_eq!(notif_key, "0|com.msg|101");
+                assert_eq!(pkg, "com.msg");
+                assert_eq!(action, "reply");
+                assert_eq!(reply_text, "Đang tới nhé!");
+            }
+            other => panic!("Expected NotifActionReceived, got {other:?}"),
+        }
+
+        peer_a
+            .send_notif_action("127.0.0.1", b_port, "0|com.msg|101", "com.msg", "open", None)
+            .unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            ContinuityEvent::NotifActionReceived { action, reply_text, .. } => {
+                assert_eq!(action, "open");
+                assert!(reply_text.is_empty());
+            }
+            other => panic!("Expected NotifActionReceived(open), got {other:?}"),
+        }
+
+        // 7. KIND_GPS_FIX
+        let fix = GpsFix {
+            lat: 10.776889,
+            lon: 106.700806,
+            alt: 12.5,
+            acc: 4.5,
+            speed: 1.2,
+            bearing: 180.0,
+            enabled: true,
+        };
+        peer_a.send_gps_fix("127.0.0.1", b_port, fix).unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            ContinuityEvent::GpsFixReceived { from_name, fix: got } => {
+                assert_eq!(from_name, "AgentPhone");
+                assert!((got.lat - 10.776889).abs() < 1e-6);
+                assert!((got.lon - 106.700806).abs() < 1e-6);
+                assert!(got.enabled);
+            }
+            other => panic!("Expected GpsFixReceived, got {other:?}"),
+        }
+
+        // 8. KIND_HAPTIC_EVENT
+        peer_a.send_haptic_event("127.0.0.1", b_port, 2, 40, 200).unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            ContinuityEvent::HapticReceived { from_name, haptic } => {
+                assert_eq!(from_name, "AgentPhone");
+                assert_eq!(haptic.kind, 2);
+                assert_eq!(haptic.duration_ms, 40);
+                assert_eq!(haptic.intensity, 200);
+            }
+            other => panic!("Expected HapticReceived, got {other:?}"),
+        }
+
+        // Confirm duplicate image was filtered and no stray events remain
+        assert!(rx.try_recv().is_err());
 
         peer_a.stop();
         peer_b.stop();

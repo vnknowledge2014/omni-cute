@@ -1,70 +1,510 @@
 package local.mike.autowirelessadb;
 
+import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ComponentName;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.text.InputType;
+import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
-public class MainActivity extends Activity {
-    private TextView statusView;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Omni Agent dark status dashboard:
+ * - Auto Wireless ADB & JobScheduler state + Self-Heal test
+ * - NotifBridgeService listener state + settings shortcut
+ * - MockLocationEngine state + Developer Options & permission shortcuts
+ * - Live PXDR v2 :5567 peer table + hint IPs + daemon restart + clipboard push
+ */
+public class MainActivity extends Activity implements AgentDaemonService.StatusListener {
+    private static final int REQ_PERMS = 6001;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private TextView headerSubView;
+    private TextView adbStatusView;
+    private TextView adbCommandHintView;
+    private TextView notifStatusView;
+    private TextView gpsStatusView;
+    private TextView pxdrStatusView;
+    private TextView peersListView;
+    private volatile String selfHealMessage = "";
+
+    private final Runnable uiTicker = new Runnable() {
+        @Override
+        public void run() {
+            refreshStatusText();
+            mainHandler.postDelayed(this, 2000L);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        int pad = dp(16);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(0xFF0F1117);
+        scroll.setFillViewport(true);
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) (24 * getResources().getDisplayMetrics().density);
-        root.setPadding(pad, pad, pad, pad);
+        root.setPadding(pad, dp(20), pad, dp(28));
 
+        // Header
         TextView title = new TextView(this);
-        title.setText("Auto Wireless ADB");
-        title.setTextSize(22);
+        title.setText("Omni Agent  v6.0");
+        title.setTextColor(0xFFE6EDF3);
+        title.setTextSize(24);
         title.setTypeface(null, Typeface.BOLD);
-
-        statusView = new TextView(this);
-        statusView.setTextSize(15);
-        statusView.setPadding(0, pad / 2, 0, pad / 2);
-
-        Button btn = new Button(this);
-        btn.setText("Enable Wireless ADB & Schedule Jobs");
-        btn.setOnClickListener(v -> applyAndRefresh());
-
         root.addView(title);
-        root.addView(statusView);
-        root.addView(btn);
-        setContentView(root);
 
-        applyAndRefresh();
+        headerSubView = new TextView(this);
+        headerSubView.setTextColor(0xFF38BDF8);
+        headerSubView.setTextSize(13);
+        headerSubView.setPadding(0, dp(4), 0, dp(14));
+        root.addView(headerSubView);
+
+        // Card 1: Auto Wireless ADB
+        LinearLayout adbCard = makeCard();
+        adbCard.addView(makeSectionTitle("Auto Wireless ADB"));
+        adbStatusView = makeBodyText();
+        adbCard.addView(adbStatusView);
+
+        adbCommandHintView = new TextView(this);
+        adbCommandHintView.setTextColor(0xFFFBBF24);
+        adbCommandHintView.setTextSize(12);
+        adbCommandHintView.setTypeface(Typeface.MONOSPACE);
+        adbCommandHintView.setTextIsSelectable(true);
+        adbCommandHintView.setPadding(0, dp(4), 0, dp(8));
+        adbCommandHintView.setText("adb shell pm grant " + getPackageName() + " android.permission.WRITE_SECURE_SETTINGS");
+        adbCard.addView(adbCommandHintView);
+
+        adbCard.addView(makeActionButton("Enable ADB & Schedule Jobs", 0xFF2563EB, v -> applyAndRefresh()));
+        adbCard.addView(makeActionButton("Test Self-Heal (ADB Cycle)", 0xFF1E293B, v -> runSelfHealTest()));
+        root.addView(adbCard);
+
+        // Card 2: Notification Mirroring
+        LinearLayout notifCard = makeCard();
+        notifCard.addView(makeSectionTitle("Notification Mirroring"));
+        notifStatusView = makeBodyText();
+        notifCard.addView(notifStatusView);
+        notifCard.addView(makeActionButton("Open Notification Access Settings", 0xFF0EA5E9, v -> openNotificationAccessSettings()));
+        root.addView(notifCard);
+
+        // Card 3: Mock GPS Injection
+        LinearLayout gpsCard = makeCard();
+        gpsCard.addView(makeSectionTitle("Mock GPS Injection"));
+        gpsStatusView = makeBodyText();
+        gpsCard.addView(gpsStatusView);
+        gpsCard.addView(makeActionButton("Grant Location / Notification Permissions", 0xFF1E293B, v -> requestRuntimePermissions()));
+        gpsCard.addView(makeActionButton("Open Developer Options (Select Mock App)", 0xFF1E293B, v -> openDeveloperSettings()));
+        gpsCard.addView(makeActionButton("Stop Mock GPS", 0xFF7F1D1D, v -> {
+            MockLocationEngine gps = AgentDaemonService.getMockLocationEngine();
+            if (gps != null) gps.stopMocking();
+            refreshStatusText();
+            Toast.makeText(this, "Mock GPS stopped", Toast.LENGTH_SHORT).show();
+        }));
+        root.addView(gpsCard);
+
+        // Card 4: PXDR v2 Continuity & Peers
+        LinearLayout pxdrCard = makeCard();
+        pxdrCard.addView(makeSectionTitle("PXDR v2 Continuity (:5567) & Bridge (:5568)"));
+        pxdrStatusView = makeBodyText();
+        pxdrCard.addView(pxdrStatusView);
+
+        peersListView = new TextView(this);
+        peersListView.setTextColor(0xFFCBD5E1);
+        peersListView.setTextSize(13);
+        peersListView.setTypeface(Typeface.MONOSPACE);
+        peersListView.setPadding(0, dp(6), 0, dp(10));
+        pxdrCard.addView(peersListView);
+
+        pxdrCard.addView(makeActionButton("Restart Daemon & Announce PXDR", 0xFF059669, v -> {
+            AgentDaemonService.restartDaemon(this);
+            mainHandler.postDelayed(this::refreshStatusText, 400L);
+            Toast.makeText(this, "Omni Agent daemon restarted", Toast.LENGTH_SHORT).show();
+        }));
+        pxdrCard.addView(makeActionButton("Broadcast Current Clipboard to Peers", 0xFF1E293B, v -> broadcastClipboardNow()));
+        pxdrCard.addView(makeActionButton("Add Hint IP (Manual LAN Peer)", 0xFF1E293B, v -> promptAddHintIp()));
+        pxdrCard.addView(makeActionButton("Clear Hint IPs", 0xFF334155, v -> clearHintIps()));
+        pxdrCard.addView(makeActionButton("Open App Info Settings", 0xFF1E293B, v -> openAppInfoSettings()));
+        root.addView(pxdrCard);
+
+        scroll.addView(root);
+        setContentView(scroll);
+
+        if (AdbAutoEnabler.hasWriteSecureSettings(this)) {
+            AdbAutoEnabler.tryEnableIfWifi(this);
+        }
+        AdbAutoEnabler.scheduleAllJobs(this);
+        AgentDaemonService.ensureStarted(this);
+        refreshStatusText();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        AgentDaemonService.addStatusListener(this);
+        AgentDaemonService.ensureStarted(this);
+        refreshStatusText();
+        mainHandler.removeCallbacks(uiTicker);
+        mainHandler.postDelayed(uiTicker, 2000L);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        AgentDaemonService.removeStatusListener(this);
+        mainHandler.removeCallbacks(uiTicker);
+    }
+
+    @Override
+    public void onAgentStatusChanged() {
+        mainHandler.post(this::refreshStatusText);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         refreshStatusText();
     }
 
     private void applyAndRefresh() {
         if (AdbAutoEnabler.hasWriteSecureSettings(this)) {
             AdbAutoEnabler.setAdbWifiEnabled(this, true);
+        } else {
+            Toast.makeText(this, "WRITE_SECURE_SETTINGS not granted yet", Toast.LENGTH_SHORT).show();
         }
         AdbAutoEnabler.scheduleAllJobs(this);
+        AgentDaemonService.ensureStarted(this);
         refreshStatusText();
     }
 
+    private void runSelfHealTest() {
+        if (!AdbAutoEnabler.hasWriteSecureSettings(this)) {
+            Toast.makeText(this, "Requires WRITE_SECURE_SETTINGS", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        selfHealMessage = "Running self-heal ADB cycle...";
+        refreshStatusText();
+        AdbAutoEnabler.suppressAutoWatchForMs(10_000L);
+        new Thread(() -> {
+            boolean offOk = AdbAutoEnabler.setAdbWifiEnabled(getApplicationContext(), false);
+            AdbAutoEnabler.sleepQuietly(3500L);
+            boolean onOk = AdbAutoEnabler.setAdbWifiEnabled(getApplicationContext(), true);
+            AdbAutoEnabler.sleepQuietly(1000L);
+            boolean nowOn = AdbAutoEnabler.isAdbWifiEnabled(getApplicationContext());
+            selfHealMessage = (offOk && onOk && nowOn)
+                    ? "Self-Heal Result: OK"
+                    : ("Self-Heal Result: FAIL (off=" + offOk + " on=" + onOk + " now=" + nowOn + ")");
+            mainHandler.post(this::refreshStatusText);
+        }, "ui-self-heal").start();
+    }
+
     private void refreshStatusText() {
-        boolean granted = AdbAutoEnabler.hasWriteSecureSettings(this);
+        AgentContinuityPeer peer = AgentDaemonService.getContinuityPeer();
+        MockLocationEngine gps = AgentDaemonService.getMockLocationEngine();
+
+        String model = Build.MODEL != null ? Build.MODEL : "Android";
+        String wlanIp = peer != null ? peer.getLocalWlanIp() : "";
+        headerSubView.setText(model
+                + " • Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")"
+                + (wlanIp.isEmpty() ? "" : (" • WLAN " + wlanIp)));
+
+        boolean writeSecure = AdbAutoEnabler.hasWriteSecureSettings(this);
         boolean wifi = AdbAutoEnabler.isWifiConnected(this);
         boolean adbWifi = AdbAutoEnabler.isAdbWifiEnabled(this);
+        int adbPort = AdbAutoEnabler.detectAdbPort(this);
         int pendingJobs = AdbAutoEnabler.countPendingJobs(this);
 
-        statusView.setText(
-                "WRITE_SECURE_SETTINGS: " + (granted ? "GRANTED" : "NOT GRANTED") + "\n"
-                + "adb_wifi_enabled: " + (adbWifi ? "1 (ON)" : "0 (OFF)") + "\n"
-                + "Wi-Fi connected: " + (wifi ? "YES" : "NO") + "\n"
-                + "Scheduled persisted jobs: " + pendingJobs
+        StringBuilder adbSb = new StringBuilder();
+        adbSb.append("WRITE_SECURE_SETTINGS: ").append(writeSecure ? "GRANTED" : "NOT GRANTED").append('\n');
+        adbSb.append("adb_wifi_enabled: ").append(adbWifi ? "1 (ON)" : "0 (OFF)");
+        if (adbPort > 0) adbSb.append(" • Port ").append(adbPort);
+        adbSb.append('\n');
+        adbSb.append("Wi-Fi connected: ").append(wifi ? "YES" : "NO").append('\n');
+        adbSb.append("Scheduled persisted jobs: ").append(pendingJobs);
+        if (!selfHealMessage.isEmpty()) {
+            adbSb.append('\n').append(selfHealMessage);
+        }
+        adbStatusView.setText(adbSb.toString());
+        adbCommandHintView.setVisibility(writeSecure ? View.GONE : View.VISIBLE);
+
+        boolean listenerEnabled = NotifBridgeService.isListenerEnabled(this);
+        boolean listenerBound = NotifBridgeService.isListenerConnected();
+        notifStatusView.setText(
+                "Listener Permission: " + (listenerEnabled ? "ENABLED" : "NOT ENABLED") + "\n"
+                        + "Service Connection: " + (listenerBound ? "CONNECTED" : "WAITING") + "\n"
+                        + "Mirrored Sent: " + NotifBridgeService.getMirroredCount()
+                        + " • Action Cache: " + NotifBridgeService.getCachedCount()
         );
+
+        boolean fineLoc = MockLocationEngine.hasFineLocationPermission(this);
+        boolean mockApp = MockLocationEngine.isMockLocationAllowed(this);
+        boolean gpsActive = gps != null && gps.isActive();
+        StringBuilder gpsSb = new StringBuilder();
+        gpsSb.append("Mock Location AppOps: ").append(mockApp ? "ALLOWED" : "NOT SELECTED").append('\n');
+        gpsSb.append("ACCESS_FINE_LOCATION: ").append(fineLoc ? "GRANTED" : "NOT GRANTED").append('\n');
+        if (gpsActive) {
+            long ageSec = Math.max(0L, (System.currentTimeMillis() - gps.getLastUpdateMs()) / 1000L);
+            gpsSb.append(String.format(Locale.US, "State: ACTIVE (%.5f, %.5f • %ds ago)",
+                    gps.getLastLat(), gps.getLastLon(), ageSec));
+        } else {
+            gpsSb.append("State: IDLE (auto-removes after 30s idle)");
+        }
+        if (gps != null && !gps.getLastError().isEmpty()) {
+            gpsSb.append('\n').append("Last Error: ").append(gps.getLastError());
+        }
+        gpsStatusView.setText(gpsSb.toString());
+
+        boolean daemonUp = AgentDaemonService.isServiceRunning();
+        String ports = peer != null
+                ? ("TCP :" + peer.getBoundTcpPort() + " / UDP :" + peer.getBoundUdpPort())
+                : "Not started";
+        List<String> hints = peer != null ? peer.getHintIps() : new ArrayList<>();
+        pxdrStatusView.setText(
+                "Daemon Service: " + (daemonUp ? "RUNNING" : "STARTING") + "\n"
+                        + "PXDR Bind: " + ports + " • Bridge: 127.0.0.1:" + PxdrProtocol.LOCAL_BRIDGE_PORT + "\n"
+                        + "Hint IPs: " + (hints.isEmpty() ? "(none)" : String.join(", ", hints))
+        );
+
+        List<AgentContinuityPeer.PeerInfo> peers = peer != null ? peer.getPeers() : new ArrayList<>();
+        if (peers.isEmpty()) {
+            peersListView.setText("Live Peers (<=20s): None discovered yet");
+        } else {
+            long now = System.currentTimeMillis();
+            StringBuilder pb = new StringBuilder();
+            pb.append("Live Peers (").append(peers.size()).append("):\n");
+            for (AgentContinuityPeer.PeerInfo p : peers) {
+                long ageSec = Math.max(0L, (now - p.lastSeenMs) / 1000L);
+                pb.append("• ").append(p.name)
+                        .append(" (").append(p.os);
+                if (!p.role.isEmpty()) pb.append('/').append(p.role);
+                pb.append(") ").append(p.ip).append(':').append(p.tcpPort);
+                if (p.adbPort > 0) pb.append(" [ADB:").append(p.adbPort).append(']');
+                pb.append(" • ").append(ageSec).append("s\n");
+            }
+            peersListView.setText(pb.toString().trim());
+        }
+    }
+
+    private void openNotificationAccessSettings() {
+        try {
+            Intent detail = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS);
+            detail.putExtra(
+                    Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
+                    new ComponentName(this, NotifBridgeService.class).flattenToString()
+            );
+            startActivity(detail);
+            return;
+        } catch (Throwable ignored) {}
+        try {
+            startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+        } catch (Throwable t) {
+            Toast.makeText(this, "Cannot open Notification Access settings", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void requestRuntimePermissions() {
+        List<String> needed = new ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        }
+        if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (needed.isEmpty()) {
+            Toast.makeText(this, "Location & Notification permissions already granted", Toast.LENGTH_SHORT).show();
+        } else {
+            requestPermissions(needed.toArray(new String[0]), REQ_PERMS);
+        }
+    }
+
+    private void openDeveloperSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+        } catch (Throwable t) {
+            Toast.makeText(this, "Enable Developer Options in System Settings first", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void openAppInfoSettings() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Throwable ignored) {}
+    }
+
+    private void promptAddHintIp() {
+        EditText input = new EditText(this);
+        input.setHint("e.g. 192.168.1.100");
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Add Manual PXDR Peer IP")
+                .setMessage("Used when router AP isolation blocks UDP broadcast discovery:")
+                .setView(input)
+                .setPositiveButton("Add", (d, w) -> {
+                    String ip = input.getText().toString().trim();
+                    AgentContinuityPeer peer = AgentDaemonService.ensureContinuityPeer(this);
+                    if (peer != null && !ip.isEmpty()) {
+                        peer.addHintIp(ip);
+                        peer.announceNow();
+                        refreshStatusText();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void clearHintIps() {
+        AgentContinuityPeer peer = AgentDaemonService.getContinuityPeer();
+        if (peer == null) return;
+        for (String ip : peer.getHintIps()) {
+            peer.removeHintIp(ip);
+        }
+        refreshStatusText();
+    }
+
+    private void broadcastClipboardNow() {
+        AgentContinuityPeer peer = AgentDaemonService.ensureContinuityPeer(this);
+        if (peer == null) return;
+        ClipboardManager cm = getSystemService(ClipboardManager.class);
+        if (cm == null) return;
+        ClipData clip = cm.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) {
+            Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        ClipData.Item item = clip.getItemAt(0);
+        CharSequence text = item.getText();
+        if (text != null && text.length() > 0) {
+            peer.broadcastClipboardText(text.toString());
+            Toast.makeText(this, "Broadcasted clipboard text to peers", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Uri uri = item.getUri();
+        if (uri != null) {
+            new Thread(() -> {
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    if (in == null) return;
+                    Bitmap bmp = BitmapFactory.decodeStream(in);
+                    if (bmp == null) return;
+                    try {
+                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                        bmp.compress(Bitmap.CompressFormat.PNG, 100, bos);
+                        byte[] png = bos.toByteArray();
+                        if (png.length <= PxdrProtocol.MAX_CLIP_IMAGE_LEN) {
+                            peer.broadcastClipboardImage(png, bmp.getWidth(), bmp.getHeight());
+                            mainHandler.post(() -> Toast.makeText(this, "Broadcasted clipboard image", Toast.LENGTH_SHORT).show());
+                        }
+                    } finally {
+                        bmp.recycle();
+                    }
+                } catch (Throwable t) {
+                    mainHandler.post(() -> Toast.makeText(this, "Clipboard image error: " + t.getMessage(), Toast.LENGTH_SHORT).show());
+                }
+            }, "clip-img-push").start();
+            return;
+        }
+        Toast.makeText(this, "No text or image in clipboard", Toast.LENGTH_SHORT).show();
+    }
+
+    // --- UI Builders ---
+
+    private LinearLayout makeCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(14);
+        card.setPadding(pad, pad, pad, pad);
+
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFF161B26);
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), 0xFF263044);
+        card.setBackground(bg);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        lp.bottomMargin = dp(12);
+        card.setLayoutParams(lp);
+        return card;
+    }
+
+    private TextView makeSectionTitle(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(0xFF22D3EE);
+        tv.setTextSize(15);
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setPadding(0, 0, 0, dp(6));
+        return tv;
+    }
+
+    private TextView makeBodyText() {
+        TextView tv = new TextView(this);
+        tv.setTextColor(0xFFE6EDF3);
+        tv.setTextSize(13.5f);
+        tv.setLineSpacing(dp(3), 1.0f);
+        tv.setPadding(0, 0, 0, dp(8));
+        return tv;
+    }
+
+    private Button makeActionButton(String label, int color, View.OnClickListener click) {
+        Button btn = new Button(this);
+        btn.setText(label);
+        btn.setAllCaps(false);
+        btn.setTextColor(0xFFFFFFFF);
+        btn.setTextSize(14);
+
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        bg.setCornerRadius(dp(8));
+        btn.setBackground(bg);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        lp.topMargin = dp(6);
+        btn.setLayoutParams(lp);
+        btn.setPadding(dp(12), dp(10), dp(12), dp(10));
+        btn.setOnClickListener(click);
+        return btn;
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
     }
 }

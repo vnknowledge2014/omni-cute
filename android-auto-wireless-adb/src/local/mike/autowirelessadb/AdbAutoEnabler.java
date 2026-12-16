@@ -9,9 +9,11 @@ import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.os.UserManager;
 import android.provider.Settings;
 import android.util.Log;
 
+import java.lang.reflect.Method;
 import java.util.List;
 
 public final class AdbAutoEnabler {
@@ -20,13 +22,33 @@ public final class AdbAutoEnabler {
     public static final int JOB_RETRY = 1002;
     public static final int JOB_PERIODIC = 1003;
 
+    private static volatile long suppressAutoWatchUntilMs = 0L;
+
     private AdbAutoEnabler() {}
+
+    public static void suppressAutoWatchForMs(long durationMs) {
+        suppressAutoWatchUntilMs = Math.max(suppressAutoWatchUntilMs, System.currentTimeMillis() + durationMs);
+    }
+
+    public static boolean isAutoWatchSuppressed() {
+        return System.currentTimeMillis() < suppressAutoWatchUntilMs;
+    }
+
+    public static boolean isUserUnlocked(Context context) {
+        try {
+            UserManager um = context.getSystemService(UserManager.class);
+            return um == null || um.isUserUnlocked();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
 
     public static boolean hasWriteSecureSettings(Context context) {
         return context.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS)
                 == PackageManager.PERMISSION_GRANTED;
     }
 
+    @SuppressWarnings("deprecation")
     public static boolean isWifiConnected(Context context) {
         ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
         if (cm == null) {
@@ -50,6 +72,27 @@ public final class AdbAutoEnabler {
 
     public static boolean isAdbWifiEnabled(Context context) {
         return Settings.Global.getInt(context.getContentResolver(), "adb_wifi_enabled", 0) == 1;
+    }
+
+    public static int detectAdbPort(Context context) {
+        int svcPort = readPortProperty("service.adb.tcp.port");
+        if (svcPort > 0) return svcPort;
+        int persistPort = readPortProperty("persist.adb.tcp.port");
+        if (persistPort > 0) return persistPort;
+        return isAdbWifiEnabled(context) ? 5555 : 0;
+    }
+
+    private static int readPortProperty(String key) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Method get = sp.getMethod("get", String.class, String.class);
+            String val = (String) get.invoke(null, key, "");
+            if (val != null && !val.trim().isEmpty()) {
+                int port = Integer.parseInt(val.trim());
+                if (port > 0 && port <= 65535) return port;
+            }
+        } catch (Throwable ignored) {}
+        return 0;
     }
 
     public static boolean setAdbWifiEnabled(Context context, boolean enabled) {

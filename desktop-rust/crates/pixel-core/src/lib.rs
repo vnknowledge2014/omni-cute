@@ -16,12 +16,20 @@ pub use audio_proto::{
     AudioHeader, AudioJitterRing, AudioListener, ImaAdpcm, StreamAudioReceiver, UdpAudioReceiver,
     CODEC_IMA_ADPCM, CODEC_PCM16, MAGIC_AUDS, MAGIC_AUDU, STREAM_CALL, STREAM_MEDIA,
 };
-pub use continuity::{ContinuityEvent, ContinuityPeer, PeerInfo, CONTINUITY_DEFAULT_PORT};
+pub use continuity::{
+    ContinuityEvent, ContinuityHaptic, ContinuityPeer, GpsFix, NotificationPayload, PeerInfo,
+    CONTINUITY_DEFAULT_PORT, KIND_CLIP_IMAGE, KIND_CLIP_TEXT, KIND_FILE_PUSH, KIND_GPS_FIX,
+    KIND_HAPTIC_EVENT, KIND_NOTIF_ACTION, KIND_NOTIF_POST, KIND_NOTIF_REMOVE, KIND_PING,
+    KIND_URL_HANDOFF,
+};
 pub use control::{
     parse_ipv4_be, AudioStatus, ControlClient, ControlEvent, ControlEventRing, ControlListener,
-    TransportStats, CMD_NACK_IDR, CMD_RECEIVER_STATUS, CMD_SET_AUDIO_CONFIG,
-    CMD_SET_AUDIO_SYNC_OFFSET, CMD_SET_MULTICAST, CMD_SET_ORIENTATION, FEC_LEVEL_HIGH,
-    FEC_LEVEL_LEAN, FEC_LEVEL_NORMAL, REPLY_AUDIO_STATUS, REPLY_TRANSPORT_STATS,
+    DeviceHealth, HapticEvent, TransportStats, AUDIO_FLAG_KEEP_SYSTEM_ON_SOURCE, CMD_COMMIT_TEXT,
+    CMD_DISMISS_NOTIF, CMD_INJECT_LOCATION, CMD_LAUNCH_PACKAGE, CMD_NACK_IDR, CMD_RECEIVER_STATUS,
+    CMD_SET_AUDIO_CONFIG, CMD_SET_AUDIO_SYNC_OFFSET, CMD_SET_MULTICAST, CMD_SET_ORIENTATION,
+    FEC_LEVEL_HIGH, FEC_LEVEL_LEAN, FEC_LEVEL_NORMAL, HAPTIC_CLICK, HAPTIC_HEAVY_CLICK,
+    HAPTIC_NOTIF, HAPTIC_OFF, HAPTIC_RING, HAPTIC_TICK, HAPTIC_VIBRATE_ON, REPLY_AUDIO_STATUS,
+    REPLY_DEVICE_HEALTH, REPLY_HAPTIC, REPLY_TRANSPORT_STATS,
 };
 pub use coord::{
     compute_video_rect, compute_video_rect_rotated, map_touch_rotated, map_touch_to_normalized,

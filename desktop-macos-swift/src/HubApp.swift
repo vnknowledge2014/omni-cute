@@ -348,11 +348,144 @@ private final class DeviceCardView: NSView {
     @objc private func onCtxScrcpyWifi() { onLaunchScrcpyPro(device, false) }
 }
 
+private final class OmniDropDropCardView: NSView {
+    var onFilesDropped: (([URL]) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func extractURLs(from info: NSDraggingInfo) -> [URL]? {
+        let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        return urls?.filter { !$0.path.isEmpty }
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard let urls = extractURLs(from: sender), !urls.isEmpty else { return [] }
+        layer?.borderWidth = 2
+        layer?.borderColor = NSColor.controlAccentColor.cgColor
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.separatorColor.cgColor
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.separatorColor.cgColor
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.separatorColor.cgColor
+        guard let urls = extractURLs(from: sender), !urls.isEmpty else { return false }
+        onFilesDropped?(urls)
+        return true
+    }
+}
+
+private final class OEMGuidePopoverController: NSViewController {
+    private var seg: NSSegmentedControl!
+    private var bodyLabel: NSTextField!
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 256))
+        self.view = root
+
+        let titleLbl = NSTextField(labelWithString: "📖 Hướng dẫn nhanh OEM (Android 10–16)")
+        titleLbl.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+
+        seg = NSSegmentedControl(
+            labels: ["Android 14–16", "Xiaomi", "Oppo/Realme", "Samsung"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(onTabChanged)
+        )
+        seg.controlSize = .small
+        seg.segmentStyle = .rounded
+        seg.selectedSegment = 0
+
+        bodyLabel = NSTextField(wrappingLabelWithString: "")
+        bodyLabel.font = NSFont.systemFont(ofSize: 11.5)
+        bodyLabel.textColor = .labelColor
+
+        let stack = NSStackView(views: [titleLbl, seg, bodyLabel])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            stack.widthAnchor.constraint(equalToConstant: 388),
+            seg.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            bodyLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+
+        renderTab(0)
+    }
+
+    @objc private func onTabChanged() {
+        renderTab(max(0, seg.selectedSegment))
+    }
+
+    private func renderTab(_ idx: Int) {
+        switch idx {
+        case 1:
+            bodyLabel.stringValue = """
+            • Xiaomi / Redmi / POCO (MIUI & HyperOS):
+            1. Tùy chọn nhà phát triển → bật "Gỡ lỗi USB" & "Gỡ lỗi không dây".
+            2. BẮT BUỘC bật "Gỡ lỗi USB (Cài đặt bảo mật)" / "USB debugging (Security settings)" để Mac chạm & nhập phím được trên máy.
+            3. Cài đặt ứng dụng → Omni Agent → Tự khởi chạy (Autostart) + Tiết kiệm pin: "Không hạn chế" để đồng bộ thông báo & OmniDrop ổn định.
+            4. Nếu cài Omni Agent qua file APK và bị chặn quyền Thông báo: Thông tin ứng dụng → ⋮ góc trên → Cho phép cài đặt bị hạn chế.
+            """
+        case 2:
+            bodyLabel.stringValue = """
+            • Oppo / Realme / OnePlus (ColorOS / OxygenOS):
+            1. Tùy chọn nhà phát triển → bật "Gỡ lỗi USB" & "Gỡ lỗi không dây".
+            2. Cuộn xuống cuối Tùy chọn nhà phát triển → bật "Tắt giám sát quyền" (Disable Permission Monitoring) để điều khiển cảm ứng qua ADB.
+            3. Quản lý pin → Omni Agent → Cho phép chạy nền (Allow background activity) & Cho phép tự khởi chạy.
+            4. Bật quyền Truy cập thông báo cho Omni Agent để đồng bộ OTP và Trả lời nhanh lên Mac.
+            """
+        case 3:
+            bodyLabel.stringValue = """
+            • Samsung Galaxy (One UI):
+            1. Tùy chọn nhà phát triển → bật "Gỡ lỗi USB" & "Gỡ lỗi không dây".
+            2. Pin ứng dụng → Omni Agent → Không hạn chế (Unrestricted) để One UI không ngủ đông dịch vụ nền.
+            3. Cấp quyền Truy cập thông báo (Notification Access) cho Omni Agent.
+            4. Nếu cài APK ngoài Galaxy Store: Thông tin ứng dụng Omni Agent → ⋮ → Cho phép cài đặt bị hạn chế (Allow restricted settings).
+            """
+        default:
+            bodyLabel.stringValue = """
+            • Android 10–16 (Pixel / AOSP / Tổng quát):
+            1. Mở Tùy chọn nhà phát triển → bật Gỡ lỗi không dây (Wireless debugging) hoặc cắm cáp USB.
+            2. Bấm "+ Quét QR" trên Omni-Cute để ghép nối nhanh không cần dây.
+            3. Cài & mở Omni Agent trên điện thoại để:
+               • Tự xuất hiện Online trên Mac qua Wi-Fi (:5567) không cần mDNS.
+               • Đồng bộ thông báo Android, copy OTP 1 chạm & Trả lời nhanh từ Mac.
+               • Gửi/nhận ảnh & tệp OmniDrop 2 chiều + Clipboard ảnh tức thì.
+            """
+        }
+    }
+}
+
 // MARK: - Main Hub + Menu Bar Delegate
 
-final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
+final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let store = HistoryStore()
     private lazy var scanner = DeviceScanner(store: store)
+    private let overlayManager = EcosystemOverlayManager()
     private let qrOnlyMode: Bool
     private let pairOnlyMode: Bool
     private let selfTestReportPath: String?
@@ -370,6 +503,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
     private var screenOffCheck: NSButton!
     private var floatCheck: NSButton!
     private var syncClipCheck: NSButton!
+    private var autoCopyOtpCheck: NSButton!
     private var prefsRow2: NSStackView!
     private var audioCheck: NSButton!
     private var smoothCheck: NSButton!
@@ -379,13 +513,18 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
     private var awdlRow: NSStackView!
     private var awdlStatusLabel: NSTextField!
     private var awdlButton: NSButton!
+    private var oemGuideBtn: NSButton!
+    private var oemPopover: NSPopover?
 
     private var qrController: QRPairingWindowController?
     private var continuity: ContinuityPeer?
     private var continuityPeers: [ContinuityPeerInfo] = []
+    private var recentNotifications: [MirroredNotification] = []
+    private var recentTransfers: [OmniDropTransferRecord] = []
     private var clipPollTimer: Timer?
     private var lastPasteChangeCount = NSPasteboard.general.changeCount
     private var lastSyncedClipboard = ""
+    private var lastSyncedImageHash = ""
     private let procLock = NSLock()
     private var activeScrcpy: [String: (proc: Process, mode: ConnectionMode)] = [:]
     private var activeUDP: [String: UDPMirrorWindowController] = [:]
@@ -451,6 +590,14 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         qrOnlyMode && pairOnlyMode
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === window {
+            sender.orderOut(nil)
+            return false
+        }
+        return true
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showDashboard()
         return true
@@ -459,6 +606,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         clipPollTimer?.invalidate()
         clipPollTimer = nil
+        overlayManager.dismissAll()
         continuity?.stop()
         procLock.lock()
         let udpCtrls = Array(activeUDP.values)
@@ -479,7 +627,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
-        appMenu.addItem(NSMenuItem(title: "Thoát Android Mirroring", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appMenu.addItem(NSMenuItem(title: "Thoát Omni-Cute", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appMenuItem.submenu = appMenu
 
         let fileMenuItem = NSMenuItem()
@@ -498,8 +646,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
     private func setupStatusBarItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let btn = item.button {
-            btn.image = NSImage(systemSymbolName: "iphone.radiowaves.left.and.right", accessibilityDescription: "Android Mirroring")
-            btn.toolTip = "Android Mirroring"
+            btn.image = NSImage(systemSymbolName: "iphone.radiowaves.left.and.right", accessibilityDescription: "Omni-Cute")
+            btn.toolTip = "Omni-Cute"
         }
         statusItem = item
         rebuildStatusMenu(devices: [])
@@ -507,10 +655,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
 
     private func rebuildStatusMenu(devices: [DisplayDevice]) {
         guard let statusItem else { return }
-        let currentMode = store.load().preferences.resolvedMode
+        let prefs = store.load().preferences
+        let currentMode = prefs.resolvedMode
         let menu = NSMenu()
 
-        let openItem = NSMenuItem(title: "Mở bảng điều khiển", action: #selector(onShowDashboardClicked), keyEquivalent: "")
+        let openItem = NSMenuItem(title: "Mở bảng điều khiển Omni-Cute", action: #selector(onShowDashboardClicked), keyEquivalent: "")
         openItem.target = self
         menu.addItem(openItem)
 
@@ -523,24 +672,19 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(mcastItem)
 
         menu.addItem(NSMenuItem.separator())
-        for mode in [ConnectionMode.usb, ConnectionMode.udp, ConnectionMode.scrcpy] {
-            let mItem = NSMenuItem(title: mode.displayName, action: #selector(onStatusMenuModeClicked(_:)), keyEquivalent: "")
-            mItem.target = self
-            mItem.representedObject = mode.rawValue
-            mItem.state = (mode == currentMode) ? .on : .off
-            menu.addItem(mItem)
-        }
+        let devHdr = NSMenuItem(title: "Thiết bị Android", action: nil, keyEquivalent: "")
+        devHdr.isEnabled = false
+        menu.addItem(devHdr)
 
-        menu.addItem(NSMenuItem.separator())
         if devices.isEmpty {
-            let empty = NSMenuItem(title: "Chưa có thiết bị", action: nil, keyEquivalent: "")
+            let empty = NSMenuItem(title: "   Chưa có thiết bị", action: nil, keyEquivalent: "")
             empty.isEnabled = false
             menu.addItem(empty)
         } else {
             for dev in devices {
                 let badge = dev.isOnline ? "🟢" : "⚫"
                 let sub = dev.usbTarget != nil ? "USB" : (dev.wifiTarget != nil ? "Wi-Fi" : "Offline")
-                let mItem = NSMenuItem(title: "\(badge) \(dev.model) (\(sub))", action: #selector(onStatusMenuDeviceClicked(_:)), keyEquivalent: "")
+                let mItem = NSMenuItem(title: "   \(badge) \(dev.model) (\(sub))", action: #selector(onStatusMenuDeviceClicked(_:)), keyEquivalent: "")
                 mItem.target = self
                 mItem.representedObject = dev.serial
                 menu.addItem(mItem)
@@ -548,24 +692,88 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         menu.addItem(NSMenuItem.separator())
-        let quitItem = NSMenuItem(title: "Thoát", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let notifHdr = NSMenuItem(title: "Thông báo gần đây", action: nil, keyEquivalent: "")
+        notifHdr.isEnabled = false
+        menu.addItem(notifHdr)
+        if recentNotifications.isEmpty {
+            let emptyNotif = NSMenuItem(title: "   Chưa có thông báo mới", action: nil, keyEquivalent: "")
+            emptyNotif.isEnabled = false
+            menu.addItem(emptyNotif)
+        } else {
+            for (idx, n) in recentNotifications.prefix(5).enumerated() {
+                let rawTitle = n.title.isEmpty ? n.text : "\(n.title) — \(n.text)"
+                let clipped = rawTitle.count > 44 ? String(rawTitle.prefix(44)) + "…" : rawTitle
+                let item = NSMenuItem(title: "   [\(n.appName)] \(clipped)", action: #selector(onStatusMenuNotifClicked(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = idx
+                menu.addItem(item)
+            }
+        }
+
+        menu.addItem(NSMenuItem.separator())
+        let dropHdr = NSMenuItem(title: "OmniDrop", action: nil, keyEquivalent: "")
+        dropHdr.isEnabled = false
+        menu.addItem(dropHdr)
+
+        let sendDropItem = NSMenuItem(title: "📤 Gửi tệp qua OmniDrop...", action: #selector(onSendOmniDropFromMenuClicked), keyEquivalent: "")
+        sendDropItem.target = self
+        menu.addItem(sendDropItem)
+
+        let openDropFolderItem = NSMenuItem(title: "📂 Mở thư mục OmniDrop", action: #selector(onOpenOmniDropClicked), keyEquivalent: "")
+        openDropFolderItem.target = self
+        menu.addItem(openDropFolderItem)
+
+        for (idx, rec) in recentTransfers.prefix(5).enumerated() {
+            let clipped = rec.title.count > 36 ? String(rec.title.prefix(36)) + "…" : rec.title
+            let tItem = NSMenuItem(title: "   📥 \(clipped) (\(rec.fromName))", action: #selector(onStatusMenuTransferClicked(_:)), keyEquivalent: "")
+            tItem.target = self
+            tItem.tag = idx
+            menu.addItem(tItem)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+        let otpToggle = NSMenuItem(title: "🔑 Tự động chép mã OTP", action: #selector(onStatusMenuToggleOtpClicked), keyEquivalent: "")
+        otpToggle.target = self
+        otpToggle.state = prefs.autoCopyOtp ? .on : .off
+        menu.addItem(otpToggle)
+
+        let clipToggle = NSMenuItem(title: "📋 Đồng bộ Clipboard", action: #selector(onStatusMenuToggleClipClicked), keyEquivalent: "")
+        clipToggle.target = self
+        clipToggle.state = prefs.autoSyncClipboard ? .on : .off
+        menu.addItem(clipToggle)
+
+        let modeSubParent = NSMenuItem(title: "Chế độ kết nối", action: nil, keyEquivalent: "")
+        let modeSub = NSMenu()
+        for mode in [ConnectionMode.usb, ConnectionMode.udp, ConnectionMode.scrcpy] {
+            let mItem = NSMenuItem(title: mode.displayName, action: #selector(onStatusMenuModeClicked(_:)), keyEquivalent: "")
+            mItem.target = self
+            mItem.representedObject = mode.rawValue
+            mItem.state = (mode == currentMode) ? .on : .off
+            modeSub.addItem(mItem)
+        }
+        modeSubParent.submenu = modeSub
+        menu.addItem(modeSubParent)
+
+        menu.addItem(NSMenuItem.separator())
+        let quitItem = NSMenuItem(title: "Thoát Omni-Cute", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quitItem)
 
         statusItem.menu = menu
     }
 
     private func buildMainWindow() {
-        let winSize = NSSize(width: 630, height: 610)
+        let winSize = NSSize(width: 650, height: 635)
         window = NSWindow(
             contentRect: NSRect(origin: .zero, size: winSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        window.title = "Android Mirroring + Continuity"
+        window.title = "Omni-Cute"
         window.titlebarAppearsTransparent = true
-        window.minSize = NSSize(width: 560, height: 500)
+        window.minSize = NSSize(width: 580, height: 520)
         window.isReleasedWhenClosed = false
+        window.delegate = self
         window.center()
 
         let root = NSVisualEffectView(frame: NSRect(origin: .zero, size: winSize))
@@ -582,7 +790,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         }
         emblem.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 23, weight: .medium)
 
-        let titleLabel = NSTextField(labelWithString: "Android Mirroring")
+        let titleLabel = NSTextField(labelWithString: "Omni-Cute")
         titleLabel.font = NSFont.systemFont(ofSize: 17.5, weight: .bold)
 
         countLabel = NSTextField(labelWithString: "Đang quét thiết bị...")
@@ -599,9 +807,13 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         headerLeft.alignment = .centerY
         headerLeft.spacing = 10
 
-        let watchMulticastBtn = NSButton(title: "📡 Xem Multicast (1→N)", target: self, action: #selector(onWatchMulticastClicked))
+        let watchMulticastBtn = NSButton(title: "📡 Multicast", target: self, action: #selector(onWatchMulticastClicked))
         watchMulticastBtn.bezelStyle = .rounded
         watchMulticastBtn.toolTip = "Xem & nghe luồng LAN UDP Multicast (239.255.42.1:5600/5601) không cần ADB"
+
+        oemGuideBtn = NSButton(title: "📖 OEM", target: self, action: #selector(onOEMGuideClicked))
+        oemGuideBtn.bezelStyle = .rounded
+        oemGuideBtn.toolTip = "Hướng dẫn bật quyền cho Xiaomi / Oppo / Samsung / Android 14–16"
 
         let addQRBtn = NSButton(title: "+ Quét QR", target: self, action: #selector(onAddQRClicked))
         addQRBtn.bezelStyle = .rounded
@@ -614,9 +826,9 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         refreshBtn.target = self
         refreshBtn.action = #selector(onRefreshClicked)
 
-        let headerRight = NSStackView(views: [watchMulticastBtn, addQRBtn, refreshBtn])
+        let headerRight = NSStackView(views: [watchMulticastBtn, oemGuideBtn, addQRBtn, refreshBtn])
         headerRight.orientation = .horizontal
-        headerRight.spacing = 8
+        headerRight.spacing = 6
 
         let headerRow = NSStackView(views: [headerLeft, headerRight])
         headerRow.orientation = .horizontal
@@ -667,18 +879,21 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         listStack.translatesAutoresizingMaskIntoConstraints = false
         scrollView.documentView = listStack
 
-        // Continuity Peers Card (AirDrop / Universal Clipboard :5567)
-        let contCard = NSView()
+        // OmniDrop & Continuity Peers Card (AirDrop / Universal Clipboard :5567)
+        let contCard = OmniDropDropCardView()
         contCard.wantsLayer = true
         contCard.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.60).cgColor
         contCard.layer?.cornerRadius = 11
         contCard.layer?.borderWidth = 1
         contCard.layer?.borderColor = NSColor.separatorColor.cgColor
         contCard.translatesAutoresizingMaskIntoConstraints = false
+        contCard.onFilesDropped = { [weak self] urls in
+            self?.sendFilesViaOmniDrop(urls)
+        }
 
-        let contTitle = NSTextField(labelWithString: "Continuity (AirDrop / Clipboard)")
+        let contTitle = NSTextField(labelWithString: "OmniDrop & Continuity (AirDrop / Clipboard)")
         contTitle.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-        let contSub = NSTextField(labelWithString: "Nhận tại: ~/Downloads/PixelDrop")
+        let contSub = NSTextField(labelWithString: "Nhận tại: ~/Downloads/OmniDrop — Kéo-thả tệp vào đây để gửi nhanh")
         contSub.font = NSFont.systemFont(ofSize: 10.5)
         contSub.textColor = .secondaryLabelColor
         let contTitleStack = NSStackView(views: [contTitle, contSub])
@@ -692,7 +907,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         let scanPeerBtn = NSButton(title: "↻ Dò peer", target: self, action: #selector(onAnnouncePeersClicked))
         scanPeerBtn.bezelStyle = .rounded
         scanPeerBtn.controlSize = .small
-        let openDropBtn = NSButton(title: "📂 PixelDrop", target: self, action: #selector(onOpenPixelDropClicked))
+        let openDropBtn = NSButton(title: "📂 OmniDrop", target: self, action: #selector(onOpenOmniDropClicked))
         openDropBtn.bezelStyle = .rounded
         openDropBtn.controlSize = .small
         let contHdrBtns = NSStackView(views: [addPeerIPBtn, scanPeerBtn, openDropBtn])
@@ -722,16 +937,17 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         screenOffCheck = NSButton(checkboxWithTitle: "Tắt màn hình máy", target: self, action: #selector(onPrefChanged))
         floatCheck = NSButton(checkboxWithTitle: "Luôn nổi", target: self, action: #selector(onPrefChanged))
         syncClipCheck = NSButton(checkboxWithTitle: "Đồng bộ Clipboard", target: self, action: #selector(onPrefChanged))
+        autoCopyOtpCheck = NSButton(checkboxWithTitle: "Tự chép OTP", target: self, action: #selector(onPrefChanged))
         audioCheck = NSButton(checkboxWithTitle: "Âm thanh", target: self, action: #selector(onPrefChanged))
         smoothCheck = NSButton(checkboxWithTitle: "Chống rung 30ms", target: self, action: #selector(onPrefChanged))
         abrCheck = NSButton(checkboxWithTitle: "🚀 ABR/FEC", target: self, action: #selector(onPrefChanged))
         multicastCheck = NSButton(checkboxWithTitle: "📡 Multicast 1→N", target: self, action: #selector(onPrefChanged))
         scrcpyFallbackCheck = NSButton(checkboxWithTitle: "Dùng scrcpy Pro (dự phòng)", target: self, action: #selector(onPrefChanged))
 
-        let prefsRow1 = NSStackView(views: [screenOffCheck, floatCheck, syncClipCheck])
+        let prefsRow1 = NSStackView(views: [screenOffCheck, floatCheck, syncClipCheck, autoCopyOtpCheck])
         prefsRow1.orientation = .horizontal
         prefsRow1.alignment = .centerY
-        prefsRow1.spacing = 14
+        prefsRow1.spacing = 12
 
         prefsRow2 = NSStackView(views: [audioCheck, smoothCheck, abrCheck, multicastCheck, scrcpyFallbackCheck])
         prefsRow2.orientation = .horizontal
@@ -837,6 +1053,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         screenOffCheck.state = prefs.turnScreenOff ? .on : .off
         floatCheck.state = prefs.alwaysOnTop ? .on : .off
         syncClipCheck.state = prefs.autoSyncClipboard ? .on : .off
+        autoCopyOtpCheck.state = prefs.autoCopyOtp ? .on : .off
         audioCheck.state = prefs.enableAudio ? .on : .off
         smoothCheck.state = prefs.smoothMode ? .on : .off
         abrCheck.state = prefs.adaptiveBitrate ? .on : .off
@@ -858,7 +1075,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
             scrcpyFallbackCheck.state = curPrefs.usbUseScrcpyFallback ? .on : .off
             awdlRow.isHidden = true
         case .udp:
-            modeDescLabel.stringValue = "Không dây Aeron v5.0 (ABR/FEC + IDR NAK + Multicast 1→N + Âm thanh) — toàn màn hình (⌘F), xoay độc lập, kéo thả 2 chiều."
+            modeDescLabel.stringValue = "Không dây Omni-Cute v6.0 (Aeron ABR/FEC + Haptics + Device Health + Multicast 1→N) — tự ẩn thanh trên, kéo thả 2 chiều."
             prefsRow2.isHidden = false
             audioCheck.isHidden = false
             smoothCheck.isHidden = false
@@ -915,6 +1132,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
             prefs.turnScreenOff = (screenOffCheck.state == .on)
             prefs.alwaysOnTop = (floatCheck.state == .on)
             prefs.autoSyncClipboard = (syncClipCheck.state == .on)
+            prefs.autoCopyOtp = (autoCopyOtpCheck.state == .on)
             let wantAudio = (audioCheck.state == .on)
             prefs.enableAudio = wantAudio
             if wantAudio && prefs.mediaAudioMode == 0 {
@@ -931,6 +1149,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         applyModeUI(mode, prefs: updated)
+        rebuildStatusMenu(devices: lastRenderedDevices)
         setFooterStatus("Đã lưu tùy chọn.", isError: false)
     }
 
@@ -939,11 +1158,12 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         screenOffCheck?.state = updated.turnScreenOff ? .on : .off
         floatCheck?.state = updated.alwaysOnTop ? .on : .off
         syncClipCheck?.state = updated.autoSyncClipboard ? .on : .off
+        autoCopyOtpCheck?.state = updated.autoCopyOtp ? .on : .off
         abrCheck?.state = updated.adaptiveBitrate ? .on : .off
         multicastCheck?.state = updated.multicastEnabled ? .on : .off
     }
 
-    // MARK: - Continuity (AirDrop / Universal Clipboard :5567)
+    // MARK: - Continuity (OmniDrop / Universal Clipboard / Notification Mirroring :5567)
 
     private func startContinuity() {
         let host = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
@@ -966,7 +1186,14 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
 
         cp.onPeersChanged = { [weak self] peers in
             DispatchQueue.main.async {
-                self?.renderContinuityPeers(peers)
+                guard let self else { return }
+                self.scanner.updateAgentPeers(peers)
+                let prevAgentIds = Set(self.continuityPeers.filter { $0.role.lowercased() == "agent" && $0.adbPort > 0 }.map(\.id))
+                let nextAgentIds = Set(peers.filter { $0.role.lowercased() == "agent" && $0.adbPort > 0 }.map(\.id))
+                self.renderContinuityPeers(peers)
+                if prevAgentIds != nextAgentIds {
+                    self.refreshDevicesAsync(force: true)
+                }
             }
         }
         cp.onClipboardReceived = { [weak self] fromName, text in
@@ -981,15 +1208,331 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
                 self.setFooterStatus("📋 Nhận clipboard từ \(fromName)", isError: false)
             }
         }
+        cp.onImageClipboardReceived = { [weak self] fromName, pngData, width, height in
+            DispatchQueue.main.async {
+                guard let self, self.store.load().preferences.autoSyncClipboard, !pngData.isEmpty else { return }
+                let hash = ContinuityPeer.sha256Hex(pngData)
+                guard hash != self.lastSyncedImageHash else { return }
+                self.lastSyncedImageHash = hash
+                if PasteboardImageHelper.writePNG(pngData, to: .general) {
+                    self.lastPasteChangeCount = NSPasteboard.general.changeCount
+                }
+                self.setFooterStatus("🖼 Nhận ảnh Clipboard (\(width)×\(height)) từ \(fromName)", isError: false)
+                self.overlayManager.showClipboardImageReceived(
+                    fromName: fromName,
+                    pngData: pngData,
+                    width: width,
+                    height: height,
+                    onSaveToOmniDrop: { data in
+                        let dir = ContinuityPeer.defaultDownloadDir()
+                        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        let dst = dir.appendingPathComponent("clipboard_\(Int(Date().timeIntervalSince1970)).png")
+                        do {
+                            try data.write(to: dst)
+                            return dst
+                        } catch {
+                            return nil
+                        }
+                    },
+                    onCopyAgain: { [weak self] data in
+                        guard let self else { return }
+                        self.lastSyncedImageHash = ContinuityPeer.sha256Hex(data)
+                        if PasteboardImageHelper.writePNG(data, to: .general) {
+                            self.lastPasteChangeCount = NSPasteboard.general.changeCount
+                        }
+                    }
+                )
+            }
+        }
         cp.onFileReceived = { [weak self] fromName, url, size in
             DispatchQueue.main.async {
+                guard let self else { return }
                 let kb = max(1, size / 1024)
-                self?.setFooterStatus("📥 Nhận \(url.lastPathComponent) (\(kb) KB) từ \(fromName) -> PixelDrop", isError: false)
+                self.setFooterStatus("📥 Nhận \(url.lastPathComponent) (\(kb) KB) từ \(fromName) -> OmniDrop", isError: false)
+                let isImage = ["png", "jpg", "jpeg", "webp", "heic", "gif"].contains(url.pathExtension.lowercased())
+                let rec = OmniDropTransferRecord(
+                    id: UUID().uuidString,
+                    fromName: fromName,
+                    title: url.lastPathComponent,
+                    subtitle: "\(kb) KB",
+                    fileURL: url,
+                    urlString: nil,
+                    isImage: isImage,
+                    sizeBytes: size,
+                    receivedAt: Date()
+                )
+                self.recentTransfers.insert(rec, at: 0)
+                if self.recentTransfers.count > 10 {
+                    self.recentTransfers.removeLast(self.recentTransfers.count - 10)
+                }
+                self.rebuildStatusMenu(devices: self.lastRenderedDevices)
+                self.overlayManager.showFileReceived(fromName: fromName, fileURL: url, size: size) { [weak self] copiedURL in
+                    guard let self else { return }
+                    if isImage, let img = NSImage(contentsOf: copiedURL), let png = PasteboardImageHelper.imageToPNG(img) {
+                        self.lastSyncedImageHash = ContinuityPeer.sha256Hex(png.data)
+                        _ = PasteboardImageHelper.writePNG(png.data, to: .general)
+                    } else {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.writeObjects([copiedURL as NSURL])
+                    }
+                    self.lastPasteChangeCount = NSPasteboard.general.changeCount
+                }
+            }
+        }
+        cp.onUrlHandoffReceived = { [weak self] ev in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let rec = OmniDropTransferRecord(
+                    id: UUID().uuidString,
+                    fromName: ev.fromName,
+                    title: ev.title.isEmpty ? ev.url : ev.title,
+                    subtitle: ev.url,
+                    fileURL: nil,
+                    urlString: ev.url,
+                    isImage: false,
+                    sizeBytes: 0,
+                    receivedAt: Date()
+                )
+                self.recentTransfers.insert(rec, at: 0)
+                if self.recentTransfers.count > 10 {
+                    self.recentTransfers.removeLast(self.recentTransfers.count - 10)
+                }
+                self.rebuildStatusMenu(devices: self.lastRenderedDevices)
+
+                if ev.autoOpen, let safeUrl = EcosystemOverlayManager.validatedWebURL(ev.url) {
+                    NSWorkspace.shared.open(safeUrl)
+                    self.setFooterStatus("🔗 Đã mở liên kết từ \(ev.fromName): \(ev.url)", isError: false)
+                    return
+                }
+                self.setFooterStatus("🔗 Nhận liên kết từ \(ev.fromName): \(ev.url)", isError: false)
+                self.overlayManager.showUrlHandoff(
+                    ev,
+                    onOpenUrl: { url in
+                        NSWorkspace.shared.open(url)
+                    },
+                    onCopyUrl: { [weak self] urlStr in
+                        self?.lastSyncedClipboard = urlStr
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(urlStr, forType: .string)
+                        self?.lastPasteChangeCount = NSPasteboard.general.changeCount
+                    }
+                )
+            }
+        }
+        cp.onNotifPostReceived = { [weak self] notif in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.recentNotifications.removeAll { !$0.notifKey.isEmpty && $0.notifKey == notif.notifKey }
+                self.recentNotifications.insert(notif, at: 0)
+                if self.recentNotifications.count > 12 {
+                    self.recentNotifications.removeLast(self.recentNotifications.count - 12)
+                }
+                self.rebuildStatusMenu(devices: self.lastRenderedDevices)
+
+                let autoOtp = self.store.load().preferences.autoCopyOtp
+                self.overlayManager.showMirroredNotification(
+                    notif,
+                    autoCopyOtp: autoOtp,
+                    onCopyOtp: { [weak self] otp in
+                        guard let self else { return }
+                        self.lastSyncedClipboard = otp
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(otp, forType: .string)
+                        self.lastPasteChangeCount = NSPasteboard.general.changeCount
+                        self.setFooterStatus("🔑 Đã chép mã OTP: \(otp)", isError: false)
+                    },
+                    onReply: { [weak self] targetNotif, replyText in
+                        self?.sendQuickReply(for: targetNotif, replyText: replyText)
+                    },
+                    onOpenApp: { [weak self] targetNotif in
+                        self?.openNotificationInMirror(targetNotif)
+                    },
+                    onDismiss: { [weak self] targetNotif in
+                        self?.dismissNotificationTwoWay(targetNotif)
+                    }
+                )
+            }
+        }
+        cp.onNotifRemoveReceived = { [weak self] _, notifKey in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.recentNotifications.removeAll { $0.notifKey == notifKey }
+                self.overlayManager.dismissNotification(notifKey: notifKey)
+                self.rebuildStatusMenu(devices: self.lastRenderedDevices)
             }
         }
 
         cp.start()
         self.continuity = cp
+    }
+
+    private func sendQuickReply(for notif: MirroredNotification, replyText: String) {
+        guard let cp = continuity, !notif.fromIP.isEmpty else { return }
+        let port = notif.fromPort > 0 ? notif.fromPort : ContinuityPeer.defaultPort
+        setFooterStatus("Đang gửi trả lời nhanh tới \(notif.appName)...", isError: false)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                try cp.sendNotifAction(
+                    toIP: notif.fromIP,
+                    port: port,
+                    notifKey: notif.notifKey,
+                    pkg: notif.pkg,
+                    action: "reply",
+                    replyText: replyText
+                )
+                DispatchQueue.main.async {
+                    self?.setFooterStatus("✓ Đã gửi trả lời nhanh qua \(notif.appName).", isError: false)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.setFooterStatus("Lỗi gửi trả lời nhanh: \(error.localizedDescription)", isError: true)
+                }
+            }
+        }
+    }
+
+    private func dismissNotificationTwoWay(_ notif: MirroredNotification) {
+        recentNotifications.removeAll { $0.notifKey == notif.notifKey }
+        rebuildStatusMenu(devices: lastRenderedDevices)
+        guard !notif.notifKey.isEmpty else { return }
+
+        if let cp = continuity, !notif.fromIP.isEmpty {
+            let port = notif.fromPort > 0 ? notif.fromPort : ContinuityPeer.defaultPort
+            let key = notif.notifKey
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? cp.sendNotifRemove(toIP: notif.fromIP, port: port, notifKey: key)
+            }
+        }
+
+        if let matchingCtrl = findActiveMirrorController(forPeerIP: notif.adbHost) ?? findActiveMirrorController(forPeerIP: notif.fromIP) {
+            matchingCtrl.sendDismissNotif(notif.notifKey)
+        }
+    }
+
+    private func openNotificationInMirror(_ notif: MirroredNotification) {
+        if let cp = continuity, !notif.fromIP.isEmpty {
+            let port = notif.fromPort > 0 ? notif.fromPort : ContinuityPeer.defaultPort
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? cp.sendNotifAction(
+                    toIP: notif.fromIP,
+                    port: port,
+                    notifKey: notif.notifKey,
+                    pkg: notif.pkg,
+                    action: "open",
+                    replyText: nil
+                )
+            }
+        }
+        let targetHost = notif.adbHost.isEmpty ? notif.fromIP : notif.adbHost
+        launchDeviceAndOpenApp(
+            peerIp: targetHost,
+            adbPort: notif.adbPort,
+            pkg: notif.pkg,
+            notifKey: notif.notifKey
+        )
+    }
+
+    private func findActiveMirrorController(forPeerIP ip: String) -> UDPMirrorWindowController? {
+        guard !ip.isEmpty else { return nil }
+        procLock.lock()
+        let snapshot = activeUDP
+        procLock.unlock()
+
+        if let dev = lastRenderedDevices.first(where: { $0.ip == ip || $0.wifiTarget?.contains(ip) == true }),
+           let match = snapshot[dev.serial] {
+            return match
+        }
+        if let saved = store.load().devices.first(where: { $0.lastIP == ip }),
+           let match = snapshot[saved.serial] {
+            return match
+        }
+        if let direct = snapshot.values.first(where: { !$0.watchOnlyMulticast && $0.debugControlClient() != nil }) {
+            if snapshot.count == 1 {
+                return direct
+            }
+        }
+        return nil
+    }
+
+    func launchDeviceAndOpenApp(peerIp: String, adbPort: Int, pkg: String, notifKey: String) {
+        if let existing = findActiveMirrorController(forPeerIP: peerIp) {
+            existing.bringToFront()
+            existing.sendLaunchPackage(pkg, notifKey: notifKey)
+            return
+        }
+
+        let prefs = store.load().preferences
+        var chosenDevice = lastRenderedDevices.first(where: { $0.ip == peerIp || $0.wifiTarget?.contains(peerIp) == true })
+        if chosenDevice == nil, let saved = store.load().devices.first(where: { $0.lastIP == peerIp }) {
+            let effPort = adbPort > 0 ? adbPort : (saved.lastPort > 0 ? saved.lastPort : 5555)
+            chosenDevice = DisplayDevice(
+                serial: saved.serial,
+                model: saved.model,
+                androidVersion: saved.androidVersion,
+                hardware: saved.hardware,
+                ip: peerIp,
+                port: effPort,
+                usbTarget: nil,
+                wifiTarget: formatAdbTarget(host: peerIp, port: effPort),
+                wifiNeedsConnect: true,
+                wifiTransport: (effPort == 5555) ? .tcpip : .tls,
+                lastSeen: saved.lastSeen,
+                pairedVia: saved.pairedVia,
+                isSaved: true,
+                activeMode: nil
+            )
+        }
+        if chosenDevice == nil, !peerIp.isEmpty {
+            let effPort = adbPort > 0 ? adbPort : 5555
+            let peerName = continuityPeers.first(where: { $0.ip == peerIp })?.name ?? peerIp
+            chosenDevice = DisplayDevice(
+                serial: "agent-\(peerIp)",
+                model: peerName,
+                androidVersion: "",
+                hardware: "",
+                ip: peerIp,
+                port: effPort,
+                usbTarget: nil,
+                wifiTarget: formatAdbTarget(host: peerIp, port: effPort),
+                wifiNeedsConnect: true,
+                wifiTransport: (effPort == 5555) ? .tcpip : .tls,
+                lastSeen: "",
+                pairedVia: "omni-agent",
+                isSaved: false,
+                activeMode: nil
+            )
+        }
+
+        guard let dev = chosenDevice else {
+            setFooterStatus("Không tìm thấy thiết bị (\(peerIp)) để mở \(pkg).", isError: true)
+            return
+        }
+
+        let mode = prefs.resolvedMode
+        if mode == .usb, let usb = dev.usbTarget {
+            launchNativeEngine(
+                device: dev,
+                adbTarget: usb,
+                needsConnect: false,
+                transportMode: .usbLocalStream,
+                prefs: prefs,
+                pendingLaunchPackage: pkg,
+                pendingLaunchNotifKey: notifKey
+            )
+        } else {
+            let effPort = adbPort > 0 ? adbPort : (dev.port > 0 ? dev.port : 5555)
+            let wifiTarget = dev.wifiTarget ?? formatAdbTarget(host: peerIp, port: effPort)
+            let tMode: MirrorTransportMode = (mode == .scrcpy && !prefs.wifiFullUseScrcpy) ? .tcpWifiLocalStream : .udpWifi
+            launchNativeEngine(
+                device: dev,
+                adbTarget: wifiTarget,
+                needsConnect: dev.wifiNeedsConnect || dev.wifiTarget == nil,
+                transportMode: tMode,
+                prefs: prefs,
+                pendingLaunchPackage: pkg,
+                pendingLaunchNotifKey: notifKey
+            )
+        }
     }
 
     private func startClipboardMonitor() {
@@ -1002,10 +1545,27 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
 
     private func pollMacClipboard() {
         guard store.load().preferences.autoSyncClipboard else { return }
-        let cc = NSPasteboard.general.changeCount
+        let pb = NSPasteboard.general
+        let cc = pb.changeCount
         guard cc != lastPasteChangeCount else { return }
         lastPasteChangeCount = cc
-        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return }
+
+        let types = pb.types ?? []
+        if types.contains(.fileURL) {
+            return
+        }
+
+        if (types.contains(.png) || types.contains(.tiff)),
+           let img = PasteboardImageHelper.extractPNG(from: pb) {
+            let hash = ContinuityPeer.sha256Hex(img.data)
+            guard hash != lastSyncedImageHash else { return }
+            lastSyncedImageHash = hash
+            continuity?.broadcastImageClipboard(img.data, width: img.width, height: img.height)
+            setFooterStatus("🖼 Đã đồng bộ ảnh Clipboard (\(img.width)×\(img.height))", isError: false)
+            return
+        }
+
+        guard let text = pb.string(forType: .string), !text.isEmpty else { return }
         guard text != lastSyncedClipboard else { return }
         lastSyncedClipboard = text
         pushClipboardToActiveUDP(text)
@@ -1036,7 +1596,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
             sub.removeFromSuperview()
         }
         if peers.isEmpty {
-            let empty = NSTextField(labelWithString: "Chưa thấy máy khác. Mở Pixel Mirror trên Pixel Fold / Linux / Windows cùng Wi-Fi.")
+            let empty = NSTextField(labelWithString: "Chưa thấy máy khác. Mở Omni-Cute / Omni Agent trên Android / Linux / Windows cùng Wi-Fi.")
             empty.font = NSFont.systemFont(ofSize: 11)
             empty.textColor = .secondaryLabelColor
             empty.lineBreakMode = .byTruncatingTail
@@ -1044,7 +1604,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         for (idx, p) in peers.enumerated() {
-            let lbl = NSTextField(labelWithString: "● \(p.name) [\(p.os.uppercased()) • \(p.ip)]")
+            let roleTag = p.role.isEmpty ? p.os.uppercased() : "\(p.os.uppercased())/\(p.role.uppercased())"
+            let lbl = NSTextField(labelWithString: "● \(p.name) [\(roleTag) • \(p.ip)]")
             lbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
             lbl.textColor = .systemGreen
             lbl.lineBreakMode = .byTruncatingTail
@@ -1073,19 +1634,80 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func onAnnouncePeersClicked() {
         continuity?.announceNow()
-        setFooterStatus("Đã phát tín hiệu Continuity trên Wi-Fi.", isError: false)
+        setFooterStatus("Đã phát tín hiệu OmniDrop / Continuity trên Wi-Fi.", isError: false)
     }
 
-    @objc private func onOpenPixelDropClicked() {
+    @objc private func onOpenOmniDropClicked() {
         let dir = ContinuityPeer.defaultDownloadDir()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dir)
     }
 
+    @objc private func onOEMGuideClicked() {
+        if let pop = oemPopover, pop.isShown {
+            pop.performClose(nil)
+            return
+        }
+        let anchorView: NSView? = oemGuideBtn ?? window?.contentView
+        guard let anchor = anchorView else { return }
+        let vc = OEMGuidePopoverController()
+        let pop = NSPopover()
+        pop.contentViewController = vc
+        pop.behavior = .transient
+        pop.animates = true
+        pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+        self.oemPopover = pop
+    }
+
+    @objc private func onSendOmniDropFromMenuClicked() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Gửi qua OmniDrop"
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        sendFilesViaOmniDrop(panel.urls)
+    }
+
+    private func sendFilesViaOmniDrop(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let peers = continuity?.getPeers() ?? continuityPeers
+        guard let cp = continuity, !peers.isEmpty else {
+            setFooterStatus("Chưa có máy nhận OmniDrop trực tuyến trên Wi-Fi (:5567).", isError: true)
+            return
+        }
+
+        let targets = peers
+        setFooterStatus("Đang gửi \(urls.count) tệp qua OmniDrop tới \(targets.count) máy...", isError: false)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var ok = 0
+            var lastErr = ""
+            for peer in targets {
+                for u in urls {
+                    do {
+                        try cp.sendFile(to: peer, fileURL: u)
+                        ok += 1
+                    } catch {
+                        lastErr = error.localizedDescription
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                if ok > 0 && lastErr.isEmpty {
+                    self?.setFooterStatus("✓ Đã gửi \(urls.count) tệp qua OmniDrop.", isError: false)
+                } else if ok > 0 {
+                    self?.setFooterStatus("Gửi một phần qua OmniDrop (\(ok)): \(lastErr)", isError: true)
+                } else {
+                    self?.setFooterStatus("Lỗi gửi OmniDrop: \(lastErr)", isError: true)
+                }
+            }
+        }
+    }
+
     @objc private func onAddPeerIPClicked() {
         let alert = NSAlert()
-        alert.messageText = "Thêm Continuity Peer (IP LAN)"
-        alert.informativeText = "Nhập địa chỉ IP máy chạy Pixel Mirror (Pixel Fold / Linux / Windows / Mac):"
+        alert.messageText = "Thêm OmniDrop / Continuity Peer (IP LAN)"
+        alert.informativeText = "Nhập địa chỉ IP máy chạy Omni-Cute / Omni Agent (Android / Linux / Windows / Mac):"
         alert.addButton(withTitle: "Kết nối")
         alert.addButton(withTitle: "Hủy")
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
@@ -1114,7 +1736,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
-        panel.prompt = "Gửi qua Continuity"
+        panel.prompt = "Gửi qua OmniDrop"
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
 
         let urls = panel.urls
@@ -1143,7 +1765,23 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func onSendPeerClipClicked(_ sender: NSButton) {
         guard sender.tag >= 0, sender.tag < continuityPeers.count, let cp = continuity else { return }
         let peer = continuityPeers[sender.tag]
-        guard let str = NSPasteboard.general.string(forType: .string), !str.isEmpty else {
+        let pb = NSPasteboard.general
+        if let img = PasteboardImageHelper.extractPNG(from: pb) {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                do {
+                    try cp.sendImageClipboard(to: peer, pngData: img.data, width: img.width, height: img.height)
+                    DispatchQueue.main.async {
+                        self?.setFooterStatus("✓ Đã gửi ảnh Clipboard tới \(peer.name).", isError: false)
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self?.setFooterStatus("Lỗi gửi ảnh Clipboard: \(error.localizedDescription)", isError: true)
+                    }
+                }
+            }
+            return
+        }
+        guard let str = pb.string(forType: .string), !str.isEmpty else {
             setFooterStatus("Clipboard Mac đang trống.", isError: true)
             return
         }
@@ -1305,6 +1943,39 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         if let dev = lastRenderedDevices.first(where: { $0.serial == serial }) {
             handlePrimaryAction(dev)
         }
+    }
+
+    @objc private func onStatusMenuNotifClicked(_ sender: NSMenuItem) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < recentNotifications.count else { return }
+        openNotificationInMirror(recentNotifications[idx])
+    }
+
+    @objc private func onStatusMenuTransferClicked(_ sender: NSMenuItem) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < recentTransfers.count else { return }
+        let rec = recentTransfers[idx]
+        if let url = rec.fileURL {
+            NSWorkspace.shared.open(url)
+        } else if let rawUrl = rec.urlString, let url = EcosystemOverlayManager.validatedWebURL(rawUrl) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func onStatusMenuToggleOtpClicked() {
+        let updated = store.updatePreferences { prefs in
+            prefs.autoCopyOtp.toggle()
+        }
+        autoCopyOtpCheck?.state = updated.autoCopyOtp ? .on : .off
+        rebuildStatusMenu(devices: lastRenderedDevices)
+    }
+
+    @objc private func onStatusMenuToggleClipClicked() {
+        let updated = store.updatePreferences { prefs in
+            prefs.autoSyncClipboard.toggle()
+        }
+        syncClipCheck?.state = updated.autoSyncClipboard ? .on : .off
+        rebuildStatusMenu(devices: lastRenderedDevices)
     }
 
     private func openQRWindow(exitOnFinish: Bool) {
@@ -1669,7 +2340,9 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
         adbTarget: String,
         needsConnect: Bool,
         transportMode: MirrorTransportMode,
-        prefs: MirrorPreferences
+        prefs: MirrorPreferences,
+        pendingLaunchPackage: String? = nil,
+        pendingLaunchNotifKey: String? = nil
     ) {
         let modeName = transportMode.connectionMode.displayName
         setFooterStatus("Đang mở \(modeName) cho \(device.model)...", isError: false)
@@ -1689,6 +2362,12 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
             let props = queryDeviceProps(target: adbTarget)
             var effectiveMode = transportMode
             var effectiveDevice = device
+            if let realSerial = props?.serial, !realSerial.isEmpty {
+                effectiveDevice.serial = realSerial
+            }
+            if let realModel = props?.model, !realModel.isEmpty {
+                effectiveDevice.model = realModel
+            }
             if transportMode == .udpWifi && device.ip.contains(":") {
                 if let wlanIP = props?.wlanIP, !wlanIP.isEmpty {
                     effectiveDevice.ip = wlanIP
@@ -1698,11 +2377,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
             }
             let effectiveModeName = effectiveMode.connectionMode.displayName
             self.store.upsertDevice(
-                serial: props?.serial ?? device.serial,
-                model: props?.model ?? device.model,
+                serial: effectiveDevice.serial,
+                model: effectiveDevice.model,
                 androidVersion: props?.androidVersion ?? device.androidVersion,
                 hardware: props?.hardware ?? device.hardware,
-                ip: device.ip,
+                ip: effectiveDevice.ip,
                 port: device.port,
                 transport: effectiveMode == .usbLocalStream ? "USB" : device.wifiTransport.label
             )
@@ -1713,13 +2392,15 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
                     adbTarget: adbTarget,
                     prefs: prefs,
                     transportMode: effectiveMode,
-                    store: self.store
+                    store: self.store,
+                    pendingLaunchPackage: pendingLaunchPackage,
+                    pendingLaunchNotifKey: pendingLaunchNotifKey
                 )
                 ctrl.onClosed = { [weak self] serial in
                     self?.procLock.lock()
                     self?.activeUDP.removeValue(forKey: serial)
                     self?.procLock.unlock()
-                    self?.setFooterStatus("Đã đóng \(device.model).", isError: false)
+                    self?.setFooterStatus("Đã đóng \(effectiveDevice.model).", isError: false)
                     self?.refreshDevicesAsync(force: true)
                 }
                 ctrl.onError = { [weak self] msg in
@@ -1733,19 +2414,43 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate {
                         self?.syncPreferencesFromMirror(updated)
                     }
                 }
+                ctrl.onForwardDroppedFilesToContinuity = { [weak self] urls, devIP in
+                    guard let self, let cp = self.continuity else { return false }
+                    let peers = cp.getPeers()
+                    guard let peer = peers.first(where: { $0.ip == devIP }) ?? peers.first(where: { $0.os.lowercased() == "android" }) else {
+                        return false
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        for u in urls {
+                            try? cp.sendFile(to: peer, fileURL: u)
+                        }
+                    }
+                    return true
+                }
+                ctrl.onForwardDroppedImageToContinuity = { [weak self] pngData, w, h, devIP in
+                    guard let self, let cp = self.continuity else { return false }
+                    let peers = cp.getPeers()
+                    guard let peer = peers.first(where: { $0.ip == devIP }) ?? peers.first(where: { $0.os.lowercased() == "android" }) else {
+                        return false
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        try? cp.sendImageClipboard(to: peer, pngData: pngData, width: w, height: h)
+                    }
+                    return true
+                }
 
                 self.procLock.lock()
-                self.activeUDP[device.serial] = ctrl
+                self.activeUDP[effectiveDevice.serial] = ctrl
                 self.procLock.unlock()
 
                 if ctrl.start() {
                     let note = (effectiveMode != transportMode)
-                        ? "Đang điều khiển \(device.model) (IPv6 TCP fallback)."
-                        : "Đang điều khiển \(device.model) (\(effectiveModeName))."
+                        ? "Đang điều khiển \(effectiveDevice.model) (IPv6 TCP fallback)."
+                        : "Đang điều khiển \(effectiveDevice.model) (\(effectiveModeName))."
                     self.setFooterStatus(note, isError: false)
                 } else {
                     self.procLock.lock()
-                    self.activeUDP.removeValue(forKey: device.serial)
+                    self.activeUDP.removeValue(forKey: effectiveDevice.serial)
                     self.procLock.unlock()
                 }
                 self.refreshDevicesAsync(force: true)
@@ -2227,8 +2932,12 @@ struct MirrorHubEntry {
                 fputs("ERROR: Aeron v5.0 transport / NAK / multicast check failed\n", stderr)
                 exit(1)
             }
+            guard runProtocolV6Check() else {
+                fputs("ERROR: v6.0 wire protocol (UDPH/UDPB/Cmds26-30) check failed\n", stderr)
+                exit(1)
+            }
             guard runContinuityLoopbackCheck() else {
-                fputs("ERROR: Continuity PXDR loopback check failed\n", stderr)
+                fputs("ERROR: Continuity PXDR v2 loopback check failed\n", stderr)
                 exit(1)
             }
             guard runAdbTlsTargetCheck() else {
@@ -2237,7 +2946,7 @@ struct MirrorHubEntry {
             }
             let store = HistoryStore()
             let history = store.load()
-            print("OK: mirror-hub v5.0 verified (QR 280x280, LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0 UDPV/UDPE/UDPC OK, Aeron v5.0 ABR/NAK/Multicast OK, Continuity PXDR loopback OK, \(history.devices.count) saved device(s))")
+            print("OK: omni-cute v6.0 verified (QR 280x280, LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0 UDPV/UDPE/UDPC OK, Aeron v5.0 ABR/NAK/Multicast OK, Wire v6.0 UDPH/UDPB/Cmds26-30 OK, Continuity PXDR v2 loopback OK, \(history.devices.count) saved device(s))")
             exit(0)
         }
 

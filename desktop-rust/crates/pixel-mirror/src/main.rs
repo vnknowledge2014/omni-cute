@@ -16,6 +16,7 @@ mod decoder_vt;
 mod decoder_win;
 mod fonts;
 mod gpu_video;
+mod notifications;
 
 use eframe::egui;
 use pixel_core::discovery::DeviceStore;
@@ -38,7 +39,7 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([580.0, 780.0])
             .with_min_inner_size([400.0, 540.0])
-            .with_title("Pixel Mirror + Continuity"),
+            .with_title("Omni-Cute"),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: egui_wgpu::WgpuConfiguration {
             power_preference,
@@ -50,7 +51,7 @@ fn main() {
     };
 
     if let Err(e) = eframe::run_native(
-        "Pixel Mirror + Continuity",
+        "Omni-Cute",
         options,
         Box::new(|cc| Ok(Box::new(app::PixelMirrorApp::new(cc)))),
     ) {

@@ -12,6 +12,16 @@ public final class ControlClient {
     public static final int REPLY_PONG = 0x55445050;         // "UDPP"
     public static final int REPLY_AUDIO_STATUS = 0x55445045; // "UDPE"
     public static final int REPLY_TRANSPORT_STATS = 0x55445054; // "UDPT"
+    public static final int REPLY_HAPTIC = 0x55445048;       // "UDPH" (12B: magic + kind + w2)
+    public static final int REPLY_DEVICE_HEALTH = 0x55445042; // "UDPB" (16B: magic + w0 + w1 + w2)
+
+    public static final int HAPTIC_OFF = 0;
+    public static final int HAPTIC_VIBRATE_ON = 1;
+    public static final int HAPTIC_CLICK = 2;
+    public static final int HAPTIC_TICK = 3;
+    public static final int HAPTIC_HEAVY_CLICK = 4;
+    public static final int HAPTIC_NOTIF = 5;
+    public static final int HAPTIC_RING = 6;
 
     public static final int FEC_LEAN = 0;
     public static final int FEC_NORMAL = 1;
@@ -129,11 +139,77 @@ public final class ControlClient {
         }
     }
 
+    public static final class HapticEvent {
+        public final int kind;
+        public final int durationMs;
+        public final int intensity;
+
+        public HapticEvent(int kind, int durationMs, int intensity) {
+            this.kind = kind;
+            this.durationMs = durationMs;
+            this.intensity = intensity;
+        }
+
+        public static HapticEvent fromWords(int kind, int w2) {
+            int durationMs = w2 & 0xFFFF;
+            int intensity = (w2 >>> 16) & 0xFF;
+            return new HapticEvent(kind, durationMs, intensity);
+        }
+    }
+
+    public static final class DeviceHealth {
+        public final int batteryPct;
+        public final boolean charging;
+        public final int tempTenthsC;
+        public final int wifiRssi;
+        public final int signalLevel;
+        public final boolean screenOn;
+        public final int androidSdk;
+        public final int freeRamMb;
+
+        public DeviceHealth(
+                int batteryPct,
+                boolean charging,
+                int tempTenthsC,
+                int wifiRssi,
+                int signalLevel,
+                boolean screenOn,
+                int androidSdk,
+                int freeRamMb
+        ) {
+            this.batteryPct = batteryPct;
+            this.charging = charging;
+            this.tempTenthsC = tempTenthsC;
+            this.wifiRssi = wifiRssi;
+            this.signalLevel = signalLevel;
+            this.screenOn = screenOn;
+            this.androidSdk = androidSdk;
+            this.freeRamMb = freeRamMb;
+        }
+
+        public float tempCelsius() {
+            return tempTenthsC / 10.0f;
+        }
+
+        public static DeviceHealth fromWords(int w0, int w1, int w2) {
+            int batt = w0 & 0xFF;
+            boolean charging = ((w0 >>> 8) & 0xFF) != 0;
+            int tempTenths = (short) ((w0 >>> 16) & 0xFFFF);
+            int rssi = (byte) (w1 & 0xFF);
+            int sig = (w1 >>> 8) & 0x0F;
+            boolean scrOn = ((w1 >>> 12) & 0x01) != 0;
+            int sdk = (w1 >>> 16) & 0xFF;
+            return new DeviceHealth(batt, charging, tempTenths, rssi, sig, scrOn, sdk, w2);
+        }
+    }
+
     public interface Listener {
         void onClipboardReceived(String text);
         void onPongReceived(int seq);
         default void onAudioStatusReceived(AudioStatus status) {}
         default void onTransportStatsReceived(TransportStats stats) {}
+        default void onHapticReceived(HapticEvent haptic) {}
+        default void onDeviceHealthReceived(DeviceHealth health) {}
         void onDisconnected();
     }
 
@@ -232,9 +308,48 @@ public final class ControlClient {
     }
 
     public static int buildAudioFlags(boolean micUplink, boolean autoCallDetect, boolean preferBtHfp) {
+        return buildAudioFlags(micUplink, autoCallDetect, preferBtHfp, false);
+    }
+
+    public static int buildAudioFlags(
+            boolean micUplink,
+            boolean autoCallDetect,
+            boolean preferBtHfp,
+            boolean keepSystemAudioOnSource
+    ) {
         return (micUplink ? 0x01 : 0)
                 | (autoCallDetect ? 0x04 : 0)
-                | (preferBtHfp ? 0x08 : 0);
+                | (preferBtHfp ? 0x08 : 0)
+                | (keepSystemAudioOnSource ? 0x10 : 0);
+    }
+
+    public void sendInjectLocation(double lat, double lon, float accMeters, float bearingDeg, boolean enabled) {
+        int latE6 = (int) Math.round(lat * 1_000_000.0);
+        int lonE6 = (int) Math.round(lon * 1_000_000.0);
+        int acc = clampRange(Math.round(accMeters), 0, 65535);
+        int bearing = ((Math.round(bearingDeg) % 360) + 360) % 360;
+        int p3 = (acc & 0xFFFF) | ((bearing & 0x1FF) << 16) | ((enabled ? 1 : 0) << 31);
+        enqueue(ControlEventRing.CMD_INJECT_LOCATION, latE6, lonE6, p3, null);
+    }
+
+    public void sendLaunchPackage(String packageName) {
+        sendLaunchPackage(packageName, null);
+    }
+
+    public void sendLaunchPackage(String packageName, String notifKey) {
+        String pkg = (packageName != null) ? packageName.trim() : "";
+        String key = (notifKey != null) ? notifKey.trim() : "";
+        if (pkg.isEmpty() && key.isEmpty()) return;
+        String payload = key.isEmpty() ? pkg : (pkg + "\n" + key);
+        sendTextCommand(ControlEventRing.CMD_LAUNCH_PACKAGE, payload);
+    }
+
+    public void sendDismissNotif(String notifKey) {
+        sendTextCommand(ControlEventRing.CMD_DISMISS_NOTIF, notifKey);
+    }
+
+    public void sendCommitText(String text) {
+        sendTextCommand(ControlEventRing.CMD_COMMIT_TEXT, text);
     }
 
     public void sendAudioConfig(int mediaMode, int callMode, int syncDelayMs, int flags) {
@@ -422,6 +537,19 @@ public final class ControlClient {
                     int w3 = stream.readIntBE();
                     if (listener != null) {
                         listener.onTransportStatsReceived(TransportStats.fromWords(w0, w1, w2, w3));
+                    }
+                } else if (magic == REPLY_HAPTIC) {
+                    int kind = stream.readIntBE();
+                    int w2 = stream.readIntBE();
+                    if (listener != null) {
+                        listener.onHapticReceived(HapticEvent.fromWords(kind, w2));
+                    }
+                } else if (magic == REPLY_DEVICE_HEALTH) {
+                    int w0 = stream.readIntBE();
+                    int w1 = stream.readIntBE();
+                    int w2 = stream.readIntBE();
+                    if (listener != null) {
+                        listener.onDeviceHealthReceived(DeviceHealth.fromWords(w0, w1, w2));
                     }
                 } else {
                     break;

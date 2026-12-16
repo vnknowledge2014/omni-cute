@@ -9,10 +9,14 @@ use pixel_core::adb_usb::{
 use pixel_core::audio_proto::{
     AudioHeader, AudioListener, ImaAdpcm, StreamAudioReceiver, UdpAudioReceiver,
 };
-use pixel_core::continuity::{ContinuityPeer, CONTINUITY_DEFAULT_PORT};
+use pixel_core::continuity::{
+    ContinuityEvent, ContinuityPeer, GpsFix, NotificationPayload, CONTINUITY_DEFAULT_PORT,
+};
 use pixel_core::control::{
     parse_ipv4_be, AudioStatus, ControlClient, ControlEvent, ControlEventRing, ControlListener,
-    TransportStats, CMD_NACK_IDR, CMD_RECEIVER_STATUS, CMD_SET_MULTICAST, FEC_LEVEL_HIGH,
+    DeviceHealth, HapticEvent, TransportStats, AUDIO_FLAG_KEEP_SYSTEM_ON_SOURCE, CMD_COMMIT_TEXT,
+    CMD_DISMISS_NOTIF, CMD_INJECT_LOCATION, CMD_LAUNCH_PACKAGE, CMD_NACK_IDR, CMD_RECEIVER_STATUS,
+    CMD_SET_AUDIO_CONFIG, CMD_SET_MULTICAST, FEC_LEVEL_HIGH, HAPTIC_CLICK,
 };
 use pixel_core::coord::{
     compute_video_rect, map_touch_rotated, rotate_scroll_delta, DEFAULT_VM_SNAP_TOLERANCE,
@@ -60,10 +64,10 @@ pub fn try_run_cli(args: &[String]) -> Option<i32> {
 
 fn print_help() {
     println!(
-        "Pixel Mirror + Continuity v0.4.0 (Rust Multi-GPU HW + Pure-Rust USB/Wi-Fi ADB + Aeron v5.0 + Continuity)\n\
+        "Omni-Cute v6.0 (pixel-mirror v0.4.0 • Rust Multi-GPU HW + Pure-Rust USB/Wi-Fi ADB + Aeron + PXDR v2)\n\
          Usage:\n\
          \tpixel-mirror                             Launch GUI dashboard & mirror (wgpu)\n\
-         \tpixel-mirror --check                     Verify HW/SW decoder, crypto, Aeron v5.0 (SM/NAK/MCAST), ADPCM, QR & coord\n\
+         \tpixel-mirror --check                     Verify HW/SW decoder, crypto, Aeron, PXDR v2, DeviceHealth/Haptic, ADPCM, QR & coord\n\
          \tpixel-mirror gpu-info                    List onboard iGPU, discrete dGPU & video decoder\n\
          \tpixel-mirror scan                        Scan USB ADB + LAN :5555 + mDNS for Android devices\n\
          \tpixel-mirror ls <ip[:port]> [dir]        List files over ADB sync LIST\n\
@@ -71,7 +75,7 @@ fn print_help() {
          \tpixel-mirror pull <ip[:port]> <src> [dst] Pull file over ADB sync RECV\n\
          \tpixel-mirror install <ip[:port]> <apk>   Install APK directly\n\
          \tpixel-mirror shell <ip[:port]> <cmd...>  Run remote ADB shell command\n\
-         \tpixel-mirror drop <peer-ip[:port]> <file> Send file via Continuity (PixelDrop)\n\
+         \tpixel-mirror drop <peer-ip[:port]> <file> Send file via Continuity (OmniDrop)\n\
          \tpixel-mirror clip <peer-ip[:port]> <text> Send clipboard via Continuity\n\
          \tpixel-mirror live-probe <ip[:port]|--usb [serial]> [--gpu auto|discrete|integrated|cpu] [--audio-mode 0|1|2]"
     );
@@ -278,10 +282,189 @@ fn cmd_check() -> i32 {
     mv.stop();
     ma.stop();
 
+    // Omni-Cute v6.0 UDPC checks: HapticEvent, DeviceHealth (signed temp/rssi), CMD 26/27/29/30 & flag 0x10
+    let haptic = HapticEvent::from_words(HAPTIC_CLICK as u32, 30u32 | (200u32 << 16));
+    if haptic.kind != HAPTIC_CLICK || haptic.duration_ms != 30 || haptic.intensity != 200 {
+        eprintln!("FAIL v6.0 HapticEvent decode");
+        return 1;
+    }
+    let neg_temp: i16 = -35;
+    let neg_rssi: i8 = -61;
+    let dh = DeviceHealth::from_words(
+        92u32 | (1u32 << 8) | (((neg_temp as u16) as u32) << 16),
+        ((neg_rssi as u8) as u32) | (4u32 << 8) | (1u32 << 12) | (35u32 << 16),
+        4096,
+    );
+    if dh.battery_pct != 92
+        || !dh.charging
+        || (dh.temp_celsius() - (-3.5)).abs() > 0.01
+        || dh.wifi_rssi != -61
+        || dh.wifi_signal_level != 4
+        || !dh.screen_on
+        || dh.android_sdk != 35
+        || dh.free_ram_mb != 4096
+    {
+        eprintln!("FAIL v6.0 DeviceHealth decode");
+        return 1;
+    }
+    let mut v6_wire = Vec::new();
+    let launch_payload = b"com.example.app\nkey1".to_vec();
+    let dismiss_payload = b"key1".to_vec();
+    let commit_payload = "Tiếng Việt v6.0".as_bytes().to_vec();
+    ControlEventRing::serialize(
+        &[
+            ControlEvent {
+                seq: 10,
+                cmd: CMD_INJECT_LOCATION,
+                p1: 10_776_889,
+                p2: 106_700_806,
+                p3: (5u32 | (90u32 << 16) | (1u32 << 31)) as i32,
+                text: None,
+            },
+            ControlEvent {
+                seq: 11,
+                cmd: CMD_LAUNCH_PACKAGE,
+                p1: launch_payload.len() as i32,
+                p2: 0,
+                p3: 0,
+                text: Some(launch_payload.clone()),
+            },
+            ControlEvent {
+                seq: 12,
+                cmd: CMD_DISMISS_NOTIF,
+                p1: dismiss_payload.len() as i32,
+                p2: 0,
+                p3: 0,
+                text: Some(dismiss_payload.clone()),
+            },
+            ControlEvent {
+                seq: 13,
+                cmd: CMD_COMMIT_TEXT,
+                p1: commit_payload.len() as i32,
+                p2: 0,
+                p3: 0,
+                text: Some(commit_payload.clone()),
+            },
+            ControlEvent {
+                seq: 14,
+                cmd: CMD_SET_AUDIO_CONFIG,
+                p1: 2,
+                p2: 0,
+                p3: (25u32 | (AUDIO_FLAG_KEEP_SYSTEM_ON_SOURCE << 16)) as i32,
+                text: None,
+            },
+        ],
+        &mut v6_wire,
+    );
+    let expected_v6_len = 24
+        + (16 + launch_payload.len())
+        + (16 + dismiss_payload.len())
+        + (16 + commit_payload.len())
+        + 24;
+    if v6_wire.len() != expected_v6_len {
+        eprintln!("FAIL v6.0 UDPC command serialization len={}", v6_wire.len());
+        return 1;
+    }
+
+    // PNG encode/decode + PXDR v2 loopback verification
+    let test_rgba = vec![255u8, 0, 128, 255, 0, 255, 64, 255, 16, 32, 200, 255, 255, 255, 255, 255];
+    let encoded_png = match crate::app::encode_rgba_to_png(&test_rgba, 2, 2) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("FAIL PNG encode: {e}");
+            return 1;
+        }
+    };
+    match crate::app::decode_png_to_rgba(&encoded_png) {
+        Ok((dec_rgba, dw, dh)) if dw == 2 && dh == 2 && dec_rgba == test_rgba => {}
+        Ok(_) => {
+            eprintln!("FAIL PNG decode pixel mismatch");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("FAIL PNG decode: {e}");
+            return 1;
+        }
+    }
+
+    let pxdr_tmp = std::env::temp_dir().join(format!("omnicute_check_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&pxdr_tmp);
+    let (px_tx, px_rx) = mpsc::channel::<ContinuityEvent>();
+    let cp_rx = match ContinuityPeer::start(
+        "check_rx".into(),
+        "CheckDesktop".into(),
+        0,
+        0,
+        pxdr_tmp.clone(),
+        Arc::new(move |ev| {
+            let _ = px_tx.send(ev);
+        }),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("FAIL PXDR v2 receiver start: {e}");
+            return 1;
+        }
+    };
+    let cp_tx = match ContinuityPeer::start(
+        "check_tx".into(),
+        "CheckAgent".into(),
+        0,
+        0,
+        pxdr_tmp.join("tx"),
+        Arc::new(|_| {}),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            cp_rx.stop();
+            let _ = std::fs::remove_dir_all(&pxdr_tmp);
+            eprintln!("FAIL PXDR v2 sender start: {e}");
+            return 1;
+        }
+    };
+    let rx_port = cp_rx.bound_tcp_port();
+    let pxdr_ok = cp_tx.send_image_clipboard("127.0.0.1", rx_port, &encoded_png, 2, 2).is_ok()
+        && cp_tx.send_url_handoff("127.0.0.1", rx_port, "https://example.org", "Check", false).is_ok()
+        && cp_tx.send_notif_post(
+            "127.0.0.1",
+            rx_port,
+            &NotificationPayload {
+                notif_key: "k1".into(),
+                pkg: "com.check".into(),
+                app_name: "CheckApp".into(),
+                title: "OTP".into(),
+                text: "123456".into(),
+                otp: "123456".into(),
+                can_reply: true,
+                adb_host: "192.0.2.2".into(),
+                adb_port: 5555,
+                icon_png: encoded_png.clone(),
+                ..Default::default()
+            },
+        ).is_ok()
+        && cp_tx.send_notif_remove("127.0.0.1", rx_port, "k1").is_ok()
+        && cp_tx.send_notif_action("127.0.0.1", rx_port, "k1", "com.check", "reply", Some("ok")).is_ok()
+        && cp_tx.send_gps_fix("127.0.0.1", rx_port, GpsFix { lat: 10.0, lon: 106.0, enabled: true, ..Default::default() }).is_ok()
+        && cp_tx.send_haptic_event("127.0.0.1", rx_port, HAPTIC_CLICK, 20, 128).is_ok();
+
+    let mut received_kinds = 0u32;
+    for _ in 0..7 {
+        if px_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+            received_kinds += 1;
+        }
+    }
+    cp_tx.stop();
+    cp_rx.stop();
+    let _ = std::fs::remove_dir_all(&pxdr_tmp);
+    if !pxdr_ok || received_kinds != 7 {
+        eprintln!("FAIL PXDR v2 loopback self-check (ok={pxdr_ok}, received={received_kinds}/7)");
+        return 1;
+    }
+
     let store = DeviceStore::open_default();
     let saved = store.load_devices();
     println!(
-        "OK: pixel-mirror v0.4.0 verified (Decoder={}, hw={}, wgpuGPUs={}, ADB key={}, server.jar={} B, Aeron v5.0 NAK/SM/UDPT/MCAST + QR/ADPCM/RotCoord OK, {} saved device(s))",
+        "OK: Omni-Cute v6.0 (pixel-mirror v0.4.0) verified (Decoder={}, hw={}, wgpuGPUs={}, ADB key={}, server.jar={} B, Aeron v5.0 + PXDR v2 + DeviceHealth/Haptic v6.0 OK, {} saved device(s))",
         dec.backend_label(),
         dec.is_hardware_accelerated(),
         gpus.len(),
@@ -784,7 +967,7 @@ fn cmd_live_probe(args: &[String]) -> i32 {
     let _ = session.exec_shell(&format!("rm -f {probe_path}"), Duration::from_secs(2));
     println!("      PASS sync SEND/LIST/RECV verified.");
 
-    println!("[3/7] Pushing embedded udp-mirror-server.jar v5.0 & starting stream...");
+    println!("[3/7] Pushing embedded udp-mirror-server.jar & starting stream...");
     let _ = session.exec_shell("pkill -f local.mike.udpmirror.Server || true", Duration::from_secs(3));
     if let Err(e) = session.push_file_sync(EMBEDDED_SERVER_JAR, "/data/local/tmp/udp-mirror-server.jar", 0o644) {
         eprintln!("FAIL push server jar: {e}");
@@ -970,6 +1153,8 @@ fn cmd_live_probe(args: &[String]) -> i32 {
         pong_tx: mpsc::Sender<i32>,
         clip_tx: mpsc::Sender<String>,
         aud_tx: mpsc::Sender<AudioStatus>,
+        health_tx: mpsc::Sender<DeviceHealth>,
+        haptic_count: Arc<AtomicU64>,
     }
     impl ControlListener for CL {
         fn on_clipboard(&self, text: String) {
@@ -982,16 +1167,26 @@ fn cmd_live_probe(args: &[String]) -> i32 {
         fn on_audio_status(&self, status: AudioStatus) {
             let _ = self.aud_tx.send(status);
         }
+        fn on_haptic(&self, _event: HapticEvent) {
+            self.haptic_count.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_device_health(&self, health: DeviceHealth) {
+            let _ = self.health_tx.send(health);
+        }
     }
     let (pong_tx, pong_rx) = mpsc::channel();
     let (clip_tx, clip_rx) = mpsc::channel();
     let (aud_tx, aud_rx) = mpsc::channel();
+    let (health_tx, health_rx) = mpsc::channel();
+    let haptic_count = Arc::new(AtomicU64::new(0));
     let cc = Arc::new(ControlClient::start(
         ctrl_stream,
         Some(Arc::new(CL {
             pong_tx,
             clip_tx,
             aud_tx,
+            health_tx,
+            haptic_count: Arc::clone(&haptic_count),
         })),
     ));
     *vl.ctrl_ref.lock().unwrap() = Some(Arc::clone(&cc));
@@ -1022,6 +1217,19 @@ fn cmd_live_probe(args: &[String]) -> i32 {
             st.backend_label(),
             st.sync_delay_ms,
             st.source_rotation
+        );
+    }
+    if let Some(h) = health_rx.try_iter().last() {
+        println!(
+            "      DeviceHealth: batt={}% ({}) temp={:.1}C rssi={}dBm sig={}/4 screen={} sdk={} freeRam={}MB",
+            h.battery_pct,
+            if h.charging { "charging" } else { "discharging" },
+            h.temp_celsius(),
+            h.wifi_rssi,
+            h.wifi_signal_level,
+            if h.screen_on { "ON" } else { "OFF" },
+            h.android_sdk,
+            h.free_ram_mb
         );
     }
     println!(
@@ -1107,6 +1315,20 @@ fn cmd_live_probe(args: &[String]) -> i32 {
     println!("      PASS ContinuityPeer bound tcp={}", cp.unwrap().bound_tcp_port());
 
     println!("[7/7] Clean shutdown & verifying no stale server process...");
+    if let Some(h) = health_rx.try_iter().last() {
+        println!(
+            "      Latest DeviceHealth: batt={}% ({}) temp={:.1}C rssi={}dBm sig={}/4 screen={} sdk={} freeRam={}MB haptics={}",
+            h.battery_pct,
+            if h.charging { "charging" } else { "discharging" },
+            h.temp_celsius(),
+            h.wifi_rssi,
+            h.wifi_signal_level,
+            if h.screen_on { "ON" } else { "OFF" },
+            h.android_sdk,
+            h.free_ram_mb,
+            haptic_count.load(Ordering::Relaxed)
+        );
+    }
     cc.send_stop_and_close();
     if let Some(r) = udp_vid_rx { r.stop(); }
     if let Some(r) = udp_aud_rx { r.stop(); }

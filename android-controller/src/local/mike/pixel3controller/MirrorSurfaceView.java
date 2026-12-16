@@ -3,9 +3,13 @@ package local.mike.pixel3controller;
 import android.content.Context;
 import android.graphics.Matrix;
 import android.graphics.SurfaceTexture;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.TextureView;
+import android.view.ViewConfiguration;
 
 import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.ControlEventRing;
@@ -22,6 +26,8 @@ public final class MirrorSurfaceView extends TextureView implements TextureView.
     }
 
     private final SurfaceListener surfaceListener;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final int touchSlop;
     private volatile ControlClient controlClient;
     private float videoAspect = 1440f / 2960f;
     private boolean fullBleedWhenClose = true;
@@ -31,14 +37,25 @@ public final class MirrorSurfaceView extends TextureView implements TextureView.
     private Surface activeSurface;
     private boolean singleActive = false;
     private boolean pinchActive = false;
+    private float downX = 0f;
+    private float downY = 0f;
+    private boolean movedBeyondSlop = false;
+
+    private final Runnable longPressHapticRunnable = () -> {
+        if (singleActive && !pinchActive && !movedBeyondSlop) {
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        }
+    };
 
     public MirrorSurfaceView(Context context, SurfaceListener listener) {
         super(context);
         this.surfaceListener = listener;
+        this.touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         setSurfaceTextureListener(this);
         setOpaque(true);
         setFocusable(true);
         setFocusableInTouchMode(true);
+        setHapticFeedbackEnabled(true);
     }
 
     public void setControlClient(ControlClient client) {
@@ -176,10 +193,21 @@ public final class MirrorSurfaceView extends TextureView implements TextureView.
                 CoordinateMapper.NormPoint p0 = mapPointer(ev, 0);
                 singleActive = true;
                 pinchActive = false;
+                downX = ev.getX(0);
+                downY = ev.getY(0);
+                movedBeyondSlop = false;
+                mainHandler.removeCallbacks(longPressHapticRunnable);
+                if (p0.inside) {
+                    if (p0.ny >= 60500) {
+                        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    }
+                    mainHandler.postDelayed(longPressHapticRunnable, 430L);
+                }
                 cc.sendTouch(ControlEventRing.CMD_DOWN, p0.nx, p0.ny);
                 break;
             }
             case MotionEvent.ACTION_POINTER_DOWN: {
+                mainHandler.removeCallbacks(longPressHapticRunnable);
                 if (count >= 2) {
                     CoordinateMapper.NormPoint p0 = mapPointer(ev, 0);
                     CoordinateMapper.NormPoint p1 = mapPointer(ev, 1);
@@ -190,6 +218,10 @@ public final class MirrorSurfaceView extends TextureView implements TextureView.
                 break;
             }
             case MotionEvent.ACTION_MOVE: {
+                if (!movedBeyondSlop && Math.hypot(ev.getX(0) - downX, ev.getY(0) - downY) > touchSlop) {
+                    movedBeyondSlop = true;
+                    mainHandler.removeCallbacks(longPressHapticRunnable);
+                }
                 if (pinchActive && count >= 2) {
                     CoordinateMapper.NormPoint p0 = mapPointer(ev, 0);
                     CoordinateMapper.NormPoint p1 = mapPointer(ev, 1);
@@ -201,6 +233,7 @@ public final class MirrorSurfaceView extends TextureView implements TextureView.
                 break;
             }
             case MotionEvent.ACTION_POINTER_UP: {
+                mainHandler.removeCallbacks(longPressHapticRunnable);
                 if (pinchActive && count >= 2) {
                     CoordinateMapper.NormPoint p0 = mapPointer(ev, 0);
                     CoordinateMapper.NormPoint p1 = mapPointer(ev, 1);
@@ -211,6 +244,7 @@ public final class MirrorSurfaceView extends TextureView implements TextureView.
             }
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL: {
+                mainHandler.removeCallbacks(longPressHapticRunnable);
                 if (pinchActive) {
                     CoordinateMapper.NormPoint p0 = mapPointer(ev, 0);
                     CoordinateMapper.NormPoint p1 = (count >= 2) ? mapPointer(ev, 1) : p0;

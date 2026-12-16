@@ -1,7 +1,6 @@
 package local.mike.pixel3controller.core;
 
 import java.io.BufferedInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -20,21 +19,26 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.CRC32;
 
 /**
- * Pure-Java LAN Continuity ("PXDR") engine wire-compatible with pixel-mirror-rs:
+ * Pure-Java LAN Continuity ("PXDR v2") engine wire-compatible with server-core, omni-agent,
+ * desktop-rust, and desktop-macos-swift:
  * - Bypasses Android VPN via NetworkSocketBinder (Wi-Fi direct socket binding)
- * - UDP subnet broadcast + direct unicast hint discovery
- * - Binary TCP streaming for Universal Clipboard (CLIP_TEXT) and AirDrop-style files (FILE_PUSH)
+ * - UDP subnet broadcast + direct unicast hint discovery (beacons with role/adbPort)
+ * - Binary TCP streaming for Universal Clipboard (text & PNG images), OmniDrop files,
+ *   URL Handoff, Mirrored Notifications (post/remove/action), GPS fixes, and Haptics.
  */
 public final class ContinuityPeer {
     public static final int DEFAULT_PORT = 5567;
@@ -44,9 +48,21 @@ public final class ContinuityPeer {
     public static final byte KIND_CLIP_TEXT = 1;
     public static final byte KIND_FILE_PUSH = 2;
     public static final byte KIND_PING = 3;
+    public static final byte KIND_CLIP_IMAGE = 4;
+    public static final byte KIND_URL_HANDOFF = 5;
+    public static final byte KIND_NOTIF_POST = 6;
+    public static final byte KIND_NOTIF_REMOVE = 7;
+    public static final byte KIND_NOTIF_ACTION = 8;
+    public static final byte KIND_GPS_FIX = 9;
+    public static final byte KIND_HAPTIC_EVENT = 10;
 
-    private static final long PEER_TTL_MS = 15_000L;
+    private static final long PEER_TTL_MS = 20_000L;
     private static final long BEACON_INTERVAL_MS = 3_000L;
+    private static final long MAX_CLIP_TEXT_BYTES = 1_048_576L;
+    private static final long MAX_CLIP_IMAGE_BYTES = 12L * 1024L * 1024L;
+    private static final long MAX_URL_BYTES = 65_536L;
+    private static final long MAX_NOTIF_ICON_BYTES = 131_072L;
+    private static final long MAX_REPLY_BYTES = 65_536L;
 
     public static final class PeerInfo {
         public final String id;
@@ -55,14 +71,113 @@ public final class ContinuityPeer {
         public final String ip;
         public final int tcpPort;
         public final long lastSeenMs;
+        public final String role;
+        public final int adbPort;
 
         public PeerInfo(String id, String name, String os, String ip, int tcpPort, long lastSeenMs) {
+            this(id, name, os, ip, tcpPort, lastSeenMs, "", 0);
+        }
+
+        public PeerInfo(
+                String id,
+                String name,
+                String os,
+                String ip,
+                int tcpPort,
+                long lastSeenMs,
+                String role,
+                int adbPort
+        ) {
             this.id = id;
             this.name = name;
             this.os = os;
             this.ip = ip;
             this.tcpPort = tcpPort;
             this.lastSeenMs = lastSeenMs;
+            this.role = (role != null) ? role : "";
+            this.adbPort = Math.max(0, adbPort);
+        }
+
+        public boolean isAgent() {
+            return "agent".equalsIgnoreCase(role) && adbPort > 0;
+        }
+    }
+
+    public static final class NotificationPayload {
+        public final String fromId;
+        public final String fromName;
+        public final String fromIp;
+        public final String notifKey;
+        public final String pkg;
+        public final String appName;
+        public final String title;
+        public final String text;
+        public final String subText;
+        public final long postTime;
+        public final boolean canReply;
+        public final String otp;
+        public final boolean vibrate;
+        public final String category;
+        public final String adbHost;
+        public final int adbPort;
+        public final byte[] iconPng;
+
+        public NotificationPayload(
+                String fromId,
+                String fromName,
+                String fromIp,
+                String notifKey,
+                String pkg,
+                String appName,
+                String title,
+                String text,
+                String subText,
+                long postTime,
+                boolean canReply,
+                String otp,
+                boolean vibrate,
+                String category,
+                String adbHost,
+                int adbPort,
+                byte[] iconPng
+        ) {
+            this.fromId = nonNull(fromId);
+            this.fromName = nonNull(fromName);
+            this.fromIp = nonNull(fromIp);
+            this.notifKey = nonNull(notifKey);
+            this.pkg = nonNull(pkg);
+            this.appName = nonNull(appName);
+            this.title = nonNull(title);
+            this.text = nonNull(text);
+            this.subText = nonNull(subText);
+            this.postTime = postTime;
+            this.canReply = canReply;
+            this.otp = nonNull(otp);
+            this.vibrate = vibrate;
+            this.category = nonNull(category);
+            this.adbHost = nonNull(adbHost);
+            this.adbPort = Math.max(0, adbPort);
+            this.iconPng = (iconPng != null) ? iconPng : new byte[0];
+        }
+    }
+
+    public static final class GpsFix {
+        public final double lat;
+        public final double lon;
+        public final double alt;
+        public final float acc;
+        public final float speed;
+        public final float bearing;
+        public final boolean enabled;
+
+        public GpsFix(double lat, double lon, double alt, float acc, float speed, float bearing, boolean enabled) {
+            this.lat = lat;
+            this.lon = lon;
+            this.alt = alt;
+            this.acc = acc;
+            this.speed = speed;
+            this.bearing = bearing;
+            this.enabled = enabled;
         }
     }
 
@@ -70,6 +185,14 @@ public final class ContinuityPeer {
         void onPeersChanged(List<PeerInfo> peers);
         void onClipboardReceived(String fromName, String text);
         void onIncomingFile(String fromName, String filename, long size, InputStream stream) throws IOException;
+
+        default void onImageClipboardReceived(String fromName, byte[] pngBytes, int width, int height) {}
+        default void onUrlHandoffReceived(String fromName, String url, String title, boolean autoOpen) {}
+        default void onNotifPosted(NotificationPayload notif) {}
+        default void onNotifRemoved(String fromName, String notifKey) {}
+        default void onNotifAction(String fromName, String notifKey, String pkg, String action, String replyText) {}
+        default void onGpsFixReceived(String fromName, GpsFix fix) {}
+        default void onHapticEventReceived(String fromName, int kind, int durationMs, int intensity) {}
     }
 
     private final String selfId;
@@ -90,6 +213,7 @@ public final class ContinuityPeer {
     private volatile int actualTcpPort;
     private volatile int actualUdpPort;
     private volatile String lastClipText = "";
+    private volatile String lastClipImageDigest = "";
 
     private Thread tcpAcceptThread;
     private Thread udpRxThread;
@@ -125,6 +249,10 @@ public final class ContinuityPeer {
 
     public int getBoundUdpPort() {
         return actualUdpPort;
+    }
+
+    public String getSelfId() {
+        return selfId;
     }
 
     public void start() throws IOException {
@@ -183,7 +311,32 @@ public final class ContinuityPeer {
         return out;
     }
 
+    public PeerInfo findPeerById(String id) {
+        if (id == null || id.isEmpty()) return null;
+        return peers.get(id);
+    }
+
+    public PeerInfo findPeerByIp(String ip) {
+        if (ip == null || ip.isEmpty()) return null;
+        for (PeerInfo p : peers.values()) {
+            if (ip.equals(p.ip)) return p;
+        }
+        return null;
+    }
+
     public void addOrUpdateManualPeer(String id, String name, String os, String ip, int tcpPort) {
+        addOrUpdateManualPeer(id, name, os, ip, tcpPort, "", 0);
+    }
+
+    public void addOrUpdateManualPeer(
+            String id,
+            String name,
+            String os,
+            String ip,
+            int tcpPort,
+            String role,
+            int adbPort
+    ) {
         if (id == null || id.equals(selfId) || ip == null || ip.isEmpty()) return;
         PeerInfo info = new PeerInfo(
                 id,
@@ -191,7 +344,9 @@ public final class ContinuityPeer {
                 (os == null || os.isEmpty()) ? "unknown" : os,
                 ip,
                 tcpPort,
-                System.currentTimeMillis()
+                System.currentTimeMillis(),
+                role,
+                adbPort
         );
         peers.put(id, info);
         notifyPeersChanged();
@@ -203,7 +358,7 @@ public final class ContinuityPeer {
         lastClipText = text;
 
         final byte[] data = text.getBytes(StandardCharsets.UTF_8);
-        if (data.length > 1_048_576) return;
+        if (data.length > MAX_CLIP_TEXT_BYTES) return;
         final List<PeerInfo> snapshot = getPeers();
         for (PeerInfo p : snapshot) {
             txPool.execute(() -> {
@@ -226,14 +381,195 @@ public final class ContinuityPeer {
             throw new IllegalArgumentException("Invalid Continuity sendFile args");
         }
         String safeName = sanitizeFilename(filename);
-        sendFrame(ip, port, KIND_FILE_PUSH, safeName, fileSize, null, in);
+        String extra = ",\"filename\":\"" + escapeJson(safeName) + "\",\"size\":" + Math.max(0L, fileSize);
+        sendFrame(ip, port, KIND_FILE_PUSH, extra, fileSize, null, in);
+    }
+
+    public void sendImageClipboard(PeerInfo p, byte[] pngBytes, int width, int height) throws IOException {
+        if (p == null) return;
+        sendImageClipboard(p.ip, p.tcpPort, pngBytes, width, height);
+    }
+
+    public void sendImageClipboard(String ip, int port, byte[] pngBytes, int width, int height) throws IOException {
+        if (ip == null || ip.isEmpty() || port <= 0 || pngBytes == null || pngBytes.length == 0) {
+            throw new IllegalArgumentException("Invalid Continuity sendImageClipboard args");
+        }
+        if (pngBytes.length > MAX_CLIP_IMAGE_BYTES) {
+            throw new IOException("Clipboard image exceeds 12MB limit");
+        }
+        lastClipImageDigest = computeDigest(pngBytes);
+        String extra = ",\"mime\":\"image/png\",\"width\":" + Math.max(0, width)
+                + ",\"height\":" + Math.max(0, height);
+        sendFrame(ip, port, KIND_CLIP_IMAGE, extra, pngBytes.length, pngBytes, null);
+    }
+
+    public void broadcastImageClipboard(byte[] pngBytes, int width, int height) {
+        if (!running.get() || pngBytes == null || pngBytes.length == 0 || pngBytes.length > MAX_CLIP_IMAGE_BYTES) {
+            return;
+        }
+        String digest = computeDigest(pngBytes);
+        if (digest.equals(lastClipImageDigest)) return;
+        lastClipImageDigest = digest;
+
+        final String extra = ",\"mime\":\"image/png\",\"width\":" + Math.max(0, width)
+                + ",\"height\":" + Math.max(0, height);
+        for (PeerInfo p : getPeers()) {
+            txPool.execute(() -> {
+                try {
+                    sendFrame(p.ip, p.tcpPort, KIND_CLIP_IMAGE, extra, pngBytes.length, pngBytes, null);
+                } catch (IOException ignored) {}
+            });
+        }
+    }
+
+    public void sendUrlHandoff(PeerInfo p, String url, String title, boolean autoOpen) throws IOException {
+        if (p == null) return;
+        sendUrlHandoff(p.ip, p.tcpPort, url, title, autoOpen);
+    }
+
+    public void sendUrlHandoff(String ip, int port, String url, String title, boolean autoOpen) throws IOException {
+        if (ip == null || ip.isEmpty() || port <= 0 || url == null || url.trim().isEmpty()) {
+            throw new IllegalArgumentException("Invalid Continuity sendUrlHandoff args");
+        }
+        byte[] payload = url.trim().getBytes(StandardCharsets.UTF_8);
+        String extra = ",\"title\":\"" + escapeJson(nonNull(title)) + "\",\"autoOpen\":" + autoOpen;
+        sendFrame(ip, port, KIND_URL_HANDOFF, extra, payload.length, payload, null);
+    }
+
+    public void broadcastUrlHandoff(String url, String title, boolean autoOpen) {
+        if (!running.get() || url == null || url.trim().isEmpty()) return;
+        for (PeerInfo p : getPeers()) {
+            txPool.execute(() -> {
+                try {
+                    sendUrlHandoff(p.ip, p.tcpPort, url, title, autoOpen);
+                } catch (IOException ignored) {}
+            });
+        }
+    }
+
+    public void sendNotifPost(String ip, int port, NotificationPayload notif) throws IOException {
+        if (ip == null || ip.isEmpty() || port <= 0 || notif == null) {
+            throw new IllegalArgumentException("Invalid Continuity sendNotifPost args");
+        }
+        StringBuilder extra = new StringBuilder();
+        extra.append(",\"notifKey\":\"").append(escapeJson(notif.notifKey)).append('"')
+                .append(",\"pkg\":\"").append(escapeJson(notif.pkg)).append('"')
+                .append(",\"appName\":\"").append(escapeJson(notif.appName)).append('"')
+                .append(",\"title\":\"").append(escapeJson(notif.title)).append('"')
+                .append(",\"text\":\"").append(escapeJson(notif.text)).append('"')
+                .append(",\"subText\":\"").append(escapeJson(notif.subText)).append('"')
+                .append(",\"postTime\":").append(notif.postTime)
+                .append(",\"canReply\":").append(notif.canReply)
+                .append(",\"otp\":\"").append(escapeJson(notif.otp)).append('"')
+                .append(",\"vibrate\":").append(notif.vibrate)
+                .append(",\"category\":\"").append(escapeJson(notif.category)).append('"')
+                .append(",\"adbHost\":\"").append(escapeJson(notif.adbHost)).append('"')
+                .append(",\"adbPort\":").append(notif.adbPort);
+        byte[] icon = notif.iconPng != null ? notif.iconPng : new byte[0];
+        sendFrame(ip, port, KIND_NOTIF_POST, extra.toString(), icon.length, icon, null);
+    }
+
+    public void sendNotifRemove(PeerInfo p, String notifKey) throws IOException {
+        if (p == null) return;
+        sendNotifRemove(p.ip, p.tcpPort, notifKey);
+    }
+
+    public void sendNotifRemove(String ip, int port, String notifKey) throws IOException {
+        if (ip == null || ip.isEmpty() || port <= 0 || notifKey == null || notifKey.isEmpty()) return;
+        String extra = ",\"notifKey\":\"" + escapeJson(notifKey) + "\"";
+        sendFrame(ip, port, KIND_NOTIF_REMOVE, extra, 0L, null, null);
+    }
+
+    public void broadcastNotifRemove(String notifKey) {
+        if (!running.get() || notifKey == null || notifKey.isEmpty()) return;
+        for (PeerInfo p : getPeers()) {
+            txPool.execute(() -> {
+                try {
+                    sendNotifRemove(p.ip, p.tcpPort, notifKey);
+                } catch (IOException ignored) {}
+            });
+        }
+    }
+
+    public void sendNotifAction(
+            PeerInfo p,
+            String notifKey,
+            String pkg,
+            String action,
+            String replyText
+    ) throws IOException {
+        if (p == null) return;
+        sendNotifAction(p.ip, p.tcpPort, notifKey, pkg, action, replyText);
+    }
+
+    public void sendNotifAction(
+            String ip,
+            int port,
+            String notifKey,
+            String pkg,
+            String action,
+            String replyText
+    ) throws IOException {
+        if (ip == null || ip.isEmpty() || port <= 0 || action == null || action.isEmpty()) return;
+        byte[] payload = (replyText != null && !replyText.isEmpty())
+                ? replyText.getBytes(StandardCharsets.UTF_8)
+                : new byte[0];
+        String extra = ",\"notifKey\":\"" + escapeJson(nonNull(notifKey)) + "\""
+                + ",\"pkg\":\"" + escapeJson(nonNull(pkg)) + "\""
+                + ",\"action\":\"" + escapeJson(action) + "\"";
+        sendFrame(ip, port, KIND_NOTIF_ACTION, extra, payload.length, payload, null);
+    }
+
+    public void sendGpsFix(PeerInfo p, GpsFix fix) throws IOException {
+        if (p == null) return;
+        sendGpsFix(p.ip, p.tcpPort, fix);
+    }
+
+    public void sendGpsFix(String ip, int port, GpsFix fix) throws IOException {
+        if (ip == null || ip.isEmpty() || port <= 0 || fix == null) return;
+        String extra = String.format(
+                Locale.US,
+                ",\"lat\":%.7f,\"lon\":%.7f,\"alt\":%.2f,\"acc\":%.2f,\"speed\":%.2f,\"bearing\":%.2f,\"enabled\":%s",
+                fix.lat, fix.lon, fix.alt, fix.acc, fix.speed, fix.bearing, fix.enabled ? "true" : "false"
+        );
+        sendFrame(ip, port, KIND_GPS_FIX, extra, 0L, null, null);
+    }
+
+    public void broadcastGpsFix(GpsFix fix) {
+        if (!running.get() || fix == null) return;
+        for (PeerInfo p : getPeers()) {
+            txPool.execute(() -> {
+                try {
+                    sendGpsFix(p.ip, p.tcpPort, fix);
+                } catch (IOException ignored) {}
+            });
+        }
+    }
+
+    public void sendHapticEvent(PeerInfo p, int kind, int durationMs, int intensity) throws IOException {
+        if (p == null) return;
+        sendHapticEvent(p.ip, p.tcpPort, kind, durationMs, intensity);
+    }
+
+    public void sendHapticEvent(String ip, int port, int kind, int durationMs, int intensity) throws IOException {
+        if (ip == null || ip.isEmpty() || port <= 0) return;
+        String extra = ",\"kind\":" + kind
+                + ",\"durationMs\":" + Math.max(0, durationMs)
+                + ",\"intensity\":" + Math.max(0, Math.min(255, intensity));
+        sendFrame(ip, port, KIND_HAPTIC_EVENT, extra, 0L, null, null);
+    }
+
+    public void markClipboardImageSeen(byte[] pngBytes) {
+        if (pngBytes != null && pngBytes.length > 0) {
+            lastClipImageDigest = computeDigest(pngBytes);
+        }
     }
 
     private void sendFrame(
             String ip,
             int port,
             byte kind,
-            String filename,
+            String extraMetaFields,
             long dataLen,
             byte[] inlineBytes,
             InputStream stream
@@ -242,8 +578,8 @@ public final class ContinuityPeer {
         meta.append("{\"id\":\"").append(escapeJson(selfId)).append('"')
                 .append(",\"name\":\"").append(escapeJson(selfName)).append('"')
                 .append(",\"os\":\"").append(escapeJson(selfOs)).append('"');
-        if (filename != null) {
-            meta.append(",\"filename\":\"").append(escapeJson(filename)).append('"');
+        if (extraMetaFields != null && !extraMetaFields.isEmpty()) {
+            meta.append(extraMetaFields);
         }
         meta.append('}');
         byte[] metaBytes = meta.toString().getBytes(StandardCharsets.UTF_8);
@@ -279,16 +615,16 @@ public final class ContinuityPeer {
             putLongBE(lenBuf, 0, dataLen);
             out.write(lenBuf);
 
-            if (inlineBytes != null) {
+            if (inlineBytes != null && inlineBytes.length > 0) {
                 out.write(inlineBytes);
-            } else if (stream != null) {
+            } else if (stream != null && dataLen > 0) {
                 byte[] copyBuf = new byte[32 * 1024];
                 long remaining = dataLen;
                 while (remaining > 0) {
                     int take = (int) Math.min(copyBuf.length, remaining);
                     int n = stream.read(copyBuf, 0, take);
                     if (n < 0) {
-                        throw new EOFException("Unexpected EOF sending Continuity file (" + remaining + "B left)");
+                        throw new EOFException("Unexpected EOF sending Continuity payload (" + remaining + "B left)");
                     }
                     out.write(copyBuf, 0, n);
                     remaining -= n;
@@ -336,21 +672,23 @@ public final class ContinuityPeer {
             byte[] metaBytes = new byte[metaLen];
             if (metaLen > 0) readExact(in, metaBytes, 0, metaLen);
             String metaJson = new String(metaBytes, StandardCharsets.UTF_8);
+            Map<String, String> meta = parseFlatJsonObject(metaJson);
 
             byte[] sizeBytes = new byte[8];
             readExact(in, sizeBytes, 0, 8);
             long dataLen = getLongBE(sizeBytes, 0);
             if (dataLen < 0) return;
 
-            String fromName = extractJsonString(metaJson, "name");
+            String senderIp = s.getInetAddress() != null ? s.getInetAddress().getHostAddress() : "";
+            String fromId = jsonStr(meta, "id");
+            String fromName = jsonStr(meta, "name");
             if (fromName.isEmpty()) {
-                fromName = s.getInetAddress().getHostAddress();
+                fromName = senderIp;
             }
 
             if (kind == KIND_CLIP_TEXT) {
-                if (dataLen > 1_048_576L) return;
-                byte[] clipBytes = new byte[(int) dataLen];
-                if (dataLen > 0) readExact(in, clipBytes, 0, (int) dataLen);
+                if (dataLen > MAX_CLIP_TEXT_BYTES) return;
+                byte[] clipBytes = readBoundedBytes(in, (int) dataLen);
                 String text = new String(clipBytes, StandardCharsets.UTF_8);
                 if (!text.isEmpty() && !text.equals(lastClipText)) {
                     lastClipText = text;
@@ -359,12 +697,116 @@ public final class ContinuityPeer {
                     }
                 }
             } else if (kind == KIND_FILE_PUSH) {
-                String filename = sanitizeFilename(extractJsonString(metaJson, "filename"));
+                String filename = sanitizeFilename(jsonStr(meta, "filename"));
                 BoundedInputStream bounded = new BoundedInputStream(in, dataLen);
                 if (listener != null) {
                     listener.onIncomingFile(fromName, filename, dataLen, bounded);
                 }
                 bounded.drainRemaining();
+            } else if (kind == KIND_PING) {
+                if (dataLen > 0 && dataLen <= 65536L) {
+                    new BoundedInputStream(in, dataLen).drainRemaining();
+                } else if (dataLen > 65536L) {
+                    return;
+                }
+            } else if (kind == KIND_CLIP_IMAGE) {
+                if (dataLen == 0 || dataLen > MAX_CLIP_IMAGE_BYTES) return;
+                byte[] imgBytes = readBoundedBytes(in, (int) dataLen);
+                int width = (int) jsonLong(meta, "width", 0L);
+                int height = (int) jsonLong(meta, "height", 0L);
+                String digest = computeDigest(imgBytes);
+                if (!digest.equals(lastClipImageDigest)) {
+                    lastClipImageDigest = digest;
+                    if (listener != null) {
+                        listener.onImageClipboardReceived(fromName, imgBytes, width, height);
+                    }
+                }
+            } else if (kind == KIND_URL_HANDOFF) {
+                if (dataLen > MAX_URL_BYTES) return;
+                byte[] urlBytes = readBoundedBytes(in, (int) dataLen);
+                String url = new String(urlBytes, StandardCharsets.UTF_8).trim();
+                String title = jsonStr(meta, "title");
+                boolean autoOpen = jsonBool(meta, "autoOpen", jsonBool(meta, "auto_open", false));
+                if (!url.isEmpty() && listener != null) {
+                    listener.onUrlHandoffReceived(fromName, url, title, autoOpen);
+                }
+            } else if (kind == KIND_NOTIF_POST) {
+                byte[] iconPng = new byte[0];
+                if (dataLen > 0 && dataLen <= MAX_NOTIF_ICON_BYTES) {
+                    iconPng = readBoundedBytes(in, (int) dataLen);
+                } else if (dataLen > MAX_NOTIF_ICON_BYTES) {
+                    new BoundedInputStream(in, dataLen).drainRemaining();
+                }
+                String adbHost = jsonStr(meta, "adbHost");
+                if (adbHost.isEmpty()) adbHost = senderIp;
+                NotificationPayload notif = new NotificationPayload(
+                        fromId,
+                        fromName,
+                        senderIp,
+                        jsonStr(meta, "notifKey"),
+                        jsonStr(meta, "pkg"),
+                        jsonStr(meta, "appName"),
+                        jsonStr(meta, "title"),
+                        jsonStr(meta, "text"),
+                        jsonStr(meta, "subText"),
+                        jsonLong(meta, "postTime", 0L),
+                        jsonBool(meta, "canReply", false),
+                        jsonStr(meta, "otp"),
+                        jsonBool(meta, "vibrate", true),
+                        jsonStr(meta, "category"),
+                        adbHost,
+                        (int) jsonLong(meta, "adbPort", 0L),
+                        iconPng
+                );
+                if (listener != null) {
+                    listener.onNotifPosted(notif);
+                }
+            } else if (kind == KIND_NOTIF_REMOVE) {
+                if (dataLen > 4096L) return;
+                if (dataLen > 0) new BoundedInputStream(in, dataLen).drainRemaining();
+                String notifKey = jsonStr(meta, "notifKey");
+                if (!notifKey.isEmpty() && listener != null) {
+                    listener.onNotifRemoved(fromName, notifKey);
+                }
+            } else if (kind == KIND_NOTIF_ACTION) {
+                if (dataLen > MAX_REPLY_BYTES) return;
+                String replyText = "";
+                if (dataLen > 0) {
+                    replyText = new String(readBoundedBytes(in, (int) dataLen), StandardCharsets.UTF_8);
+                }
+                String notifKey = jsonStr(meta, "notifKey");
+                String pkg = jsonStr(meta, "pkg");
+                String action = jsonStr(meta, "action");
+                if (listener != null) {
+                    listener.onNotifAction(fromName, notifKey, pkg, action, replyText);
+                }
+            } else if (kind == KIND_GPS_FIX) {
+                if (dataLen > 4096L) return;
+                if (dataLen > 0) new BoundedInputStream(in, dataLen).drainRemaining();
+                GpsFix fix = new GpsFix(
+                        jsonDouble(meta, "lat", 0.0),
+                        jsonDouble(meta, "lon", 0.0),
+                        jsonDouble(meta, "alt", 0.0),
+                        (float) jsonDouble(meta, "acc", 5.0),
+                        (float) jsonDouble(meta, "speed", 0.0),
+                        (float) jsonDouble(meta, "bearing", 0.0),
+                        jsonBool(meta, "enabled", true)
+                );
+                if (listener != null) {
+                    listener.onGpsFixReceived(fromName, fix);
+                }
+            } else if (kind == KIND_HAPTIC_EVENT) {
+                if (dataLen > 4096L) return;
+                if (dataLen > 0) new BoundedInputStream(in, dataLen).drainRemaining();
+                int hKind = (int) jsonLong(meta, "kind", 2L);
+                int dur = (int) jsonLong(meta, "durationMs", 20L);
+                int inten = (int) jsonLong(meta, "intensity", 180L);
+                if (listener != null) {
+                    listener.onHapticEventReceived(fromName, hKind, dur, inten);
+                }
+            } else {
+                if (dataLen > 1_048_576L) return;
+                if (dataLen > 0) new BoundedInputStream(in, dataLen).drainRemaining();
             }
 
             byte[] ack = new byte[4];
@@ -372,6 +814,20 @@ public final class ContinuityPeer {
             out.write(ack);
             out.flush();
         } catch (Throwable ignored) {}
+    }
+
+    private static byte[] readBoundedBytes(InputStream in, int len) throws IOException {
+        byte[] buf = new byte[len];
+        if (len > 0) {
+            readExact(in, buf, 0, len);
+        }
+        return buf;
+    }
+
+    private static String computeDigest(byte[] bytes) {
+        CRC32 crc = new CRC32();
+        crc.update(bytes, 0, bytes.length);
+        return bytes.length + ":" + Long.toHexString(crc.getValue());
     }
 
     private void udpBeaconLoop() {
@@ -389,10 +845,11 @@ public final class ContinuityPeer {
     private void sendBeaconOnce() {
         DatagramSocket sock = udpSocket;
         if (sock == null || sock.isClosed()) return;
-        String payload = "{\"v\":1,\"id\":\"" + escapeJson(selfId)
+        String payload = "{\"v\":2,\"id\":\"" + escapeJson(selfId)
                 + "\",\"name\":\"" + escapeJson(selfName)
                 + "\",\"os\":\"" + escapeJson(selfOs)
-                + "\",\"tcpPort\":" + actualTcpPort + "}";
+                + "\",\"tcpPort\":" + actualTcpPort
+                + ",\"role\":\"controller\",\"adbPort\":0}";
         byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
         int targetUdpPort = configuredUdpPort > 0 ? configuredUdpPort : DEFAULT_PORT;
 
@@ -435,7 +892,7 @@ public final class ContinuityPeer {
     }
 
     private void udpReceiveLoop() {
-        byte[] buf = new byte[2048];
+        byte[] buf = new byte[4096];
         DatagramPacket pkt = new DatagramPacket(buf, buf.length);
         while (running.get()) {
             DatagramSocket sock = udpSocket;
@@ -446,15 +903,18 @@ public final class ContinuityPeer {
                 String json = new String(buf, 0, pkt.getLength(), StandardCharsets.UTF_8).trim();
                 if (!json.startsWith("{")) continue;
 
-                String id = extractJsonString(json, "id");
+                Map<String, String> obj = parseFlatJsonObject(json);
+                String id = jsonStr(obj, "id");
                 if (id.isEmpty() || id.equals(selfId)) continue;
-                String name = extractJsonString(json, "name");
-                String os = extractJsonString(json, "os");
-                int port = (int) extractJsonLong(json, "tcpPort", DEFAULT_PORT);
+                String name = jsonStr(obj, "name");
+                String os = jsonStr(obj, "os");
+                int port = (int) jsonLong(obj, "tcpPort", DEFAULT_PORT);
                 if (port <= 0 || port > 65535) continue;
+                String role = jsonStr(obj, "role");
+                int adbPort = (int) jsonLong(obj, "adbPort", 0L);
 
-                String senderIp = pkt.getAddress().getHostAddress();
-                if (senderIp == null || senderIp.startsWith("127.")) continue;
+                String senderIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";
+                if (senderIp == null || senderIp.isEmpty() || senderIp.startsWith("127.")) continue;
 
                 PeerInfo prev = peers.get(id);
                 PeerInfo next = new PeerInfo(
@@ -463,13 +923,17 @@ public final class ContinuityPeer {
                         os.isEmpty() ? "unknown" : os,
                         senderIp,
                         port,
-                        System.currentTimeMillis()
+                        System.currentTimeMillis(),
+                        role,
+                        adbPort
                 );
                 peers.put(id, next);
                 boolean structuralChange = (prev == null)
                         || !prev.ip.equals(next.ip)
                         || prev.tcpPort != next.tcpPort
-                        || !prev.name.equals(next.name);
+                        || !prev.name.equals(next.name)
+                        || !prev.role.equals(next.role)
+                        || prev.adbPort != next.adbPort;
                 if (structuralChange) {
                     notifyPeersChanged();
                 }
@@ -549,6 +1013,10 @@ public final class ContinuityPeer {
         return base.isEmpty() ? ("shared_" + System.currentTimeMillis() + ".bin") : base;
     }
 
+    private static String nonNull(String s) {
+        return s != null ? s : "";
+    }
+
     private static String escapeJson(String s) {
         if (s == null) return "";
         StringBuilder sb = new StringBuilder(s.length() + 8);
@@ -560,9 +1028,11 @@ public final class ContinuityPeer {
                 case '\n': sb.append("\\n"); break;
                 case '\r': sb.append("\\r"); break;
                 case '\t': sb.append("\\t"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
                 default:
                     if (c < 0x20) {
-                        sb.append(String.format("\\u%04x", (int) c));
+                        sb.append(String.format(Locale.US, "\\u%04x", (int) c));
                     } else {
                         sb.append(c);
                     }
@@ -571,60 +1041,162 @@ public final class ContinuityPeer {
         return sb.toString();
     }
 
-    private static String extractJsonString(String json, String key) {
-        String needle = "\"" + key + "\"";
-        int idx = json.indexOf(needle);
-        if (idx < 0) return "";
-        int colon = json.indexOf(':', idx + needle.length());
-        if (colon < 0) return "";
-        int q1 = json.indexOf('"', colon + 1);
-        if (q1 < 0) return "";
-        StringBuilder out = new StringBuilder();
-        for (int i = q1 + 1; i < json.length(); i++) {
+    /**
+     * Parses a flat JSON object safely into key -> decoded string/literal values without
+     * falling victim to substring collisions inside string contents.
+     */
+    public static Map<String, String> parseFlatJsonObject(String json) {
+        Map<String, String> out = new HashMap<>();
+        if (json == null) return out;
+        int len = json.length();
+        int i = skipWs(json, 0, len);
+        if (i >= len || json.charAt(i) != '{') return out;
+        i++;
+
+        while (i < len) {
+            i = skipWs(json, i, len);
+            if (i >= len || json.charAt(i) == '}') break;
+            if (json.charAt(i) == ',') {
+                i++;
+                continue;
+            }
+            if (json.charAt(i) != '"') break;
+
+            int[] keyEnd = new int[1];
+            String key = readJsonString(json, i, keyEnd);
+            i = skipWs(json, keyEnd[0], len);
+            if (i >= len || json.charAt(i) != ':') break;
+            i = skipWs(json, i + 1, len);
+            if (i >= len) break;
+
             char c = json.charAt(i);
-            if (c == '"') break;
-            if (c == '\\' && i + 1 < json.length()) {
-                char next = json.charAt(++i);
-                switch (next) {
-                    case '"': out.append('"'); break;
-                    case '\\': out.append('\\'); break;
-                    case '/': out.append('/'); break;
-                    case 'n': out.append('\n'); break;
-                    case 'r': out.append('\r'); break;
-                    case 't': out.append('\t'); break;
+            if (c == '"') {
+                int[] valEnd = new int[1];
+                String val = readJsonString(json, i, valEnd);
+                out.put(key, val);
+                i = valEnd[0];
+            } else if (c == '{' || c == '[') {
+                i = skipJsonComposite(json, i, len);
+            } else {
+                int start = i;
+                while (i < len) {
+                    char ch = json.charAt(i);
+                    if (ch == ',' || ch == '}' || Character.isWhitespace(ch)) break;
+                    i++;
+                }
+                String raw = json.substring(start, i);
+                if (!"null".equals(raw)) {
+                    out.put(key, raw);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static int skipWs(String s, int i, int len) {
+        while (i < len && Character.isWhitespace(s.charAt(i))) i++;
+        return i;
+    }
+
+    private static String readJsonString(String s, int quoteIdx, int[] endOut) {
+        StringBuilder sb = new StringBuilder();
+        int len = s.length();
+        int i = quoteIdx + 1;
+        while (i < len) {
+            char c = s.charAt(i++);
+            if (c == '"') {
+                endOut[0] = i;
+                return sb.toString();
+            }
+            if (c == '\\' && i < len) {
+                char esc = s.charAt(i++);
+                switch (esc) {
+                    case '"': sb.append('"'); break;
+                    case '\\': sb.append('\\'); break;
+                    case '/': sb.append('/'); break;
+                    case 'n': sb.append('\n'); break;
+                    case 'r': sb.append('\r'); break;
+                    case 't': sb.append('\t'); break;
+                    case 'b': sb.append('\b'); break;
+                    case 'f': sb.append('\f'); break;
                     case 'u':
-                        if (i + 4 < json.length()) {
+                        if (i + 4 <= len) {
                             try {
-                                out.append((char) Integer.parseInt(json.substring(i + 1, i + 5), 16));
+                                sb.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
                                 i += 4;
                             } catch (NumberFormatException ignored) {}
                         }
                         break;
-                    default: out.append(next);
+                    default: sb.append(esc); break;
                 }
             } else {
-                out.append(c);
+                sb.append(c);
             }
         }
-        return out.toString();
+        endOut[0] = i;
+        return sb.toString();
     }
 
-    private static long extractJsonLong(String json, String key, long fallback) {
-        String needle = "\"" + key + "\"";
-        int idx = json.indexOf(needle);
-        if (idx < 0) return fallback;
-        int colon = json.indexOf(':', idx + needle.length());
-        if (colon < 0) return fallback;
-        int i = colon + 1;
-        while (i < json.length() && Character.isWhitespace(json.charAt(i))) i++;
-        int start = i;
-        while (i < json.length() && (Character.isDigit(json.charAt(i)) || json.charAt(i) == '-')) i++;
-        if (i <= start) return fallback;
+    private static int skipJsonComposite(String s, int idx, int len) {
+        int depth = 0;
+        boolean inStr = false;
+        while (idx < len) {
+            char c = s.charAt(idx++);
+            if (inStr) {
+                if (c == '\\' && idx < len) {
+                    idx++;
+                } else if (c == '"') {
+                    inStr = false;
+                }
+            } else {
+                if (c == '"') {
+                    inStr = true;
+                } else if (c == '{' || c == '[') {
+                    depth++;
+                } else if (c == '}' || c == ']') {
+                    depth--;
+                    if (depth <= 0) break;
+                }
+            }
+        }
+        return idx;
+    }
+
+    private static String jsonStr(Map<String, String> m, String key) {
+        String v = m.get(key);
+        return v != null ? v : "";
+    }
+
+    private static long jsonLong(Map<String, String> m, String key, long fallback) {
+        String v = m.get(key);
+        if (v == null || v.isEmpty()) return fallback;
         try {
-            return Long.parseLong(json.substring(start, i));
+            return Long.parseLong(v);
+        } catch (NumberFormatException e) {
+            try {
+                return Math.round(Double.parseDouble(v));
+            } catch (NumberFormatException e2) {
+                return fallback;
+            }
+        }
+    }
+
+    private static double jsonDouble(Map<String, String> m, String key, double fallback) {
+        String v = m.get(key);
+        if (v == null || v.isEmpty()) return fallback;
+        try {
+            return Double.parseDouble(v);
         } catch (NumberFormatException e) {
             return fallback;
         }
+    }
+
+    private static boolean jsonBool(Map<String, String> m, String key, boolean fallback) {
+        String v = m.get(key);
+        if (v == null || v.isEmpty()) return fallback;
+        if ("true".equalsIgnoreCase(v) || "1".equals(v)) return true;
+        if ("false".equalsIgnoreCase(v) || "0".equals(v)) return false;
+        return fallback;
     }
 
     private static void readExact(InputStream in, byte[] dst, int off, int len) throws IOException {

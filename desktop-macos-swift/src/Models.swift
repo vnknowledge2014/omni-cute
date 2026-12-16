@@ -28,6 +28,10 @@ let udpServerJarPath: String = {
         return res
     }
     let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let omniPath = "\(home)/Applications/Omni-Cute.app/Contents/Resources/udp-mirror-server.jar"
+    if FileManager.default.fileExists(atPath: omniPath) {
+        return omniPath
+    }
     return "\(home)/Applications/Pixel 3 XL.app/Contents/Resources/udp-mirror-server.jar"
 }()
 let alnumChars = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
@@ -138,6 +142,80 @@ struct RemoteAudioStatus: Equatable, Sendable {
     }
 }
 
+struct RemoteHapticEvent: Equatable, Sendable {
+    var kind: Int
+    var durationMs: Int
+    var intensity: Int
+
+    var isActive: Bool { kind > 0 }
+
+    static func parse(payload8 payload: [UInt8]) -> RemoteHapticEvent? {
+        guard payload.count >= 8 else { return nil }
+        let rawKind = (UInt32(payload[0]) << 24)
+            | (UInt32(payload[1]) << 16)
+            | (UInt32(payload[2]) << 8)
+            | UInt32(payload[3])
+        let w2 = (UInt32(payload[4]) << 24)
+            | (UInt32(payload[5]) << 16)
+            | (UInt32(payload[6]) << 8)
+            | UInt32(payload[7])
+        let kind = Int(Int32(bitPattern: rawKind))
+        let durationMs = Int(w2 & 0xFFFF)
+        let intensity = Int((w2 >> 16) & 0xFF)
+        return RemoteHapticEvent(kind: kind, durationMs: durationMs, intensity: intensity)
+    }
+}
+
+struct RemoteDeviceHealth: Equatable, Sendable {
+    var batteryPct: Int
+    var isCharging: Bool
+    var tempTenthsC: Int
+    var wifiRssi: Int
+    var signalLevel: Int
+    var screenOn: Bool
+    var androidSdk: Int
+    var freeRamMb: Int
+
+    var tempCelsius: Double { Double(tempTenthsC) / 10.0 }
+
+    static func parse(payload12 payload: [UInt8]) -> RemoteDeviceHealth? {
+        guard payload.count >= 12 else { return nil }
+        let w0 = (UInt32(payload[0]) << 24)
+            | (UInt32(payload[1]) << 16)
+            | (UInt32(payload[2]) << 8)
+            | UInt32(payload[3])
+        let w1 = (UInt32(payload[4]) << 24)
+            | (UInt32(payload[5]) << 16)
+            | (UInt32(payload[6]) << 8)
+            | UInt32(payload[7])
+        let w2 = (UInt32(payload[8]) << 24)
+            | (UInt32(payload[9]) << 16)
+            | (UInt32(payload[10]) << 8)
+            | UInt32(payload[11])
+
+        let batteryPct = Int(w0 & 0xFF)
+        let isCharging = ((w0 >> 8) & 0x01) != 0
+        let tempTenthsC = Int(Int16(bitPattern: UInt16((w0 >> 16) & 0xFFFF)))
+
+        let wifiRssi = Int(Int8(bitPattern: UInt8(w1 & 0xFF)))
+        let signalLevel = Int((w1 >> 8) & 0x0F)
+        let screenOn = ((w1 >> 12) & 0x01) != 0
+        let androidSdk = Int((w1 >> 16) & 0xFF)
+        let freeRamMb = Int(w2)
+
+        return RemoteDeviceHealth(
+            batteryPct: batteryPct,
+            isCharging: isCharging,
+            tempTenthsC: tempTenthsC,
+            wifiRssi: wifiRssi,
+            signalLevel: signalLevel,
+            screenOn: screenOn,
+            androidSdk: androidSdk,
+            freeRamMb: freeRamMb
+        )
+    }
+}
+
 struct SavedDevice: Codable, Equatable, Sendable {
     var serial: String
     var model: String
@@ -177,6 +255,10 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
     var multicastVideoPort: Int
     var multicastAudioPort: Int
 
+    // v6.0 Omni-Cute Continuity & Audio preferences
+    var keepSystemAudioOnSource: Bool
+    var autoCopyOtp: Bool
+
     static let `default` = MirrorPreferences(
         engine: "udp",
         turnScreenOff: true,
@@ -198,7 +280,9 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         multicastEnabled: false,
         multicastGroup: "239.255.42.1",
         multicastVideoPort: 5600,
-        multicastAudioPort: 5601
+        multicastAudioPort: 5601,
+        keepSystemAudioOnSource: false,
+        autoCopyOtp: true
     )
 
     init(
@@ -222,7 +306,9 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         multicastEnabled: Bool = false,
         multicastGroup: String = "239.255.42.1",
         multicastVideoPort: Int = 5600,
-        multicastAudioPort: Int = 5601
+        multicastAudioPort: Int = 5601,
+        keepSystemAudioOnSource: Bool = false,
+        autoCopyOtp: Bool = true
     ) {
         self.engine = engine
         self.turnScreenOff = turnScreenOff
@@ -246,6 +332,8 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.multicastGroup = isValidMulticastIPv4(trimmedGroup) ? trimmedGroup : defaultMulticastGroup
         self.multicastVideoPort = (multicastVideoPort > 0 && multicastVideoPort <= 65535) ? multicastVideoPort : Int(defaultMulticastVideoPort)
         self.multicastAudioPort = (multicastAudioPort > 0 && multicastAudioPort <= 65535) ? multicastAudioPort : Int(defaultMulticastAudioPort)
+        self.keepSystemAudioOnSource = keepSystemAudioOnSource
+        self.autoCopyOtp = autoCopyOtp
     }
 
     init(from decoder: Decoder) throws {
@@ -284,6 +372,8 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         let rawAudPort = try c.decodeIfPresent(Int.self, forKey: .multicastAudioPort) ?? Int(defaultMulticastAudioPort)
         self.multicastVideoPort = (rawVidPort > 0 && rawVidPort <= 65535) ? rawVidPort : Int(defaultMulticastVideoPort)
         self.multicastAudioPort = (rawAudPort > 0 && rawAudPort <= 65535) ? rawAudPort : Int(defaultMulticastAudioPort)
+        self.keepSystemAudioOnSource = try c.decodeIfPresent(Bool.self, forKey: .keepSystemAudioOnSource) ?? false
+        self.autoCopyOtp = try c.decodeIfPresent(Bool.self, forKey: .autoCopyOtp) ?? true
     }
 
     var resolvedMode: ConnectionMode {
@@ -303,6 +393,7 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         if micUplinkEnabled { f |= 0x01 }
         if preferPcm { f |= 0x02 }
         if preferBtHfp { f |= 0x08 }
+        if keepSystemAudioOnSource { f |= 0x10 }
         return f
     }
 }
@@ -948,9 +1039,16 @@ final class DeviceScanner: @unchecked Sendable {
     private var probedTargets: Set<String> = []
     private var targetSerialCache: [String: String] = [:]
     private var autoBridgedTlsTargets: Set<String> = []
+    private var agentPeers: [ContinuityPeerInfo] = []
 
     init(store: HistoryStore) {
         self.store = store
+    }
+
+    func updateAgentPeers(_ peers: [ContinuityPeerInfo]) {
+        lock.lock()
+        agentPeers = peers.filter { $0.role.lowercased() == "agent" && $0.adbPort > 0 && !$0.ip.isEmpty }
+        lock.unlock()
     }
 
     func resetProbeCache() {
@@ -1205,6 +1303,33 @@ final class DeviceScanner: @unchecked Sendable {
             }
         }
 
+        // 3c. Auto-register OmniAgent peers discovered via PXDR :5567 (role == "agent", adbPort > 0)
+        lock.lock()
+        let agentSnapshot = agentPeers
+        lock.unlock()
+
+        for agent in agentSnapshot {
+            let savedMatch = history.devices.first(where: { $0.lastIP == agent.ip })
+            let existingBucketSerial = buckets.values.first(where: { $0.ip == agent.ip || $0.wifi?.ip == agent.ip })?.serial
+            let targetSerial = savedMatch?.serial ?? existingBucketSerial ?? "agent-\(agent.id)"
+            if buckets[targetSerial]?.wifi != nil {
+                continue
+            }
+            if checkTCPOpen(host: agent.ip, port: agent.adbPort, timeoutMs: 220) {
+                mergeWifi(
+                    targetSerial,
+                    modelHint: savedMatch?.model ?? agent.name,
+                    cand: WifiCandidate(
+                        target: formatAdbTarget(host: agent.ip, port: agent.adbPort),
+                        ip: agent.ip,
+                        port: agent.adbPort,
+                        transport: (agent.adbPort == 5555) ? .tcpip : .tls,
+                        needsConnect: true
+                    )
+                )
+            }
+        }
+
         // 4. Merge saved and live buckets
         var result: [DisplayDevice] = []
         var seenSerials: Set<String> = []
@@ -1248,7 +1373,7 @@ final class DeviceScanner: @unchecked Sendable {
                 wifiNeedsConnect: b.wifi?.needsConnect ?? true,
                 wifiTransport: b.wifi?.transport ?? .offline,
                 lastSeen: "",
-                pairedVia: "adb",
+                pairedVia: serial.hasPrefix("agent-") ? "omni-agent" : "adb",
                 isSaved: false,
                 activeMode: activeModes[serial]
             ))

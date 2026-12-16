@@ -1,5 +1,5 @@
 {
-  description = "Pixel Mirror + Continuity — Cross-platform ADB/scrcpy/AirDrop replacement in Rust";
+  description = "Omni-Cute (pixel-mirror) — Cross-platform Android Mirror, Pure-Rust ADB & Continuity suite";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

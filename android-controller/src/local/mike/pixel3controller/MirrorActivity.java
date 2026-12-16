@@ -21,17 +21,23 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.text.Editable;
+import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.OrientationEventListener;
 import android.view.Surface;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
@@ -68,11 +74,18 @@ public final class MirrorActivity extends Activity {
     public static final String EXTRA_MCAST_GROUP = "mcast_group";
     public static final String EXTRA_MCAST_VPORT = "mcast_vport";
     public static final String EXTRA_MCAST_APORT = "mcast_aport";
+    public static final String EXTRA_LAUNCH_PKG = "launch_pkg";
+    public static final String EXTRA_NOTIF_KEY = "notif_key";
+    public static final String EXTRA_PEER_IP = "peer_ip";
+    public static final String EXTRA_PEER_PORT = "peer_port";
+    public static final String EXTRA_NOTIF_TAG = "notif_tag";
+    public static final String EXTRA_LOCAL_NOTIF_ID = "local_notif_id";
 
     private static final int REQ_PICK_APK = 2001;
     private static final int REQ_PICK_FILE = 2002;
     private static final int REQ_PICK_CONTINUITY_FILE = 2003;
     private static final int REQ_PERM_RECORD_AUDIO = 2004;
+    private static final int REQ_PERM_LOCATION = 2005;
 
     private static final int COLOR_ACTIVE_BTN = 0xFF3B82F6;
     private static final int COLOR_IDLE_BTN = 0xFF23293A;
@@ -100,6 +113,10 @@ public final class MirrorActivity extends Activity {
     private int audioSyncDelayMs;
     private boolean micUplinkEnabled;
     private boolean preferBtHfp;
+    private boolean keepSystemAudioOnSource;
+    private boolean gpsForwardEnabled;
+    private boolean autoCopyOtp = true;
+    private boolean followHandOrient = false;
     private int orientationMode;
     private boolean forceIgnoreAppOrient;
     private int remoteLocalRot;
@@ -107,7 +124,18 @@ public final class MirrorActivity extends Activity {
     private ControlClient.AudioStatus lastAudioStatus;
     private UdpVideoReceiver.Telemetry lastTelemetry;
     private ControlClient.TransportStats lastTransportStats;
+    private ControlClient.DeviceHealth lastDeviceHealth;
     private int lastRttMs = 0;
+
+    private String pendingLaunchPkg = "";
+    private String pendingLaunchNotifKey = "";
+    private String pendingNotifPeerIp = "";
+    private int pendingNotifPeerPort = ContinuityPeer.DEFAULT_PORT;
+    private OrientationEventListener orientationListener;
+    private int candidateHandOrient = -1;
+    private long candidateHandSinceMs = 0L;
+    private boolean imeLiveCommit = true;
+    private boolean isClearingIme = false;
 
     private FrameLayout rootLayout;
     private MirrorSurfaceView surfaceView;
@@ -136,6 +164,10 @@ public final class MirrorActivity extends Activity {
     private SeekBar audioSyncSeekBar;
     private Button micUplinkBtn;
     private Button btHfpBtn;
+    private Button muteSysAudioBtn;
+    private Button gpsForwardBtn;
+    private Button followHandBtn;
+    private Button autoOtpBtn;
     private TextView audioStatusLabel;
     private final Button[] orientModeBtns = new Button[6];
     private Button localRotLeftBtn;
@@ -145,6 +177,7 @@ public final class MirrorActivity extends Activity {
     private Button forceIgnoreAppBtn;
     private LinearLayout imeBar;
     private EditText imeInput;
+    private TextView imeLiveChip;
 
     private int lastSentVmW = 0;
     private int lastSentVmH = 0;
@@ -203,7 +236,7 @@ public final class MirrorActivity extends Activity {
 
     private final Runnable dimOrbRunnable = () -> {
         if (vmOrb != null && (sheetOverlay == null || sheetOverlay.getVisibility() != View.VISIBLE)) {
-            vmOrb.animate().alpha(0.35f).setDuration(300L).start();
+            vmOrb.animate().alpha(0.22f).setDuration(300L).start();
         }
     };
 
@@ -213,8 +246,12 @@ public final class MirrorActivity extends Activity {
         @Override
         public void run() {
             if (isBound && boundService != null && sheetOverlay != null && sheetOverlay.getVisibility() == View.VISIBLE) {
-                fetchVmHealthAsync();
-                mainHandler.postDelayed(this, 8000L);
+                if (lastDeviceHealth == null) {
+                    fetchVmHealthAsync();
+                } else {
+                    refreshSheetHeaders();
+                }
+                mainHandler.postDelayed(this, 6000L);
             }
         }
     };
@@ -303,6 +340,17 @@ public final class MirrorActivity extends Activity {
         }
 
         @Override
+        public void onDeviceHealthUpdated(ControlClient.DeviceHealth health) {
+            lastDeviceHealth = health;
+            if (health != null) {
+                lastHealthSummary = formatDeviceHealth(health);
+            }
+            if (sheetOverlay != null && sheetOverlay.getVisibility() == View.VISIBLE) {
+                refreshSheetHeaders();
+            }
+        }
+
+        @Override
         public void onStatusNotice(String msg) {
             if (overlayLayout != null && overlayLayout.getVisibility() == View.VISIBLE) {
                 overlayStatusText.setText(msg);
@@ -329,10 +377,15 @@ public final class MirrorActivity extends Activity {
                 lastAudioStatus = boundService.getLastAudioStatus();
                 refreshAudioAndOrientControls();
             }
+            if (boundService.getLastDeviceHealth() != null) {
+                lastDeviceHealth = boundService.getLastDeviceHealth();
+                lastHealthSummary = formatDeviceHealth(lastDeviceHealth);
+            }
             lastTelemetry = boundService.getLastTelemetry();
             lastTransportStats = boundService.getLastTransportStats();
             lastRttMs = boundService.getLastRttMs();
             refreshAeronControls();
+            dispatchPendingNotificationLaunch();
             if (boundService.getCurrentState() == VmSessionService.State.ERROR) {
                 boundService.reconnectNow();
             }
@@ -356,14 +409,22 @@ public final class MirrorActivity extends Activity {
         }
 
         store = new DeviceStore(this);
-        prefs = store.loadPrefs();
-        mcastGroup = prefs.multicastGroup;
-        mcastVideoPort = prefs.multicastVideoPort;
-        mcastAudioPort = prefs.multicastAudioPort;
+        DeviceStore.Prefs globalPrefs = store.loadPrefs();
+        mcastGroup = globalPrefs.multicastGroup;
+        mcastVideoPort = globalPrefs.multicastVideoPort;
+        mcastAudioPort = globalPrefs.multicastAudioPort;
         readIntentExtras(getIntent());
         if (!watchOnlyMulticast && (deviceIp == null || deviceIp.isEmpty())) {
             finish();
             return;
+        }
+        prefs = watchOnlyMulticast
+                ? globalPrefs
+                : store.loadPrefsForDevice(DeviceStore.deviceKey(deviceIp, devicePort));
+        if (!watchOnlyMulticast) {
+            mcastGroup = prefs.multicastGroup;
+            mcastVideoPort = prefs.multicastVideoPort;
+            mcastAudioPort = prefs.multicastAudioPort;
         }
         pixelScreenOn = !prefs.turnScreenOff;
         autoFitEnabled = prefs.autoFitVmDisplay;
@@ -375,11 +436,16 @@ public final class MirrorActivity extends Activity {
         audioSyncDelayMs = prefs.audioSyncDelayMs;
         micUplinkEnabled = prefs.micUplinkEnabled;
         preferBtHfp = prefs.preferBtHfp;
+        keepSystemAudioOnSource = prefs.keepSystemAudioOnSource;
+        gpsForwardEnabled = prefs.gpsForwardEnabled;
+        autoCopyOtp = prefs.autoCopyOtp;
+        followHandOrient = prefs.followHandOrient;
         orientationMode = prefs.orientationMode;
         forceIgnoreAppOrient = prefs.forceIgnoreAppOrient;
         remoteLocalRot = prefs.remoteLocalRot;
         lockFoldRotation = prefs.lockFoldRotation;
 
+        initOrientationListener();
         applyFoldOrientationLock();
         buildUI();
         applyImmersiveFlags();
@@ -392,6 +458,7 @@ public final class MirrorActivity extends Activity {
         readIntentExtras(intent);
         refreshSheetHeaders();
         startAndBindVmService();
+        dispatchPendingNotificationLaunch();
     }
 
     private void readIntentExtras(Intent it) {
@@ -411,18 +478,51 @@ public final class MirrorActivity extends Activity {
         int p = it.getIntExtra(EXTRA_PORT, 5555);
         if (n != null && !n.isEmpty()) deviceName = n;
         if (deviceName == null || deviceName.isEmpty()) {
-            deviceName = watchOnlyMulticast ? "Multicast 1→N" : "Pixel 3 XL";
+            deviceName = watchOnlyMulticast ? "Multicast 1→N" : "Thiết bị";
         }
         if (ip != null && !ip.isEmpty()) {
             deviceIp = ip;
             devicePort = p;
         }
+
+        String launchPkg = it.getStringExtra(EXTRA_LAUNCH_PKG);
+        String notifKey = it.getStringExtra(EXTRA_NOTIF_KEY);
+        String peerIp = it.getStringExtra(EXTRA_PEER_IP);
+        int peerPort = it.getIntExtra(EXTRA_PEER_PORT, ContinuityPeer.DEFAULT_PORT);
+        String notifTag = it.getStringExtra(EXTRA_NOTIF_TAG);
+        int localNotifId = it.getIntExtra(EXTRA_LOCAL_NOTIF_ID, 0);
+        if (notifTag != null || localNotifId != 0) {
+            NotifActionReceiver.cancelLocalNotification(this, notifTag, localNotifId);
+        }
+        if ((launchPkg != null && !launchPkg.isEmpty()) || (notifKey != null && !notifKey.isEmpty())) {
+            pendingLaunchPkg = launchPkg != null ? launchPkg : "";
+            pendingLaunchNotifKey = notifKey != null ? notifKey : "";
+            pendingNotifPeerIp = peerIp != null ? peerIp : "";
+            pendingNotifPeerPort = peerPort > 0 ? peerPort : ContinuityPeer.DEFAULT_PORT;
+            it.removeExtra(EXTRA_LAUNCH_PKG);
+            it.removeExtra(EXTRA_NOTIF_KEY);
+        }
+    }
+
+    private void dispatchPendingNotificationLaunch() {
+        if (boundService == null) return;
+        if (pendingLaunchPkg.isEmpty() && pendingLaunchNotifKey.isEmpty()) return;
+        String pkg = pendingLaunchPkg;
+        String key = pendingLaunchNotifKey;
+        String peerIp = pendingNotifPeerIp;
+        int peerPort = pendingNotifPeerPort;
+        pendingLaunchPkg = "";
+        pendingLaunchNotifKey = "";
+        pendingNotifPeerIp = "";
+        boundService.notifyAgentNotifOpened(peerIp, peerPort, key, pkg);
+        boundService.launchRemotePackage(pkg, key);
     }
 
     @Override
     protected void onStart() {
         super.onStart();
         startAndBindVmService();
+        updateOrientationListenerState();
     }
 
     private void startAndBindVmService() {
@@ -475,6 +575,9 @@ public final class MirrorActivity extends Activity {
     @Override
     protected void onStop() {
         super.onStop();
+        if (orientationListener != null) {
+            orientationListener.disable();
+        }
         // Critical: ONLY detach UI Surface on Recents/backgrounding; keep VmSessionService alive!
         if (isBound && boundService != null) {
             boundService.detachUi(serviceCallback);
@@ -486,6 +589,26 @@ public final class MirrorActivity extends Activity {
             isBound = false;
             boundService = null;
         }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event != null && !watchOnlyMulticast) {
+            int code = event.getKeyCode();
+            if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
+                ControlClient cc = currentControl();
+                if (cc != null && (overlayLayout == null || overlayLayout.getVisibility() != View.VISIBLE)) {
+                    if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                        cc.sendKeyTap(code);
+                        if (surfaceView != null) {
+                            surfaceView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     @Override
@@ -613,7 +736,7 @@ public final class MirrorActivity extends Activity {
         rootLayout.addView(surfaceView, lpSurface);
 
         vmOrb = makeOrbView();
-        FrameLayout.LayoutParams lpOrb = new FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP | Gravity.START);
+        FrameLayout.LayoutParams lpOrb = new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.TOP | Gravity.START);
         rootLayout.addView(vmOrb, lpOrb);
 
         imeBar = new LinearLayout(this);
@@ -628,12 +751,13 @@ public final class MirrorActivity extends Activity {
         imeBar.setVisibility(View.GONE);
 
         imeInput = new EditText(this);
-        imeInput.setHint("Gõ tiếng Việt gửi sang VM...");
+        imeInput.setHint("Gõ tiếng Việt (Telex/VNI) gửi sang " + deviceName + "...");
         imeInput.setHintTextColor(0xFF94A3B8);
         imeInput.setTextColor(Color.WHITE);
         imeInput.setTextSize(14);
         imeInput.setBackground(null);
         imeInput.setSingleLine(true);
+        imeInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         imeInput.setImeOptions(EditorInfo.IME_ACTION_SEND);
         imeInput.setOnEditorActionListener((v, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_SEND) {
@@ -642,7 +766,36 @@ public final class MirrorActivity extends Activity {
             }
             return false;
         });
+        imeInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (!imeLiveCommit || isClearingIme || s == null || s.length() == 0) return;
+                if (BaseInputConnection.getComposingSpanStart(s) != -1) return;
+                char last = s.charAt(s.length() - 1);
+                if (Character.isWhitespace(last) || isSentencePunct(last)) {
+                    final String committed = s.toString();
+                    mainHandler.post(() -> {
+                        ControlClient cc = currentControl();
+                        if (cc != null && !committed.isEmpty()) {
+                            cc.sendCommitText(committed);
+                            imeBar.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                            isClearingIme = true;
+                            imeInput.setText("");
+                            isClearingIme = false;
+                        }
+                    });
+                }
+            }
+        });
         imeBar.addView(imeInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+        imeLiveChip = makeActionChip("⚡ Live", 0xFF0F766E, v -> toggleImeLiveCommit());
+        imeBar.addView(imeLiveChip);
         imeBar.addView(makeActionChip("Gửi", 0xFF3B82F6, v -> sendImeText()));
         imeBar.addView(makeActionChip("⏎", 0xFF2B3245, v -> sendKey(KeyEvent.KEYCODE_ENTER)));
         imeBar.addView(makeActionChip("✕", 0xFF2B3245, v -> toggleImeBar()));
@@ -668,7 +821,7 @@ public final class MirrorActivity extends Activity {
         overlayStatusText = new TextView(this);
         overlayStatusText.setText(watchOnlyMulticast
                 ? ("Đang lắng nghe Multicast " + mcastGroup + ":" + mcastVideoPort + " / " + mcastAudioPort + "...")
-                : ("Đang khởi động máy ảo " + deviceName + " (" + deviceIp + ":" + devicePort + ")..."));
+                : ("Đang kết nối Omni-Cute tới " + deviceName + " (" + deviceIp + ":" + devicePort + ")..."));
         overlayStatusText.setTextColor(Color.WHITE);
         overlayStatusText.setTextSize(15);
         overlayStatusText.setGravity(Gravity.CENTER);
@@ -710,14 +863,15 @@ public final class MirrorActivity extends Activity {
         TextView orb = new TextView(this);
         orb.setText("⚡");
         orb.setTextColor(Color.WHITE);
-        orb.setTextSize(17);
+        orb.setTextSize(14);
         orb.setGravity(Gravity.CENTER);
+        orb.setHapticFeedbackEnabled(true);
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(0xE6161B26);
-        bg.setStroke(dp(1), 0x8038BDF8);
+        bg.setColor(0xB8161B26);
+        bg.setStroke(dp(1), 0x6638BDF8);
         orb.setBackground(bg);
-        orb.setElevation(dp(8));
+        orb.setElevation(dp(6));
 
         final float[] downRaw = new float[2];
         final float[] startXY = new float[2];
@@ -756,11 +910,13 @@ public final class MirrorActivity extends Activity {
                         float availH = Math.max(1f, rootH - v.getHeight() - dp(48));
                         orbYFraction = Math.max(0f, Math.min(1f, (v.getY() - dp(24)) / availH));
                         float targetX = orbOnRightEdge
-                                ? Math.max(dp(10), rootW - v.getWidth() - dp(10))
-                                : dp(10);
+                                ? Math.max(dp(4), rootW - v.getWidth() - dp(4))
+                                : dp(4);
                         v.animate().x(targetX).setDuration(150L).start();
+                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                         resetOrbFadeTimer();
                     } else {
+                        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                         openVmSheet();
                     }
                     return true;
@@ -773,11 +929,11 @@ public final class MirrorActivity extends Activity {
 
     private void repositionOrbForBounds(int rootW, int rootH) {
         if (vmOrb == null || rootW <= 0 || rootH <= 0) return;
-        int orbW = vmOrb.getWidth() > 0 ? vmOrb.getWidth() : dp(42);
-        int orbH = vmOrb.getHeight() > 0 ? vmOrb.getHeight() : dp(42);
+        int orbW = vmOrb.getWidth() > 0 ? vmOrb.getWidth() : dp(36);
+        int orbH = vmOrb.getHeight() > 0 ? vmOrb.getHeight() : dp(36);
         float targetX = orbOnRightEdge
-                ? Math.max(dp(10), rootW - orbW - dp(10))
-                : dp(10);
+                ? Math.max(dp(4), rootW - orbW - dp(4))
+                : dp(4);
         float minY = dp(24);
         float maxY = Math.max(minY, rootH - orbH - dp(24));
         float targetY = Math.max(minY, Math.min(maxY, minY + orbYFraction * (maxY - minY)));
@@ -789,7 +945,7 @@ public final class MirrorActivity extends Activity {
         mainHandler.removeCallbacks(dimOrbRunnable);
         if (vmOrb != null) {
             vmOrb.animate().alpha(1.0f).setDuration(120L).start();
-            mainHandler.postDelayed(dimOrbRunnable, 3000L);
+            mainHandler.postDelayed(dimOrbRunnable, 2200L);
         }
     }
 
@@ -816,7 +972,7 @@ public final class MirrorActivity extends Activity {
         LinearLayout hdrTextCol = new LinearLayout(this);
         hdrTextCol.setOrientation(LinearLayout.VERTICAL);
         sheetStatsHeader = new TextView(this);
-        sheetStatsHeader.setText(deviceName + " VM • ⚡ -- fps");
+        sheetStatsHeader.setText(deviceName + " • Omni-Cute • ⚡ -- fps");
         sheetStatsHeader.setTextColor(Color.WHITE);
         sheetStatsHeader.setTextSize(15.5f);
         sheetStatsHeader.setTypeface(Typeface.DEFAULT_BOLD);
@@ -839,7 +995,7 @@ public final class MirrorActivity extends Activity {
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(0, dp(10), 0, 0);
 
-        body.addView(makeSectionTitle("🚀 Aeron Transport v5.0"));
+        body.addView(makeSectionTitle("🚀 Omni-Cute Transport v6.0"));
         aeronStatsLabel = new TextView(this);
         aeronStatsLabel.setTextColor(0xFFBFDBFE);
         aeronStatsLabel.setTextSize(11.5f);
@@ -858,7 +1014,7 @@ public final class MirrorActivity extends Activity {
         mcastToggleBtn = makeSheetButton("📡 Multicast 1→N: Tắt", COLOR_IDLE_BTN, v -> toggleMulticast());
         body.addView(makeButtonRow(abrToggleBtn, mcastToggleBtn));
 
-        body.addView(makeSectionTitle("Điều hướng Android VM"));
+        body.addView(makeSectionTitle("Điều hướng thiết bị"));
         body.addView(makeButtonRow(
                 makeSheetButton("◀ Back", 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_BACK); closeVmSheet(); }),
                 makeSheetButton("● Home", 0xFF23293A, v -> { sendKey(KeyEvent.KEYCODE_HOME); closeVmSheet(); }),
@@ -917,6 +1073,9 @@ public final class MirrorActivity extends Activity {
         btHfpBtn = makeSheetButton("🎧 BT HFP: Tắt", COLOR_IDLE_BTN, v -> togglePreferBtHfp());
         body.addView(makeButtonRow(micUplinkBtn, btHfpBtn));
 
+        muteSysAudioBtn = makeSheetButton("🔇 Tắt tiếng hệ thống máy gốc (REMOTE_ONLY): Bật", COLOR_ACTIVE_BTN, v -> toggleMuteSystemAudioOnSource());
+        body.addView(makeButtonRow(muteSysAudioBtn));
+
         audioStatusLabel = new TextView(this);
         audioStatusLabel.setTextColor(0xFFCBD5E1);
         audioStatusLabel.setTextSize(11.5f);
@@ -931,8 +1090,8 @@ public final class MirrorActivity extends Activity {
         lpAudStat.bottomMargin = dp(4);
         body.addView(audioStatusLabel, lpAudStat);
 
-        body.addView(makeSectionTitle("⟳ Chế độ Xoay (Pixel 3 XL & Pixel Fold)"));
-        orientModeBtns[0] = makeSheetButton("Theo Pixel 3 XL", COLOR_IDLE_BTN, v -> selectOrientationMode(ControlClient.ORIENT_FOLLOW_SOURCE));
+        body.addView(makeSectionTitle("⟳ Chế độ Xoay (" + deviceName + " & máy này)"));
+        orientModeBtns[0] = makeSheetButton("Theo máy gốc", COLOR_IDLE_BTN, v -> selectOrientationMode(ControlClient.ORIENT_FOLLOW_SOURCE));
         orientModeBtns[1] = makeSheetButton("Xoay độc lập", COLOR_IDLE_BTN, v -> selectOrientationMode(ControlClient.ORIENT_INDEPENDENT_REMOTE));
         orientModeBtns[2] = makeSheetButton("Force Dọc", COLOR_IDLE_BTN, v -> selectOrientationMode(ControlClient.ORIENT_FORCE_PORTRAIT));
         body.addView(makeButtonRow(orientModeBtns[0], orientModeBtns[1], orientModeBtns[2]));
@@ -943,35 +1102,47 @@ public final class MirrorActivity extends Activity {
         body.addView(makeButtonRow(orientModeBtns[3], orientModeBtns[4], orientModeBtns[5]));
 
         localRotLeftBtn = makeSheetButton("↺ Xoay trái", COLOR_IDLE_BTN, v -> stepLocalRotation(-1));
-        localRotResetBtn = makeSheetButton("Góc Fold: 0°", COLOR_IDLE_BTN, v -> resetLocalRotation());
+        localRotResetBtn = makeSheetButton("Góc máy này: 0°", COLOR_IDLE_BTN, v -> resetLocalRotation());
         localRotRightBtn = makeSheetButton("↻ Xoay phải", COLOR_IDLE_BTN, v -> stepLocalRotation(1));
         body.addView(makeButtonRow(localRotLeftBtn, localRotResetBtn, localRotRightBtn));
 
-        body.addView(makeSubLabel("Khóa xoay riêng Pixel Fold:"));
+        body.addView(makeSubLabel("Khóa xoay & Cảm biến tay cầm:"));
         foldLockBtns[0] = makeSheetButton("Tự do", COLOR_IDLE_BTN, v -> selectFoldLock(0));
         foldLockBtns[1] = makeSheetButton("Khóa góc", COLOR_IDLE_BTN, v -> selectFoldLock(1));
-        foldLockBtns[2] = makeSheetButton("Fold Dọc", COLOR_IDLE_BTN, v -> selectFoldLock(2));
-        foldLockBtns[3] = makeSheetButton("Fold Ngang", COLOR_IDLE_BTN, v -> selectFoldLock(3));
+        foldLockBtns[2] = makeSheetButton("Khóa Dọc", COLOR_IDLE_BTN, v -> selectFoldLock(2));
+        foldLockBtns[3] = makeSheetButton("Khóa Ngang", COLOR_IDLE_BTN, v -> selectFoldLock(3));
         body.addView(makeButtonRow(foldLockBtns[0], foldLockBtns[1], foldLockBtns[2], foldLockBtns[3]));
 
+        followHandBtn = makeSheetButton("🧭 Xoay theo tay cầm: Tắt", COLOR_IDLE_BTN, v -> toggleFollowHandOrient());
         forceIgnoreAppBtn = makeSheetButton("Ép app cứng đầu: Tắt", COLOR_IDLE_BTN, v -> toggleForceIgnoreApp());
-        body.addView(makeButtonRow(forceIgnoreAppBtn));
+        body.addView(makeButtonRow(followHandBtn, forceIgnoreAppBtn));
 
-        body.addView(makeSectionTitle("Quản lý Tệp & Ứng dụng (2 chiều như AirDrop)"));
+        body.addView(makeSectionTitle("📍 Vị trí GPS & Thông báo thông minh"));
+        gpsForwardBtn = makeSheetButton("📍 Forward GPS từ máy này: Tắt", COLOR_IDLE_BTN, v -> toggleGpsForward());
+        autoOtpBtn = makeSheetButton("🔑 Tự động copy OTP: Bật", COLOR_ACTIVE_BTN, v -> toggleAutoCopyOtp());
+        body.addView(makeButtonRow(gpsForwardBtn, autoOtpBtn));
+
+        body.addView(makeSectionTitle("OmniDrop & Quản lý Tệp (2 chiều)"));
         body.addView(makeButtonRow(
-                makeSheetButton("📂 Tệp VM (Lấy về)", 0xFF1E3A5F, v -> { closeVmSheet(); openVmFilesDialog("/sdcard/Download"); }),
-                makeSheetButton("📁 Gửi tệp -> VM", 0xFF1E3A5F, v -> { closeVmSheet(); launchDocumentPicker(REQ_PICK_FILE, "*/*"); })
+                makeSheetButton("📂 Tệp trên máy (Lấy về)", 0xFF1E3A5F, v -> { closeVmSheet(); openVmFilesDialog("/sdcard/Download"); }),
+                makeSheetButton("📁 Gửi tệp -> " + deviceName, 0xFF1E3A5F, v -> { closeVmSheet(); launchDocumentPicker(REQ_PICK_FILE, "*/*"); })
         ));
         body.addView(makeButtonRow(
-                makeSheetButton("📦 Ứng dụng VM", 0xFF1E3A5F, v -> { closeVmSheet(); openAppManagerDialog(); }),
+                makeSheetButton("📦 Ứng dụng", 0xFF1E3A5F, v -> { closeVmSheet(); openAppManagerDialog(); }),
                 makeSheetButton("📲 Cài APK", 0xFF1E3A5F, v -> { closeVmSheet(); launchDocumentPicker(REQ_PICK_APK, "application/vnd.android.package-archive"); })
         ));
         body.addView(makeButtonRow(
-                makeSheetButton("📸 Chụp -> Máy này", 0xFF1E3A5F, v -> {
+                makeSheetButton("📸 Chụp -> Gallery", 0xFF1E3A5F, v -> {
                     closeVmSheet();
                     if (boundService != null) boundService.captureVmScreenshotToHost();
                 }),
-                makeSheetButton("🌐 Continuity Peer", 0xFF1E3A5F, v -> { closeVmSheet(); openContinuityPeerPicker(); })
+                makeSheetButton("🌐 OmniDrop Peer", 0xFF1E3A5F, v -> { closeVmSheet(); openContinuityPeerPicker(); })
+        ));
+        body.addView(makeButtonRow(
+                makeSheetButton("🖼 OmniDrop Chia sẻ ảnh trong Clipboard", 0xFF0F766E, v -> {
+                    closeVmSheet();
+                    if (boundService != null) boundService.sendClipboardImageNow();
+                })
         ));
 
         body.addView(makeSectionTitle("Clipboard đồng bộ & Hiển thị"));
@@ -979,11 +1150,11 @@ public final class MirrorActivity extends Activity {
                 0xFF23293A, v -> toggleAutoClipboard());
         body.addView(makeButtonRow(
                 makeSheetButton("⌨ Gõ chữ", 0xFF23293A, v -> { closeVmSheet(); toggleImeBar(); }),
-                makeSheetButton("📋 Dán -> VM", 0xFF23293A, v -> { closeVmSheet(); pasteFromPhoneClipboard(); }),
-                makeSheetButton("📋 Chép từ VM", 0xFF23293A, v -> { closeVmSheet(); copyFromPixel(); })
+                makeSheetButton("📋 Dán -> Máy", 0xFF23293A, v -> { closeVmSheet(); pasteFromPhoneClipboard(); }),
+                makeSheetButton("📋 Chép từ Máy", 0xFF23293A, v -> { closeVmSheet(); copyFromPixel(); })
         ));
-        sheetScreenBtn = makeSheetButton(pixelScreenOn ? "Màn Pixel: Bật" : "Màn Pixel: Tắt", 0xFF23293A, v -> togglePixelScreen());
-        sheetFitBtn = makeSheetButton(autoFitEnabled ? "Màn VM: Fit 100%" : "Màn VM: Tỷ lệ gốc", 0xFF23293A, v -> toggleAutoFitVm());
+        sheetScreenBtn = makeSheetButton(pixelScreenOn ? "Màn máy gốc: Bật" : "Màn máy gốc: Tắt", 0xFF23293A, v -> togglePixelScreen());
+        sheetFitBtn = makeSheetButton(autoFitEnabled ? "Khung hình: Fit 100%" : "Khung hình: Tỷ lệ gốc", 0xFF23293A, v -> toggleAutoFitVm());
         body.addView(makeButtonRow(
                 sheetAutoClipBtn,
                 sheetScreenBtn,
@@ -1000,8 +1171,8 @@ public final class MirrorActivity extends Activity {
         ));
         body.addView(makeButtonRow(
                 makeSheetButton("🏠 Thu nhỏ (Nền)", 0xFF233245, v -> { closeVmSheet(); finish(); }),
-                makeSheetButton("🔄 Reboot VM", 0xFF4B2828, v -> confirmRebootVm()),
-                makeSheetButton("🚪 Ngắt hẳn VM", 0xFF5C2323, v -> {
+                makeSheetButton("🔄 Reboot", 0xFF4B2828, v -> confirmRebootVm()),
+                makeSheetButton("🚪 Ngắt kết nối", 0xFF5C2323, v -> {
                     if (boundService != null) boundService.disconnectAndStop();
                     finish();
                 })
@@ -1023,6 +1194,10 @@ public final class MirrorActivity extends Activity {
         if (boundService != null) {
             if (boundService.getLastAudioStatus() != null) {
                 lastAudioStatus = boundService.getLastAudioStatus();
+            }
+            if (boundService.getLastDeviceHealth() != null) {
+                lastDeviceHealth = boundService.getLastDeviceHealth();
+                lastHealthSummary = formatDeviceHealth(lastDeviceHealth);
             }
             lastTelemetry = boundService.getLastTelemetry();
             lastTransportStats = boundService.getLastTransportStats();
@@ -1053,13 +1228,41 @@ public final class MirrorActivity extends Activity {
         } else {
             dimPart = (lastSentVmW > 0 && autoFitEnabled)
                     ? (lastSentVmW + "×" + lastSentVmH)
-                    : "1440×2960";
+                    : ((lastTelemetry != null && lastTelemetry.videoWidth > 0 && lastTelemetry.videoHeight > 0)
+                            ? (lastTelemetry.videoWidth + "×" + lastTelemetry.videoHeight)
+                            : "Gốc");
         }
         String fecPart = lastFEC > 0 ? (" • FEC +" + lastFEC) : "";
         sheetStatsHeader.setText(deviceName + " • ⚡ " + lastFPS + " fps" + fecPart + " • " + dimPart);
         sheetHealthText.setText(watchOnlyMulticast
                 ? "📡 Watch-Only Multicast (Chỉ xem/nghe, không chiếm ADB)"
                 : lastHealthSummary);
+    }
+
+    private static String formatDeviceHealth(ControlClient.DeviceHealth h) {
+        if (h == null) return "Pin: --% • --°C • RAM trống: -- MB";
+        String chg = h.charging ? " ⚡" : "";
+        String wifi = h.wifiRssi < 0 ? (" • Wi-Fi " + h.wifiRssi + " dBm") : "";
+        String sdk = h.androidSdk > 0 ? (" • API " + h.androidSdk) : "";
+        return String.format(
+                Locale.US,
+                "🔋 %d%%%s • %.1f°C • RAM trống: %d MB%s%s",
+                h.batteryPct, chg, h.tempCelsius(), h.freeRamMb, wifi, sdk
+        );
+    }
+
+    private DeviceStore.Prefs loadCurrentPrefs() {
+        return (!watchOnlyMulticast && deviceIp != null && !deviceIp.isEmpty())
+                ? store.loadPrefsForDevice(DeviceStore.deviceKey(deviceIp, devicePort))
+                : store.loadPrefs();
+    }
+
+    private void saveCurrentPrefs(DeviceStore.Prefs p) {
+        if (!watchOnlyMulticast && deviceIp != null && !deviceIp.isEmpty()) {
+            store.savePrefsForDevice(DeviceStore.deviceKey(deviceIp, devicePort), p);
+        } else {
+            store.savePrefs(p);
+        }
     }
 
     private void toggleAdaptiveBitrate() {
@@ -1071,9 +1274,9 @@ public final class MirrorActivity extends Activity {
         if (boundService != null) {
             boundService.setAdaptiveBitrateEnabled(adaptiveBitrateEnabled);
         } else {
-            DeviceStore.Prefs p = store.loadPrefs();
+            DeviceStore.Prefs p = loadCurrentPrefs();
             p.adaptiveBitrate = adaptiveBitrateEnabled;
-            store.savePrefs(p);
+            saveCurrentPrefs(p);
         }
         refreshAeronControls();
     }
@@ -1087,9 +1290,9 @@ public final class MirrorActivity extends Activity {
         if (boundService != null) {
             boundService.setMulticastEnabled(multicastEnabled);
         } else {
-            DeviceStore.Prefs p = store.loadPrefs();
+            DeviceStore.Prefs p = loadCurrentPrefs();
             p.multicastEnabled = multicastEnabled;
-            store.savePrefs(p);
+            saveCurrentPrefs(p);
         }
         refreshAeronControls();
     }
@@ -1220,9 +1423,9 @@ public final class MirrorActivity extends Activity {
 
     private void toggleAutoClipboard() {
         autoClipboardEnabled = !autoClipboardEnabled;
-        DeviceStore.Prefs p = store.loadPrefs();
+        DeviceStore.Prefs p = loadCurrentPrefs();
         p.autoSyncClipboard = autoClipboardEnabled;
-        store.savePrefs(p);
+        saveCurrentPrefs(p);
         sheetAutoClipBtn.setText(autoClipboardEnabled ? "🔄 Auto-Clip: Bật" : "🔄 Auto-Clip: Tắt");
         if (autoClipboardEnabled && boundService != null) {
             boundService.syncHostClipboardNow();
@@ -1233,13 +1436,13 @@ public final class MirrorActivity extends Activity {
 
     private void toggleAutoFitVm() {
         autoFitEnabled = !autoFitEnabled;
-        DeviceStore.Prefs p = store.loadPrefs();
+        DeviceStore.Prefs p = loadCurrentPrefs();
         p.autoFitVmDisplay = autoFitEnabled;
-        store.savePrefs(p);
+        saveCurrentPrefs(p);
         if (surfaceView != null) {
             surfaceView.setFullBleedWhenClose(autoFitEnabled);
         }
-        sheetFitBtn.setText(autoFitEnabled ? "Màn VM: Fit 100%" : "Màn VM: Tỷ lệ gốc");
+        sheetFitBtn.setText(autoFitEnabled ? "Khung hình: Fit 100%" : "Khung hình: Tỷ lệ gốc");
 
         if (boundService != null) {
             if (autoFitEnabled) {
@@ -1253,7 +1456,7 @@ public final class MirrorActivity extends Activity {
                 lastSentVmW = 0;
                 lastSentVmH = 0;
                 boundService.updateVmDisplayGeometry(0, 0, 0, false);
-                Toast.makeText(this, "Đã trả về tỷ lệ gốc Pixel 3 XL", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Đã trả về tỷ lệ gốc của " + deviceName, Toast.LENGTH_SHORT).show();
             }
         }
         closeVmSheet();
@@ -1319,7 +1522,7 @@ public final class MirrorActivity extends Activity {
         cp.announceNow();
         List<ContinuityPeer.PeerInfo> peers = cp.getPeers();
         if (peers.isEmpty()) {
-            Toast.makeText(this, "Chưa thấy máy Mac/Linux/Android khác bật Pixel Mirror cùng Wi-Fi", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "Chưa thấy máy Mac/Linux/Windows/Android khác bật Omni-Cute cùng Wi-Fi", Toast.LENGTH_LONG).show();
             return;
         }
         String[] labels = new String[peers.size()];
@@ -1365,7 +1568,7 @@ public final class MirrorActivity extends Activity {
                         labels[i] = shortName + "  (" + pkg + ")";
                     }
                     new AlertDialog.Builder(this)
-                            .setTitle("Ứng dụng trên Pixel 3 XL VM (" + pkgs.size() + ")")
+                            .setTitle("Ứng dụng trên " + deviceName + " (" + pkgs.size() + ")")
                             .setItems(labels, (dlg, idx) -> showSingleAppActions(pkgs.get(idx)))
                             .setNegativeButton("Đóng", null)
                             .show();
@@ -1445,6 +1648,30 @@ public final class MirrorActivity extends Activity {
                 boundService.notifyMicPermissionChanged();
             }
             refreshAudioAndOrientControls();
+        } else if (requestCode == REQ_PERM_LOCATION) {
+            boolean granted = false;
+            if (grantResults != null) {
+                for (int r : grantResults) {
+                    if (r == PackageManager.PERMISSION_GRANTED) {
+                        granted = true;
+                        break;
+                    }
+                }
+            }
+            gpsForwardEnabled = granted;
+            DeviceStore.Prefs p = loadCurrentPrefs();
+            p.gpsForwardEnabled = granted;
+            saveCurrentPrefs(p);
+            if (boundService != null) {
+                if (granted) {
+                    boundService.setGpsForwardEnabled(true);
+                    Toast.makeText(this, "📍 Đã bật Forward GPS sang " + deviceName, Toast.LENGTH_SHORT).show();
+                } else {
+                    boundService.setGpsForwardEnabled(false);
+                    Toast.makeText(this, "Chưa được cấp quyền vị trí để Forward GPS", Toast.LENGTH_SHORT).show();
+                }
+            }
+            refreshAudioAndOrientControls();
         }
     }
 
@@ -1473,7 +1700,7 @@ public final class MirrorActivity extends Activity {
 
     private void confirmRebootVm() {
         new AlertDialog.Builder(this)
-                .setTitle("Khởi động lại Pixel 3 XL VM?")
+                .setTitle("Khởi động lại " + deviceName + "?")
                 .setMessage("Kết nối hiện tại sẽ ngắt tạm thời và tự khôi phục ADB Wi-Fi sau khi máy bật lại.")
                 .setPositiveButton("Khởi động lại", (dlg, w) -> {
                     final AdbTcpClient adb = currentAdb();
@@ -1504,13 +1731,28 @@ public final class MirrorActivity extends Activity {
         }
     }
 
+    private void toggleImeLiveCommit() {
+        imeLiveCommit = !imeLiveCommit;
+        if (imeLiveChip != null && imeLiveChip.getBackground() instanceof GradientDrawable) {
+            ((GradientDrawable) imeLiveChip.getBackground()).setColor(imeLiveCommit ? 0xFF0F766E : 0xFF2B3245);
+        }
+        Toast.makeText(this, imeLiveCommit ? "⚡ Gửi tiếng Việt tức thì từng từ: Bật" : "Gửi thủ công khi bấm Gửi", Toast.LENGTH_SHORT).show();
+    }
+
+    private static boolean isSentencePunct(char c) {
+        return c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':' || c == '\n';
+    }
+
     private void sendImeText() {
         String txt = imeInput.getText().toString();
         if (txt.isEmpty()) return;
         ControlClient cc = currentControl();
         if (cc != null) {
-            cc.sendPasteText(txt);
+            cc.sendCommitText(txt);
+            imeBar.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            isClearingIme = true;
             imeInput.setText("");
+            isClearingIme = false;
         }
     }
 
@@ -1525,8 +1767,8 @@ public final class MirrorActivity extends Activity {
             CharSequence cs = clip.getItemAt(0).coerceToText(this);
             ControlClient cc = currentControl();
             if (cs != null && cs.length() > 0 && cc != null) {
-                cc.sendPasteText(cs.toString());
-                Toast.makeText(this, "Đã dán vào Pixel 3 XL VM", Toast.LENGTH_SHORT).show();
+                cc.sendCommitText(cs.toString());
+                Toast.makeText(this, "Đã dán vào " + deviceName, Toast.LENGTH_SHORT).show();
             }
         }
     }
@@ -1538,13 +1780,16 @@ public final class MirrorActivity extends Activity {
 
     private void togglePixelScreen() {
         pixelScreenOn = !pixelScreenOn;
-        sheetScreenBtn.setText(pixelScreenOn ? "Màn Pixel: Bật" : "Màn Pixel: Tắt");
+        sheetScreenBtn.setText(pixelScreenOn ? "Màn máy gốc: Bật" : "Màn máy gốc: Tắt");
         ControlClient cc = currentControl();
         if (cc != null) cc.sendScreenPower(pixelScreenOn);
         closeVmSheet();
     }
 
     private void sendKey(int keyCode) {
+        if (surfaceView != null) {
+            surfaceView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+        }
         ControlClient cc = currentControl();
         if (cc != null) cc.sendKeyTap(keyCode);
     }
@@ -1570,9 +1815,9 @@ public final class MirrorActivity extends Activity {
         if (boundService != null) {
             boundService.updateAudioSyncOffset(audioSyncDelayMs);
         } else {
-            DeviceStore.Prefs p = store.loadPrefs();
+            DeviceStore.Prefs p = loadCurrentPrefs();
             p.audioSyncDelayMs = audioSyncDelayMs;
-            store.savePrefs(p);
+            saveCurrentPrefs(p);
         }
         refreshAudioAndOrientControls();
     }
@@ -1592,17 +1837,115 @@ public final class MirrorActivity extends Activity {
         refreshAudioAndOrientControls();
     }
 
+    private void toggleMuteSystemAudioOnSource() {
+        keepSystemAudioOnSource = !keepSystemAudioOnSource;
+        pushAudioConfig();
+        refreshAudioAndOrientControls();
+    }
+
+    private void toggleGpsForward() {
+        if (watchOnlyMulticast) {
+            Toast.makeText(this, "Chế độ Xem Multicast không hỗ trợ Forward GPS", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        boolean next = !gpsForwardEnabled;
+        if (next) {
+            boolean fine = checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") == PackageManager.PERMISSION_GRANTED;
+            boolean coarse = checkSelfPermission("android.permission.ACCESS_COARSE_LOCATION") == PackageManager.PERMISSION_GRANTED;
+            if (!fine && !coarse) {
+                requestPermissions(
+                        new String[]{"android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION"},
+                        REQ_PERM_LOCATION
+                );
+                return;
+            }
+        }
+        gpsForwardEnabled = next;
+        if (boundService != null) {
+            boundService.setGpsForwardEnabled(gpsForwardEnabled);
+        } else {
+            DeviceStore.Prefs p = loadCurrentPrefs();
+            p.gpsForwardEnabled = gpsForwardEnabled;
+            saveCurrentPrefs(p);
+        }
+        Toast.makeText(this, gpsForwardEnabled ? ("📍 Đã bật Forward GPS sang " + deviceName) : "Đã tắt Forward GPS", Toast.LENGTH_SHORT).show();
+        refreshAudioAndOrientControls();
+    }
+
+    private void toggleFollowHandOrient() {
+        followHandOrient = !followHandOrient;
+        DeviceStore.Prefs p = loadCurrentPrefs();
+        p.followHandOrient = followHandOrient;
+        saveCurrentPrefs(p);
+        updateOrientationListenerState();
+        refreshAudioAndOrientControls();
+    }
+
+    private void toggleAutoCopyOtp() {
+        autoCopyOtp = !autoCopyOtp;
+        DeviceStore.Prefs p = loadCurrentPrefs();
+        p.autoCopyOtp = autoCopyOtp;
+        saveCurrentPrefs(p);
+        Toast.makeText(this, autoCopyOtp ? "🔑 Tự động copy OTP khi có thông báo: Bật" : "Đã tắt tự động copy OTP", Toast.LENGTH_SHORT).show();
+        refreshAudioAndOrientControls();
+    }
+
+    private void initOrientationListener() {
+        orientationListener = new OrientationEventListener(this) {
+            @Override
+            public void onOrientationChanged(int orientation) {
+                if (orientation == ORIENTATION_UNKNOWN || !followHandOrient || watchOnlyMulticast) return;
+                int mapped = -1;
+                if (orientation >= 330 || orientation < 30) {
+                    mapped = ControlClient.ORIENT_FORCE_PORTRAIT;
+                } else if (orientation >= 60 && orientation < 120) {
+                    mapped = ControlClient.ORIENT_FORCE_REV_LANDSCAPE;
+                } else if (orientation >= 150 && orientation < 210) {
+                    mapped = ControlClient.ORIENT_FORCE_REV_PORTRAIT;
+                } else if (orientation >= 240 && orientation < 300) {
+                    mapped = ControlClient.ORIENT_FORCE_LANDSCAPE;
+                }
+                if (mapped < 0 || mapped == orientationMode) {
+                    candidateHandOrient = -1;
+                    return;
+                }
+                long now = System.currentTimeMillis();
+                if (mapped != candidateHandOrient) {
+                    candidateHandOrient = mapped;
+                    candidateHandSinceMs = now;
+                } else if (now - candidateHandSinceMs >= 450L) {
+                    candidateHandOrient = -1;
+                    selectOrientationMode(mapped);
+                }
+            }
+        };
+        updateOrientationListenerState();
+    }
+
+    private void updateOrientationListenerState() {
+        if (orientationListener == null) return;
+        if (followHandOrient && !watchOnlyMulticast && orientationListener.canDetectOrientation()) {
+            orientationListener.enable();
+        } else {
+            orientationListener.disable();
+        }
+    }
+
     private void pushAudioConfig() {
         if (boundService != null) {
-            boundService.updateAudioConfig(mediaAudioMode, callAudioMode, audioSyncDelayMs, micUplinkEnabled, preferBtHfp);
+            boundService.updateAudioConfig(
+                    mediaAudioMode, callAudioMode, audioSyncDelayMs,
+                    micUplinkEnabled, preferBtHfp, keepSystemAudioOnSource
+            );
         } else {
-            DeviceStore.Prefs p = store.loadPrefs();
+            DeviceStore.Prefs p = loadCurrentPrefs();
             p.mediaAudioMode = mediaAudioMode;
             p.callAudioMode = callAudioMode;
             p.audioSyncDelayMs = audioSyncDelayMs;
             p.micUplinkEnabled = micUplinkEnabled;
             p.preferBtHfp = preferBtHfp;
-            store.savePrefs(p);
+            p.keepSystemAudioOnSource = keepSystemAudioOnSource;
+            saveCurrentPrefs(p);
         }
     }
 
@@ -1615,9 +1958,9 @@ public final class MirrorActivity extends Activity {
     private void stepLocalRotation(int delta) {
         orientationMode = ControlClient.ORIENT_INDEPENDENT_REMOTE;
         remoteLocalRot = ((remoteLocalRot + delta) % 4 + 4) % 4;
-        DeviceStore.Prefs p = store.loadPrefs();
+        DeviceStore.Prefs p = loadCurrentPrefs();
         p.remoteLocalRot = remoteLocalRot;
-        store.savePrefs(p);
+        saveCurrentPrefs(p);
         applySurfaceRotationAndPushOrientation();
         refreshAudioAndOrientControls();
     }
@@ -1625,18 +1968,18 @@ public final class MirrorActivity extends Activity {
     private void resetLocalRotation() {
         orientationMode = ControlClient.ORIENT_INDEPENDENT_REMOTE;
         remoteLocalRot = 0;
-        DeviceStore.Prefs p = store.loadPrefs();
+        DeviceStore.Prefs p = loadCurrentPrefs();
         p.remoteLocalRot = 0;
-        store.savePrefs(p);
+        saveCurrentPrefs(p);
         applySurfaceRotationAndPushOrientation();
         refreshAudioAndOrientControls();
     }
 
     private void selectFoldLock(int lockMode) {
         lockFoldRotation = lockMode;
-        DeviceStore.Prefs p = store.loadPrefs();
+        DeviceStore.Prefs p = loadCurrentPrefs();
         p.lockFoldRotation = lockMode;
-        store.savePrefs(p);
+        saveCurrentPrefs(p);
         applyFoldOrientationLock();
         refreshAudioAndOrientControls();
     }
@@ -1654,10 +1997,10 @@ public final class MirrorActivity extends Activity {
         if (boundService != null) {
             boundService.updateOrientationMode(orientationMode, forceIgnoreAppOrient);
         } else {
-            DeviceStore.Prefs p = store.loadPrefs();
+            DeviceStore.Prefs p = loadCurrentPrefs();
             p.orientationMode = orientationMode;
             p.forceIgnoreAppOrient = forceIgnoreAppOrient;
-            store.savePrefs(p);
+            saveCurrentPrefs(p);
         }
     }
 
@@ -1701,6 +2044,25 @@ public final class MirrorActivity extends Activity {
             btHfpBtn.setText(preferBtHfp ? "🎧 BT HFP: Bật" : "🎧 BT HFP: Tắt");
             setButtonFill(btHfpBtn, preferBtHfp ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
         }
+        if (muteSysAudioBtn != null) {
+            boolean muteSys = !keepSystemAudioOnSource;
+            muteSysAudioBtn.setText(muteSys
+                    ? "🔇 Tắt tiếng hệ thống máy gốc (REMOTE_ONLY): Bật"
+                    : "🔔 Tắt tiếng hệ thống máy gốc (REMOTE_ONLY): Tắt");
+            setButtonFill(muteSysAudioBtn, muteSys ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+        }
+        if (gpsForwardBtn != null) {
+            gpsForwardBtn.setText(gpsForwardEnabled ? "📍 Forward GPS từ máy này: Bật" : "📍 Forward GPS từ máy này: Tắt");
+            setButtonFill(gpsForwardBtn, gpsForwardEnabled ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+        }
+        if (followHandBtn != null) {
+            followHandBtn.setText(followHandOrient ? "🧭 Xoay theo tay cầm: Bật" : "🧭 Xoay theo tay cầm: Tắt");
+            setButtonFill(followHandBtn, followHandOrient ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+        }
+        if (autoOtpBtn != null) {
+            autoOtpBtn.setText(autoCopyOtp ? "🔑 Tự động copy OTP: Bật" : "🔑 Tự động copy OTP: Tắt");
+            setButtonFill(autoOtpBtn, autoCopyOtp ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+        }
         if (audioStatusLabel != null) {
             ControlClient.AudioStatus st = lastAudioStatus;
             if (st == null) {
@@ -1732,7 +2094,7 @@ public final class MirrorActivity extends Activity {
         }
         if (localRotResetBtn != null) {
             boolean indep = (orientationMode == ControlClient.ORIENT_INDEPENDENT_REMOTE);
-            localRotResetBtn.setText("Góc Fold: " + (remoteLocalRot * 90) + "°");
+            localRotResetBtn.setText("Góc máy này: " + (remoteLocalRot * 90) + "°");
             setButtonFill(localRotResetBtn, indep ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
         }
         for (int i = 0; i < 4; i++) {
@@ -1769,7 +2131,7 @@ public final class MirrorActivity extends Activity {
             case ControlClient.MIC_BT_HFP_ACTIVE:
                 return "Mic: Bluetooth HFP đang hoạt động ✓";
             case ControlClient.MIC_NONROOT_USE_BT_HFP:
-                return "⚠ Android 12 non-root: Kết nối BT HFP vào Pixel 3 XL để dùng mic";
+                return "⚠ Android 12+ non-root: Kết nối BT HFP vào máy nguồn để dùng mic";
             case ControlClient.MIC_OFF:
             default:
                 return "Mic: Tắt";
@@ -1857,7 +2219,11 @@ public final class MirrorActivity extends Activity {
         gd.setColor(bgColor);
         gd.setCornerRadius(dp(9));
         b.setBackground(gd);
-        b.setOnClickListener(listener);
+        b.setHapticFeedbackEnabled(true);
+        b.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            if (listener != null) listener.onClick(v);
+        });
         return b;
     }
 
@@ -1872,7 +2238,11 @@ public final class MirrorActivity extends Activity {
         gd.setColor(bgColor);
         gd.setCornerRadius(dp(8));
         tv.setBackground(gd);
-        tv.setOnClickListener(listener);
+        tv.setHapticFeedbackEnabled(true);
+        tv.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            if (listener != null) listener.onClick(v);
+        });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.leftMargin = dp(6);

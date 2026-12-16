@@ -10,6 +10,7 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 
 import java.lang.reflect.Method;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class InputInjector {
     private final Object inputManager;
@@ -21,6 +22,11 @@ public final class InputInjector {
     private boolean pointerDown = false;
     private long pinchDownTimeMs = 0L;
     private boolean pinchActive = false;
+
+    private final Object commitLock = new Object();
+    private final AtomicLong commitSeq = new AtomicLong(0);
+    private volatile boolean commitClipboardBusy = false;
+    private String pendingRestoreClip = null;
 
     private final MotionEvent.PointerProperties[] fingerProps1 = new MotionEvent.PointerProperties[1];
     private final MotionEvent.PointerCoords[] fingerCoords1 = new MotionEvent.PointerCoords[1];
@@ -192,8 +198,21 @@ public final class InputInjector {
         }
     }
 
+    public boolean isCommitClipboardBusy() {
+        return commitClipboardBusy;
+    }
+
+    public void cancelPendingClipboardRestore() {
+        synchronized (commitLock) {
+            commitSeq.incrementAndGet();
+            pendingRestoreClip = null;
+            commitClipboardBusy = false;
+        }
+    }
+
     public void pasteText(String text) {
         if (text == null || text.isEmpty()) return;
+        cancelPendingClipboardRestore();
         if (setClipboardText(text)) {
             try {
                 Thread.sleep(30L);
@@ -210,6 +229,66 @@ public final class InputInjector {
                 inject(ev);
             }
         }
+    }
+
+    public void commitUnicodeText(String text) {
+        if (text == null || text.isEmpty()) return;
+        final long mySeq;
+        synchronized (commitLock) {
+            mySeq = commitSeq.incrementAndGet();
+            if (!commitClipboardBusy) {
+                pendingRestoreClip = getClipboardText();
+                commitClipboardBusy = true;
+            }
+        }
+
+        if (!setClipboardText(text)) {
+            synchronized (commitLock) {
+                if (commitSeq.get() == mySeq) {
+                    pendingRestoreClip = null;
+                    commitClipboardBusy = false;
+                }
+            }
+            KeyEvent[] events = keyCharacterMap.getEvents(text.toCharArray());
+            if (events != null) {
+                for (KeyEvent ev : events) {
+                    inject(ev);
+                }
+            }
+            return;
+        }
+
+        try {
+            Thread.sleep(20L);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        keyAction(KeyEvent.KEYCODE_PASTE, 2, 0);
+
+        Thread restoreThread = new Thread(() -> {
+            try {
+                Thread.sleep(90L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            String restoreVal = null;
+            boolean shouldRestore = false;
+            synchronized (commitLock) {
+                if (commitSeq.get() == mySeq) {
+                    restoreVal = pendingRestoreClip;
+                    pendingRestoreClip = null;
+                    commitClipboardBusy = false;
+                    shouldRestore = true;
+                }
+            }
+            if (shouldRestore) {
+                try {
+                    setClipboardText(restoreVal != null ? restoreVal : "");
+                } catch (Throwable ignored) {}
+            }
+        }, "clip-restore");
+        restoreThread.setDaemon(true);
+        restoreThread.start();
     }
 
     public boolean setClipboardText(String text) {

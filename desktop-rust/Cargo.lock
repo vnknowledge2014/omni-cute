@@ -2525,6 +2525,7 @@ dependencies = [
  "libloading",
  "openh264",
  "pixel-core",
+ "png",
  "rfd",
  "serde_json",
  "wgpu",

@@ -12,6 +12,9 @@ public class EnableAdbJobService extends JobService {
         new Thread(() -> {
             try {
                 AdbAutoEnabler.tryEnableWithRetry(getApplicationContext());
+                if (AdbAutoEnabler.isUserUnlocked(getApplicationContext())) {
+                    AgentDaemonService.ensureStarted(getApplicationContext());
+                }
             } finally {
                 jobFinished(params, false);
             }

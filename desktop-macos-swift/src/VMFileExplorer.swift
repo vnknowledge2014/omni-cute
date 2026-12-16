@@ -60,7 +60,7 @@ final class VMFileExplorerController: NSWindowController {
         let pushBtn = NSButton(title: "📤 Đẩy tệp / APK", target: self, action: #selector(onPushClicked))
         pushBtn.bezelStyle = .rounded
         pushBtn.bezelColor = .controlAccentColor
-        let openDlBtn = NSButton(title: "📂 PixelDrop", target: self, action: #selector(onOpenPixelDropClicked))
+        let openDlBtn = NSButton(title: "📂 OmniDrop", target: self, action: #selector(onOpenOmniDropClicked))
         openDlBtn.bezelStyle = .rounded
 
         let topBar = NSStackView(views: [pathLabel, upBtn, refBtn, pushBtn, openDlBtn])
@@ -103,7 +103,7 @@ final class VMFileExplorerController: NSWindowController {
         listStack.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = listStack
 
-        statusLabel = NSTextField(labelWithString: "Chọn tệp để tải về ~/Downloads/PixelDrop/")
+        statusLabel = NSTextField(labelWithString: "Chọn tệp để tải về ~/Downloads/OmniDrop/")
         statusLabel.font = NSFont.systemFont(ofSize: 11.5)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
@@ -224,7 +224,7 @@ final class VMFileExplorerController: NSWindowController {
         }
     }
 
-    @objc private func onOpenPixelDropClicked() {
+    @objc private func onOpenOmniDropClicked() {
         let dl = ContinuityPeer.defaultDownloadDir()
         try? FileManager.default.createDirectory(at: dl, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dl)
@@ -299,7 +299,7 @@ struct VMTransferError: Error {
             let remoteTmp = "/data/local/tmp/mac_shot_\(getpid()).png"
             let dlDir = ContinuityPeer.defaultDownloadDir()
             try? FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
-            let localURL = dlDir.appendingPathComponent("pixel_shot_\(Int(Date().timeIntervalSince1970)).png")
+            let localURL = dlDir.appendingPathComponent("omnishot_\(Int(Date().timeIntervalSince1970)).png")
 
             let cap = runCommand(adbPath, ["-s", adbTarget, "shell", "screencap -p '\(remoteTmp)'"])
             guard cap.status == 0 else {

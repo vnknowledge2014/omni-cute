@@ -69,6 +69,14 @@ pub struct StreamPrefs {
     pub multicast_video_port: u16,
     #[serde(default = "default_multicast_audio_port")]
     pub multicast_audio_port: u16,
+    #[serde(default)]
+    pub keep_system_audio_on_source: bool,
+    #[serde(default = "default_true")]
+    pub auto_copy_otp: bool,
+    #[serde(default)]
+    pub auto_open_handoff_url: bool,
+    #[serde(default = "default_true")]
+    pub native_notifications: bool,
 }
 
 fn default_true() -> bool {
@@ -123,6 +131,10 @@ impl Default for StreamPrefs {
             multicast_group: default_multicast_group(),
             multicast_video_port: default_multicast_video_port(),
             multicast_audio_port: default_multicast_audio_port(),
+            keep_system_audio_on_source: false,
+            auto_copy_otp: true,
+            auto_open_handoff_url: false,
+            native_notifications: true,
         }
     }
 }
@@ -701,6 +713,10 @@ mod tests {
         assert_eq!(prefs.multicast_group, "239.255.42.1");
         assert_eq!(prefs.multicast_video_port, 5600);
         assert_eq!(prefs.multicast_audio_port, 5601);
+        assert!(!prefs.keep_system_audio_on_source);
+        assert!(prefs.auto_copy_otp);
+        assert!(!prefs.auto_open_handoff_url);
+        assert!(prefs.native_notifications);
     }
 
     #[test]

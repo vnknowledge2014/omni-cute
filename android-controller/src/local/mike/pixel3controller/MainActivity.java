@@ -129,7 +129,21 @@ public final class MainActivity extends Activity {
     private TextView footerStatusLabel;
     private ContinuityPeer.PeerInfo pendingContinuityPeer;
 
-    private final VmSessionService.ContinuityUiListener continuityListener = this::renderContinuityPeers;
+    private final VmSessionService.ContinuityUiListener continuityListener = peers -> {
+        boolean foundAgent = false;
+        if (peers != null && store != null) {
+            for (ContinuityPeer.PeerInfo p : peers) {
+                if (p.isAgent()) {
+                    store.upsertDiscoveredPeerDevice(p);
+                    foundAgent = true;
+                }
+            }
+        }
+        renderContinuityPeers(peers);
+        if (foundAgent) {
+            refreshAllDevices(false);
+        }
+    };
 
     private volatile boolean isProbing = false;
     private volatile boolean isSubnetScanning = false;
@@ -171,7 +185,7 @@ public final class MainActivity extends Activity {
             int port = it.getIntExtra(EXTRA_AUTO_LAUNCH_PORT, 5555);
             String name = it.getStringExtra(EXTRA_AUTO_LAUNCH_NAME);
             it.removeExtra(EXTRA_AUTO_LAUNCH_IP);
-            launchMirror(new DeviceStore.SavedDevice(ip + ":" + port, name != null ? name : "Pixel 3 XL", ip, port, 0L));
+            launchMirror(new DeviceStore.SavedDevice(ip + ":" + port, name != null ? name : "Thiết bị", ip, port, 0L));
         }
     }
 
@@ -285,7 +299,7 @@ public final class MainActivity extends Activity {
         titleCol.setOrientation(LinearLayout.VERTICAL);
 
         TextView title = new TextView(this);
-        title.setText("Pixel 3 XL VM");
+        title.setText("Omni-Cute");
         title.setTextColor(TEXT_PRIMARY);
         title.setTextSize(22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -300,10 +314,16 @@ public final class MainActivity extends Activity {
 
         headerRow.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
 
+        Button guideBtn = makePillButton("📖 OEM", ACCENT_SLATE, TEXT_PRIMARY);
+        guideBtn.setOnClickListener(v -> showOemGuideDialog());
+        LinearLayout.LayoutParams lpGuide = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
+        lpGuide.rightMargin = dp(6);
+        headerRow.addView(guideBtn, lpGuide);
+
         Button addBtn = makePillButton("+ Thêm", ACCENT_SLATE, TEXT_PRIMARY);
         addBtn.setOnClickListener(v -> showAddDeviceDialog(null));
         LinearLayout.LayoutParams lpAdd = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
-        lpAdd.rightMargin = dp(8);
+        lpAdd.rightMargin = dp(6);
         headerRow.addView(addBtn, lpAdd);
 
         refreshBtn = makePillButton("↻", ACCENT_BLUE, TEXT_PRIMARY);
@@ -311,9 +331,9 @@ public final class MainActivity extends Activity {
         headerRow.addView(refreshBtn, new LinearLayout.LayoutParams(dp(44), dp(38)));
         root.addView(headerRow);
 
-        // Mac-parity mode info strip
+        // Omni-Cute v6.0 feature strip
         TextView modeStrip = new TextView(this);
-        modeStrip.setText("⚡ Aeron LMAX v5.0 • ABR/FEC + IDR NAK + Multicast 1→N + Continuity");
+        modeStrip.setText("⚡ Omni-Cute v6.0 • Aeron LMAX + Haptics + GPS + Thông báo + OmniDrop");
         modeStrip.setTextColor(0xFFBFDBFE);
         modeStrip.setTextSize(12);
         modeStrip.setPadding(dp(12), dp(8), dp(12), dp(8));
@@ -407,7 +427,7 @@ public final class MainActivity extends Activity {
         mcastCol.setOrientation(LinearLayout.VERTICAL);
 
         TextView mcastTitle = new TextView(this);
-        mcastTitle.setText("Multicast 1→N (Xem đồng thời với Mac)");
+        mcastTitle.setText("Multicast 1→N (Xem đồng thời với PC / Mac)");
         mcastTitle.setTextColor(TEXT_PRIMARY);
         mcastTitle.setTextSize(13.5f);
         mcastTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -459,7 +479,7 @@ public final class MainActivity extends Activity {
         contHdr.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView contTitle = new TextView(this);
-        contTitle.setText("Continuity (Mac / Linux / Windows / Android)");
+        contTitle.setText("OmniDrop & Continuity (Mac / Linux / Windows / Android)");
         contTitle.setTextColor(TEXT_PRIMARY);
         contTitle.setTextSize(13.5f);
         contTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -506,7 +526,7 @@ public final class MainActivity extends Activity {
         prefCard.addView(autoFitCheck);
 
         screenOffCheck = new CheckBox(this);
-        screenOffCheck.setText("Tắt màn hình vật lý Pixel 3 XL khi mở VM");
+        screenOffCheck.setText("Tắt màn hình vật lý máy nguồn khi kết nối");
         screenOffCheck.setTextColor(TEXT_PRIMARY);
         screenOffCheck.setTextSize(13.5f);
         screenOffCheck.setChecked(prefs.turnScreenOff);
@@ -612,6 +632,13 @@ public final class MainActivity extends Activity {
             wifiHelper.refreshCachedNetwork();
             boolean vpnOn = wifiHelper.isVpnActive();
 
+            if (continuity != null) {
+                for (ContinuityPeer.PeerInfo p : continuity.getPeers()) {
+                    if (p.isAgent()) {
+                        store.upsertDiscoveredPeerDevice(p);
+                    }
+                }
+            }
             List<DeviceStore.SavedDevice> list = store.loadDevices();
             String sampleTarget = list.isEmpty() ? "" : list.get(0).ip;
             String localIp = LanScanner.localIPv4ForTarget(sampleTarget);
@@ -644,7 +671,7 @@ public final class MainActivity extends Activity {
                     renderContinuityPeers(continuity.getPeers());
                 }
                 if (footerStatusLabel != null) {
-                    footerStatusLabel.setText("Tự làm mới mỗi 4s • Lần cuối: " + ts + " • Tệp nhận lưu ở Downloads/PixelMirror");
+                    footerStatusLabel.setText("Tự làm mới mỗi 4s • Lần cuối: " + ts + " • Ảnh/Video lưu ở Pictures/OmniDrop");
                 }
                 isProbing = false;
                 if (scanSubnet) {
@@ -675,7 +702,7 @@ public final class MainActivity extends Activity {
         continuityPeersContainer.removeAllViews();
         if (peers == null || peers.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("Chưa thấy máy Mac/Linux/Windows/Android khác. Mở Pixel Mirror ở máy kia hoặc chia sẻ file từ Gallery → 'Gửi sang Pixel Mirror'.");
+            empty.setText("Chưa thấy máy Mac/Linux/Windows/Android khác. Mở Omni-Cute / Omni Agent ở máy kia hoặc chia sẻ từ Gallery → 'OmniDrop'.");
             empty.setTextColor(TEXT_SECONDARY);
             empty.setTextSize(12);
             continuityPeersContainer.addView(empty);
@@ -689,7 +716,9 @@ public final class MainActivity extends Activity {
 
             TextView info = new TextView(this);
             String osTag = p.os != null && !p.os.isEmpty() ? p.os : "lan";
-            info.setText("● " + p.name + "\n   " + osTag + " • " + p.ip);
+            String roleTag = p.isAgent() ? (" • OmniAgent:" + p.adbPort)
+                    : (p.role != null && !p.role.isEmpty() ? (" • " + p.role) : "");
+            info.setText("● " + p.name + "\n   " + osTag + roleTag + " • " + p.ip);
             info.setTextColor(TEXT_PRIMARY);
             info.setTextSize(12.5f);
             info.setSingleLine(false);
@@ -795,7 +824,7 @@ public final class MainActivity extends Activity {
         deviceListContainer.removeAllViews();
         if (devices.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("Chưa có máy nào. Bấm '+ Thêm' để nhập IP Pixel 3 XL.");
+            empty.setText("Chưa có thiết bị nào. Cài Omni Agent trên máy kia hoặc bấm '+ Thêm' để nhập IP Wi-Fi ADB.");
             empty.setTextColor(TEXT_SECONDARY);
             empty.setPadding(dp(8), dp(16), dp(8), dp(16));
             deviceListContainer.addView(empty);
@@ -853,7 +882,10 @@ public final class MainActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             TextView statusBadge = new TextView(this);
-            statusBadge.setText(d.online ? "  ● Online  " : "  ● Offline  ");
+            String badgeText = d.online
+                    ? (d.isDiscoveredAgent() ? "  ● Ready  " : "  ● Online  ")
+                    : "  ● Offline  ";
+            statusBadge.setText(badgeText);
             statusBadge.setTextColor(d.online ? COLOR_ONLINE : COLOR_OFFLINE);
             statusBadge.setTextSize(12);
             statusBadge.setSingleLine(true);
@@ -861,7 +893,7 @@ public final class MainActivity extends Activity {
             titleRow.addView(statusBadge);
 
             TextView wifiPill = new TextView(this);
-            wifiPill.setText("Wi-Fi");
+            wifiPill.setText(d.isDiscoveredAgent() ? "OmniAgent" : "Wi-Fi");
             wifiPill.setTextColor(TEXT_SECONDARY);
             wifiPill.setTextSize(11);
             wifiPill.setSingleLine(true);
@@ -890,7 +922,7 @@ public final class MainActivity extends Activity {
 
             row.addView(infoCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
 
-            Button openBtn = makePillButton("Mở máy ảo", ACCENT_BLUE, TEXT_PRIMARY);
+            Button openBtn = makePillButton("Kết nối", ACCENT_BLUE, TEXT_PRIMARY);
             openBtn.setOnClickListener(v -> launchMirror(d));
             LinearLayout.LayoutParams lpOpen = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
@@ -912,8 +944,8 @@ public final class MainActivity extends Activity {
         popup.getMenu().add(0, 1, 0, "Quét lại Wi-Fi (:5555)");
         popup.getMenu().add(0, 2, 1, "Ghim ra màn hình chính");
         popup.getMenu().add(0, 3, 2, "Sửa IP / Cổng");
-        popup.getMenu().add(0, 4, 3, "Reset độ phân giải gốc (1440×2960)");
-        popup.getMenu().add(0, 5, 4, "Khởi động lại Pixel 3 XL");
+        popup.getMenu().add(0, 4, 3, "Reset độ phân giải gốc");
+        popup.getMenu().add(0, 5, 4, "Khởi động lại " + d.name);
         popup.getMenu().add(0, 6, 5, "Xóa khỏi danh sách");
 
         popup.setOnMenuItemClickListener(item -> {
@@ -929,14 +961,14 @@ public final class MainActivity extends Activity {
                     return true;
                 case 4:
                     runQuickAdbShell(d, "wm size reset; wm density reset; wm user-rotation free; cmd overlay disable com.android.internal.display.cutout.emulation.noCutout || true",
-                            "Đã reset Pixel 3 XL về màn hình gốc");
+                            "Đã reset " + d.name + " về màn hình gốc");
                     return true;
                 case 5:
                     new AlertDialog.Builder(this)
-                            .setTitle("Khởi động lại Pixel 3 XL?")
-                            .setMessage("Auto Wireless ADB sẽ tự bật lại cổng 5555 sau khi máy khởi động xong.")
+                            .setTitle("Khởi động lại " + d.name + "?")
+                            .setMessage("Omni Agent sẽ tự bật lại ADB Wi-Fi sau khi máy khởi động xong.")
                             .setPositiveButton("Khởi động lại", (dlg, w) ->
-                                    runQuickAdbShell(d, "svc power reboot || reboot", "Đang khởi động lại Pixel 3 XL..."))
+                                    runQuickAdbShell(d, "svc power reboot || reboot", "Đang khởi động lại " + d.name + "..."))
                             .setNegativeButton("Hủy", null)
                             .show();
                     return true;
@@ -1116,6 +1148,38 @@ public final class MainActivity extends Activity {
                     refreshAllDevices(false);
                 })
                 .setNegativeButton("Hủy", null)
+                .show();
+    }
+
+    private void showOemGuideDialog() {
+        ScrollView sv = new ScrollView(this);
+        TextView tv = new TextView(this);
+        tv.setPadding(dp(20), dp(14), dp(20), dp(14));
+        tv.setTextSize(13);
+        tv.setTextColor(TEXT_PRIMARY);
+        tv.setLineSpacing(dp(3), 1.0f);
+        tv.setText(
+                "Hướng dẫn cài đặt nhanh cho điện thoại nguồn (Android 10 – 16):\n\n"
+                + "1. Xiaomi / Redmi / POCO (MIUI / HyperOS):\n"
+                + "• Bật Tùy chọn nhà phát triển → Gỡ lỗi USB + Gỡ lỗi qua Wi-Fi.\n"
+                + "• BẮT BUỘC bật 'Gỡ lỗi USB (Cài đặt bảo mật)' / 'USB debugging (Security settings)' để chạm & gõ từ xa.\n"
+                + "• Pin → Không hạn chế cho Omni Agent + bật Tự khởi chạy (Autostart).\n\n"
+                + "2. Oppo / Realme / OnePlus (ColorOS / OxygenOS):\n"
+                + "• Cuối Developer Options → bật 'Disable permission monitoring' (Tắt giám sát quyền).\n"
+                + "• Cho phép Omni Agent chạy nền & khóa ứng dụng trong Đa nhiệm.\n\n"
+                + "3. Samsung (One UI):\n"
+                + "• Bật Gỡ lỗi USB / Wireless debugging.\n"
+                + "• Pin → Không giới hạn (Unrestricted) cho cả Omni-Cute và Omni Agent.\n\n"
+                + "4. Android 14 – 16 (Thông báo, GPS & Quyền hạn chế):\n"
+                + "• Bật Notification Access (Truy cập thông báo) cho Omni Agent để đồng bộ thông báo, Quick Reply & OTP.\n"
+                + "• Nếu bị khóa 'Restricted Settings', vào App Info của Omni Agent → ⋮ góc trên → Cho phép cài đặt bị hạn chế.\n"
+                + "• Để dùng Forward GPS: vào Developer Options → Select mock location app → chọn Omni Agent."
+        );
+        sv.addView(tv);
+        new AlertDialog.Builder(this)
+                .setTitle("Hướng dẫn OEM (Android 10–16)")
+                .setView(sv)
+                .setPositiveButton("Đã hiểu", null)
                 .show();
     }
 

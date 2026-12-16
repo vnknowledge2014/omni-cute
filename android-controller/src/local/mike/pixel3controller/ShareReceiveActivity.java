@@ -27,8 +27,8 @@ import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
 
 /**
- * Android System Share target ("Gửi sang Pixel Mirror / VM"):
- * Sends photos, files, APKs, URLs or text to Pixel 3 XL VM (over ADB)
+ * Android System Share target ("OmniDrop (Gửi sang máy khác / PC)"):
+ * Sends photos, videos, files, APKs, URLs or text to remote Android devices (over ADB)
  * or directly to any Continuity peer (Mac/Linux/Windows/Android), bypassing VPN via Wi-Fi binding.
  */
 public final class ShareReceiveActivity extends Activity {
@@ -117,12 +117,13 @@ public final class ShareReceiveActivity extends Activity {
         }
 
         List<ContinuityPeer.PeerInfo> peers = continuity.getPeers();
+        boolean isUrl = sharedUris.isEmpty() && isHttpUrl(sharedText);
         for (ContinuityPeer.PeerInfo p : peers) {
-            String modeDesc = !sharedUris.isEmpty() ? "Gửi tệp trực tiếp" : "Gửi Clipboard";
+            String modeDesc = !sharedUris.isEmpty() ? "OmniDrop Tệp" : (isUrl ? "Mở URL trên máy kia" : "Gửi Clipboard");
             targets.add(new ShareTarget("💻 " + p.name + " (" + p.os + " • " + p.ip + ") — " + modeDesc, 2, null, p));
         }
 
-        targets.add(new ShareTarget("➕ Nhập IP PixelDrop thủ công...", 3, null, null));
+        targets.add(new ShareTarget("➕ Nhập IP OmniDrop thủ công...", 3, null, null));
 
         String[] labels = new String[targets.size()];
         for (int i = 0; i < targets.size(); i++) {
@@ -155,7 +156,7 @@ public final class ShareReceiveActivity extends Activity {
         box.setPadding(pad, pad / 2, pad, 0);
 
         TextView hint = new TextView(this);
-        hint.setText("Nhập IP máy chạy Pixel Mirror (Mac / Linux / Windows / Android):");
+        hint.setText("Nhập IP máy chạy Omni-Cute / Omni Agent (Mac / Linux / Windows / Android):");
         box.addView(hint);
 
         EditText input = new EditText(this);
@@ -164,7 +165,7 @@ public final class ShareReceiveActivity extends Activity {
         box.addView(input);
 
         new AlertDialog.Builder(this)
-                .setTitle("Gửi PixelDrop theo IP")
+                .setTitle("Gửi OmniDrop theo IP")
                 .setView(box)
                 .setPositiveButton("Gửi", (d, w) -> {
                     String ip = input.getText().toString().trim();
@@ -195,8 +196,13 @@ public final class ShareReceiveActivity extends Activity {
                         }
                         finishWithToast("✓ Đã gửi " + sharedUris.size() + " tệp tới " + target.peer.name);
                     } else if (!sharedText.isEmpty()) {
-                        continuity.sendClipboardToPeer(target.peer, sharedText);
-                        finishWithToast("✓ Đã gửi văn bản tới " + target.peer.name);
+                        if (isHttpUrl(sharedText)) {
+                            continuity.sendUrlHandoff(target.peer, sharedText.trim(), "", false);
+                            finishWithToast("✓ Đã gửi liên kết tới " + target.peer.name);
+                        } else {
+                            continuity.sendClipboardToPeer(target.peer, sharedText);
+                            finishWithToast("✓ Đã gửi văn bản tới " + target.peer.name);
+                        }
                     }
                     return;
                 }
@@ -258,6 +264,12 @@ public final class ShareReceiveActivity extends Activity {
             byte[] bytes = VmSessionService.readUriBytes(this, uri);
             continuity.sendFile(ip, port, name, bytes.length, new ByteArrayInputStream(bytes));
         }
+    }
+
+    private static boolean isHttpUrl(String text) {
+        if (text == null) return false;
+        String lower = text.trim().toLowerCase(Locale.US);
+        return lower.startsWith("http://") || lower.startsWith("https://");
     }
 
     private void finishWithToast(String msg) {
