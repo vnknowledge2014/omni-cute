@@ -1,6 +1,28 @@
+use crate::fonts;
 use eframe::egui::{self, Color32, Pos2, Rect, Response, Rounding, Sense, Stroke, Ui, Vec2};
 use std::collections::HashMap;
 use std::sync::OnceLock;
+
+// Apple macOS Sequoia Dark Graphite Palette
+pub const BG_CANVAS: Color32 = Color32::from_rgb(30, 31, 34);
+pub const BG_CARD: Color32 = Color32::from_rgb(40, 41, 46);
+pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(48, 50, 56);
+pub const BG_WELL: Color32 = Color32::from_rgb(24, 25, 28);
+pub const BG_BTN: Color32 = Color32::from_rgb(58, 60, 66);
+pub const BG_BTN_HOVER: Color32 = Color32::from_rgb(70, 72, 80);
+pub const BG_MIRROR_CHROME: Color32 = Color32::from_rgb(20, 20, 23);
+
+pub const ACCENT_BLUE: Color32 = Color32::from_rgb(10, 132, 255);
+pub const ACCENT_BLUE_HOVER: Color32 = Color32::from_rgb(36, 148, 255);
+pub const ACCENT_GREEN: Color32 = Color32::from_rgb(48, 209, 88);
+pub const ACCENT_ORANGE: Color32 = Color32::from_rgb(255, 159, 10);
+pub const ACCENT_RED: Color32 = Color32::from_rgb(255, 69, 58);
+
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
+pub const BORDER_BTN: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(245, 245, 247);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(152, 152, 157);
+pub const TEXT_TERTIARY: Color32 = Color32::from_rgb(110, 110, 115);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
@@ -270,6 +292,113 @@ pub fn icon_heading(
     });
 }
 
+pub fn split_row(
+    ui: &mut Ui,
+    height: f32,
+    right_width: f32,
+    add_left: impl FnOnce(&mut Ui),
+    add_right: impl FnOnce(&mut Ui),
+) -> Rect {
+    let avail_w = ui.available_width().max(right_width + 32.0);
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, height), Sense::hover());
+    let gap = 8.0_f32;
+    let left_max_x = (row_rect.max.x - right_width - gap).max(row_rect.min.x + 16.0);
+    let left_rect = Rect::from_min_max(row_rect.min, Pos2::new(left_max_x, row_rect.max.y));
+    let right_rect = Rect::from_min_max(
+        Pos2::new(row_rect.max.x - right_width, row_rect.min.y),
+        row_rect.max,
+    );
+
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+    add_left(&mut left_ui);
+
+    let mut right_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    right_ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
+    add_right(&mut right_ui);
+
+    row_rect
+}
+
+fn brighten(c: Color32, delta: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        c.r().saturating_add(delta),
+        c.g().saturating_add(delta),
+        c.b().saturating_add(delta),
+        c.a(),
+    )
+}
+
+pub fn macos_text_button(
+    ui: &mut Ui,
+    label: &str,
+    height: f32,
+    font_size: f32,
+    primary: bool,
+    min_width: f32,
+) -> Response {
+    let txt_col = TEXT_PRIMARY;
+    let font_id = fonts::font_semibold(font_size);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, txt_col);
+    let desired_w = (galley.size().x + 22.0).max(min_width);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(desired_w, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let (fill, stroke) = if primary {
+            let base = if !enabled {
+                Color32::from_rgb(50, 82, 128)
+            } else if resp.is_pointer_button_down_on() {
+                Color32::from_rgb(0, 110, 224)
+            } else if resp.hovered() {
+                ACCENT_BLUE_HOVER
+            } else {
+                ACCENT_BLUE
+            };
+            (base, Stroke::NONE)
+        } else {
+            let base = if !enabled {
+                Color32::from_rgb(46, 48, 53)
+            } else if resp.is_pointer_button_down_on() {
+                Color32::from_rgb(48, 50, 56)
+            } else if resp.hovered() {
+                BG_BTN_HOVER
+            } else {
+                BG_BTN
+            };
+            (base, Stroke::new(1.0_f32, BORDER_BTN))
+        };
+        let rounding = Rounding::same(6.5);
+        ui.painter().rect(rect, rounding, fill, stroke);
+        if primary && enabled {
+            ui.painter().line_segment(
+                [
+                    Pos2::new(rect.min.x + 6.0, rect.min.y + 0.8),
+                    Pos2::new(rect.max.x - 6.0, rect.min.y + 0.8),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+            );
+        }
+        let text_col = if enabled { txt_col } else { TEXT_TERTIARY };
+        ui.painter().galley(
+            Pos2::new(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_col,
+        );
+    }
+    resp
+}
+
 pub fn icon_text_button(
     ui: &mut Ui,
     icon: Icon,
@@ -280,41 +409,67 @@ pub fn icon_text_button(
     fill_override: Option<Color32>,
     text_color_override: Option<Color32>,
 ) -> Response {
-    let default_text_color = ui.style().visuals.text_color();
-    let font_id = egui::FontId::proportional(font_size);
+    let enabled = ui.is_enabled();
+    let default_text_color = if enabled { TEXT_PRIMARY } else { TEXT_TERTIARY };
+    let font_id = fonts::font_semibold(font_size);
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         font_id,
         text_color_override.unwrap_or(default_text_color),
     );
-    let icon_sz = (font_size + 1.5).clamp(11.0, 18.0);
-    let pad_x = 9.0;
-    let gap = if label.is_empty() { 0.0 } else { 5.5 };
-    let desired_w = pad_x * 2.0 + icon_sz + gap + galley.size().x;
+    let icon_sz = (font_size + 1.0).clamp(11.0, 17.0);
+    let (desired_w, pad_x, gap) = if label.is_empty() {
+        (height, (height - icon_sz) * 0.5, 0.0)
+    } else {
+        (9.5 * 2.0 + icon_sz + 5.0 + galley.size().x, 9.5, 5.0)
+    };
     let desired = Vec2::new(desired_w.max(height), height);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
-        let widget_vis = ui.style().interact(&resp);
-        let fill = fill_override.unwrap_or_else(|| {
-            if resp.hovered() {
-                widget_vis.bg_fill
-            } else {
-                ui.style().visuals.widgets.inactive.weak_bg_fill
+        let (fill, stroke, is_solid_accent) = match fill_override {
+            Some(base) => {
+                let f = if !enabled {
+                    base.linear_multiply(0.55)
+                } else if resp.is_pointer_button_down_on() {
+                    base
+                } else if resp.hovered() {
+                    brighten(base, 18)
+                } else {
+                    base
+                };
+                (f, Stroke::NONE, true)
             }
-        });
-        let stroke = if resp.hovered() {
-            widget_vis.bg_stroke
-        } else {
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 38))
+            None => {
+                let f = if !enabled {
+                    Color32::from_rgb(46, 48, 53)
+                } else if resp.is_pointer_button_down_on() {
+                    Color32::from_rgb(48, 50, 56)
+                } else if resp.hovered() {
+                    BG_BTN_HOVER
+                } else {
+                    BG_BTN
+                };
+                (f, Stroke::new(1.0_f32, BORDER_BTN), false)
+            }
         };
-        ui.painter()
-            .rect(rect, Rounding::same(7.0), fill, stroke);
+        ui.painter().rect(rect, Rounding::same(6.5), fill, stroke);
+        if is_solid_accent && enabled {
+            ui.painter().line_segment(
+                [
+                    Pos2::new(rect.min.x + 6.0, rect.min.y + 0.8),
+                    Pos2::new(rect.max.x - 6.0, rect.min.y + 0.8),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+            );
+        }
 
-        let icon_rect = Rect::from_center_size(
-            Pos2::new(rect.left() + pad_x + icon_sz * 0.5, rect.center().y),
-            Vec2::splat(icon_sz),
-        );
-        let effective_icon_color = if ui.is_enabled() {
+        let icon_center = if label.is_empty() {
+            rect.center()
+        } else {
+            Pos2::new(rect.left() + pad_x + icon_sz * 0.5, rect.center().y)
+        };
+        let icon_rect = Rect::from_center_size(icon_center, Vec2::splat(icon_sz));
+        let effective_icon_color = if enabled {
             icon_color
         } else {
             icon_color.linear_multiply(0.45)
@@ -329,7 +484,7 @@ pub fn icon_text_button(
             ui.painter().galley(
                 text_pos,
                 galley,
-                text_color_override.unwrap_or(widget_vis.text_color()),
+                text_color_override.unwrap_or(default_text_color),
             );
         }
     }
@@ -337,11 +492,11 @@ pub fn icon_text_button(
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, icon_color: Color32, label: &str) -> Response {
-    icon_text_button(ui, icon, icon_color, label, 24.0, 12.5, None, None)
+    icon_text_button(ui, icon, icon_color, label, 24.0, 12.0, None, None)
 }
 
 pub fn icon_small_button(ui: &mut Ui, icon: Icon, icon_color: Color32, label: &str) -> Response {
-    icon_text_button(ui, icon, icon_color, label, 20.0, 11.5, None, None)
+    icon_text_button(ui, icon, icon_color, label, 22.0, 11.5, None, None)
 }
 
 pub fn icon_only_button(
@@ -352,26 +507,62 @@ pub fn icon_only_button(
     selected: bool,
     hover_text: &str,
 ) -> Response {
-    let icon_sz = (btn_size * 0.62).clamp(11.0, 18.0);
+    let icon_sz = (btn_size * 0.54).clamp(11.0, 17.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(btn_size), Sense::click());
     if ui.is_rect_visible(rect) {
-        let visuals = &ui.style().visuals;
+        let enabled = ui.is_enabled();
         let fill = if selected {
-            Color32::from_rgba_unmultiplied(59, 130, 246, 85)
+            Color32::from_rgba_unmultiplied(10, 132, 255, 85)
+        } else if !enabled {
+            Color32::from_rgb(46, 48, 53)
+        } else if resp.is_pointer_button_down_on() {
+            Color32::from_rgb(48, 50, 56)
         } else if resp.hovered() {
-            Color32::from_rgba_unmultiplied(148, 163, 184, 52)
+            BG_BTN_HOVER
         } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+            BG_BTN
         };
         let stroke = if selected {
-            Stroke::new(1.0_f32, Color32::from_rgb(96, 165, 250))
-        } else if resp.hovered() {
-            visuals.widgets.hovered.bg_stroke
+            Stroke::new(1.0_f32, ACCENT_BLUE)
         } else {
-            Stroke::NONE
+            Stroke::new(1.0_f32, BORDER_BTN)
         };
         ui.painter()
-            .rect(rect, Rounding::same(6.0), fill, stroke);
+            .rect(rect, Rounding::same(6.5), fill, stroke);
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_sz));
+        let col = if enabled { icon_color } else { icon_color.linear_multiply(0.45) };
+        draw_icon(ui.painter(), icon_rect, icon, col);
+    }
+    if hover_text.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(hover_text)
+    }
+}
+
+pub fn ghost_icon_button(
+    ui: &mut Ui,
+    icon: Icon,
+    icon_color: Color32,
+    btn_size: f32,
+    selected: bool,
+    hover_text: &str,
+) -> Response {
+    let icon_sz = (btn_size * 0.56).clamp(10.5, 16.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(btn_size), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            Color32::from_rgba_unmultiplied(10, 132, 255, 90)
+        } else if resp.is_pointer_button_down_on() {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+        } else if resp.hovered() {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, Rounding::same(5.5), fill);
+        }
         let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_sz));
         draw_icon(ui.painter(), icon_rect, icon, icon_color);
     }
@@ -380,6 +571,58 @@ pub fn icon_only_button(
     } else {
         resp.on_hover_text(hover_text)
     }
+}
+
+pub fn macos_checkbox(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
+    let font_id = egui::FontId::proportional(12.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, TEXT_PRIMARY);
+    let box_sz = 15.0_f32;
+    let gap = 6.0_f32;
+    let total_w = box_sz + gap + galley.size().x;
+    let h = 20.0_f32.max(galley.size().y);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::click());
+    let mut changed = false;
+    if resp.clicked() {
+        *value = !*value;
+        changed = true;
+    }
+    if ui.is_rect_visible(rect) {
+        let box_rect = Rect::from_min_size(
+            Pos2::new(rect.min.x, rect.center().y - box_sz * 0.5),
+            Vec2::splat(box_sz),
+        );
+        if *value {
+            let fill = if resp.hovered() { ACCENT_BLUE_HOVER } else { ACCENT_BLUE };
+            ui.painter().rect_filled(box_rect, Rounding::same(4.0), fill);
+            draw_icon(
+                ui.painter(),
+                box_rect.shrink(2.2),
+                Icon::Check,
+                Color32::WHITE,
+            );
+        } else {
+            let fill = if resp.hovered() {
+                Color32::from_rgb(50, 52, 58)
+            } else {
+                Color32::from_rgb(38, 39, 43)
+            };
+            ui.painter().rect(
+                box_rect,
+                Rounding::same(4.0),
+                fill,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 52)),
+            );
+        }
+        ui.painter().galley(
+            Pos2::new(
+                box_rect.right() + gap,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            TEXT_PRIMARY,
+        );
+    }
+    changed
 }
 
 pub fn icon_checkbox(
@@ -392,16 +635,32 @@ pub fn icon_checkbox(
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        let chk = ui.checkbox(value, "");
-        if chk.changed() {
+        let box_sz = 15.0_f32;
+        let (box_rect, chk_resp) = ui.allocate_exact_size(Vec2::splat(box_sz), Sense::click());
+        if chk_resp.clicked() {
+            *value = !*value;
             changed = true;
+        }
+        if ui.is_rect_visible(box_rect) {
+            if *value {
+                let fill = if chk_resp.hovered() { ACCENT_BLUE_HOVER } else { ACCENT_BLUE };
+                ui.painter().rect_filled(box_rect, Rounding::same(4.0), fill);
+                draw_icon(ui.painter(), box_rect.shrink(2.2), Icon::Check, Color32::WHITE);
+            } else {
+                ui.painter().rect(
+                    box_rect,
+                    Rounding::same(4.0),
+                    Color32::from_rgb(38, 39, 43),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 52)),
+                );
+            }
         }
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(13.5), Sense::hover());
         if ui.is_rect_visible(rect) {
             draw_icon(ui.painter(), rect, icon, icon_color);
         }
         if ui
-            .add(egui::Label::new(label).sense(Sense::click()))
+            .add(egui::Label::new(egui::RichText::new(label).size(12.0).color(TEXT_PRIMARY)).sense(Sense::click()))
             .clicked()
         {
             *value = !*value;

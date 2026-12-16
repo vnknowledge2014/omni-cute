@@ -69,9 +69,16 @@ fn main() {
     };
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([620.0, 720.0])
-        .with_min_inner_size([480.0, 520.0])
+        .with_inner_size([650.0, 560.0])
+        .with_min_inner_size([580.0, 480.0])
         .with_title("Omni-Cute");
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false);
+    }
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
