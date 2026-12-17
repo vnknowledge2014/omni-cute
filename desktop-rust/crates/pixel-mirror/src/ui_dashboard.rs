@@ -782,22 +782,26 @@ impl PixelMirrorApp {
                                     right_w += 30.0;
                                 }
 
-                                let mut left_click_rect = egui::Rect::NOTHING;
-                                let card_resp = egui::Frame::none()
-                                    .fill(BG_CARD)
-                                    .stroke(egui::Stroke::new(1.0_f32, border_col))
-                                    .rounding(10.0)
-                                    .inner_margin(egui::Margin::symmetric(12.0, 10.0))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        icons::split_row(
-                                            ui,
-                                            40.0,
-                                            right_w,
-                                            |ui| {
-                                                left_click_rect = ui.available_rect_before_wrap();
-                                                left_click_rect.set_height(40.0);
-                                                ui.spacing_mut().item_spacing.x = 10.0;
+                                let card_interact = ui
+                                    .scope_builder(
+                                        egui::UiBuilder::new()
+                                            .id_salt(("dev_card_ctx", &dev.id))
+                                            .sense(egui::Sense::click()),
+                                        |ui| {
+                                            egui::Frame::none()
+                                                .fill(BG_CARD)
+                                                .stroke(egui::Stroke::new(1.0_f32, border_col))
+                                                .rounding(10.0)
+                                                .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    icons::split_row(
+                                                        ui,
+                                                        40.0,
+                                                        right_w,
+                                                        |ui| {
+                                                            ui.spacing_mut().item_spacing.x = 10.0;
+                                                            ui.style_mut().interaction.selectable_labels = false;
                                                 let ico_col = if any_ready {
                                                     ACCENT_GREEN
                                                 } else if usb_missing_in_usb_mode || usb_unauth {
@@ -957,40 +961,31 @@ impl PixelMirrorApp {
                                                     }
                                                 }
 
-                                                if dev.is_saved {
-                                                    if icons::icon_only_button(
-                                                        ui,
-                                                        Icon::Trash2,
-                                                        TEXT_SECONDARY,
-                                                        26.0,
-                                                        false,
-                                                        "Xóa thiết bị khỏi lịch sử",
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        delete_id_req = Some(dev.id.clone());
+                                                    if dev.is_saved {
+                                                        if icons::icon_only_button(
+                                                            ui,
+                                                            Icon::Trash2,
+                                                            TEXT_SECONDARY,
+                                                            26.0,
+                                                            false,
+                                                            "Xóa thiết bị khỏi lịch sử",
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            delete_id_req = Some(dev.id.clone());
+                                                        }
                                                     }
-                                                }
-                                            },
-                                        );
-                                    })
+                                                },
+                                            );
+                                        });
+                                        },
+                                    )
                                     .response;
 
-                                let card_interact = ui.interact(
-                                    card_resp.rect,
-                                    ui.id().with(("dev_card_ctx", &dev.id)),
-                                    egui::Sense::click(),
-                                );
-                                let left_clicked = left_click_rect.is_positive()
-                                    && ui
-                                        .interact(
-                                            left_click_rect,
-                                            ui.id().with(("dev_left_click", &dev.id)),
-                                            egui::Sense::click(),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked();
-                                if left_clicked && can_connect {
+                                if can_connect && card_interact.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if card_interact.clicked() && can_connect {
                                     match current_mode {
                                         ConnectionMode::Usb if usb_ready => {
                                             if let Some(usb) = &dev.usb {
@@ -1172,4 +1167,155 @@ struct UnifiedDeviceActionTarget {
     ip: String,
     port: u16,
     usb_serial: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_card_buttons_receive_clicks_above_card_background() {
+        struct CardTestState {
+            ctrl_rect: egui::Rect,
+            trash_rect: egui::Rect,
+            left_target: egui::Pos2,
+            ctrl_clicks: usize,
+            trash_clicks: usize,
+            card_clicks: usize,
+        }
+
+        let ctx = egui::Context::default();
+        crate::fonts::configure_vietnamese_fonts(&ctx);
+        let mut st = CardTestState {
+            ctrl_rect: egui::Rect::NOTHING,
+            trash_rect: egui::Rect::NOTHING,
+            left_target: egui::Pos2::ZERO,
+            ctrl_clicks: 0,
+            trash_clicks: 0,
+            card_clicks: 0,
+        };
+
+        let render_card = |st: &mut CardTestState, raw: egui::RawInput| {
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let card_resp = ui
+                        .scope_builder(
+                            egui::UiBuilder::new()
+                                .id_salt(("dev_card_ctx", "dev_1"))
+                                .sense(egui::Sense::click()),
+                            |ui| {
+                                egui::Frame::none()
+                                    .fill(BG_CARD)
+                                    .rounding(10.0)
+                                    .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        icons::split_row(
+                                            ui,
+                                            40.0,
+                                            140.0,
+                                            |ui| {
+                                                ui.style_mut().interaction.selectable_labels = false;
+                                                let lbl = ui.label("Pixel 3 XL");
+                                                st.left_target = lbl.rect.center();
+                                            },
+                                            |ui| {
+                                                ui.add_enabled_ui(true, |ui| {
+                                                    let b = icons::macos_text_button(
+                                                        ui,
+                                                        "Điều khiển",
+                                                        26.0,
+                                                        12.0,
+                                                        true,
+                                                        86.0,
+                                                    );
+                                                    st.ctrl_rect = b.rect;
+                                                    if b.clicked() {
+                                                        st.ctrl_clicks += 1;
+                                                    }
+                                                });
+                                                let t = icons::icon_only_button(
+                                                    ui,
+                                                    Icon::Trash2,
+                                                    TEXT_SECONDARY,
+                                                    26.0,
+                                                    false,
+                                                    "Xóa",
+                                                );
+                                                st.trash_rect = t.rect;
+                                                if t.clicked() {
+                                                    st.trash_clicks += 1;
+                                                }
+                                            },
+                                        );
+                                    });
+                            },
+                        )
+                        .response;
+                    if card_resp.clicked() {
+                        st.card_clicks += 1;
+                    }
+                });
+            });
+        };
+
+        let base_input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 200.0),
+            )),
+            events,
+            ..Default::default()
+        };
+
+        // Initial layout settle frames (split_row caches right width on frame 0 -> repaint)
+        render_card(&mut st, base_input(Vec::new()));
+        render_card(&mut st, base_input(Vec::new()));
+
+        let click_at = |st: &mut CardTestState, pos: egui::Pos2| {
+            render_card(st, base_input(vec![egui::Event::PointerMoved(pos)]));
+            render_card(
+                st,
+                base_input(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+            );
+            render_card(
+                st,
+                base_input(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+            );
+        };
+
+        let ctrl_center = st.ctrl_rect.center();
+        click_at(&mut st, ctrl_center);
+        assert_eq!(st.ctrl_clicks, 1, "Control button should receive its click");
+        assert_eq!(st.trash_clicks, 0);
+        assert_eq!(st.card_clicks, 0, "Card background must not steal button click");
+
+        let trash_center = st.trash_rect.center();
+        click_at(&mut st, trash_center);
+        assert_eq!(st.ctrl_clicks, 1);
+        assert_eq!(st.trash_clicks, 1, "Trash button should receive its click");
+        assert_eq!(st.card_clicks, 0, "Card background must not steal trash click");
+
+        let left_pt = st.left_target;
+        click_at(&mut st, left_pt);
+        assert_eq!(st.ctrl_clicks, 1);
+        assert_eq!(st.trash_clicks, 1);
+        assert_eq!(st.card_clicks, 1, "Left card area should still trigger card click");
+    }
 }
