@@ -53,6 +53,8 @@ pub struct PeerInfo {
     pub role: String,
     #[serde(default, rename = "adbPort")]
     pub adb_port: u16,
+    #[serde(default)]
+    pub manual: bool,
     #[serde(skip)]
     pub last_seen_ms: u128,
 }
@@ -244,6 +246,7 @@ pub enum ContinuityEvent {
         from_ip: String,
         snapshot: SecureUiSnapshot,
     },
+    Status(String),
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -340,6 +343,11 @@ impl ContinuityPeer {
         let udp_sock = bind_udp_resilient(udp_port)?;
         udp_sock.set_read_timeout(Some(Duration::from_millis(900)))?;
         let actual_udp_port = udp_sock.local_addr()?.port();
+        if udp_port != 0 && actual_udp_port != udp_port {
+            on_event(ContinuityEvent::Status(format!(
+                "Cảnh báo: UDP :{udp_port} đang bận, OmniDrop chuyển sang cổng tạm :{actual_udp_port} (tự dò LAN có thể bị hạn chế)"
+            )));
+        }
 
         let udp_rx = Arc::new(udp_sock);
         let udp_tx = Arc::clone(&udp_rx);
@@ -411,6 +419,16 @@ impl ContinuityPeer {
                                         let now = now_ms();
                                         let mut guard = pm.lock().unwrap();
                                         let prev = guard.get(&beacon.id).cloned();
+                                        let mut manual_removed = false;
+                                        let dead_manuals: Vec<String> = guard
+                                            .iter()
+                                            .filter(|(k, v)| v.manual && v.ip == ip && *k != &beacon.id)
+                                            .map(|(k, _)| k.clone())
+                                            .collect();
+                                        for k in dead_manuals {
+                                            guard.remove(&k);
+                                            manual_removed = true;
+                                        }
                                         let next = PeerInfo {
                                             id: beacon.id.clone(),
                                             name: if beacon.name.is_empty() { ip.clone() } else { beacon.name },
@@ -419,18 +437,20 @@ impl ContinuityPeer {
                                             tcp_port: beacon.tcp_port,
                                             role: beacon.role,
                                             adb_port: beacon.adb_port,
+                                            manual: false,
                                             last_seen_ms: now,
                                         };
-                                        let changed = match prev {
-                                            None => true,
-                                            Some(p) => {
-                                                p.ip != next.ip
-                                                    || p.tcp_port != next.tcp_port
-                                                    || p.name != next.name
-                                                    || p.role != next.role
-                                                    || p.adb_port != next.adb_port
-                                            }
-                                        };
+                                        let changed = manual_removed
+                                            || match prev {
+                                                None => true,
+                                                Some(p) => {
+                                                    p.ip != next.ip
+                                                        || p.tcp_port != next.tcp_port
+                                                        || p.name != next.name
+                                                        || p.role != next.role
+                                                        || p.adb_port != next.adb_port
+                                                }
+                                            };
                                         guard.insert(beacon.id, next);
                                         let snapshot = if changed { Some(sorted_peers(&guard)) } else { None };
                                         drop(guard);
@@ -526,7 +546,7 @@ impl ContinuityPeer {
     pub fn get_peers(&self) -> Vec<PeerInfo> {
         let mut g = self.peers.lock().unwrap();
         let now = now_ms();
-        g.retain(|_, v| now.saturating_sub(v.last_seen_ms) <= PEER_TTL_MS);
+        g.retain(|_, v| v.manual || now.saturating_sub(v.last_seen_ms) <= PEER_TTL_MS);
         sorted_peers(&g)
     }
 
@@ -546,6 +566,7 @@ impl ContinuityPeer {
                     tcp_port,
                     role: String::new(),
                     adb_port: 0,
+                    manual: true,
                     last_seen_ms: now_ms(),
                 },
             );
@@ -555,6 +576,10 @@ impl ContinuityPeer {
     }
 
     pub fn broadcast_clipboard(&self, text: &str) {
+        self.broadcast_clipboard_excluding(text, "");
+    }
+
+    pub fn broadcast_clipboard_excluding(&self, text: &str, exclude_ip: &str) {
         if !self.running.load(Ordering::Relaxed) || text.is_empty() || text.len() > 1_048_576 {
             return;
         }
@@ -567,6 +592,9 @@ impl ContinuityPeer {
         }
         let peers = self.get_peers();
         for p in peers {
+            if !exclude_ip.is_empty() && p.ip == exclude_ip {
+                continue;
+            }
             let sid = self.self_id.clone();
             let sname = self.self_name.clone();
             let sos = self.self_os.clone();
@@ -1257,7 +1285,7 @@ fn prune_expired(peers: &Mutex<HashMap<String, PeerInfo>>, cb: &(dyn Fn(Continui
     let changed = {
         let mut g = peers.lock().unwrap();
         let before = g.len();
-        g.retain(|_, v| now.saturating_sub(v.last_seen_ms) <= PEER_TTL_MS);
+        g.retain(|_, v| v.manual || now.saturating_sub(v.last_seen_ms) <= PEER_TTL_MS);
         if g.len() != before {
             Some(sorted_peers(&g))
         } else {

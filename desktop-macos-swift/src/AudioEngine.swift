@@ -344,8 +344,8 @@ final class AudioJitterRing: @unchecked Sendable {
     private(set) var sampleRate: Int
     private(set) var channels: Int
     private var primed = false
-    private let targetFillMs: Int
-    private let maxBufferMs: Int
+    private var targetFillMs: Int
+    private var maxBufferMs: Int
 
     private var lastTailL: Int16 = 0
     private var lastTailR: Int16 = 0
@@ -388,6 +388,14 @@ final class AudioJitterRing: @unchecked Sendable {
         primed = false
         lastTailL = 0
         lastTailR = 0
+        os_unfair_lock_unlock(lockPtr)
+    }
+
+    func updateTargetFillMs(_ ms: Int) {
+        os_unfair_lock_lock(lockPtr)
+        let clamped = max(10, min(150, ms))
+        self.targetFillMs = clamped
+        self.maxBufferMs = max(clamped + 25, min(200, maxBufferMs))
         os_unfair_lock_unlock(lockPtr)
     }
 
@@ -907,12 +915,14 @@ protocol AudioReceiverProtocol: AnyObject {
     func stop()
     func sendUplinkPacket(_ data: [UInt8], length: Int)
     func setLocalMuted(_ muted: Bool)
+    func setSyncDelayMs(_ delayMs: Int)
 }
 
 final class UDPAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
     let localPort: UInt16
     let isMulticast: Bool
     private let sockFD: Int32
+    private var uplinkFD: Int32 = -1
     private let ring: AudioJitterRing
     private let player: AudioToolboxPlayer
     private let decoder = AudioPacketDecoder()
@@ -1017,6 +1027,49 @@ final class UDPAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
         }
     }
 
+    func setSyncDelayMs(_ delayMs: Int) {
+        ring.updateTargetFillMs(delayMs)
+    }
+
+    func setFallbackPeer(host: String, port: UInt16) {
+        guard !host.isEmpty, port > 0 else { return }
+        var sin = sockaddr_in()
+        sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sin.sin_family = sa_family_t(AF_INET)
+        sin.sin_port = port.bigEndian
+        let ok = host.withCString { inet_pton(AF_INET, $0, &sin.sin_addr) }
+        guard ok == 1 else { return }
+        stateLock.lock()
+        if peerAddr == nil {
+            peerAddr = sin
+        }
+        if isMulticast && uplinkFD < 0 {
+            let ufd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+            if ufd >= 0 {
+                uplinkFD = ufd
+            }
+        }
+        stateLock.unlock()
+    }
+
+    func copyPeerAddr(from other: UDPAudioReceiver) {
+        other.stateLock.lock()
+        let copied = other.peerAddr
+        other.stateLock.unlock()
+        guard let addr = copied else { return }
+        stateLock.lock()
+        if peerAddr == nil {
+            peerAddr = addr
+        }
+        if isMulticast && uplinkFD < 0 {
+            let ufd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+            if ufd >= 0 {
+                uplinkFD = ufd
+            }
+        }
+        stateLock.unlock()
+    }
+
     func start() {
         stateLock.lock()
         loopStarted = true
@@ -1041,22 +1094,30 @@ final class UDPAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
             _ = loopDoneSem.wait(timeout: .now() + .milliseconds(120))
         }
         Darwin.close(sockFD)
+        stateLock.lock()
+        let ufd = uplinkFD
+        uplinkFD = -1
+        stateLock.unlock()
+        if ufd >= 0 {
+            Darwin.close(ufd)
+        }
         player.stop()
     }
 
     func sendUplinkPacket(_ data: [UInt8], length: Int) {
         guard length > 0, length <= data.count else { return }
         stateLock.lock()
-        let active = running && !isMulticast
+        let active = running
+        let fd = isMulticast ? uplinkFD : sockFD
         var dest = peerAddr
         stateLock.unlock()
-        guard active, dest != nil else { return }
+        guard active, fd >= 0, dest != nil else { return }
 
         data.withUnsafeBufferPointer { raw in
             guard let base = raw.baseAddress else { return }
             withUnsafePointer(to: &dest!) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                    _ = Darwin.sendto(sockFD, base, length, 0, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    _ = Darwin.sendto(fd, base, length, 0, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
         }
@@ -1175,6 +1236,10 @@ final class StreamAudioReceiver: AudioReceiverProtocol, @unchecked Sendable {
         if muted {
             ring.reset()
         }
+    }
+
+    func setSyncDelayMs(_ delayMs: Int) {
+        ring.updateTargetFillMs(delayMs)
     }
 
     func start() {

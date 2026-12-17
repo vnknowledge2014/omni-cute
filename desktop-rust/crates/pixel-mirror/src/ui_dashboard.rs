@@ -183,6 +183,7 @@ impl PixelMirrorApp {
                                                         let _ = cb.set_text(url.clone());
                                                     }
                                                     self.last_synced_clip = url.clone();
+                                                    self.last_pb_change_count = macos_native::pasteboard_change_count();
                                                     toast_after = Some("Đã copy URL".to_string());
                                                 }
                                             }
@@ -757,6 +758,13 @@ impl PixelMirrorApp {
                                 } else {
                                     dev.wifi_online || usb_ready
                                 };
+                                let has_wifi_endpoint = !dev.ip.is_empty() && dev.port > 0;
+                                let can_connect = match current_mode {
+                                    ConnectionMode::Usb => usb_ready,
+                                    ConnectionMode::WifiSmooth | ConnectionMode::WifiFull => {
+                                        has_wifi_endpoint
+                                    }
+                                };
 
                                 let border_col = if any_ready {
                                     BORDER_ONLINE
@@ -882,17 +890,14 @@ impl PixelMirrorApp {
                                             },
                                             |ui| {
                                                 ui.spacing_mut().item_spacing.x = 5.0;
-                                                let has_wifi_endpoint = !dev.ip.is_empty() && dev.port > 0;
-                                                let can_connect = match current_mode {
-                                                    ConnectionMode::Usb => usb_ready || has_wifi_endpoint,
-                                                    ConnectionMode::WifiSmooth | ConnectionMode::WifiFull => {
-                                                        has_wifi_endpoint
-                                                    }
-                                                };
                                                 let btn_lbl = if current_mode == ConnectionMode::Usb && !usb_ready {
-                                                    if has_wifi_endpoint { "Dùng Wi-Fi" } else { "Cần cáp USB" }
+                                                    "Cần cáp USB"
                                                 } else {
                                                     "Điều khiển"
+                                                };
+                                                let primary_hl = match current_mode {
+                                                    ConnectionMode::Usb => usb_ready,
+                                                    ConnectionMode::WifiSmooth | ConnectionMode::WifiFull => dev.wifi_online,
                                                 };
                                                 ui.add_enabled_ui(can_connect, |ui| {
                                                     let ctrl_btn = icons::macos_text_button(
@@ -900,32 +905,26 @@ impl PixelMirrorApp {
                                                         btn_lbl,
                                                         26.0,
                                                         12.0,
-                                                        any_ready,
+                                                        primary_hl,
                                                         86.0,
-                                                    );
+                                                    )
+                                                    .on_disabled_hover_text(if current_mode == ConnectionMode::Usb {
+                                                        "Chế độ USB yêu cầu thiết bị đã cắm cáp và cho phép USB debugging."
+                                                    } else {
+                                                        "Thiết bị chưa có địa chỉ Wi-Fi ADB hợp lệ."
+                                                    });
                                                     if ctrl_btn.clicked() {
                                                         match current_mode {
-                                                            ConnectionMode::Usb => {
+                                                            ConnectionMode::Usb if usb_ready => {
                                                                 if let Some(usb) = &dev.usb {
-                                                                    if usb_ready {
-                                                                        if self.prefs.use_scrcpy_fallback && self.scrcpy_path.is_some() {
-                                                                            launch_scrcpy_req = Some((usb.serial.clone(), dev.name.clone(), true));
-                                                                        } else {
-                                                                            launch_req = Some(LaunchTarget::Usb(usb.clone()));
-                                                                        }
-                                                                    } else if has_wifi_endpoint {
-                                                                        launch_req = Some(LaunchTarget::Wifi {
-                                                                            device: dev.as_saved(),
-                                                                            reliable_tcp: false,
-                                                                        });
+                                                                    if self.prefs.use_scrcpy_fallback && self.scrcpy_path.is_some() {
+                                                                        launch_scrcpy_req = Some((usb.serial.clone(), dev.name.clone(), true));
+                                                                    } else {
+                                                                        launch_req = Some(LaunchTarget::Usb(usb.clone()));
                                                                     }
-                                                                } else if has_wifi_endpoint {
-                                                                    launch_req = Some(LaunchTarget::Wifi {
-                                                                        device: dev.as_saved(),
-                                                                        reliable_tcp: false,
-                                                                    });
                                                                 }
                                                             }
+                                                            ConnectionMode::Usb => {}
                                                             ConnectionMode::WifiSmooth => {
                                                                 launch_req = Some(LaunchTarget::Wifi {
                                                                     device: dev.as_saved(),
@@ -991,40 +990,47 @@ impl PixelMirrorApp {
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .clicked();
-                                if left_clicked && any_ready {
+                                if left_clicked && can_connect {
                                     match current_mode {
                                         ConnectionMode::Usb if usb_ready => {
                                             if let Some(usb) = &dev.usb {
-                                                launch_req = Some(LaunchTarget::Usb(usb.clone()));
+                                                if self.prefs.use_scrcpy_fallback && self.scrcpy_path.is_some() {
+                                                    launch_scrcpy_req = Some((usb.serial.clone(), dev.name.clone(), true));
+                                                } else {
+                                                    launch_req = Some(LaunchTarget::Usb(usb.clone()));
+                                                }
                                             }
                                         }
                                         ConnectionMode::WifiFull if !dev.ip.is_empty() && dev.port > 0 => {
-                                            launch_req = Some(LaunchTarget::Wifi {
-                                                device: dev.as_saved(),
-                                                reliable_tcp: true,
-                                            });
+                                            let hp = format_host_port(&dev.ip, dev.port);
+                                            if self.prefs.use_scrcpy_fallback && self.scrcpy_path.is_some() {
+                                                launch_scrcpy_req = Some((hp, dev.name.clone(), false));
+                                            } else {
+                                                launch_req = Some(LaunchTarget::Wifi {
+                                                    device: dev.as_saved(),
+                                                    reliable_tcp: true,
+                                                });
+                                            }
                                         }
-                                        _ if !dev.ip.is_empty() && dev.port > 0 => {
+                                        ConnectionMode::WifiSmooth if !dev.ip.is_empty() && dev.port > 0 => {
                                             launch_req = Some(LaunchTarget::Wifi {
                                                 device: dev.as_saved(),
                                                 reliable_tcp: false,
                                             });
                                         }
-                                        _ if usb_ready => {
-                                            if let Some(usb) = &dev.usb {
-                                                launch_req = Some(LaunchTarget::Usb(usb.clone()));
-                                            }
-                                        }
                                         _ => {}
                                     }
                                 }
                                 card_interact.context_menu(|ui| {
-                                    if ui.button("Điều khiển ngay").clicked() {
-                                        if current_mode == ConnectionMode::Usb {
+                                    if ui
+                                        .add_enabled(can_connect, egui::Button::new("Điều khiển ngay"))
+                                        .clicked()
+                                    {
+                                        if current_mode == ConnectionMode::Usb && usb_ready {
                                             if let Some(usb) = &dev.usb {
                                                 launch_req = Some(LaunchTarget::Usb(usb.clone()));
                                             }
-                                        } else if !dev.ip.is_empty() && dev.port > 0 {
+                                        } else if current_mode != ConnectionMode::Usb && !dev.ip.is_empty() && dev.port > 0 {
                                             launch_req = Some(LaunchTarget::Wifi {
                                                 device: dev.as_saved(),
                                                 reliable_tcp: current_mode == ConnectionMode::WifiFull,
@@ -1043,6 +1049,8 @@ impl PixelMirrorApp {
                                         if let Some(cb) = &mut self.clipboard {
                                             let _ = cb.set_text(hp.clone());
                                         }
+                                        self.last_synced_clip = hp.clone();
+                                        self.refresh_pb_change_count();
                                         toast_req = Some(format!("Đã sao chép {hp}"));
                                         ui.close_menu();
                                     }

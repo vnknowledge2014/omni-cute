@@ -228,7 +228,8 @@ private final class ActiveBannerItem: NSObject, NSTextFieldDelegate {
         if opening {
             pauseAutoDismiss()
             panel.allowKeyFocus = true
-            panel.makeKey()
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
             panel.makeFirstResponder(field)
         } else {
             panel.allowKeyFocus = false
@@ -746,8 +747,9 @@ final class EcosystemOverlayManager {
         }
 
         while activeBanners.count >= maxVisibleBanners, let oldest = activeBanners.last {
+            oldest.onDismissComplete = nil
             oldest.dismiss(animated: false)
-            activeBanners.removeLast()
+            activeBanners.removeAll { $0 === oldest }
         }
 
         activeBanners.insert(item, at: 0)

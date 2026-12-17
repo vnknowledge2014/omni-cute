@@ -20,6 +20,8 @@ public final class InputInjector {
 
     private long downTimeMs = 0L;
     private boolean pointerDown = false;
+    private int lastTouchNormX = 32768;
+    private int lastTouchNormY = 32768;
     private long pinchDownTimeMs = 0L;
     private boolean pinchActive = false;
 
@@ -93,11 +95,15 @@ public final class InputInjector {
         long now = SystemClock.uptimeMillis();
         downTimeMs = now;
         pointerDown = true;
+        lastTouchNormX = normX;
+        lastTouchNormY = normY;
         sendTouch(MotionEvent.ACTION_DOWN, now, normX, normY, dispW, dispH, 1.0f);
     }
 
     public synchronized void touchMove(int normX, int normY, int dispW, int dispH) {
         long now = SystemClock.uptimeMillis();
+        lastTouchNormX = normX;
+        lastTouchNormY = normY;
         if (!pointerDown) {
             downTimeMs = now;
             pointerDown = true;
@@ -109,6 +115,8 @@ public final class InputInjector {
 
     public synchronized void touchUp(int normX, int normY, int dispW, int dispH) {
         long now = SystemClock.uptimeMillis();
+        lastTouchNormX = normX;
+        lastTouchNormY = normY;
         if (!pointerDown) {
             downTimeMs = now;
         }
@@ -338,7 +346,7 @@ public final class InputInjector {
         }
 
         try {
-            Thread.sleep(20L);
+            Thread.sleep(30L);
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         }
@@ -346,7 +354,7 @@ public final class InputInjector {
 
         Thread restoreThread = new Thread(() -> {
             try {
-                Thread.sleep(90L);
+                Thread.sleep(220L);
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             }
@@ -448,10 +456,11 @@ public final class InputInjector {
     }
 
     public synchronized void pinchDown(int nx0, int ny0, int nx1, int ny1, int dispW, int dispH) {
+        long now = SystemClock.uptimeMillis();
         if (pointerDown) {
+            sendTouch(MotionEvent.ACTION_CANCEL, now, lastTouchNormX, lastTouchNormY, dispW, dispH, 0.0f);
             pointerDown = false;
         }
-        long now = SystemClock.uptimeMillis();
         pinchDownTimeMs = now;
         pinchActive = true;
 

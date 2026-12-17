@@ -12,6 +12,7 @@ struct ContinuityPeerInfo: Equatable, Sendable {
     var lastSeenMs: UInt64
     var role: String = ""
     var adbPort: Int = 0
+    var isManual: Bool = false
 }
 
 struct MirroredNotification: Equatable, Sendable {
@@ -269,7 +270,8 @@ final class ContinuityPeer: @unchecked Sendable {
             tcpPort: tcpPort,
             lastSeenMs: Self.nowMs(),
             role: role,
-            adbPort: adbPort
+            adbPort: adbPort,
+            isManual: true
         )
         let sorted = Self.sortedPeers(peers)
         lock.unlock()
@@ -296,13 +298,13 @@ final class ContinuityPeer: @unchecked Sendable {
     func getPeers() -> [ContinuityPeerInfo] {
         let now = Self.nowMs()
         lock.lock()
-        peers = peers.filter { now &- $0.value.lastSeenMs <= Self.peerTTLMs }
+        peers = peers.filter { $0.value.isManual || (now &- $0.value.lastSeenMs <= Self.peerTTLMs) }
         let sorted = Self.sortedPeers(peers)
         lock.unlock()
         return sorted
     }
 
-    func broadcastClipboard(_ text: String) {
+    func broadcastClipboard(_ text: String, excludingIP: String = "") {
         guard isRunning(), !text.isEmpty, text.utf8.count <= 1_048_576 else { return }
         lock.lock()
         if lastClip == text {
@@ -314,7 +316,7 @@ final class ContinuityPeer: @unchecked Sendable {
 
         let list = getPeers()
         let data = Data(text.utf8)
-        for p in list {
+        for p in list where excludingIP.isEmpty || p.ip != excludingIP {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let self else { return }
                 _ = try? Self.sendFrameRaw(
@@ -577,10 +579,13 @@ final class ContinuityPeer: @unchecked Sendable {
     }
 
     func sendFile(to peer: ContinuityPeerInfo, fileURL: URL) throws {
+        let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        if (attrs[.type] as? FileAttributeType) == .typeDirectory {
+            throw NSError(domain: "ContinuityPeer", code: 21, userInfo: [NSLocalizedDescriptionKey: "Không hỗ trợ gửi trực tiếp thư mục qua OmniDrop"])
+        }
         let safe = Self.sanitizeFilename(fileURL.lastPathComponent)
         let fh = try FileHandle(forReadingFrom: fileURL)
         defer { try? fh.close() }
-        let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
         let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         try Self.sendFileHandleRaw(
             ip: peer.ip,
@@ -700,12 +705,21 @@ final class ContinuityPeer: @unchecked Sendable {
             while rem > 0 {
                 let want = Int(min(UInt64(buf.count), rem))
                 let n = Darwin.recv(fd, &buf, want, 0)
+                if n < 0 && errno == EINTR {
+                    continue
+                }
                 if n <= 0 {
                     try? fh.close()
                     try? FileManager.default.removeItem(at: dstURL)
                     return
                 }
-                fh.write(Data(buf[0..<n]))
+                do {
+                    try fh.write(contentsOf: Data(buf[0..<n]))
+                } catch {
+                    try? fh.close()
+                    try? FileManager.default.removeItem(at: dstURL)
+                    return
+                }
                 rem -= UInt64(n)
             }
             try? fh.close()
@@ -894,6 +908,10 @@ final class ContinuityPeer: @unchecked Sendable {
 
             lock.lock()
             let prev = peers[pid]
+            let manualRemoved = peers.contains { $0.value.isManual && $0.value.ip == ip && $0.key != pid }
+            if manualRemoved {
+                peers = peers.filter { !($0.value.isManual && $0.value.ip == ip && $0.key != pid) }
+            }
             let next = ContinuityPeerInfo(
                 id: pid,
                 name: pname,
@@ -902,9 +920,11 @@ final class ContinuityPeer: @unchecked Sendable {
                 tcpPort: UInt16(tcpPortInt),
                 lastSeenMs: now,
                 role: prole,
-                adbPort: padb
+                adbPort: padb,
+                isManual: false
             )
-            let changed = (prev?.ip != next.ip)
+            let changed = manualRemoved
+                || (prev?.ip != next.ip)
                 || (prev?.tcpPort != next.tcpPort)
                 || (prev?.name != next.name)
                 || (prev?.role != next.role)
@@ -930,7 +950,7 @@ final class ContinuityPeer: @unchecked Sendable {
         let now = Self.nowMs()
         lock.lock()
         let before = peers.count
-        peers = peers.filter { now &- $0.value.lastSeenMs <= Self.peerTTLMs }
+        peers = peers.filter { $0.value.isManual || (now &- $0.value.lastSeenMs <= Self.peerTTLMs) }
         let sorted = (peers.count != before) ? Self.sortedPeers(peers) : nil
         lock.unlock()
         if let list = sorted {
@@ -1168,6 +1188,7 @@ final class ContinuityPeer: @unchecked Sendable {
             var sent = 0
             while sent < data.count {
                 let n = Darwin.send(fd, base + sent, data.count - sent, 0)
+                if n < 0 && errno == EINTR { continue }
                 if n <= 0 { return false }
                 sent += n
             }
@@ -1184,6 +1205,7 @@ final class ContinuityPeer: @unchecked Sendable {
             var sent = 0
             while sent < bytes.count {
                 let n = Darwin.send(fd, base + sent, bytes.count - sent, 0)
+                if n < 0 && errno == EINTR { continue }
                 if n <= 0 { return false }
                 sent += n
             }
@@ -1200,6 +1222,7 @@ final class ContinuityPeer: @unchecked Sendable {
                 guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
                 return Darwin.recv(fd, base + got, count - got, 0)
             }
+            if n < 0 && errno == EINTR { continue }
             if n <= 0 { return nil }
             got += n
         }
@@ -1293,7 +1316,7 @@ final class ContinuityPeer: @unchecked Sendable {
         return clean.isEmpty ? "shared_\(nowMs()).bin" : clean
     }
 
-    private static func uniqueTargetURL(dir: URL, filename: String) -> URL {
+    static func uniqueTargetURL(dir: URL, filename: String) -> URL {
         let fm = FileManager.default
         let first = dir.appendingPathComponent(filename)
         if !fm.fileExists(atPath: first.path) { return first }

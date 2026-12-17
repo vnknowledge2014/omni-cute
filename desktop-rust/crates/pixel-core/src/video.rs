@@ -329,6 +329,7 @@ struct ReceiverCore {
     jitter_ms: f32,
     last_vid_w: i32,
     last_vid_h: i32,
+    last_source_rot: Option<u8>,
     listener: Arc<dyn VideoListener>,
 }
 
@@ -366,6 +367,7 @@ impl ReceiverCore {
             jitter_ms: 0.0,
             last_vid_w: 0,
             last_vid_h: 0,
+            last_source_rot: None,
             listener,
         }
     }
@@ -377,6 +379,11 @@ impl ReceiverCore {
             let data_count = u16::from_be_bytes(pkt[10..12].try_into().unwrap()) as usize;
             let flags = pkt[12];
             let fec_count = ((pkt[13] >> 4) & 0x0F).clamp(1, 4) as usize;
+            let src_rot = pkt[13] & 0x03;
+            if self.last_source_rot != Some(src_rot) {
+                self.last_source_rot = Some(src_rot);
+                self.listener.on_source_rotation(src_rot);
+            }
             let payload_len = u16::from_be_bytes(pkt[14..16].try_into().unwrap()) as usize;
             let vid_w = u16::from_be_bytes(pkt[16..18].try_into().unwrap()) as i32;
             let vid_h = u16::from_be_bytes(pkt[18..20].try_into().unwrap()) as i32;

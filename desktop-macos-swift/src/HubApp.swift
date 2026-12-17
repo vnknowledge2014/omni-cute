@@ -692,6 +692,20 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         appMenu.addItem(NSMenuItem(title: "Thoát Omni-Cute", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appMenuItem.submenu = appMenu
 
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "Sửa")
+        editMenu.addItem(NSMenuItem(title: "Hoàn tác", action: Selector(("undo:")), keyEquivalent: "z"))
+        let redoItem = NSMenuItem(title: "Làm lại", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(NSMenuItem(title: "Cắt", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        editMenu.addItem(NSMenuItem(title: "Sao chép", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        editMenu.addItem(NSMenuItem(title: "Dán", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        editMenu.addItem(NSMenuItem(title: "Chọn tất cả", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editMenuItem.submenu = editMenu
+
         let fileMenuItem = NSMenuItem()
         mainMenu.addItem(fileMenuItem)
         let fileMenu = NSMenu(title: "Tác vụ")
@@ -701,6 +715,12 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         fileMenu.addItem(NSMenuItem(title: "Toàn màn hình", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f"))
         fileMenu.addItem(NSMenuItem(title: "Đóng cửa sổ", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
         fileMenuItem.submenu = fileMenu
+
+        let winMenuItem = NSMenuItem()
+        mainMenu.addItem(winMenuItem)
+        let winMenu = NSMenu(title: "Cửa sổ")
+        winMenu.addItem(NSMenuItem(title: "Thu nhỏ", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
+        winMenuItem.submenu = winMenu
 
         NSApp.mainMenu = mainMenu
     }
@@ -1221,8 +1241,9 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             prefs.autoSyncClipboard = (syncClipCheck.state == .on)
             prefs.autoCopyOtp = (autoCopyOtpCheck.state == .on)
             let wantAudio = (audioCheck.state == .on)
+            let prevEnable = prefs.enableAudio
             prefs.enableAudio = wantAudio
-            if wantAudio && prefs.mediaAudioMode == 0 {
+            if wantAudio && !prevEnable && prefs.mediaAudioMode == 0 && prefs.callAudioMode == 0 && !prefs.micUplinkEnabled {
                 prefs.mediaAudioMode = AudioRoutingMode.remoteOnly.rawValue
             }
             prefs.smoothMode = (smoothCheck.state == .on)
@@ -1509,20 +1530,40 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     private func openNotificationInMirror(_ notif: MirroredNotification) {
+        let targetHost = notif.adbHost.isEmpty ? notif.fromIP : notif.adbHost
         if let cp = continuity, !notif.fromIP.isEmpty {
             let port = notif.fromPort > 0 ? notif.fromPort : ContinuityPeer.defaultPort
-            DispatchQueue.global(qos: .userInitiated).async {
-                try? cp.sendNotifAction(
-                    toIP: notif.fromIP,
-                    port: port,
-                    notifKey: notif.notifKey,
-                    pkg: notif.pkg,
-                    action: "open",
-                    replyText: nil
-                )
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                do {
+                    try cp.sendNotifAction(
+                        toIP: notif.fromIP,
+                        port: port,
+                        notifKey: notif.notifKey,
+                        pkg: notif.pkg,
+                        action: "open",
+                        replyText: nil
+                    )
+                    DispatchQueue.main.async {
+                        self?.launchDeviceAndOpenApp(
+                            peerIp: targetHost,
+                            adbPort: notif.adbPort,
+                            pkg: "",
+                            notifKey: ""
+                        )
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self?.launchDeviceAndOpenApp(
+                            peerIp: targetHost,
+                            adbPort: notif.adbPort,
+                            pkg: notif.pkg,
+                            notifKey: notif.notifKey
+                        )
+                    }
+                }
             }
+            return
         }
-        let targetHost = notif.adbHost.isEmpty ? notif.fromIP : notif.adbHost
         launchDeviceAndOpenApp(
             peerIp: targetHost,
             adbPort: notif.adbPort,
@@ -1537,7 +1578,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         let snapshot = activeUDP
         procLock.unlock()
 
-        if let dev = lastRenderedDevices.first(where: { $0.ip == ip || $0.wifiTarget?.contains(ip) == true }),
+        if let dev = lastRenderedDevices.first(where: { $0.ip == ip || splitHostPort($0.wifiTarget ?? "")?.host == ip }),
            let match = snapshot[dev.serial] {
             return match
         }
@@ -1546,7 +1587,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             return match
         }
         if let direct = snapshot.values.first(where: { !$0.watchOnlyMulticast && $0.debugControlClient() != nil }) {
-            if snapshot.count == 1 {
+            if snapshot.count == 1 && direct.device.ip.isEmpty {
                 return direct
             }
         }
@@ -1556,12 +1597,14 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     func launchDeviceAndOpenApp(peerIp: String, adbPort: Int, pkg: String, notifKey: String) {
         if let existing = findActiveMirrorController(forPeerIP: peerIp) {
             existing.bringToFront()
-            existing.sendLaunchPackage(pkg, notifKey: notifKey)
+            if !pkg.isEmpty || !notifKey.isEmpty {
+                existing.sendLaunchPackage(pkg, notifKey: notifKey)
+            }
             return
         }
 
         let prefs = store.load().preferences
-        var chosenDevice = lastRenderedDevices.first(where: { $0.ip == peerIp || $0.wifiTarget?.contains(peerIp) == true })
+        var chosenDevice = lastRenderedDevices.first(where: { $0.ip == peerIp || splitHostPort($0.wifiTarget ?? "")?.host == peerIp })
         if chosenDevice == nil, let saved = store.load().devices.first(where: { $0.lastIP == peerIp }) {
             let effPort = adbPort > 0 ? adbPort : (saved.lastPort > 0 ? saved.lastPort : 5555)
             chosenDevice = DisplayDevice(
@@ -1654,28 +1697,31 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             return
         }
 
-        if (types.contains(.png) || types.contains(.tiff)),
+        var syncedText = false
+        if let text = pb.string(forType: .string), !text.isEmpty {
+            syncedText = true
+            if text != lastSyncedClipboard {
+                lastSyncedClipboard = text
+                pushClipboardToActiveUDP(text)
+                continuity?.broadcastClipboard(text)
+            }
+        }
+
+        if !syncedText && (types.contains(.png) || types.contains(.tiff)),
            let img = PasteboardImageHelper.extractPNG(from: pb) {
             let hash = ContinuityPeer.sha256Hex(img.data)
             guard hash != lastSyncedImageHash else { return }
             lastSyncedImageHash = hash
             continuity?.broadcastImageClipboard(img.data, width: img.width, height: img.height)
             setFooterStatus("Đã đồng bộ ảnh Clipboard (\(img.width)×\(img.height))", isError: false)
-            return
         }
-
-        guard let text = pb.string(forType: .string), !text.isEmpty else { return }
-        guard text != lastSyncedClipboard else { return }
-        lastSyncedClipboard = text
-        pushClipboardToActiveUDP(text)
-        continuity?.broadcastClipboard(text)
     }
 
-    private func handleIncomingRemoteClipboard(_ text: String) {
+    private func handleIncomingRemoteClipboard(_ text: String, excludingIP: String = "") {
         guard store.load().preferences.autoSyncClipboard, !text.isEmpty else { return }
         lastSyncedClipboard = text
         lastPasteChangeCount = NSPasteboard.general.changeCount
-        continuity?.broadcastClipboard(text)
+        continuity?.broadcastClipboard(text, excludingIP: excludingIP)
     }
 
     private func pushClipboardToActiveUDP(_ text: String) {
@@ -1817,24 +1863,27 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         alert.addButton(withTitle: "Kết nối")
         alert.addButton(withTitle: "Hủy")
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-        input.placeholderString = "Ví dụ: 192.168.1.100"
+        input.placeholderString = "Ví dụ: 192.168.1.100 hoặc 192.168.1.100:5555"
         alert.accessoryView = input
         if alert.runModal() == .alertFirstButtonReturn {
-            let ip = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !ip.isEmpty {
-                continuity?.addHintIP(ip)
+            let rawInput = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawInput.isEmpty {
+                let parsed = splitHostPort(rawInput)
+                let host = parsed?.host ?? rawInput
+                let adbPort = (parsed?.port ?? 0) > 0 ? (parsed?.port ?? 5555) : 5555
+                continuity?.addHintIP(host)
                 continuity?.addManualPeer(
-                    id: "manual_\(ip)",
-                    name: ip,
+                    id: "manual_\(host)",
+                    name: host,
                     os: "lan",
-                    ip: ip,
+                    ip: host,
                     tcpPort: ContinuityPeer.defaultPort
                 )
                 continuity?.announceNow()
-                setFooterStatus("Đang dò OmniDrop & ADB tại \(ip):5555...", isError: false)
+                let target = formatAdbTarget(host: host, port: adbPort)
+                setFooterStatus("Đang dò OmniDrop & ADB tại \(target)...", isError: false)
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    let target = formatAdbTarget(host: ip, port: 5555)
-                    if checkTCPOpen(host: ip, port: 5555, timeoutMs: 350) {
+                    if checkTCPOpen(host: host, port: adbPort, timeoutMs: 350) {
                         _ = runCommand(adbPath, ["connect", target])
                         if let props = queryDeviceProps(target: target) {
                             self?.store.upsertDevice(
@@ -1842,19 +1891,19 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                                 model: props.model,
                                 androidVersion: props.androidVersion,
                                 hardware: props.hardware,
-                                ip: ip,
-                                port: 5555,
-                                transport: "Wi-Fi TCP"
+                                ip: host,
+                                port: adbPort,
+                                transport: (adbPort == 5555) ? "Wi-Fi TCP" : "Wi-Fi TLS"
                             )
                         } else {
                             self?.store.upsertDevice(
                                 serial: target,
-                                model: "Android (\(ip))",
+                                model: "Android (\(host))",
                                 androidVersion: "",
                                 hardware: "",
-                                ip: ip,
-                                port: 5555,
-                                transport: "Wi-Fi TCP"
+                                ip: host,
+                                port: adbPort,
+                                transport: (adbPort == 5555) ? "Wi-Fi TCP" : "Wi-Fi TLS"
                             )
                         }
                         DispatchQueue.main.async {
@@ -2554,7 +2603,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                     self?.setFooterStatus(msg, isError: true)
                 }
                 ctrl.onRemoteClipboardForContinuity = { [weak self] text in
-                    self?.handleIncomingRemoteClipboard(text)
+                    self?.handleIncomingRemoteClipboard(text, excludingIP: effectiveDevice.ip)
                 }
                 ctrl.onPreferencesUpdated = { [weak self] updated in
                     DispatchQueue.main.async {
@@ -2564,12 +2613,26 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 ctrl.onForwardDroppedFilesToContinuity = { [weak self] urls, devIP in
                     guard let self, let cp = self.continuity else { return false }
                     let peers = cp.getPeers()
-                    guard let peer = peers.first(where: { $0.ip == devIP }) ?? peers.first(where: { $0.os.lowercased() == "android" }) else {
+                    let androidPeers = peers.filter { $0.os.lowercased() == "android" }
+                    let matchedPeer: ContinuityPeerInfo? = !devIP.isEmpty
+                        ? peers.first(where: { $0.ip == devIP })
+                        : (androidPeers.count == 1 ? androidPeers.first : nil)
+                    guard let peer = matchedPeer else {
                         return false
                     }
                     DispatchQueue.global(qos: .userInitiated).async {
+                        var lastErr = ""
                         for u in urls {
-                            try? cp.sendFile(to: peer, fileURL: u)
+                            do {
+                                try cp.sendFile(to: peer, fileURL: u)
+                            } catch {
+                                lastErr = error.localizedDescription
+                            }
+                        }
+                        if !lastErr.isEmpty {
+                            DispatchQueue.main.async {
+                                self.setFooterStatus("Lỗi gửi OmniDrop tới \(peer.name): \(lastErr)", isError: true)
+                            }
                         }
                     }
                     return true
@@ -2577,35 +2640,77 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 ctrl.onForwardDroppedImageToContinuity = { [weak self] pngData, w, h, devIP in
                     guard let self, let cp = self.continuity else { return false }
                     let peers = cp.getPeers()
-                    guard let peer = peers.first(where: { $0.ip == devIP }) ?? peers.first(where: { $0.os.lowercased() == "android" }) else {
+                    let androidPeers = peers.filter { $0.os.lowercased() == "android" }
+                    let matchedPeer: ContinuityPeerInfo? = !devIP.isEmpty
+                        ? peers.first(where: { $0.ip == devIP })
+                        : (androidPeers.count == 1 ? androidPeers.first : nil)
+                    guard let peer = matchedPeer else {
                         return false
                     }
                     DispatchQueue.global(qos: .userInitiated).async {
-                        try? cp.sendImageClipboard(to: peer, pngData: pngData, width: w, height: h)
+                        do {
+                            try cp.sendImageClipboard(to: peer, pngData: pngData, width: w, height: h)
+                        } catch {
+                            DispatchQueue.main.async {
+                                self.setFooterStatus("Lỗi gửi ảnh OmniDrop tới \(peer.name): \(error.localizedDescription)", isError: true)
+                            }
+                        }
                     }
                     return true
                 }
                 ctrl.onSendSecureUiAction = { [weak self] devIP, action, nodeId, nx, ny, submit, globalAction, secret in
                     guard let self, let cp = self.continuity else { return }
                     let peers = cp.getPeers()
-                    let match = peers.first(where: { !$0.ip.isEmpty && !devIP.isEmpty && $0.ip == devIP })
-                        ?? peers.first(where: { $0.role.lowercased() == "agent" })
-                        ?? peers.first(where: { $0.os.lowercased() == "android" })
-                    let targetIP = match?.ip ?? devIP
-                    let targetPort = match?.tcpPort ?? ContinuityPeer.defaultPort
-                    guard !targetIP.isEmpty, targetIP != "127.0.0.1" else { return }
+                    let androidAgents = peers.filter { $0.role.lowercased() == "agent" || $0.os.lowercased() == "android" }
+                    let match: ContinuityPeerInfo? = !devIP.isEmpty
+                        ? peers.first(where: { $0.ip == devIP })
+                        : (androidAgents.count == 1 ? androidAgents.first : nil)
+                    guard let targetPeer = match else {
+                        if !devIP.isEmpty && devIP != "127.0.0.1" {
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                do {
+                                    try cp.sendSecureUiAction(
+                                        toIP: devIP,
+                                        port: ContinuityPeer.defaultPort,
+                                        action: action,
+                                        nodeId: nodeId,
+                                        nx: nx,
+                                        ny: ny,
+                                        submit: submit,
+                                        globalAction: globalAction,
+                                        secretText: secret
+                                    )
+                                } catch {
+                                    DispatchQueue.main.async {
+                                        self.setFooterStatus("Không gửi được Secure UI tới \(devIP): \(error.localizedDescription)", isError: true)
+                                    }
+                                }
+                            }
+                        } else {
+                            DispatchQueue.main.async {
+                                self.setFooterStatus("Không xác định được OmniAgent đúng thiết bị cho Secure UI.", isError: true)
+                            }
+                        }
+                        return
+                    }
                     DispatchQueue.global(qos: .userInitiated).async {
-                        try? cp.sendSecureUiAction(
-                            toIP: targetIP,
-                            port: targetPort,
-                            action: action,
-                            nodeId: nodeId,
-                            nx: nx,
-                            ny: ny,
-                            submit: submit,
-                            globalAction: globalAction,
-                            secretText: secret
-                        )
+                        do {
+                            try cp.sendSecureUiAction(
+                                toIP: targetPeer.ip,
+                                port: targetPeer.tcpPort,
+                                action: action,
+                                nodeId: nodeId,
+                                nx: nx,
+                                ny: ny,
+                                submit: submit,
+                                globalAction: globalAction,
+                                secretText: secret
+                            )
+                        } catch {
+                            DispatchQueue.main.async {
+                                self.setFooterStatus("Lỗi Secure UI (\(targetPeer.name)): \(error.localizedDescription)", isError: true)
+                            }
+                        }
                     }
                 }
 
@@ -2654,9 +2759,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
             let props = queryDeviceProps(target: adbTarget)
             let hw = props?.hardware ?? device.hardware
+            let effectiveSerial = (props?.serial.isEmpty == false) ? props!.serial : device.serial
+            let effectiveModel = (props?.model.isEmpty == false) ? props!.model : device.model
             self.store.upsertDevice(
-                serial: props?.serial ?? device.serial,
-                model: props?.model ?? device.model,
+                serial: effectiveSerial,
+                model: effectiveModel,
                 androidVersion: props?.androidVersion ?? device.androidVersion,
                 hardware: hw,
                 ip: device.ip,
@@ -2745,13 +2852,13 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.procLock.lock()
-                    self.activeScrcpy.removeValue(forKey: device.serial)
+                    self.activeScrcpy.removeValue(forKey: effectiveSerial)
                     self.procLock.unlock()
                     if proc.terminationStatus != 0 && proc.terminationStatus != 15 && !errText.isEmpty {
                         let tail = errText.split(whereSeparator: \.isNewline).last.map(String.init) ?? errText
-                        self.setFooterStatus("scrcpy (\(device.model)) thoát: \(tail)", isError: true)
+                        self.setFooterStatus("scrcpy (\(effectiveModel)) thoát: \(tail)", isError: true)
                     } else {
-                        self.setFooterStatus("Đã đóng \(device.model).", isError: false)
+                        self.setFooterStatus("Đã đóng \(effectiveModel).", isError: false)
                     }
                     self.refreshDevicesAsync(force: true)
                 }
@@ -2759,17 +2866,17 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
             do {
                 self.procLock.lock()
-                self.activeScrcpy[device.serial] = (proc: process, mode: mode)
+                self.activeScrcpy[effectiveSerial] = (proc: process, mode: mode)
                 self.procLock.unlock()
 
                 try process.run()
                 DispatchQueue.main.async {
-                    self.setFooterStatus("Đang điều khiển \(device.model) (\(modeTitle)).", isError: false)
+                    self.setFooterStatus("Đang điều khiển \(effectiveModel) (\(modeTitle)).", isError: false)
                     self.refreshDevicesAsync(force: true)
                 }
             } catch {
                 self.procLock.lock()
-                self.activeScrcpy.removeValue(forKey: device.serial)
+                self.activeScrcpy.removeValue(forKey: effectiveSerial)
                 self.procLock.unlock()
                 DispatchQueue.main.async {
                     self.setFooterStatus("Không khởi chạy được scrcpy: \(error.localizedDescription)", isError: true)

@@ -113,6 +113,13 @@ impl PixelMirrorApp {
             return;
         };
 
+        if let Some(os_fs) = ctx.input(|i| i.viewport().fullscreen) {
+            if Some(os_fs) != m.last_os_fullscreen {
+                m.last_os_fullscreen = Some(os_fs);
+                m.is_fullscreen = os_fs;
+            }
+        }
+
         if m.connected {
             if let Some(cc) = &m.ctrl {
                 if m.last_keepalive.elapsed() >= Duration::from_secs(1) {
@@ -229,12 +236,15 @@ impl PixelMirrorApp {
                         self.active_gpu_label
                     );
                     if let Some(dh) = m.device_health {
+                        let wifi_part = if dh.wifi_rssi > -120 {
+                            format!(" • Wi-Fi {} dBm ({}/4)", dh.wifi_rssi, dh.wifi_signal_level)
+                        } else {
+                            String::new()
+                        };
                         tip.push_str(&format!(
-                            "\nPin {}% • {:.1}°C • Wi-Fi {} dBm ({}/4) • RAM {} MB • SDK {}",
+                            "\nPin {}% • {:.1}°C{wifi_part} • RAM {} MB • SDK {}",
                             dh.battery_pct,
                             dh.temp_celsius(),
-                            dh.wifi_rssi,
-                            dh.wifi_signal_level,
                             dh.free_ram_mb,
                             dh.android_sdk
                         ));
@@ -292,7 +302,7 @@ impl PixelMirrorApp {
                             let _ = lbl_resp;
 
                             if let Some(dh) = m.device_health {
-                                let health_str = if avail_left_w >= 235.0 {
+                                let health_str = if avail_left_w >= 235.0 && dh.wifi_rssi > -120 {
                                     let chg = if dh.charging { "+" } else { "" };
                                     Some(format!(
                                         "{}%{chg} • {:.0}°C • {}dBm",
@@ -371,21 +381,26 @@ impl PixelMirrorApp {
                                     action_wake_unlock = true;
                                 }
 
-                                let sec_active = m.secure_ui_pinned
-                                    || m.device_health.map(|d| d.secure_screen).unwrap_or(false)
+                                let sec_detected = m.device_health.map(|d| d.secure_screen).unwrap_or(false)
                                     || m.secure_ui.as_ref().map(|s| s.secure).unwrap_or(false);
+                                let sec_active = m.secure_ui_pinned
+                                    || (sec_detected && !m.secure_ui_dismissed);
                                 if icons::ghost_icon_button(
                                     ui,
                                     Icon::Shield,
                                     if sec_active { ACCENT_BLUE } else { TEXT_PRIMARY },
                                     20.0,
-                                    m.secure_ui_pinned,
+                                    sec_active,
                                     "Màn hình bảo mật (FLAG_SECURE Accessibility)",
                                 )
                                 .clicked()
                                 {
-                                    m.secure_ui_pinned = !m.secure_ui_pinned;
-                                    if m.secure_ui_pinned {
+                                    if sec_active {
+                                        m.secure_ui_pinned = false;
+                                        m.secure_ui_dismissed = true;
+                                    } else {
+                                        m.secure_ui_pinned = true;
+                                        m.secure_ui_dismissed = false;
                                         pending_secure_action = Some((
                                             "refresh".into(),
                                             -1,
@@ -641,9 +656,9 @@ impl PixelMirrorApp {
                         520.0
                     };
                     let target_w = if eff_aspect < 1.0 {
-                        (target_h * eff_aspect).round().clamp(480.0, 1280.0)
+                        (target_h * eff_aspect).round().clamp(380.0, 1280.0)
                     } else {
-                        (target_h * eff_aspect).round().clamp(340.0, 1280.0)
+                        (target_h * eff_aspect).round().clamp(480.0, 1280.0)
                     };
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                         target_w + 4.0,
@@ -796,10 +811,10 @@ impl PixelMirrorApp {
                 }
 
                 // Touch + Pinch (Trackpad & Ctrl+Drag) + Scroll + Keyboard + IME + Shortcuts
+                let sec_detected = m.device_health.map(|d| d.secure_screen).unwrap_or(false)
+                    || m.secure_ui.as_ref().map(|s| s.secure).unwrap_or(false);
                 let show_secure_overlay = !watch_only
-                    && (m.secure_ui_pinned
-                        || m.device_health.map(|d| d.secure_screen).unwrap_or(false)
-                        || m.secure_ui.as_ref().map(|s| s.secure).unwrap_or(false));
+                    && (m.secure_ui_pinned || (sec_detected && !m.secure_ui_dismissed));
                 let overlay_modal_up = show_secure_overlay
                     || m.show_settings_popover
                     || m.show_audio_popover
@@ -813,7 +828,7 @@ impl PixelMirrorApp {
                 );
                 let over_overlay = overlay_modal_up || ctx.is_pointer_over_area();
 
-                let (primary_down, primary_pressed, press_origin, latest_pos, scroll, zoom, modifiers, events) =
+                let (primary_down, primary_pressed, press_origin, latest_pos, scroll, zoom, modifiers, events, window_focused) =
                     ctx.input(|i| {
                         (
                             i.pointer.primary_down(),
@@ -824,6 +839,7 @@ impl PixelMirrorApp {
                             i.zoom_delta(),
                             i.modifiers,
                             i.events.clone(),
+                            i.focused,
                         )
                     });
                 let ctrl_only_drag_mod = modifiers.ctrl && !modifiers.mac_cmd;
@@ -831,7 +847,40 @@ impl PixelMirrorApp {
 
                 if let Some(cc) = &m.ctrl {
                     if !watch_only {
-                        if !m.pointer_down && !m.pinch_active && primary_pressed && !over_overlay {
+                        if !window_focused {
+                            if m.pointer_down {
+                                m.pointer_down = false;
+                                cc.send_touch(CMD_UP, m.last_touch_nx, m.last_touch_ny);
+                            }
+                            if m.pinch_active {
+                                if let Some(((x0, y0), (x1, y1))) = m.pinch_dots.take() {
+                                    let pt0 = map_touch_rotated(
+                                        x0 - avail.min.x,
+                                        y0 - avail.min.y,
+                                        avail.width(),
+                                        avail.height(),
+                                        src_aspect,
+                                        tol,
+                                        rot_quarter,
+                                    );
+                                    let pt1 = map_touch_rotated(
+                                        x1 - avail.min.x,
+                                        y1 - avail.min.y,
+                                        avail.width(),
+                                        avail.height(),
+                                        src_aspect,
+                                        tol,
+                                        rot_quarter,
+                                    );
+                                    cc.send_pinch(CMD_PINCH_UP, pt0.nx, pt0.ny, pt1.nx, pt1.ny);
+                                }
+                                m.pinch_active = false;
+                                m.pinch_idle_frames = 0;
+                                m.pinch_last_zoom_at = None;
+                                m.last_pinch_dist = 8000.0;
+                            }
+                        }
+                        if !m.pointer_down && !m.pinch_active && primary_pressed && !over_overlay && window_focused {
                             if let Some(pos) = resp.interact_pointer_pos().or(press_origin) {
                                 let pt = map_touch_rotated(
                                     pos.x - avail.min.x,
@@ -873,6 +922,7 @@ impl PixelMirrorApp {
                                         );
                                         m.pinch_active = true;
                                         m.pinch_idle_frames = 0;
+                                        m.pinch_last_zoom_at = Some(Instant::now());
                                         m.pinch_dots = Some((
                                             (p0_screen.x, p0_screen.y),
                                             (p1_screen.x, p1_screen.y),
@@ -915,40 +965,45 @@ impl PixelMirrorApp {
                                     tol,
                                     rot_quarter,
                                 );
+                                m.pinch_last_zoom_at = Some(Instant::now());
                                 m.pinch_dots = Some((
                                     (p0_screen.x, p0_screen.y),
                                     (p1_screen.x, p1_screen.y),
                                 ));
                                 cc.send_pinch(CMD_PINCH_MOVE, pt0.nx, pt0.ny, pt1.nx, pt1.ny);
                             }
-                        } else if m.pinch_active && (!primary_down || !ctrl_only_drag_mod) && (zoom - 1.0).abs() <= 0.002 {
-                            m.pinch_idle_frames = m.pinch_idle_frames.saturating_add(1);
-                            if m.pinch_idle_frames >= 2 {
-                                if let Some(((x0, y0), (x1, y1))) = m.pinch_dots.take() {
-                                    let pt0 = map_touch_rotated(
-                                        x0 - avail.min.x,
-                                        y0 - avail.min.y,
-                                        avail.width(),
-                                        avail.height(),
-                                        src_aspect,
-                                        tol,
-                                        rot_quarter,
-                                    );
-                                    let pt1 = map_touch_rotated(
-                                        x1 - avail.min.x,
-                                        y1 - avail.min.y,
-                                        avail.width(),
-                                        avail.height(),
-                                        src_aspect,
-                                        tol,
-                                        rot_quarter,
-                                    );
-                                    cc.send_pinch(CMD_PINCH_UP, pt0.nx, pt0.ny, pt1.nx, pt1.ny);
-                                }
-                                m.pinch_active = false;
-                                m.pinch_idle_frames = 0;
-                                m.last_pinch_dist = 8000.0;
+                        } else if m.pinch_active
+                            && (!primary_down || !ctrl_only_drag_mod)
+                            && (zoom - 1.0).abs() <= 0.002
+                            && m.pinch_last_zoom_at
+                                .map(|t| t.elapsed() >= Duration::from_millis(200))
+                                .unwrap_or(true)
+                        {
+                            if let Some(((x0, y0), (x1, y1))) = m.pinch_dots.take() {
+                                let pt0 = map_touch_rotated(
+                                    x0 - avail.min.x,
+                                    y0 - avail.min.y,
+                                    avail.width(),
+                                    avail.height(),
+                                    src_aspect,
+                                    tol,
+                                    rot_quarter,
+                                );
+                                let pt1 = map_touch_rotated(
+                                    x1 - avail.min.x,
+                                    y1 - avail.min.y,
+                                    avail.width(),
+                                    avail.height(),
+                                    src_aspect,
+                                    tol,
+                                    rot_quarter,
+                                );
+                                cc.send_pinch(CMD_PINCH_UP, pt0.nx, pt0.ny, pt1.nx, pt1.ny);
                             }
+                            m.pinch_active = false;
+                            m.pinch_idle_frames = 0;
+                            m.pinch_last_zoom_at = None;
+                            m.last_pinch_dist = 8000.0;
                         } else if m.pointer_down && primary_down {
                             if let Some(pos) = resp.interact_pointer_pos().or(latest_pos) {
                                 let cx = pos.x.clamp(target_rect.min.x, target_rect.max.x);
@@ -1036,6 +1091,7 @@ impl PixelMirrorApp {
                                         );
                                         m.pinch_dots = Some(((hover.x, y0), (hover.x, y1)));
                                         m.pinch_idle_frames = 0;
+                                        m.pinch_last_zoom_at = Some(Instant::now());
                                         if !m.pinch_active {
                                             m.pinch_active = true;
                                             cc.send_pinch(
@@ -1066,10 +1122,24 @@ impl PixelMirrorApp {
                                 }
                             }
                         }
+                        if m.pinch_active {
+                            ctx.request_repaint_after(Duration::from_millis(60));
+                        }
                     }
 
                     // Keyboard + IME + Mirror Shortcuts (only when no modal text box has focus)
                     if !ctx.wants_keyboard_input() {
+                        if !watch_only && !over_overlay && window_focused {
+                            ctx.output_mut(|o| {
+                                o.ime = Some(egui::output::IMEOutput {
+                                    rect: target_rect,
+                                    cursor_rect: egui::Rect::from_min_size(
+                                        egui::pos2(target_rect.center().x, target_rect.max.y - 24.0),
+                                        egui::vec2(2.0, 18.0),
+                                    ),
+                                });
+                            });
+                        }
                         for ev in events {
                             match ev {
                                 egui::Event::Paste(text) if !watch_only && !text.is_empty() => {
@@ -1078,6 +1148,9 @@ impl PixelMirrorApp {
                                 }
                                 egui::Event::Copy if !watch_only => {
                                     cc.send_copy_sync();
+                                }
+                                egui::Event::Cut if !watch_only => {
+                                    cc.send_key_action(52, 2, 0x1000);
                                 }
                                 egui::Event::Ime(egui::ImeEvent::Commit(s))
                                     if !watch_only && !s.is_empty() =>
@@ -1117,7 +1190,7 @@ impl PixelMirrorApp {
                                                 cc.send_screen_power(m.pixel_screen_on);
                                             }
                                             egui::Key::A if !watch_only => {
-                                                cc.send_key_action(29, 0, 0x1000);
+                                                cc.send_key_action(29, 2, 0x1000);
                                             }
                                             _ => {}
                                         }
@@ -1157,10 +1230,10 @@ impl PixelMirrorApp {
             && m.connected
             && (m.device_health.map(|d| d.keyguard_locked).unwrap_or(false)
                 || m.secure_ui.as_ref().map(|s| s.locked).unwrap_or(false));
+        let sec_detected = m.device_health.map(|d| d.secure_screen).unwrap_or(false)
+            || m.secure_ui.as_ref().map(|s| s.secure).unwrap_or(false);
         let show_secure_overlay = !watch_only
-            && (m.secure_ui_pinned
-                || m.device_health.map(|d| d.secure_screen).unwrap_or(false)
-                || m.secure_ui.as_ref().map(|s| s.secure).unwrap_or(false));
+            && (m.secure_ui_pinned || (sec_detected && !m.secure_ui_dismissed));
 
         if locked_now {
             egui::Area::new(egui::Id::new("mirror_unlock_pill"))
@@ -1268,6 +1341,7 @@ impl PixelMirrorApp {
                                     .clicked()
                                     {
                                         m.secure_ui_pinned = false;
+                                        m.secure_ui_dismissed = true;
                                     }
                                 },
                             );
@@ -1521,20 +1595,26 @@ impl PixelMirrorApp {
 
         // Apply dirty flags & actions outside ActiveMirror mutable borrow
         if action_toggle_fullscreen {
+            let mut target_fs = false;
+            let mut restore_top = self.prefs.always_on_top;
             if let Some(m) = &mut self.active {
                 m.is_fullscreen = !m.is_fullscreen;
+                target_fs = m.is_fullscreen;
                 if m.is_fullscreen {
                     m.restore_pin_after_fs = self.prefs.always_on_top;
+                } else {
+                    if m.restore_pin_after_fs {
+                        self.prefs.always_on_top = true;
+                    }
+                    restore_top = self.prefs.always_on_top;
                 }
             }
-            if let Some(m) = &self.active {
-                if m.is_fullscreen {
-                    self.apply_window_level(ctx, false);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-                } else {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                    self.apply_window_level(ctx, self.prefs.always_on_top);
-                }
+            if target_fs {
+                self.apply_window_level(ctx, false);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                self.apply_window_level(ctx, restore_top);
             }
         }
         if prefs_dirty {

@@ -211,52 +211,59 @@ impl WinMfHwDecoder {
 
             self.mft.ProcessInput(0, &sample, 0).map_err(|e| format!("MFT ProcessInput failed: {e}"))?;
 
-            let mut out_sample_holder: Option<IMFSample> = if !self.provides_samples {
-                let s = MFCreateSample().map_err(|e| e.to_string())?;
-                let info = self.mft.GetOutputStreamInfo(0).map_err(|e| e.to_string())?;
-                let b = MFCreateMemoryBuffer(info.cbSize.max(4 * 1024 * 1024)).map_err(|e| e.to_string())?;
-                s.AddBuffer(&b).map_err(|e| e.to_string())?;
-                Some(s)
-            } else {
-                None
-            };
-
-            let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: ManuallyDrop::new(out_sample_holder.take()),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            };
-            let mut status = 0u32;
-            let res = self
-                .mft
-                .ProcessOutput(0, std::slice::from_mut(&mut out_buf), &mut status);
-
-            if let Err(err) = &res {
-                let code = err.code();
-                if code == MF_E_TRANSFORM_STREAM_CHANGE {
-                    let _ = ManuallyDrop::take(&mut out_buf.pSample);
-                    let _ = ManuallyDrop::take(&mut out_buf.pEvents);
-                    Self::negotiate_nv12_output(&self.mft)?;
+            let mut out_sample: Option<IMFSample> = None;
+            for attempt in 0..2 {
+                let mut out_sample_holder: Option<IMFSample> = if !self.provides_samples {
+                    let s = MFCreateSample().map_err(|e| e.to_string())?;
                     let info = self.mft.GetOutputStreamInfo(0).map_err(|e| e.to_string())?;
-                    self.provides_samples =
-                        (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
-                    self.refresh_output_dims();
-                    return Ok(false);
-                }
-                if code == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                    let b = MFCreateMemoryBuffer(info.cbSize.max(4 * 1024 * 1024)).map_err(|e| e.to_string())?;
+                    s.AddBuffer(&b).map_err(|e| e.to_string())?;
+                    Some(s)
+                } else {
+                    None
+                };
+
+                let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: ManuallyDrop::new(out_sample_holder.take()),
+                    dwStatus: 0,
+                    pEvents: ManuallyDrop::new(None),
+                };
+                let mut status = 0u32;
+                let res = self
+                    .mft
+                    .ProcessOutput(0, std::slice::from_mut(&mut out_buf), &mut status);
+
+                if let Err(err) = &res {
+                    let code = err.code();
+                    if code == MF_E_TRANSFORM_STREAM_CHANGE {
+                        let _ = ManuallyDrop::take(&mut out_buf.pSample);
+                        let _ = ManuallyDrop::take(&mut out_buf.pEvents);
+                        Self::negotiate_nv12_output(&self.mft)?;
+                        let info = self.mft.GetOutputStreamInfo(0).map_err(|e| e.to_string())?;
+                        self.provides_samples =
+                            (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+                        self.refresh_output_dims();
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Ok(false);
+                    }
+                    if code == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                        let _ = ManuallyDrop::take(&mut out_buf.pSample);
+                        let _ = ManuallyDrop::take(&mut out_buf.pEvents);
+                        return Ok(false);
+                    }
                     let _ = ManuallyDrop::take(&mut out_buf.pSample);
                     let _ = ManuallyDrop::take(&mut out_buf.pEvents);
-                    return Ok(false);
+                    return Err(format!("MFT ProcessOutput failed: {err}"));
                 }
-                let _ = ManuallyDrop::take(&mut out_buf.pSample);
-                let _ = ManuallyDrop::take(&mut out_buf.pEvents);
-                return Err(format!("MFT ProcessOutput failed: {err}"));
-            }
 
-            let out_sample_opt = ManuallyDrop::take(&mut out_buf.pSample);
-            let _ = ManuallyDrop::take(&mut out_buf.pEvents);
-            let Some(out_sample) = out_sample_opt else {
+                out_sample = ManuallyDrop::take(&mut out_buf.pSample);
+                let _ = ManuallyDrop::take(&mut out_buf.pEvents);
+                break;
+            }
+            let Some(out_sample) = out_sample else {
                 return Ok(false);
             };
 
@@ -295,21 +302,22 @@ impl WinMfHwDecoder {
                         self.d3d_ctx.CopySubresourceRegion(st, 0, 0, 0, 0, &gpu_tex, sub_idx, None);
                         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                         if self.d3d_ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).is_ok() {
-                            let w = if self.width > 0 { self.width } else { desc.Width as usize };
-                            let h = if self.height > 0 { self.height } else { desc.Height as usize };
+                            let w = if self.width > 0 { self.width.min(desc.Width as usize) } else { desc.Width as usize };
+                            let h = if self.height > 0 { self.height.min(desc.Height as usize) } else { desc.Height as usize };
                             let pitch = mapped.RowPitch as usize;
                             let src_h = desc.Height as usize;
-                            let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * src_h.max(h * 3 / 2));
-                            out.width = w;
-                            out.height = h;
-                            out.format = PixelFormat::Nv12;
-                            out.full_range = false;
-                            out.v_plane.clear();
-                            copy_plane_tight(bytes, pitch, w, h, &mut out.y_plane);
                             let uv_off = pitch * src_h;
                             let cw = (w + 1) / 2;
                             let ch = (h + 1) / 2;
-                            if uv_off + pitch * ch <= bytes.len() {
+                            let total_needed = uv_off + pitch * ch;
+                            if !mapped.pData.is_null() && src_h >= h && pitch >= w && pitch >= cw * 2 && total_needed > 0 {
+                                let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, total_needed);
+                                out.width = w;
+                                out.height = h;
+                                out.format = PixelFormat::Nv12;
+                                out.full_range = false;
+                                out.v_plane.clear();
+                                copy_plane_tight(bytes, pitch, w, h, &mut out.y_plane);
                                 copy_plane_tight(&bytes[uv_off..], pitch, cw * 2, ch, &mut out.uv_plane);
                                 got = true;
                             }

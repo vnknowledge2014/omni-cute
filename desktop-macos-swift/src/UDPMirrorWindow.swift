@@ -51,6 +51,7 @@ private let cmdDismissNotif: UInt32 = 29
 private let cmdCommitText: UInt32 = 30
 private let cmdWakeUnlock: UInt32 = 31
 private let cmdTypeSecret: UInt32 = 32
+private let cmdSetBitrate: UInt32 = 33
 
 private func isVarLenTextCommand(_ cmd: UInt32) -> Bool {
     cmd == cmdPaste
@@ -1021,6 +1022,7 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
     private var lastFrameFirstSeenNs: UInt64 = 0
     private var lastFrameIntervalNs: UInt64 = 0
     private var ewmaJitterNs: Double = 0.0
+    private var lastSourceRot: Int = -1
 
     var onSampleBuffer: ((CMSampleBuffer, Int, Int) -> Void)? {
         didSet { assembler.onSampleBuffer = onSampleBuffer }
@@ -1031,6 +1033,7 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
     var onTelemetry: ((UDPTelemetry) -> Void)?
     var onNackIDR: ((_ frameSeq: UInt32, _ baseFragIdx: UInt32, _ missingMask32: UInt32) -> Void)?
     var onStatusReport: ((_ lossPermille: Int, _ fecPermille: Int, _ jitterMs: Int, _ nackDelta: Int) -> Void)?
+    var onRotationChanged: ((Int) -> Void)?
 
     init?(bindSocket: Bool = true, port: UInt16 = 0) {
         if !bindSocket {
@@ -1168,6 +1171,11 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
         let dataCount = Int(readUInt16BE(packet, 10))
         let flags = packet[12]
         let fecCount = max(1, min(4, Int((packet[13] >> 4) & 0x0F)))
+        let srcRot = Int(packet[13] & 0x03)
+        if srcRot != lastSourceRot {
+            lastSourceRot = srcRot
+            onRotationChanged?(srcRot)
+        }
         let payloadLen = Int(readUInt16BE(packet, 14))
         let vidW = Int(readUInt16BE(packet, 16))
         let vidH = Int(readUInt16BE(packet, 18))
@@ -2630,6 +2638,11 @@ final class ADBControlClient: @unchecked Sendable {
         sendPacket(cmd: cmdSetOrientation, p1: m, p2: p2, p3: 0)
     }
 
+    func sendSetBitrate(_ bitrateBps: Int) {
+        let clamped = UInt32(max(500_000, min(50_000_000, bitrateBps)))
+        sendPacket(cmd: cmdSetBitrate, p1: clamped, p2: 0, p3: 0)
+    }
+
     func sendReceiverStatus(
         lossPermille: Int,
         fecPermille: Int,
@@ -2778,7 +2791,7 @@ private final class ToastView: NSView {
 
 // MARK: - Video Canvas View + Multi-Touch + Drag & Drop
 
-private final class VideoCanvasView: NSView {
+private final class VideoCanvasView: NSView, NSTextInputClient {
     let displayLayer = AVSampleBufferDisplayLayer()
     var videoAspect: CGFloat = 1440.0 / 2960.0
     var rotQuarter: Int = 0 {
@@ -2793,6 +2806,7 @@ private final class VideoCanvasView: NSView {
     var onRightClick: (() -> Void)?
     var onMiddleClick: (() -> Void)?
     var onKeyEvent: ((NSEvent) -> Void)?
+    var onCommitText: ((String) -> Void)?
     var onKeyEquivalent: ((NSEvent) -> Bool)?
     var onHoverChanged: ((Bool) -> Void)?
     var onFilesDropped: (([URL]) -> Void)?
@@ -2809,6 +2823,8 @@ private final class VideoCanvasView: NSView {
     private var trackpadPinchActive = false
     private var trackpadPinchAnchor: (Int, Int) = (32768, 32768)
     private var trackpadPinchSpread: CGFloat = 0.14
+    private var markedTextStorage = ""
+    private var handledByIME = false
 
     override var acceptsFirstResponder: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -3077,7 +3093,126 @@ private final class VideoCanvasView: NSView {
             super.keyDown(with: event)
             return
         }
-        onKeyEvent?(event)
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let specialKeyCodes: Set<UInt16> = [103, 36, 76, 51, 117, 53, 48, 123, 124, 125, 126, 115, 116, 119, 121]
+        if mods.contains(.command) || mods.contains(.control) || specialKeyCodes.contains(event.keyCode) {
+            if !markedTextStorage.isEmpty {
+                inputContext?.discardMarkedText()
+                markedTextStorage = ""
+            }
+            onKeyEvent?(event)
+            return
+        }
+        handledByIME = false
+        interpretKeyEvents([event])
+        if !handledByIME {
+            onKeyEvent?(event)
+        }
+    }
+
+    func cancelActiveGestures() {
+        if isCtrlPinching {
+            isCtrlPinching = false
+            let nx1 = 65535 - lastNormX
+            let ny1 = 65535 - lastNormY
+            updatePinchDots(nx0: lastNormX, ny0: lastNormY, nx1: nx1, ny1: ny1, visible: false)
+            onPinchEvent?(cmdPinchUp, lastNormX, lastNormY, nx1, ny1)
+        }
+        if trackpadPinchActive {
+            trackpadPinchActive = false
+            let (x0, y0, x1, y1) = trackpadPinchPoints(anchor: trackpadPinchAnchor, spread: trackpadPinchSpread)
+            updatePinchDots(nx0: x0, ny0: y0, nx1: x1, ny1: y1, visible: false)
+            onPinchEvent?(cmdPinchUp, x0, y0, x1, y1)
+        }
+        if isDragging {
+            isDragging = false
+            onPointerEvent?(cmdUp, lastNormX, lastNormY)
+        }
+    }
+
+    // MARK: NSTextInputClient (macOS Vietnamese Telex/VNI & CJK IME)
+
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        _ = replacementRange
+        handledByIME = true
+        markedTextStorage = ""
+        let text: String
+        if let attr = string as? NSAttributedString {
+            text = attr.string
+        } else if let s = string as? String {
+            text = s
+        } else {
+            return
+        }
+        if !text.isEmpty {
+            onCommitText?(text)
+        }
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        _ = selectedRange
+        _ = replacementRange
+        handledByIME = true
+        if let attr = string as? NSAttributedString {
+            markedTextStorage = attr.string
+        } else if let s = string as? String {
+            markedTextStorage = s
+        } else {
+            markedTextStorage = ""
+        }
+    }
+
+    func unmarkText() {
+        handledByIME = true
+        if !markedTextStorage.isEmpty {
+            let committed = markedTextStorage
+            markedTextStorage = ""
+            onCommitText?(committed)
+        }
+    }
+
+    func hasMarkedText() -> Bool {
+        !markedTextStorage.isEmpty
+    }
+
+    func selectedRange() -> NSRange {
+        NSRange(location: 0, length: 0)
+    }
+
+    func markedRange() -> NSRange {
+        if markedTextStorage.isEmpty {
+            return NSRange(location: NSNotFound, length: 0)
+        }
+        return NSRange(location: 0, length: (markedTextStorage as NSString).length)
+    }
+
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        _ = range
+        _ = actualRange
+        return nil
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] {
+        []
+    }
+
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        _ = range
+        _ = actualRange
+        guard let win = window else { return .zero }
+        let localRect = NSRect(x: bounds.midX - 40, y: 36, width: 80, height: 22)
+        let winRect = convert(localRect, to: nil)
+        return win.convertToScreen(winRect)
+    }
+
+    func characterIndex(for point: NSPoint) -> Int {
+        _ = point
+        return 0
+    }
+
+    override func doCommand(by selector: Selector) {
+        _ = selector
+        handledByIME = true
     }
 
     private func extractFileURLs(from info: NSDraggingInfo) -> [URL]? {
@@ -3965,6 +4100,7 @@ private final class SecureUiOverlayView: NSView {
     private var selectedInputNodeId: Int = -1
     private var canvasWidthConstraint: NSLayoutConstraint?
     private var canvasHeightConstraint: NSLayoutConstraint?
+    private var lastRelayoutHostSize: CGSize = .zero
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -4088,7 +4224,13 @@ private final class SecureUiOverlayView: NSView {
 
     override func layout() {
         super.layout()
-        relayoutNodes()
+        let curSize = canvasHost.bounds.size
+        if abs(curSize.width - lastRelayoutHostSize.width) > 1.0 || abs(curSize.height - lastRelayoutHostSize.height) > 1.0 {
+            lastRelayoutHostSize = curSize
+            DispatchQueue.main.async { [weak self] in
+                self?.relayoutNodes()
+            }
+        }
     }
 
     func updateSnapshot(_ snap: SecureUiSnapshot?) {
@@ -4264,7 +4406,7 @@ private final class SecureUiOverlayView: NSView {
 // MARK: - Mirror Window Controller (UDP Wi-Fi + USB Native LMAX + Wi-Fi TCP + Multicast 1->N)
 
 final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDelegate {
-    private let device: DisplayDevice
+    let device: DisplayDevice
     private let adbTarget: String
     private var prefs: MirrorPreferences
     let transportMode: MirrorTransportMode
@@ -4362,6 +4504,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     private var isFullScreen = false
     private var restoreFloatingAfterFullScreen = false
     private var didNotifyClose = false
+    private var secureUiDismissed = false
+    private var errReadingHandle: FileHandle?
 
     private(set) var lastMeasuredFPS = 0
     private(set) var peakMeasuredFPS = 0
@@ -4696,6 +4840,15 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             }
         }
         if let udpRx = rx as? UDPVideoReceiver {
+            udpRx.onRotationChanged = { [weak self] rot in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if self.remoteAudioStatus.sourceRotation != rot {
+                        self.remoteAudioStatus.sourceRotation = rot
+                        self.orientPopoverVC?.updateState(prefs: self.prefs, sourceRotation: rot)
+                    }
+                }
+            }
             udpRx.onNackIDR = { [weak self] frameSeq, baseFragIdx, missingMask32 in
                 guard let self, !self.watchOnlyMulticast else { return }
                 self.ctrlClient?.sendNackIDR(frameSeq: frameSeq, baseFragIdx: baseFragIdx, missingMask32: missingMask32)
@@ -4772,6 +4925,10 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         audioPopover?.performClose(nil)
         orientPopover?.performClose(nil)
         settingsPopover?.performClose(nil)
+        fileExplorer?.close()
+        fileExplorer = nil
+        errReadingHandle?.readabilityHandler = nil
+        errReadingHandle = nil
         toolbarAutoHideTimer?.invalidate()
         toolbarAutoHideTimer = nil
         isFullScreen = true
@@ -4791,7 +4948,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         showToast("Toàn màn hình • Nhấn ⌘F để thoát", duration: 2.2)
     }
 
-    func windowDidExitFullScreen(_ notification: Notification) {
+    private func restoreWindowedChrome() {
         isFullScreen = false
         toolbarView?.isHidden = false
         setToolbarFadedOut(false, animated: false)
@@ -4808,10 +4965,16 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         window?.makeFirstResponder(canvas)
     }
 
+    func windowDidExitFullScreen(_ notification: Notification) {
+        restoreWindowedChrome()
+    }
+
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
-        isFullScreen = false
-        isFloating = restoreFloatingAfterFullScreen
-        applyWindowLevel()
+        restoreWindowedChrome()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        canvas?.cancelActiveGestures()
     }
 
     private func applyWindowLevel() {
@@ -5012,6 +5175,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         secureUiOverlay.onCloseRequested = { [weak self] in
             guard let self else { return }
             self.secureUiPinned = false
+            self.secureUiDismissed = true
             self.secureUiOverlay.isHidden = true
             self.window?.makeFirstResponder(self.canvas)
             self.refreshLockStateUi()
@@ -5259,6 +5423,9 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         canvas.onKeyEvent = { [weak self] event in
             self?.handleKeyEvent(event)
         }
+        canvas.onCommitText = { [weak self] text in
+            self?.ctrlClient?.sendCommitText(text)
+        }
         canvas.onFilesDropped = { [weak self] urls in
             self?.handleDroppedFiles(urls)
         }
@@ -5361,28 +5528,41 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             return
         }
 
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        var meta: Int32 = 0
+        if mods.contains(.shift) { meta |= 1 }
+        if mods.contains(.option) { meta |= 2 }
+        if mods.contains(.control) { meta |= 0x1000 }
+
+        if mods.contains(.control), let rawCh = event.charactersIgnoringModifiers?.lowercased(), rawCh.count == 1,
+           let ascii = rawCh.first?.asciiValue, ascii >= 97 && ascii <= 122 {
+            ctrlClient?.sendKey(keyCode: Int32(ascii - 97 + 29), actionMode: 2, metaState: meta, duplicate: 1)
+            return
+        }
+
         switch event.keyCode {
-        case 103: toggleFullScreenAction(); return              // F11
-        case 36, 76: ctrlClient?.sendKey(keyCode: 66); return    // Enter
-        case 51: ctrlClient?.sendKey(keyCode: 67); return        // Backspace
-        case 117: ctrlClient?.sendKey(keyCode: 112); return      // Forward Delete
-        case 53: ctrlClient?.sendKey(keyCode: 4); return         // Esc -> Back
-        case 48: ctrlClient?.sendKey(keyCode: 61); return        // Tab
-        case 123: ctrlClient?.sendKey(keyCode: 21); return       // Left
-        case 124: ctrlClient?.sendKey(keyCode: 22); return       // Right
-        case 126: ctrlClient?.sendKey(keyCode: 19); return       // Up
-        case 125: ctrlClient?.sendKey(keyCode: 20); return       // Down
-        case 49: ctrlClient?.sendKey(keyCode: 62); return        // Space
-        case 116: ctrlClient?.sendKey(keyCode: 92); return       // Page Up
-        case 121: ctrlClient?.sendKey(keyCode: 93); return       // Page Down
-        case 115: ctrlClient?.sendKey(keyCode: 122); return      // Home
-        case 119: ctrlClient?.sendKey(keyCode: 123); return      // End
+        case 103: toggleFullScreenAction(); return                                // F11
+        case 36, 76: ctrlClient?.sendKey(keyCode: 66, metaState: meta); return    // Enter
+        case 51: ctrlClient?.sendKey(keyCode: 67, metaState: meta); return        // Backspace
+        case 117: ctrlClient?.sendKey(keyCode: 112, metaState: meta); return      // Forward Delete
+        case 53: ctrlClient?.sendKey(keyCode: 4, metaState: meta); return         // Esc -> Back
+        case 48: ctrlClient?.sendKey(keyCode: 61, metaState: meta); return        // Tab
+        case 123: ctrlClient?.sendKey(keyCode: 21, metaState: meta); return       // Left
+        case 124: ctrlClient?.sendKey(keyCode: 22, metaState: meta); return       // Right
+        case 126: ctrlClient?.sendKey(keyCode: 19, metaState: meta); return       // Up
+        case 125: ctrlClient?.sendKey(keyCode: 20, metaState: meta); return       // Down
+        case 49: ctrlClient?.sendKey(keyCode: 62, metaState: meta); return        // Space
+        case 116: ctrlClient?.sendKey(keyCode: 92, metaState: meta); return       // Page Up
+        case 121: ctrlClient?.sendKey(keyCode: 93, metaState: meta); return       // Page Down
+        case 115: ctrlClient?.sendKey(keyCode: 122, metaState: meta); return      // Home
+        case 119: ctrlClient?.sendKey(keyCode: 123, metaState: meta); return      // End
         default: break
         }
 
         if let chars = event.characters, !chars.isEmpty {
             if let mapped = mapBasicASCIIToAndroidKey(chars) {
-                ctrlClient?.sendKey(keyCode: mapped.code, actionMode: 2, metaState: mapped.shift ? 1 : 0, duplicate: 1)
+                let effectiveMeta = meta | (mapped.shift ? 1 : 0)
+                ctrlClient?.sendKey(keyCode: mapped.code, actionMode: 2, metaState: effectiveMeta, duplicate: 1)
             } else if chars.unicodeScalars.allSatisfy({ $0.value >= 32 }) {
                 ctrlClient?.sendCommitText(chars)
             }
@@ -5511,7 +5691,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         }
         vc.onLocalRotateDelta = { [weak self] delta in
             guard let self else { return }
-            let nextRot = (self.prefs.remoteLocalRot + delta + 4) & 3
+            let nextRot = (self.prefs.effectiveLocalRot + delta + 4) & 3
             self.applyOrientationChange(mode: OrientationMode.independentRemote.rawValue, forceIgnoreApp: self.prefs.forceIgnoreAppOrient, localRot: nextRot)
         }
         vc.onLocalRotateReset = { [weak self] in
@@ -5676,6 +5856,9 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
 
             let oldVid = self.receiver
             let oldAud = self.audioReceiver
+            if let oldUdpAud = oldAud as? UDPAudioReceiver {
+                newAud?.copyPeerAddr(from: oldUdpAud)
+            }
             oldVid?.stop()
             oldAud?.stop()
 
@@ -5730,7 +5913,12 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
 
         prefs.multicastEnabled = false
         persistPrefs()
-        ctrlClient?.sendSetMulticast(enabled: false, groupIPv4BE: 0, videoPort: 0, audioPort: 0)
+        ctrlClient?.sendSetMulticast(
+            enabled: false,
+            groupIPv4BE: 0,
+            videoPort: Int(uniVid.localPort),
+            audioPort: Int(uniAud?.localPort ?? 0)
+        )
         ctrlClient?.sendRequestIDR()
         refreshTransportPopover()
         refreshToolbarIcons()
@@ -5815,12 +6003,16 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             )
             let chgLabel = health.isCharging ? "Đang sạc" : "Pin"
             let secTag = health.secureScreen ? " • FLAG_SECURE" : (health.keyguardLocked ? " • Đang khóa" : (!health.interactive ? " • Đang ngủ" : ""))
-            pill.toolTip = "Pin: \(health.batteryPct)% (\(chgLabel)) • Nhiệt độ: \(String(format: "%.1f°C", health.tempCelsius)) • RAM trống: \(health.freeRamMb) MB • Wi-Fi: \(health.wifiRssi) dBm (mức \(health.signalLevel)/4) • Android API \(health.androidSdk)\(secTag)"
+            let wifiSeg = (health.wifiRssi > -127 && health.wifiRssi < 0) ? " • Wi-Fi: \(health.wifiRssi) dBm (mức \(health.signalLevel)/4)" : ""
+            pill.toolTip = "Pin: \(health.batteryPct)% (\(chgLabel)) • Nhiệt độ: \(String(format: "%.1f°C", health.tempCelsius)) • RAM trống: \(health.freeRamMb) MB\(wifiSeg) • Android API \(health.androidSdk)\(secTag)"
             pill.isHidden = false
         }
         let sensitive = health.keyguardLocked || health.secureScreen
         if sensitive && !lastHealthSensitive && !watchOnlyMulticast {
+            secureUiDismissed = false
             dispatchSecureUiAction(action: "refresh", nodeId: -1, nx: -1.0, ny: -1.0, submit: false, globalAction: 0, secret: "")
+        } else if !health.secureScreen && !(latestSecureUi?.secure ?? false) {
+            secureUiDismissed = false
         }
         lastHealthSensitive = sensitive
         refreshLockStateUi()
@@ -5829,21 +6021,22 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     }
 
     func handleSecureUiUpdate(_ snapshot: SecureUiSnapshot) {
+        let wasSecure = latestSecureUi?.secure ?? false
         latestSecureUi = snapshot
-        secureUiOverlay?.updateSnapshot(snapshot)
-        if !watchOnlyMulticast && (snapshot.secure || secureUiPinned) {
-            secureUiOverlay?.isHidden = false
-        } else if !secureUiPinned {
-            secureUiOverlay?.isHidden = true
-            window?.makeFirstResponder(canvas)
+        if snapshot.secure && !wasSecure {
+            secureUiDismissed = false
+        } else if !snapshot.secure && !(latestDeviceHealth?.secureScreen ?? false) {
+            secureUiDismissed = false
         }
+        secureUiOverlay?.updateSnapshot(snapshot)
         refreshLockStateUi()
         refreshToolbarIcons()
     }
 
     private func refreshLockStateUi() {
+        let secureActive = (latestDeviceHealth?.secureScreen == true) || (latestSecureUi?.secure == true)
         let shouldShowOverlay = !watchOnlyMulticast
-            && (secureUiPinned || (latestDeviceHealth?.secureScreen == true) || (latestSecureUi?.secure == true))
+            && (secureUiPinned || (secureActive && !secureUiDismissed))
         secureUiOverlay?.isHidden = !shouldShowOverlay
         let showPill = !watchOnlyMulticast
             && !shouldShowOverlay
@@ -5881,8 +6074,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     @objc private func onToggleSecureUiClicked() {
         secureUiPinned.toggle()
         if secureUiPinned {
+            secureUiDismissed = false
             secureUiOverlay?.updateSnapshot(latestSecureUi)
             dispatchSecureUiAction(action: "refresh", nodeId: -1, nx: -1.0, ny: -1.0, submit: false, globalAction: 0, secret: "")
+        } else {
+            secureUiDismissed = true
         }
         refreshLockStateUi()
         refreshToolbarIcons()
@@ -5965,14 +6161,25 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         prefs.audioSyncDelayMs = d
         persistPrefs()
         ctrlClient?.sendAudioSyncOffset(syncDelayMs: d)
+        if remoteAudioStatus.captureBackend == 2 {
+            audioReceiver?.setSyncDelayMs(d)
+        }
         audioPopoverVC?.updateState(prefs: prefs, remoteStatus: remoteAudioStatus)
     }
 
     private func applyOrientationChange(mode: Int, forceIgnoreApp: Bool, localRot: Int?) {
         let clampedMode = watchOnlyMulticast ? OrientationMode.independentRemote.rawValue : max(0, min(5, mode))
+        let prevMode = prefs.orientationMode
+        var effectiveForceIgnore = forceIgnoreApp
         if !watchOnlyMulticast {
+            if clampedMode >= 2 && prevMode < 2 {
+                effectiveForceIgnore = true
+            }
             prefs.orientationMode = clampedMode
-            prefs.forceIgnoreAppOrient = forceIgnoreApp
+            prefs.forceIgnoreAppOrient = effectiveForceIgnore
+            if clampedMode >= 2 || clampedMode == 0 {
+                prefs.remoteLocalRot = 0
+            }
         }
         if let lr = localRot {
             prefs.remoteLocalRot = lr & 3
@@ -5980,7 +6187,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         persistPrefs()
 
         if !watchOnlyMulticast {
-            ctrlClient?.sendOrientationMode(mode: clampedMode, forceIgnoreApp: forceIgnoreApp)
+            ctrlClient?.sendOrientationMode(mode: clampedMode, forceIgnoreApp: effectiveForceIgnore)
         }
 
         let effRot = watchOnlyMulticast ? (prefs.remoteLocalRot & 3) : prefs.effectiveLocalRot
@@ -6021,7 +6228,18 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     }
 
     private func startMicUplinkIfAuthorized() {
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        let auth = AVCaptureDevice.authorizationStatus(for: .audio)
+        if auth == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                if granted {
+                    DispatchQueue.main.async {
+                        self?.startMicUplinkIfAuthorized()
+                    }
+                }
+            }
+            return
+        }
+        guard auth == .authorized else { return }
         if micRecorder == nil {
             micRecorder = AudioMicRecorder()
         }
@@ -6035,6 +6253,9 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         let newlyTripped = status.feedbackTripped && !lastFeedbackTripped
         lastFeedbackTripped = status.feedbackTripped
         remoteAudioStatus = status
+        if status.captureBackend == 2 {
+            audioReceiver?.setSyncDelayMs(prefs.audioSyncDelayMs)
+        }
         audioPopoverVC?.updateState(prefs: prefs, remoteStatus: status)
         orientPopoverVC?.updateState(prefs: prefs, sourceRotation: status.sourceRotation)
         refreshSettingsPopover()
@@ -6147,14 +6368,15 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             for url in urls {
                 let path = url.path
                 let isAPK = url.pathExtension.lowercased() == "apk"
+                let safeName = ContinuityPeer.sanitizeFilename(url.lastPathComponent)
+                let remotePath = "/sdcard/Download/\(safeName)"
                 let args = isAPK
                     ? ["-s", target, "install", "-r", path]
-                    : ["-s", target, "push", path, "/sdcard/Download/"]
+                    : ["-s", target, "push", path, remotePath]
                 let res = runCommand(adbPath, args)
                 if res.status == 0 {
                     okCount += 1
                     if !isAPK {
-                        let remotePath = "/sdcard/Download/\(ContinuityPeer.sanitizeFilename(url.lastPathComponent))"
                         let escaped = remotePath.replacingOccurrences(of: "'", with: "'\\''")
                         _ = runCommand(adbPath, ["-s", target, "shell", "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file://\(escaped)'"])
                     }
@@ -6502,11 +6724,37 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = errPipe
 
+            let errTailLock = NSLock()
+            var errTail = Data()
+            let errHandle = errPipe.fileHandleForReading
+            self.errReadingHandle = errHandle
+            errHandle.readabilityHandler = { handle in
+                let chunk = handle.availableData
+                guard !chunk.isEmpty else { return }
+                errTailLock.lock()
+                errTail.append(chunk)
+                if errTail.count > 8192 {
+                    errTail.removeFirst(errTail.count - 8192)
+                }
+                errTailLock.unlock()
+            }
+
             proc.terminationHandler = { [weak self] p in
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                errHandle.readabilityHandler = nil
+                let rem = (try? errHandle.readToEnd()) ?? Data()
+                errTailLock.lock()
+                if !rem.isEmpty {
+                    errTail.append(rem)
+                    if errTail.count > 8192 {
+                        errTail.removeFirst(errTail.count - 8192)
+                    }
+                }
+                let finalData = errTail
+                errTailLock.unlock()
+                let errText = String(data: finalData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 DispatchQueue.main.async {
                     guard let self else { return }
+                    self.errReadingHandle = nil
                     if !self.didNotifyClose && p.terminationStatus != 0 && p.terminationStatus != 15 && !errText.isEmpty {
                         self.onError?("Mirror Server thoát: \(errText)")
                     }
@@ -6569,7 +6817,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             client.onClipboardReceived = { [weak self] text in
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    if !self.suppressSystemPasteboardSync && !text.isEmpty {
+                    if self.prefs.autoSyncClipboard && !self.suppressSystemPasteboardSync && !text.isEmpty {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(text, forType: .string)
                         self.showToast("Đã chép vào Clipboard Mac", duration: 1.4)
@@ -6659,6 +6907,10 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         audioPopover?.performClose(nil)
         orientPopover?.performClose(nil)
         settingsPopover?.performClose(nil)
+        fileExplorer?.close()
+        fileExplorer = nil
+        errReadingHandle?.readabilityHandler = nil
+        errReadingHandle = nil
 
         micRecorder?.stop()
         micRecorder = nil

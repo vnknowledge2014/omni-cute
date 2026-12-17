@@ -65,7 +65,7 @@ public final class AudioEngine {
     private final Object stateLock = new Object();
 
     private final InetAddress udpDestAddr;
-    private final int udpDestPort;
+    private volatile int udpDestPort;
     private final DatagramSocket udpSocket;
     private volatile MulticastSocket multicastSocket;
     private volatile InetAddress multicastGroupAddr;
@@ -119,6 +119,7 @@ public final class AudioEngine {
     private volatile AudioTrack activeSyncTrack;
     private volatile Object activeAudioPolicy;
     private volatile AudioTrack activeInjectorTrack;
+    private volatile Object activeInjectorPolicy;
     private volatile int activeInjectorRate = 16000;
     private volatile int activeInjectorChannels = 1;
     private boolean probedInjector = false;
@@ -198,13 +199,18 @@ public final class AudioEngine {
         boolean keepSys = (flags & 0x10) != 0;
 
         boolean reconfig = false;
+        boolean needMicKeepalive = false;
         boolean shouldRestoreIfIdle;
         synchronized (stateLock) {
             if (this.mediaMode != mMode
                     || this.callMode != cMode
                     || this.autoCallDetect != autoCall
-                    || this.keepSystemAudioOnSource != keepSys) {
+                    || this.keepSystemAudioOnSource != keepSys
+                    || this.syncFeedbackTripped) {
                 reconfig = true;
+            }
+            if (!this.micUplinkEnabled && mic) {
+                needMicKeepalive = true;
             }
             this.mediaMode = mMode;
             this.callMode = cMode;
@@ -225,10 +231,36 @@ public final class AudioEngine {
                     && (!running.get() || callActiveNow || effModeNow != MODE_REMOTE_ONLY || keepSys);
             stateLock.notifyAll();
         }
+        if (reconfig) {
+            stopActiveRecordQuietly();
+        }
+        if (needMicKeepalive && udpSocket != null) {
+            Thread ka = new Thread(this::sendSilenceKeepaliveUdp, "aud-mic-ka");
+            ka.setDaemon(true);
+            ka.start();
+        }
         if (shouldRestoreIfIdle) {
             restoreAuxiliarySourceStreams();
         }
         notifyStatusChanged();
+    }
+
+    public void setUnicastPort(int port) {
+        if (port > 0) {
+            this.udpDestPort = port;
+            if (udpSocket != null) {
+                Thread ka = new Thread(this::sendSilenceKeepaliveUdp, "aud-uni-ka");
+                ka.setDaemon(true);
+                ka.start();
+            }
+        }
+    }
+
+    private void stopActiveRecordQuietly() {
+        AudioRecord rec = activeRecord;
+        if (rec != null) {
+            try { rec.stop(); } catch (Throwable ignored) {}
+        }
     }
 
     public void setSyncDelayMs(int delayMs) {
@@ -266,6 +298,7 @@ public final class AudioEngine {
         restoreVoiceCallVolume();
         restoreAuxiliarySourceStreams();
         stopBtScoIfStarted();
+        releaseInjectorObjects();
         if (localAudioClient != null) {
             try { localAudioClient.close(); } catch (Throwable ignored) {}
         }
@@ -493,6 +526,9 @@ public final class AudioEngine {
             } else {
                 restoreVoiceCallVolume();
             }
+            if (effMode == MODE_SYNC_BOTH && setup.backend == BACKEND_REMOTE_SUBMIX) {
+                needLocalSpeakerLoopback = true;
+            }
         } else {
             restoreVoiceCallVolume();
             if (effMode == MODE_REMOTE_ONLY && !keepSystemAudioOnSource) {
@@ -541,7 +577,7 @@ public final class AudioEngine {
         }
 
         while (running.get() && configGeneration == genSnapshot) {
-            int readSamples = readExactShorts(setup.record, pcm, samplesPerBlock);
+            int readSamples = readExactShorts(setup.record, pcm, samplesPerBlock, genSnapshot);
             if (readSamples <= 0) {
                 break;
             }
@@ -592,7 +628,7 @@ public final class AudioEngine {
 
             // Handle local speaker sync playback on Android 11-12 if active
             if (syncTrack != null && !syncFeedbackTripped) {
-                if (lastPlayedRms > 1200.0 && rms > 26000.0 && rms > lastPlayedRms * 1.8) {
+                if (rms > 24000.0 && lastPlayedRms > 1200.0) {
                     feedbackHotFrames++;
                     if (feedbackHotFrames >= 18) {
                         syncFeedbackTripped = true;
@@ -630,9 +666,9 @@ public final class AudioEngine {
         }
     }
 
-    private int readExactShorts(AudioRecord rec, short[] dst, int targetShorts) {
+    private int readExactShorts(AudioRecord rec, short[] dst, int targetShorts, int genSnapshot) {
         int off = 0;
-        while (off < targetShorts && running.get()) {
+        while (off < targetShorts && running.get() && configGeneration == genSnapshot) {
             int n = rec.read(dst, off, targetShorts - off);
             if (n > 0) {
                 off += n;
@@ -642,7 +678,7 @@ public final class AudioEngine {
                 return off > 0 ? off : -1;
             }
         }
-        return off;
+        return (running.get() && configGeneration == genSnapshot) ? off : -1;
     }
 
     private CaptureSetup openBestCapture(int effMode, boolean callActive) {
@@ -781,9 +817,7 @@ public final class AudioEngine {
             policyBuilderCls.getMethod("addMix", mixCls).invoke(policyBuilder, mix);
             Object policy = policyBuilderCls.getMethod("build").invoke(policyBuilder);
 
-            Method regMethod = policyCls.getDeclaredMethod("registerAudioPolicyStatic", policyCls);
-            regMethod.setAccessible(true);
-            int res = (Integer) regMethod.invoke(null, policy);
+            int res = registerAudioPolicyCompat(policyCls, policy);
             if (res != 0) {
                 return null;
             }
@@ -883,20 +917,70 @@ public final class AudioEngine {
             policyBuilderCls.getMethod("addMix", mixCls).invoke(policyBuilder, mix);
             Object policy = policyBuilderCls.getMethod("build").invoke(policyBuilder);
 
-            Method regMethod = policyCls.getDeclaredMethod("registerAudioPolicyStatic", policyCls);
-            regMethod.setAccessible(true);
-            int res = (Integer) regMethod.invoke(null, policy);
+            int res = registerAudioPolicyCompat(policyCls, policy);
             if (res == 0) {
                 AudioTrack inj = (AudioTrack) policyCls.getMethod("createAudioTrackSource", mixCls).invoke(policy, mix);
                 if (inj != null && inj.getState() == AudioTrack.STATE_INITIALIZED) {
+                    activeInjectorPolicy = policy;
                     activeInjectorRate = 16000;
                     activeInjectorChannels = 1;
                     inj.play();
                     return inj;
                 }
+                unregisterAudioPolicyCompat(policy);
             }
         } catch (Throwable ignored) {}
         return null;
+    }
+
+    private int registerAudioPolicyCompat(Class<?> policyCls, Object policy) throws Exception {
+        try {
+            Method regStatic = AudioManager.class.getDeclaredMethod("registerAudioPolicyStatic", policyCls);
+            regStatic.setAccessible(true);
+            return (Integer) regStatic.invoke(null, policy);
+        } catch (Throwable ignored) {}
+        if (audioManager != null) {
+            try {
+                Method regInst = AudioManager.class.getMethod("registerAudioPolicy", policyCls);
+                return (Integer) regInst.invoke(audioManager, policy);
+            } catch (Throwable ignored) {}
+        }
+        return -1;
+    }
+
+    private void unregisterAudioPolicyCompat(Object pol) {
+        if (pol == null) return;
+        try {
+            Class<?> policyCls = Class.forName("android.media.audiopolicy.AudioPolicy");
+            if (audioManager != null) {
+                try {
+                    Method unregAsync = AudioManager.class.getDeclaredMethod("unregisterAudioPolicyAsync", policyCls);
+                    unregAsync.setAccessible(true);
+                    unregAsync.invoke(audioManager, pol);
+                    return;
+                } catch (Throwable ignored) {}
+                try {
+                    Method unregSync = AudioManager.class.getMethod("unregisterAudioPolicy", policyCls);
+                    unregSync.invoke(audioManager, pol);
+                    return;
+                } catch (Throwable ignored) {}
+            }
+            Method unregSelf = policyCls.getDeclaredMethod("unregisterAudioPolicyAsync");
+            unregSelf.setAccessible(true);
+            unregSelf.invoke(pol);
+        } catch (Throwable ignored) {}
+    }
+
+    private void releaseInjectorObjects() {
+        AudioTrack inj = activeInjectorTrack;
+        activeInjectorTrack = null;
+        if (inj != null) {
+            try { inj.stop(); } catch (Throwable ignored) {}
+            try { inj.release(); } catch (Throwable ignored) {}
+        }
+        Object injPol = activeInjectorPolicy;
+        activeInjectorPolicy = null;
+        unregisterAudioPolicyCompat(injPol);
     }
 
     private void teardownCaptureObjects() {
@@ -917,14 +1001,7 @@ public final class AudioEngine {
 
             Object pol = activeAudioPolicy;
             activeAudioPolicy = null;
-            if (pol != null) {
-                try {
-                    Class<?> policyCls = Class.forName("android.media.audiopolicy.AudioPolicy");
-                    Method unreg = policyCls.getDeclaredMethod("unregisterAudioPolicyAsync");
-                    unreg.setAccessible(true);
-                    unreg.invoke(pol);
-                } catch (Throwable ignored) {}
-            }
+            unregisterAudioPolicyCompat(pol);
         }
     }
 
@@ -1050,32 +1127,39 @@ public final class AudioEngine {
     }
 
     private void runLocalAcceptAndRxLoop() {
-        try {
-            localAudioClient = localAudioServer.accept();
-            localAudioOut = new DataOutputStream(new BufferedOutputStream(localAudioClient.getOutputStream(), 16 * 1024));
-            DataInputStream in = new DataInputStream(new BufferedInputStream(localAudioClient.getInputStream(), 16 * 1024));
-            byte[] hdr = new byte[HEADER_SIZE];
-            byte[] payload = new byte[4096];
-            short[] pcmScratch = new short[2048];
-            while (running.get()) {
-                in.readFully(hdr);
-                int magic = readIntBE(hdr, 0);
-                if (magic != MAGIC_AUDU) break;
-                int codec = hdr[12] & 0xFF;
-                int ch = Math.max(1, Math.min(2, hdr[13] & 0xFF));
-                int plen = ((hdr[16] & 0xFF) << 8) | (hdr[17] & 0xFF);
-                if (plen > payload.length) {
-                    payload = new byte[plen];
+        while (running.get() && localAudioServer != null) {
+            try {
+                localAudioClient = localAudioServer.accept();
+                localAudioOut = new DataOutputStream(new BufferedOutputStream(localAudioClient.getOutputStream(), 16 * 1024));
+                DataInputStream in = new DataInputStream(new BufferedInputStream(localAudioClient.getInputStream(), 16 * 1024));
+                byte[] hdr = new byte[HEADER_SIZE];
+                byte[] payload = new byte[4096];
+                short[] pcmScratch = new short[2048];
+                while (running.get()) {
+                    in.readFully(hdr);
+                    int magic = readIntBE(hdr, 0);
+                    if (magic != MAGIC_AUDU) break;
+                    int codec = hdr[12] & 0xFF;
+                    int ch = Math.max(1, Math.min(2, hdr[13] & 0xFF));
+                    int plen = ((hdr[16] & 0xFF) << 8) | (hdr[17] & 0xFF);
+                    if (plen > payload.length) {
+                        payload = new byte[plen];
+                    }
+                    if (plen > 0) {
+                        in.readFully(payload, 0, plen);
+                    }
+                    handleIncomingUplink(codec, ch, payload, plen, pcmScratch);
                 }
-                if (plen > 0) {
-                    in.readFully(payload, 0, plen);
+            } catch (EOFException ignored) {
+            } catch (Throwable ignored) {
+            } finally {
+                localAudioOut = null;
+                LocalSocket c = localAudioClient;
+                localAudioClient = null;
+                if (c != null) {
+                    try { c.close(); } catch (Throwable ignored) {}
                 }
-                handleIncomingUplink(codec, ch, payload, plen, pcmScratch);
             }
-        } catch (EOFException ignored) {
-        } catch (Throwable ignored) {
-        } finally {
-            localAudioOut = null;
         }
     }
 

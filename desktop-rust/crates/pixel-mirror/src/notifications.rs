@@ -251,13 +251,29 @@ pub fn open_url(url: &str) -> bool {
         }
         #[cfg(target_os = "windows")]
         {
-            let _ = Command::new("cmd")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args(["/C", "start", "", &safe])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ShellExecuteW(
+                    hwnd: *mut core::ffi::c_void,
+                    lp_operation: *const u16,
+                    lp_file: *const u16,
+                    lp_parameters: *const u16,
+                    lp_directory: *const u16,
+                    n_show_cmd: i32,
+                ) -> isize;
+            }
+            let op: Vec<u16> = "open\0".encode_utf16().collect();
+            let target: Vec<u16> = safe.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let _ = ShellExecuteW(
+                    core::ptr::null_mut(),
+                    op.as_ptr(),
+                    target.as_ptr(),
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    1,
+                );
+            }
         }
     });
     true

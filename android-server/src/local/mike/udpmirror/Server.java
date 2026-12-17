@@ -76,6 +76,7 @@ public final class Server {
     private static final int CMD_COMMIT_TEXT = 30;
     private static final int CMD_WAKE_UNLOCK = 31;
     private static final int CMD_TYPE_SECRET = 32;
+    private static final int CMD_SET_BITRATE = 33;
 
     private static final int DEFAULT_MCAST_GROUP_BE = 0xEFFF2A01; // 239.255.42.1
     private static final int DEFAULT_MCAST_VIDEO_PORT = 5600;
@@ -234,7 +235,7 @@ public final class Server {
         }
 
         if (initOrientMode >= 0) {
-            SurfaceControlCompat.applyOrientationMode(initOrientMode, initOrientIgnore);
+            SurfaceControlCompat.applyOrientationMode(initOrientMode, initOrientIgnore, true);
         }
 
         final InetAddress macAddr = (!localVideoStreamMode || audioUdpPort > 0) && !"local".equalsIgnoreCase(macIp)
@@ -433,15 +434,20 @@ public final class Server {
     }
 
     private static void runLocalVideoAcceptLoop(LocalServerSocket vidServer) {
-        LocalSocket sock = null;
-        try {
-            sock = vidServer.accept();
-            try { sock.setSendBufferSize(2 * 1024 * 1024); } catch (Throwable ignored) {}
-            activeLocalVideoOut = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream(), 128 * 1024));
-            requestSyncFrameNow();
-        } catch (IOException io) {
-            if (running.get()) {
-                System.err.println("Local video accept ended: " + io.getMessage());
+        while (running.get() && vidServer != null) {
+            LocalSocket sock = null;
+            try {
+                sock = vidServer.accept();
+                try { sock.setSendBufferSize(2 * 1024 * 1024); } catch (Throwable ignored) {}
+                activeLocalVideoOut = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream(), 128 * 1024));
+                requestSyncFrameNow();
+            } catch (IOException io) {
+                if (running.get()) {
+                    System.err.println("Local video accept ended: " + io.getMessage());
+                }
+                if (sock != null) {
+                    try { sock.close(); } catch (Throwable ignored) {}
+                }
             }
         }
     }
@@ -587,7 +593,7 @@ public final class Server {
                 dispH.set(info.height);
                 dispRot.set(info.rotation);
                 dispLayerStack.set(info.layerStack);
-                if (info.width != oldW || info.height != oldH) {
+                if (info.width != oldW || info.height != oldH || info.rotation != oldRot) {
                     reconfigNeeded.set(true);
                 }
                 if (info.rotation != oldRot) {
@@ -847,11 +853,33 @@ public final class Server {
                 case CMD_SET_MULTICAST:
                     if (!localVideoModeFlag.get()) {
                         int g = (p2 != 0) ? p2 : DEFAULT_MCAST_GROUP_BE;
-                        int vp = (p3 & 0xFFFF) != 0 ? (p3 & 0xFFFF) : DEFAULT_MCAST_VIDEO_PORT;
-                        int ap = ((p3 >>> 16) & 0xFFFF) != 0 ? ((p3 >>> 16) & 0xFFFF) : DEFAULT_MCAST_AUDIO_PORT;
-                        applyMulticastConfig(p1 != 0, g, vp, ap);
+                        int vp = (p3 & 0xFFFF);
+                        int ap = ((p3 >>> 16) & 0xFFFF);
+                        if (p1 == 0) {
+                            if (activePacketizer != null && vp > 0) {
+                                activePacketizer.setUnicastPort(vp);
+                            }
+                            if (activeAudioEngine != null && ap > 0) {
+                                activeAudioEngine.setUnicastPort(ap);
+                            }
+                        }
+                        applyMulticastConfig(
+                                p1 != 0,
+                                g,
+                                vp != 0 ? vp : DEFAULT_MCAST_VIDEO_PORT,
+                                ap != 0 ? ap : DEFAULT_MCAST_AUDIO_PORT
+                        );
                     }
                     break;
+                case CMD_SET_BITRATE: {
+                    int clamped = Math.max(500_000, Math.min(50_000_000, p1));
+                    applyVideoBitrateNow(clamped);
+                    if (activePacketizer != null) {
+                        activePacketizer.setPacingBitrateBps(clamped);
+                    }
+                    pushTransportStatsNow();
+                    break;
+                }
                 case CMD_INJECT_LOCATION:
                     relayAgentGps(p1, p2, p3);
                     break;
@@ -1287,7 +1315,31 @@ public final class Server {
             SurfaceControlCompat.VirtualDisplayHandle virtualDisplay = null;
 
             try {
-                configureVideoCodec(codec, vidW, vidH, currentBitrateBps.get(), fps);
+                int configuredW = vidW;
+                int configuredH = vidH;
+                Throwable lastCfgErr = null;
+                int[] fallbackMaxSizes = (maxSize > 0)
+                        ? new int[]{maxSize, Math.min(maxSize, 1600), 1280}
+                        : new int[]{0, 1920, 1600, 1280};
+                boolean configured = false;
+                for (int candMax : fallbackMaxSizes) {
+                    int[] candSz = computeAlignedVideoSize(info.width, info.height, candMax);
+                    try {
+                        codec.reset();
+                        configureVideoCodec(codec, candSz[0], candSz[1], currentBitrateBps.get(), fps);
+                        configuredW = candSz[0];
+                        configuredH = candSz[1];
+                        configured = true;
+                        break;
+                    } catch (Throwable t) {
+                        lastCfgErr = t;
+                    }
+                }
+                if (!configured) {
+                    throw (lastCfgErr instanceof Exception) ? (Exception) lastCfgErr : new RuntimeException(lastCfgErr);
+                }
+                vidW = configuredW;
+                vidH = configuredH;
                 inputSurface = codec.createInputSurface();
                 codec.start();
                 synchronized (codecLock) {
@@ -1424,7 +1476,9 @@ public final class Server {
             try {
                 codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                 return;
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+                try { codec.reset(); } catch (Throwable ignored2) {}
+            }
         }
 
         codec.configure(buildBaseVideoFormat(w, h, bitrateBps, fps), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);

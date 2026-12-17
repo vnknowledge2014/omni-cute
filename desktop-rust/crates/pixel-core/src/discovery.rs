@@ -41,7 +41,7 @@ pub struct StreamPrefs {
     pub gpu_preference: String,
     #[serde(default = "default_connection_mode")]
     pub connection_mode: String,
-    #[serde(default)]
+    #[serde(default = "default_media_audio_mode")]
     pub media_audio_mode: u8,
     #[serde(default)]
     pub call_audio_mode: u8,
@@ -53,7 +53,7 @@ pub struct StreamPrefs {
     pub prefer_bt_hfp: bool,
     #[serde(default)]
     pub orientation_mode: u8,
-    #[serde(default)]
+    #[serde(default = "default_orient_true")]
     pub force_ignore_app_orient: bool,
     #[serde(default)]
     pub remote_local_rot: u8,
@@ -110,6 +110,12 @@ fn default_multicast_video_port() -> u16 {
 fn default_multicast_audio_port() -> u16 {
     crate::video::DEFAULT_MULTICAST_AUDIO_PORT
 }
+fn default_media_audio_mode() -> u8 {
+    2
+}
+fn default_orient_true() -> bool {
+    true
+}
 
 impl Default for StreamPrefs {
     fn default() -> Self {
@@ -127,7 +133,7 @@ impl Default for StreamPrefs {
             mic_uplink_enabled: false,
             prefer_bt_hfp: false,
             orientation_mode: 0,
-            force_ignore_app_orient: false,
+            force_ignore_app_orient: true,
             remote_local_rot: 0,
             use_scrcpy_fallback: false,
             adaptive_bitrate: true,
@@ -893,6 +899,8 @@ mod tests {
         assert!(prefs.auto_copy_otp);
         assert!(!prefs.auto_open_handoff_url);
         assert!(prefs.native_notifications);
+        assert_eq!(prefs.media_audio_mode, 2);
+        assert!(prefs.force_ignore_app_orient);
     }
 
     #[test]

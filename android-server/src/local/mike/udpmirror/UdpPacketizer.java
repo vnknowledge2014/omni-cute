@@ -50,7 +50,7 @@ public final class UdpPacketizer {
 
     private final DatagramSocket unicastSocket;
     private final InetAddress unicastAddr;
-    private final int unicastPort;
+    private volatile int unicastPort;
 
     private volatile MulticastSocket multicastSocket = null;
     private volatile InetAddress multicastAddr = null;
@@ -82,6 +82,13 @@ public final class UdpPacketizer {
         this.unicastAddr = destAddr;
         this.unicastPort = destPort;
         this.reusablePkt = new DatagramPacket(packetBuf, HEADER_SIZE, destAddr, destPort);
+    }
+
+    public synchronized void setUnicastPort(int port) {
+        if (port > 0) {
+            this.unicastPort = port;
+            this.reusablePkt.setPort(port);
+        }
     }
 
     public void setFecProfile(int level) {

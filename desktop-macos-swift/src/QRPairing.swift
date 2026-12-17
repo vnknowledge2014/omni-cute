@@ -93,8 +93,22 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
     private var refreshButton: NSButton!
     private var manualButton: NSButton!
     private var closeButton: NSButton!
-    private var pollingActive = true
+    private let pollLock = NSLock()
+    private var _pollingActive = true
     private var completed = false
+
+    private func isPollingActive() -> Bool {
+        pollLock.lock()
+        let v = _pollingActive
+        pollLock.unlock()
+        return v
+    }
+
+    private func setPollingActive(_ active: Bool) {
+        pollLock.lock()
+        _pollingActive = active
+        pollLock.unlock()
+    }
 
     var onPairedSuccess: ((String, String) -> Void)?
     var onCancelled: (() -> Void)?
@@ -113,12 +127,12 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
     }
 
     func close() {
-        pollingActive = false
+        setPollingActive(false)
         window.close()
     }
 
     func windowWillClose(_ notification: Notification) {
-        pollingActive = false
+        setPollingActive(false)
         if !completed {
             onCancelled?()
         }
@@ -273,7 +287,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
     private func startPolling() {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = runCommand(adbPath, ["start-server"])
-            while let self, self.pollingActive {
+            while let self, self.isPollingActive() {
                 let snap = self.state.snapshot()
                 if !snap.busy {
                     var matchedAddr: String?
@@ -329,7 +343,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.completed = true
-                self.pollingActive = false
+                self.setPollingActive(false)
                 let cb = self.onPairedSuccess
                 self.window.close()
                 cb?(conn.serial, conn.target)
@@ -363,12 +377,19 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
                 }
             }
             if foundAddr.isEmpty {
+                var fallbackEntry: BonjourAdbTlsEntry?
                 for entry in discoverBonjourAdbTls() {
-                    if pairedIP.isEmpty || entry.host == pairedIP || checkTCPOpen(host: entry.host, port: entry.port, timeoutMs: 200) {
+                    if pairedIP.isEmpty || entry.host == pairedIP {
                         foundAddr = entry.target
                         foundSerialFromMDNS = entry.serial
                         break
+                    } else if fallbackEntry == nil {
+                        fallbackEntry = entry
                     }
+                }
+                if foundAddr.isEmpty, Date().addingTimeInterval(0.6) >= deadline, let fb = fallbackEntry {
+                    foundAddr = fb.target
+                    foundSerialFromMDNS = fb.serial
                 }
             }
             if !foundAddr.isEmpty { break }
@@ -447,6 +468,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
         guard let code = parts.first, !code.isEmpty else { return }
 
         setStatus("Đang ghép nối bằng mã 6 số...", color: .labelColor, spinning: true)
+        setPollingActive(false)
         manualButton.isEnabled = false
         refreshButton.isEnabled = false
 
@@ -473,7 +495,9 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
                     if discoveredIP.isEmpty {
                         discoveredIP = self.store.load().devices.first?.lastIP ?? ""
                     }
-                    if !discoveredIP.isEmpty {
+                    if !discoveredIP.isEmpty, let portNum = Int(second), portNum > 0 {
+                        pairAddr = formatAdbTarget(host: discoveredIP, port: portNum)
+                    } else if !discoveredIP.isEmpty {
                         pairAddr = "\(discoveredIP):\(second)"
                     }
                 }
@@ -509,7 +533,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
                     self.manualButton.isEnabled = true
                     self.refreshButton.isEnabled = true
                     self.completed = true
-                    self.pollingActive = false
+                    self.setPollingActive(false)
                     let cb = self.onPairedSuccess
                     self.window.close()
                     cb?(conn.serial, conn.target)
@@ -520,13 +544,17 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
                     self.refreshButton.isEnabled = true
                     let msg = pairRes.output.isEmpty ? "Mã lỗi \(pairRes.status)" : pairRes.output
                     self.setStatus("Ghép nối thất bại: \(msg)", color: .systemRed, spinning: false)
+                    if !self.completed && self.window.isVisible {
+                        self.setPollingActive(true)
+                        self.startPolling()
+                    }
                 }
             }
         }
     }
 
     @objc private func onCloseClicked() {
-        pollingActive = false
+        setPollingActive(false)
         window.close()
     }
 }

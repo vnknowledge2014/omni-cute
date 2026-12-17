@@ -39,6 +39,26 @@ fn scan_drm_render_nodes() -> Vec<DrmRenderNode> {
 }
 
 #[repr(C)]
+struct GstMeta {
+    flags: c_uint,
+    info: *const c_void,
+}
+
+#[repr(C)]
+struct GstVideoMeta {
+    meta: GstMeta,
+    buffer: *mut c_void,
+    flags: c_int,
+    format: c_int,
+    id: c_uint,
+    width: c_uint,
+    height: c_uint,
+    n_planes: c_uint,
+    offset: [usize; 4],
+    stride: [c_int; 4],
+}
+
+#[repr(C)]
 struct GstMapInfo {
     memory: *mut c_void,
     flags: c_int,
@@ -70,11 +90,14 @@ type FnGstCapsGetStructure = unsafe extern "C" fn(*mut c_void, c_uint) -> *mut c
 type FnGstStructureGetInt = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_int) -> c_int;
 type FnGstAppSrcPushBuffer = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
 type FnGstAppSinkTryPullSample = unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void;
+type FnGstBufferGetMeta = unsafe extern "C" fn(*mut c_void, usize) -> *const GstVideoMeta;
+type FnGstVideoMetaApiGetType = unsafe extern "C" fn() -> usize;
 type FnGMalloc = unsafe extern "C" fn(c_ulong) -> *mut c_void;
 
 pub struct LinuxHwDecoder {
     _gst_lib: Library,
     _gst_app_lib: Library,
+    _gst_video_lib: Option<Library>,
     pipeline: *mut c_void,
     appsrc: *mut c_void,
     appsink: *mut c_void,
@@ -92,6 +115,8 @@ pub struct LinuxHwDecoder {
     fn_struct_get_int: FnGstStructureGetInt,
     fn_buf_map: FnGstBufferMap,
     fn_buf_unmap: FnGstBufferUnmap,
+    fn_buf_get_meta: Option<FnGstBufferGetMeta>,
+    video_meta_api: usize,
 }
 
 unsafe impl Send for LinuxHwDecoder {}
@@ -105,6 +130,11 @@ impl LinuxHwDecoder {
                 .map_err(|e| format!("libgstreamer-1.0.so.0 unavailable: {e}"))?;
             let gst_app_lib = Library::new("libgstapp-1.0.so.0")
                 .map_err(|e| format!("libgstapp-1.0.so.0 unavailable: {e}"))?;
+            let gst_video_lib = Library::new("libgstvideo-1.0.so.0").ok();
+            let fn_buf_get_meta: Option<FnGstBufferGetMeta> = gst_lib
+                .get::<FnGstBufferGetMeta>(b"gst_buffer_get_meta\0")
+                .ok()
+                .map(|sym| *sym);
 
             let fn_init: Symbol<FnGstInit> = gst_lib.get(b"gst_init\0").map_err(|e| e.to_string())?;
             let fn_parse: Symbol<FnGstParseLaunch> = gst_lib.get(b"gst_parse_launch\0").map_err(|e| e.to_string())?;
@@ -135,6 +165,14 @@ impl LinuxHwDecoder {
 
             let _unused: Option<Symbol<FnGstBufferUnref>> = gst_lib.get(b"gst_mini_object_unref\0").ok();
             fn_init(ptr::null_mut(), ptr::null_mut());
+            let video_meta_api: usize = gst_video_lib
+                .as_ref()
+                .and_then(|lib| unsafe {
+                    lib.get::<FnGstVideoMetaApiGetType>(b"gst_video_meta_api_get_type\0")
+                        .ok()
+                })
+                .map(|sym| unsafe { (*sym)() })
+                .unwrap_or(0);
 
             let mut candidates: Vec<(String, String)> = Vec::new();
             let discrete_va = nodes.iter().find(|n| n.vendor_id == 0x1002 || n.vendor_id == 0x10de);
@@ -222,6 +260,7 @@ impl LinuxHwDecoder {
             Ok(Self {
                 _gst_lib: gst_lib,
                 _gst_app_lib: gst_app_lib,
+                _gst_video_lib: gst_video_lib,
                 pipeline,
                 appsrc,
                 appsink,
@@ -239,6 +278,8 @@ impl LinuxHwDecoder {
                 fn_struct_get_int,
                 fn_buf_map,
                 fn_buf_unmap,
+                fn_buf_get_meta,
+                video_meta_api,
             })
         }
     }
@@ -288,19 +329,46 @@ impl LinuxHwDecoder {
                 if (self.fn_buf_map)(buf, &mut map, GST_MAP_READ) != 0 && !map.data.is_null() {
                     let wu = w as usize;
                     let hu = h as usize;
-                    let y_len = wu * hu;
                     let cw = (wu + 1) / 2;
                     let ch = (hu + 1) / 2;
-                    let uv_len = cw * 2 * ch;
-                    if map.size >= y_len + uv_len {
+                    let mut y_off = 0usize;
+                    let mut y_stride = wu;
+                    let mut uv_off = wu * hu;
+                    let mut uv_stride = cw * 2;
+                    if self.video_meta_api != 0 {
+                        if let Some(get_meta) = self.fn_buf_get_meta {
+                            let vmeta = get_meta(buf, self.video_meta_api);
+                            if !vmeta.is_null() && (*vmeta).n_planes >= 2 {
+                                let s0 = (*vmeta).stride[0];
+                                let s1 = (*vmeta).stride[1];
+                                let o0 = (*vmeta).offset[0];
+                                let o1 = (*vmeta).offset[1];
+                                if s0 >= w && s1 >= (cw * 2) as c_int {
+                                    let ys = s0 as usize;
+                                    let uvs = s1 as usize;
+                                    let y_end = o0.saturating_add(ys.saturating_mul(hu));
+                                    let uv_end = o1.saturating_add(uvs.saturating_mul(ch));
+                                    if y_end <= map.size && uv_end <= map.size {
+                                        y_off = o0;
+                                        y_stride = ys;
+                                        uv_off = o1;
+                                        uv_stride = uvs;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let y_need = y_off.saturating_add(y_stride.saturating_mul(hu));
+                    let uv_need = uv_off.saturating_add(uv_stride.saturating_mul(ch));
+                    if y_need <= map.size && uv_need <= map.size {
                         let raw = std::slice::from_raw_parts(map.data, map.size);
                         out.width = wu;
                         out.height = hu;
                         out.format = PixelFormat::Nv12;
                         out.full_range = false;
                         out.v_plane.clear();
-                        copy_plane_tight(&raw[..y_len], wu, wu, hu, &mut out.y_plane);
-                        copy_plane_tight(&raw[y_len..y_len + uv_len], cw * 2, cw * 2, ch, &mut out.uv_plane);
+                        copy_plane_tight(&raw[y_off..], y_stride, wu, hu, &mut out.y_plane);
+                        copy_plane_tight(&raw[uv_off..], uv_stride, cw * 2, ch, &mut out.uv_plane);
                         got = true;
                     }
                     (self.fn_buf_unmap)(buf, &mut map);

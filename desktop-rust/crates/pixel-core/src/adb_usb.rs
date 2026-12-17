@@ -423,13 +423,12 @@ impl AdbHostClient {
     }
 
     pub fn install_apk(&self, apk_bytes: &[u8]) -> io::Result<String> {
-        self.push_file_sync(
-            apk_bytes,
-            "/data/local/tmp/pixel_mirror_install.apk",
-            0o644,
-        )?;
+        static APK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = APK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let remote = format!("/data/local/tmp/pixel_mirror_install_{id}.apk");
+        self.push_file_sync(apk_bytes, &remote, 0o644)?;
         self.exec_shell(
-            "pm install -r /data/local/tmp/pixel_mirror_install.apk; rm -f /data/local/tmp/pixel_mirror_install.apk",
+            &format!("pm install -r '{remote}'; rm -f '{remote}'"),
             Duration::from_secs(60),
         )
     }

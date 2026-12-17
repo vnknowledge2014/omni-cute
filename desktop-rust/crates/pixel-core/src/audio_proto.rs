@@ -512,7 +512,9 @@ pub trait AudioListener: Send + Sync {
 
 pub struct UdpAudioReceiver {
     pub local_port: u16,
+    is_multicast: bool,
     socket: Arc<UdpSocket>,
+    uplink_socket: Mutex<Option<UdpSocket>>,
     peer_addr: Arc<Mutex<Option<SocketAddr>>>,
     running: Arc<AtomicBool>,
     listener: Option<Arc<dyn AudioListener>>,
@@ -544,7 +546,9 @@ impl UdpAudioReceiver {
         let local_port = std_sock.local_addr().map(|a| a.port()).unwrap_or(port);
         Ok(Self {
             local_port,
+            is_multicast: false,
             socket: Arc::new(std_sock),
+            uplink_socket: Mutex::new(None),
             peer_addr: Arc::new(Mutex::new(None)),
             running: Arc::new(AtomicBool::new(false)),
             listener: Some(listener),
@@ -568,7 +572,9 @@ impl UdpAudioReceiver {
         let local_port = std_sock.local_addr().map(|a| a.port()).unwrap_or(port);
         Ok(Self {
             local_port,
+            is_multicast: true,
             socket: Arc::new(std_sock),
+            uplink_socket: Mutex::new(None),
             peer_addr: Arc::new(Mutex::new(None)),
             running: Arc::new(AtomicBool::new(false)),
             listener: Some(listener),
@@ -578,6 +584,23 @@ impl UdpAudioReceiver {
 
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         *self.peer_addr.lock().unwrap()
+    }
+
+    pub fn copy_peer_addr_from(&self, other: &UdpAudioReceiver) {
+        if let Some(addr) = other.peer_addr() {
+            let mut slot = self.peer_addr.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(addr);
+            }
+            if self.is_multicast {
+                let mut u = self.uplink_socket.lock().unwrap();
+                if u.is_none() {
+                    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                        *u = Some(sock);
+                    }
+                }
+            }
+        }
     }
 
     pub fn start(&mut self) {
@@ -590,6 +613,7 @@ impl UdpAudioReceiver {
         let sock = Arc::clone(&self.socket);
         let peer_slot = Arc::clone(&self.peer_addr);
         let running = Arc::clone(&self.running);
+        let is_multicast = self.is_multicast;
 
         if let Ok(jh) = std::thread::Builder::new()
             .name("udp-audio-rx".into())
@@ -603,7 +627,7 @@ impl UdpAudioReceiver {
                                 if hdr.magic != MAGIC_AUDS {
                                     continue;
                                 }
-                                {
+                                if !is_multicast {
                                     let mut p = peer_slot.lock().unwrap();
                                     if *p != Some(src) {
                                         *p = Some(src);
@@ -650,6 +674,17 @@ impl UdpAudioReceiver {
             return Ok(());
         };
         let pkt = build_uplink_packet(seq, pts_ms, pcm_i16, sample_rate, channels, use_adpcm);
+        if self.is_multicast {
+            let mut u = self.uplink_socket.lock().unwrap();
+            if u.is_none() {
+                if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                    *u = Some(sock);
+                }
+            }
+            if let Some(ref sock) = *u {
+                return sock.send_to(&pkt, addr).map(|_| ());
+            }
+        }
         self.socket.send_to(&pkt, addr).map(|_| ())
     }
 

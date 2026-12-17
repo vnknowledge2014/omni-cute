@@ -16,6 +16,7 @@ final class VMFileExplorerController: NSWindowController {
     private let adbTarget: String
     private var currentDir = "/sdcard/Download"
     private var entries: [VMRemoteEntry] = []
+    private var loadGeneration: Int = 0
 
     private var pathLabel: NSTextField!
     private var statusLabel: NSTextField!
@@ -152,6 +153,8 @@ final class VMFileExplorerController: NSWindowController {
         currentDir = dir
         pathLabel.stringValue = dir
         statusLabel.stringValue = "Đang tải danh sách \(dir)..."
+        loadGeneration &+= 1
+        let expectedGen = loadGeneration
         let target = adbTarget
         let escaped = dir.replacingOccurrences(of: "'", with: "'\\''")
 
@@ -175,7 +178,7 @@ final class VMFileExplorerController: NSWindowController {
                 }
             }
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.loadGeneration == expectedGen else { return }
                 self.entries = items
                 self.renderEntries()
                 self.statusLabel.stringValue = res.status == 0
@@ -265,7 +268,7 @@ final class VMFileExplorerController: NSWindowController {
         let remote = currentDir.hasSuffix("/") ? "\(currentDir)\(ent.name)" : "\(currentDir)/\(ent.name)"
         let dlDir = ContinuityPeer.defaultDownloadDir()
         try? FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
-        let localURL = dlDir.appendingPathComponent(ContinuityPeer.sanitizeFilename(ent.name))
+        let localURL = ContinuityPeer.uniqueTargetURL(dir: dlDir, filename: ContinuityPeer.sanitizeFilename(ent.name))
         let target = adbTarget
         statusLabel.stringValue = "Đang tải \(ent.name)..."
 
@@ -297,17 +300,28 @@ final class VMFileExplorerController: NSWindowController {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var ok = 0
+            var lastErr = ""
             for url in urls {
                 let isApk = url.pathExtension.lowercased() == "apk"
                 let args = isApk
                     ? ["-s", target, "install", "-r", url.path]
                     : ["-s", target, "push", url.path, "\(dstDir)/\(ContinuityPeer.sanitizeFilename(url.lastPathComponent))"]
                 let r = runCommand(adbPath, args)
-                if r.status == 0 { ok += 1 }
+                if r.status == 0 {
+                    ok += 1
+                } else {
+                    lastErr = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
             }
             DispatchQueue.main.async {
-                self?.statusLabel.stringValue = "Hoàn tất \(ok)/\(urls.count) tệp"
-                self?.loadDir(dstDir)
+                guard let self else { return }
+                if ok == urls.count {
+                    self.statusLabel.stringValue = "Hoàn tất \(ok)/\(urls.count) tệp"
+                } else {
+                    let tail = lastErr.split(whereSeparator: \.isNewline).last.map(String.init) ?? lastErr
+                    self.statusLabel.stringValue = "Hoàn tất \(ok)/\(urls.count) tệp • Lỗi: \(tail)"
+                }
+                self.loadDir(dstDir)
             }
         }
     }
@@ -318,10 +332,10 @@ struct VMTransferError: Error {
 
     static func captureVMScreenshot(adbTarget: String, completion: @escaping (Result<URL, VMTransferError>) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let remoteTmp = "/data/local/tmp/mac_shot_\(getpid()).png"
+            let remoteTmp = "/data/local/tmp/mac_shot_\(UUID().uuidString).png"
             let dlDir = ContinuityPeer.defaultDownloadDir()
             try? FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
-            let localURL = dlDir.appendingPathComponent("omnishot_\(Int(Date().timeIntervalSince1970)).png")
+            let localURL = ContinuityPeer.uniqueTargetURL(dir: dlDir, filename: "omnishot_\(Int(Date().timeIntervalSince1970)).png")
 
             let cap = runCommand(adbPath, ["-s", adbTarget, "shell", "screencap -p '\(remoteTmp)'"])
             guard cap.status == 0 else {

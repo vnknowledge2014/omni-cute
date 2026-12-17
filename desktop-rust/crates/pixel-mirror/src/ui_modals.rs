@@ -83,6 +83,7 @@ fn render_notif_card_graphite(
     copy_otp_val: &mut Option<String>,
     open_notif: &mut Option<NotificationPayload>,
     dismiss_key: &mut Option<String>,
+    dismiss_no_key: &mut bool,
     reply_submit: &mut Option<(String, String)>,
 ) {
     let dev = if n.payload.from_name.is_empty() {
@@ -153,6 +154,7 @@ fn render_notif_card_graphite(
                     {
                         if n.payload.notif_key.is_empty() {
                             n.banner_dismissed = true;
+                            *dismiss_no_key = true;
                         } else {
                             *dismiss_key = Some(n.payload.notif_key.clone());
                         }
@@ -240,11 +242,13 @@ impl PixelMirrorApp {
             let mut sync_delay_dirty = false;
             let mut mic_toggle_dirty = false;
             let mut orient_dirty = false;
+            let mut bitrate_dirty = false;
             let mut abr_dirty = false;
             let mut action_toggle_mcast: Option<bool> = None;
             let mut exit_mirror = false;
 
             let mut action_push_pick = false;
+            let mut action_apk_pick = false;
             let mut action_screenshot = false;
             let mut action_send_clip_img = false;
             let mut action_load_apps = false;
@@ -558,6 +562,12 @@ impl PixelMirrorApp {
                                                     let sel = self.prefs.orientation_mode as i32 == mode_i;
                                                     if icons::macos_text_button(ui, lbl, 24.0, 11.5, sel, ui.available_width()).clicked() {
                                                         self.prefs.orientation_mode = mode_i as u8;
+                                                        if mode_i != ORIENT_INDEPENDENT_REMOTE {
+                                                            self.prefs.remote_local_rot = 0;
+                                                        }
+                                                        if mode_i != ORIENT_FOLLOW_SOURCE && mode_i != ORIENT_INDEPENDENT_REMOTE {
+                                                            self.prefs.force_ignore_app_orient = true;
+                                                        }
                                                         prefs_dirty = true;
                                                         orient_dirty = true;
                                                     }
@@ -739,6 +749,7 @@ impl PixelMirrorApp {
                                                             if draw_compact_pill(ui, self.prefs.bitrate_bps == bps, lbl) {
                                                                 self.prefs.bitrate_bps = bps;
                                                                 prefs_dirty = true;
+                                                                bitrate_dirty = true;
                                                             }
                                                         }
                                                     });
@@ -1116,7 +1127,7 @@ impl PixelMirrorApp {
                                                 if icons::icon_small_button(ui, Icon::Upload, ACCENT_GREEN, "Cài APK")
                                                     .clicked()
                                                 {
-                                                    action_push_pick = true;
+                                                    action_apk_pick = true;
                                                 }
                                                 if icons::icon_only_button(ui, Icon::RefreshCw, TEXT_PRIMARY, 22.0, false, "Tải lại")
                                                     .clicked()
@@ -1263,6 +1274,13 @@ impl PixelMirrorApp {
                     }
                 }
             }
+            if bitrate_dirty {
+                if let Some(m) = &self.active {
+                    if let Some(cc) = &m.ctrl {
+                        cc.send_set_bitrate(self.prefs.bitrate_bps);
+                    }
+                }
+            }
             if let Some(enable) = action_toggle_mcast {
                 self.toggle_session_multicast(enable);
             }
@@ -1275,6 +1293,16 @@ impl PixelMirrorApp {
                 .unwrap_or_else(|| "/sdcard/Download".to_string());
             if action_push_pick {
                 if let (Some(adb), Some(path)) = (adb_handle.clone(), rfd::FileDialog::new().pick_file()) {
+                    self.push_or_install_path_async(adb, path, dir_now.clone());
+                }
+            }
+            if action_apk_pick {
+                if let (Some(adb), Some(path)) = (
+                    adb_handle.clone(),
+                    rfd::FileDialog::new()
+                        .add_filter("Android APK", &["apk"])
+                        .pick_file(),
+                ) {
                     self.push_or_install_path_async(adb, path, dir_now);
                 }
             }
@@ -1300,18 +1328,41 @@ impl PixelMirrorApp {
             }
             if let Some(pkg) = action_launch_pkg {
                 if let Some(adb) = adb_handle.clone() {
+                    let ev = Arc::clone(&self.events);
+                    let ctx_c = ctx.clone();
                     std::thread::spawn(move || {
-                        let _ = adb.exec_shell(
+                        let msg = match adb.exec_shell(
                             &format!("monkey -p '{pkg}' -c android.intent.category.LAUNCHER 1"),
                             Duration::from_secs(4),
-                        );
+                        ) {
+                            Ok(out) => {
+                                let trimmed = out.trim();
+                                if trimmed.contains("No activities found")
+                                    || trimmed.to_ascii_lowercase().contains("error")
+                                {
+                                    format!("Không mở được {pkg}: {trimmed}")
+                                } else {
+                                    format!("Đã mở {pkg}")
+                                }
+                            }
+                            Err(e) => format!("Lỗi mở {pkg}: {e}"),
+                        };
+                        ev.lock().unwrap().push_back(UiEvent::Status(msg));
+                        ctx_c.request_repaint();
                     });
                 }
             }
             if let Some(pkg) = action_stop_pkg {
                 if let Some(adb) = adb_handle.clone() {
+                    let ev = Arc::clone(&self.events);
+                    let ctx_c = ctx.clone();
                     std::thread::spawn(move || {
-                        let _ = adb.exec_shell(&format!("am force-stop '{pkg}'"), Duration::from_secs(4));
+                        let msg = match adb.exec_shell(&format!("am force-stop '{pkg}'"), Duration::from_secs(4)) {
+                            Ok(_) => format!("Đã dừng {pkg}"),
+                            Err(e) => format!("Lỗi dừng {pkg}: {e}"),
+                        };
+                        ev.lock().unwrap().push_back(UiEvent::Status(msg));
+                        ctx_c.request_repaint();
                     });
                 }
             }
@@ -1320,20 +1371,27 @@ impl PixelMirrorApp {
                     let ev = Arc::clone(&self.events);
                     let ctx_c = ctx.clone();
                     std::thread::spawn(move || {
-                        if let Ok(out) = adb.exec_shell(&format!("pm uninstall '{pkg}'"), Duration::from_secs(15)) {
-                            ev.lock()
-                                .unwrap()
-                                .push_back(UiEvent::Status(format!("Gỡ {pkg}: {}", out.trim())));
-                            if let Ok(raw) = adb.exec_shell("pm list packages -3", Duration::from_secs(5)) {
-                                let mut pkgs: Vec<String> = raw
-                                    .lines()
-                                    .filter_map(|l| l.trim().strip_prefix("package:").map(|s| s.trim().to_string()))
-                                    .collect();
-                                pkgs.sort();
-                                ev.lock().unwrap().push_back(UiEvent::VmApps(pkgs));
+                        match adb.exec_shell(&format!("pm uninstall '{pkg}'"), Duration::from_secs(15)) {
+                            Ok(out) => {
+                                ev.lock()
+                                    .unwrap()
+                                    .push_back(UiEvent::Status(format!("Gỡ {pkg}: {}", out.trim())));
+                                if let Ok(raw) = adb.exec_shell("pm list packages -3", Duration::from_secs(5)) {
+                                    let mut pkgs: Vec<String> = raw
+                                        .lines()
+                                        .filter_map(|l| l.trim().strip_prefix("package:").map(|s| s.trim().to_string()))
+                                        .collect();
+                                    pkgs.sort();
+                                    ev.lock().unwrap().push_back(UiEvent::VmApps(pkgs));
+                                }
                             }
-                            ctx_c.request_repaint();
+                            Err(e) => {
+                                ev.lock()
+                                    .unwrap()
+                                    .push_back(UiEvent::Status(format!("Lỗi gỡ {pkg}: {e}")));
+                            }
                         }
+                        ctx_c.request_repaint();
                     });
                 }
             }
@@ -1505,7 +1563,7 @@ impl PixelMirrorApp {
                             ui.add_space(4.0);
                             ui.label(egui::RichText::new("IP hoặc IP:Cổng (tuỳ chọn):").size(11.5).color(TEXT_PRIMARY));
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.manual_peer_ip)
+                                egui::TextEdit::singleline(&mut self.manual_pair_addr)
                                     .hint_text("VD: 192.168.1.50:37123")
                                     .desired_width(ui.available_width()),
                             );
@@ -1744,7 +1802,8 @@ impl PixelMirrorApp {
                         }
                         let devs = st.load_devices();
                         let usbs = pixel_core::adb_usb::list_usb_devices().unwrap_or_default();
-                        ev.lock().unwrap().push_back(UiEvent::DevicesRefreshed(devs, usbs, String::new()));
+                        let lip = pixel_core::discovery::local_ipv4_for_target(&ip_c);
+                        ev.lock().unwrap().push_back(UiEvent::DevicesRefreshed(devs, usbs, lip));
                         ctx_c.request_repaint();
                     });
                     self.set_toast(format!("Đang dò OmniDrop & ADB tại {ip}:{port}..."));
@@ -1971,6 +2030,7 @@ impl PixelMirrorApp {
             let mut copy_otp_val: Option<String> = None;
             let mut open_notif: Option<NotificationPayload> = None;
             let mut dismiss_key: Option<String> = None;
+            let mut dismiss_empty_idx: Option<usize> = None;
             let mut reply_submit: Option<(String, String)> = None;
             let mut clear_all = false;
             let mut prefs_dirty = false;
@@ -2053,7 +2113,8 @@ impl PixelMirrorApp {
                                     .min_scrolled_height(280.0)
                                     .max_height(360.0)
                                     .show(ui, |ui| {
-                                    for n in &mut self.notifications {
+                                    for (idx, n) in self.notifications.iter_mut().enumerate() {
+                                        let mut drop_empty = false;
                                         render_notif_card_graphite(
                                             ui,
                                             n,
@@ -2061,8 +2122,12 @@ impl PixelMirrorApp {
                                             &mut copy_otp_val,
                                             &mut open_notif,
                                             &mut dismiss_key,
+                                            &mut drop_empty,
                                             &mut reply_submit,
                                         );
+                                        if drop_empty {
+                                            dismiss_empty_idx = Some(idx);
+                                        }
                                         ui.add_space(6.0);
                                     }
                                 });
@@ -2077,13 +2142,27 @@ impl PixelMirrorApp {
                 self.store.save_prefs(&self.prefs);
             }
             if clear_all {
+                let keys: Vec<String> = self
+                    .notifications
+                    .iter()
+                    .filter(|n| !n.payload.notif_key.is_empty())
+                    .map(|n| n.payload.notif_key.clone())
+                    .collect();
+                for k in keys {
+                    self.dismiss_mirrored_notif(&k);
+                }
                 self.notifications.clear();
+            } else if let Some(idx) = dismiss_empty_idx {
+                if idx < self.notifications.len() {
+                    self.notifications.remove(idx);
+                }
             }
             if let Some(otp) = copy_otp_val {
                 self.last_synced_clip = otp.clone();
                 if let Some(cb) = &mut self.clipboard {
                     let _ = cb.set_text(otp.clone());
                 }
+                self.refresh_pb_change_count();
                 self.set_toast(format!("Đã copy OTP: {otp}"));
             }
             if let Some((key, txt)) = reply_submit {
@@ -2109,6 +2188,7 @@ impl PixelMirrorApp {
             let mut copy_otp_val: Option<String> = None;
             let mut open_notif: Option<NotificationPayload> = None;
             let mut dismiss_key: Option<String> = None;
+            let mut dismiss_empty_idx: Option<usize> = None;
             let mut reply_submit: Option<(String, String)> = None;
             let y_off = if self.active.is_some() { 42.0 } else { 36.0 };
             egui::Area::new(egui::Id::new("notif_floating_banners"))
@@ -2117,12 +2197,13 @@ impl PixelMirrorApp {
                 .show(ctx, |ui| {
                     ui.set_max_width(336.0);
                     let mut shown = 0usize;
-                    for n in &mut self.notifications {
+                    for (idx, n) in self.notifications.iter_mut().enumerate() {
                         if n.banner_dismissed
                             || (!n.reply_open && n.received_at.elapsed() >= Duration::from_secs(12))
                         {
                             continue;
                         }
+                        let mut drop_empty = false;
                         render_notif_card_graphite(
                             ui,
                             n,
@@ -2130,8 +2211,12 @@ impl PixelMirrorApp {
                             &mut copy_otp_val,
                             &mut open_notif,
                             &mut dismiss_key,
+                            &mut drop_empty,
                             &mut reply_submit,
                         );
+                        if drop_empty {
+                            dismiss_empty_idx = Some(idx);
+                        }
                         ui.add_space(6.0);
                         shown += 1;
                         if shown >= 2 {
@@ -2139,11 +2224,17 @@ impl PixelMirrorApp {
                         }
                     }
                 });
+            if let Some(idx) = dismiss_empty_idx {
+                if idx < self.notifications.len() {
+                    self.notifications.remove(idx);
+                }
+            }
             if let Some(otp) = copy_otp_val {
                 self.last_synced_clip = otp.clone();
                 if let Some(cb) = &mut self.clipboard {
                     let _ = cb.set_text(otp.clone());
                 }
+                self.refresh_pb_change_count();
                 self.set_toast(format!("Đã copy OTP: {otp}"));
             }
             if let Some((key, txt)) = reply_submit {
@@ -2262,6 +2353,7 @@ impl PixelMirrorApp {
                             let _ = cb.set_text(url.clone());
                         }
                         self.last_synced_clip = url;
+                        self.refresh_pb_change_count();
                         self.set_toast("Đã copy URL");
                     }
                     if close_card {

@@ -1021,7 +1021,12 @@ private func discoverBonjourAdbService(_ serviceType: String) -> [BonjourAdbTlsE
                 if isV6 {
                     guard lower.contains(":"), !lower.hasPrefix("ff") else { continue }
                     if lower.hasPrefix("fe80:") {
-                        let scoped = lower.contains("%") ? lower : "\(lower)%en0"
+                        let ifaceIdx = UInt32(fields[3]) ?? 0
+                        var ifBuf = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
+                        let ifaceName = (ifaceIdx > 0 && if_indextoname(ifaceIdx, &ifBuf) != nil)
+                            ? String(cString: ifBuf)
+                            : "en0"
+                        let scoped = lower.contains("%") ? lower : "\(lower)%\(ifaceName)"
                         if seenIPs.insert(scoped).inserted { v6LinkLocalCandidates.append(scoped) }
                     } else {
                         if seenIPs.insert(lower).inserted { v6GlobalCandidates.append(lower) }
@@ -1373,9 +1378,10 @@ final class DeviceScanner: @unchecked Sendable {
         let agentSnapshot = agentPeers
         lock.unlock()
 
+        var historyDevices = history.devices
         for agent in agentSnapshot {
-            let ipMatch = history.devices.first(where: { $0.lastIP == agent.ip })
-            let modelMatch = ipMatch ?? history.devices.first(where: {
+            let ipMatch = historyDevices.first(where: { $0.lastIP == agent.ip })
+            let modelMatch = ipMatch ?? historyDevices.first(where: {
                 !agent.name.isEmpty && $0.model.caseInsensitiveCompare(agent.name) == .orderedSame
             })
             let existingBucketSerial = buckets.values.first(where: { $0.ip == agent.ip || $0.wifi?.ip == agent.ip })?.serial
@@ -1405,6 +1411,7 @@ final class DeviceScanner: @unchecked Sendable {
                                 port: candPort,
                                 transport: (candPort == 5555) ? "Wi-Fi TCP" : "Wi-Fi"
                             )
+                            historyDevices = store.load().devices
                         } else {
                             store.upsertDevice(
                                 serial: saved.serial,
@@ -1415,6 +1422,7 @@ final class DeviceScanner: @unchecked Sendable {
                                 port: candPort,
                                 transport: (candPort == 5555) ? "Wi-Fi TCP" : "Wi-Fi"
                             )
+                            historyDevices = store.load().devices
                         }
                     }
                     mergeWifi(

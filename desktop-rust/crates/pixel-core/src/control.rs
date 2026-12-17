@@ -42,6 +42,7 @@ pub const CMD_DISMISS_NOTIF: i32 = 29;
 pub const CMD_COMMIT_TEXT: i32 = 30;
 pub const CMD_WAKE_UNLOCK: i32 = 31;
 pub const CMD_TYPE_SECRET: i32 = 32;
+pub const CMD_SET_BITRATE: i32 = 33;
 
 pub const AUDIO_FLAG_MIC_UPLINK: u32 = 0x01;
 pub const AUDIO_FLAG_PREFER_PCM: u32 = 0x02;
@@ -761,6 +762,11 @@ impl ControlClient {
         self.send_text_cmd(CMD_TYPE_SECRET, secret);
     }
 
+    pub fn send_set_bitrate(&self, bitrate_bps: i32) {
+        let clamped = bitrate_bps.clamp(500_000, 50_000_000);
+        self.enqueue(CMD_SET_BITRATE, clamped, 0, 0, None);
+    }
+
     fn send_text_cmd(&self, cmd: i32, text: &str) {
         if text.is_empty() {
             return;
@@ -1105,11 +1111,22 @@ mod tests {
                     p3: 0,
                     text: Some(secret_bytes.clone()),
                 },
+                ControlEvent {
+                    seq: 203,
+                    cmd: CMD_SET_BITRATE,
+                    p1: 12_000_000,
+                    p2: 0,
+                    p3: 0,
+                    text: None,
+                },
             ],
             &mut sec_wire,
         );
-        assert_eq!(sec_wire.len(), 24 + 16 + secret_bytes.len());
+        assert_eq!(sec_wire.len(), 24 + 16 + secret_bytes.len() + 24);
         assert_eq!(i32::from_be_bytes(sec_wire[8..12].try_into().unwrap()), CMD_WAKE_UNLOCK);
         assert_eq!(i32::from_be_bytes(sec_wire[32..36].try_into().unwrap()), CMD_TYPE_SECRET);
+        let br_off = 24 + 16 + secret_bytes.len();
+        assert_eq!(i32::from_be_bytes(sec_wire[br_off + 8..br_off + 12].try_into().unwrap()), CMD_SET_BITRATE);
+        assert_eq!(i32::from_be_bytes(sec_wire[br_off + 12..br_off + 16].try_into().unwrap()), 12_000_000);
     }
 }

@@ -44,7 +44,7 @@ use std::fs::File;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -599,6 +599,7 @@ pub(crate) enum UiEvent {
     SourceRotationUpdated(u8),
     DeviceHealthUpdated(DeviceHealth),
     HapticTriggered(HapticEvent),
+    NotifReplyResult { notif_key: String, ok: bool, msg: String },
     SecureUiUpdated { from_ip: String, snapshot: SecureUiSnapshot },
     VmFiles { dir: String, files: Vec<RemoteFile> },
     VmApps(Vec<String>),
@@ -712,6 +713,7 @@ pub(crate) struct ActiveMirror {
     pub(crate) last_haptic_trigger: Instant,
     pub(crate) secure_ui: Option<SecureUiSnapshot>,
     pub(crate) secure_ui_pinned: bool,
+    pub(crate) secure_ui_dismissed: bool,
     pub(crate) last_health_sensitive: bool,
     pub(crate) secure_secret_draft: String,
     pub(crate) secure_target_node: i32,
@@ -728,6 +730,7 @@ pub(crate) struct ActiveMirror {
     pub(crate) pending_uninstall_pkg: Option<String>,
     pub(crate) is_fullscreen: bool,
     pub(crate) restore_pin_after_fs: bool,
+    pub(crate) last_os_fullscreen: Option<bool>,
     pub(crate) last_toolbar_reveal: Instant,
     pub(crate) toolbar_alpha: f32,
     pub(crate) pending_launch_pkg: Option<(String, String)>,
@@ -742,6 +745,7 @@ pub(crate) struct ActiveMirror {
     pub(crate) last_pinch_dist: f32,
     pub(crate) pinch_dots: Option<((f32, f32), (f32, f32))>,
     pub(crate) pinch_idle_frames: u8,
+    pub(crate) pinch_last_zoom_at: Option<Instant>,
     pub(crate) last_keepalive: Instant,
     pub(crate) last_ping: Instant,
     pub(crate) last_sent_vm_dims: (i32, i32),
@@ -831,6 +835,7 @@ pub struct PixelMirrorApp {
     pub(crate) qr_poll_active: Arc<AtomicBool>,
     pub(crate) show_manual_code_modal: bool,
     pub(crate) manual_pair_code: String,
+    pub(crate) manual_pair_addr: String,
 
     pub(crate) show_peer_ip_modal: bool,
     pub(crate) manual_peer_ip: String,
@@ -995,6 +1000,9 @@ impl PixelMirrorApp {
                     ContinuityEvent::SecureUiUpdated { from_ip, snapshot, .. } => {
                         g.push_back(UiEvent::SecureUiUpdated { from_ip, snapshot });
                     }
+                    ContinuityEvent::Status(msg) => {
+                        g.push_back(UiEvent::Status(msg));
+                    }
                 }
                 ctx_c.request_repaint();
             }),
@@ -1150,6 +1158,7 @@ impl PixelMirrorApp {
             qr_poll_active: Arc::new(AtomicBool::new(false)),
             show_manual_code_modal: false,
             manual_pair_code: String::new(),
+            manual_pair_addr: String::new(),
             show_peer_ip_modal: false,
             manual_peer_ip: String::new(),
             mcast_vid_port_edit,
@@ -1179,6 +1188,10 @@ impl PixelMirrorApp {
         self.status_msg = s.clone();
         self.status_is_error = s.starts_with("Lỗi") || s.contains("Không ");
         self.toast = Some((s, Instant::now()));
+    }
+
+    pub(crate) fn refresh_pb_change_count(&mut self) {
+        self.last_pb_change_count = macos_native::pasteboard_change_count();
     }
 
     pub(crate) fn apply_window_level(&mut self, ctx: &egui::Context, pinned: bool) {
@@ -1465,6 +1478,7 @@ impl PixelMirrorApp {
         if raw.is_empty() {
             return;
         }
+        let manual_addr = self.manual_pair_addr.trim().to_string();
         let sid = self.qr_session_id;
         self.qr_busy = true;
         self.qr_status = "Đang dò cổng pairing & ghép nối...".into();
@@ -1476,24 +1490,55 @@ impl PixelMirrorApp {
             let code = parts[0].to_string();
             let mut pair_addr = String::new();
             let adb_bin = find_adb_executable();
-            if parts.len() >= 2 {
-                let second = parts[1];
-                if second.contains(':') {
-                    pair_addr = second.to_string();
-                } else {
+            let resolve_ip_port = |ip_or_port: &str| -> String {
+                if ip_or_port.contains(':') {
+                    return ip_or_port.to_string();
+                }
+                if ip_or_port.chars().all(|c| c.is_ascii_digit()) {
                     let mut ip_hint = String::new();
                     #[cfg(target_os = "macos")]
                     if let Some((_, bip, _)) = discover_adb_pairing_bonjour().into_iter().next() {
                         ip_hint = bip;
                     }
                     if ip_hint.is_empty() {
-                        ip_hint = saved_ip;
+                        ip_hint = saved_ip.clone();
                     }
                     if !ip_hint.is_empty() {
-                        pair_addr = format!("{ip_hint}:{second}");
+                        return format!("{ip_hint}:{ip_or_port}");
+                    }
+                    return String::new();
+                }
+                #[cfg(target_os = "macos")]
+                for (_, bip, bport) in discover_adb_pairing_bonjour() {
+                    if bip == ip_or_port {
+                        return format_host_port(&bip, bport);
                     }
                 }
-            } else {
+                if let Ok(out) = Command::new(&adb_bin)
+                    .args(["mdns", "services"])
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let f: Vec<&str> = line.split_whitespace().collect();
+                        if f.len() >= 3 && f[1].starts_with("_adb-tls-pairing._tcp") {
+                            let (mh, _) = split_host_port(f[2], 0);
+                            if mh == ip_or_port {
+                                return f[2].to_string();
+                            }
+                        }
+                    }
+                }
+                String::new()
+            };
+            if !manual_addr.is_empty() {
+                pair_addr = resolve_ip_port(&manual_addr);
+            }
+            if pair_addr.is_empty() && parts.len() >= 2 {
+                pair_addr = resolve_ip_port(parts[1]);
+            }
+            if pair_addr.is_empty() {
                 if let Ok(out) = Command::new(&adb_bin)
                     .args(["mdns", "services"])
                     .stdin(Stdio::null())
@@ -1605,7 +1650,7 @@ impl PixelMirrorApp {
             }
             let store = DeviceStore::open_default();
             if !wlan_ip.is_empty() {
-                store.upsert_device(&model, &wlan_ip, 5555, &release);
+                store.upsert_device_with_serial(&model, &wlan_ip, 5555, &release, &serial);
                 if let Some(c) = &cp {
                     c.add_hint_ip(&wlan_ip);
                 }
@@ -1712,15 +1757,19 @@ impl PixelMirrorApp {
             if !is_usb {
                 let _ = adb_host_connect(&target);
             }
-            let cur_path = std::env::var("PATH").unwrap_or_default();
-            let home_bin = std::env::var("HOME")
-                .map(|h| format!("{h}/.local/bin:"))
-                .unwrap_or_default();
-            let augmented_path = format!("{home_bin}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{cur_path}");
             let mut cmd = Command::new(&bin);
-            cmd.args(&args)
-                .env("PATH", augmented_path)
-                .stdin(Stdio::null())
+            cmd.args(&args);
+            #[cfg(unix)]
+            {
+                let cur_path = std::env::var("PATH").unwrap_or_default();
+                let home_bin = std::env::var("HOME")
+                    .map(|h| format!("{h}/.local/bin:"))
+                    .unwrap_or_default();
+                let augmented_path =
+                    format!("{home_bin}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{cur_path}");
+                cmd.env("PATH", augmented_path);
+            }
+            cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
             match cmd.output() {
@@ -1854,9 +1903,12 @@ impl PixelMirrorApp {
                 return;
             }
         };
-        let audio_player_slot = Arc::new(Mutex::new(
-            AudioPlayer::new_with_smooth(self.prefs.smooth_mode).ok().map(Arc::new),
-        ));
+        let want_audio = self.prefs.media_audio_mode > 0 || self.prefs.call_audio_mode > 0;
+        let audio_player_slot = Arc::new(Mutex::new(if want_audio {
+            AudioPlayer::new_with_smooth(self.prefs.smooth_mode).ok().map(Arc::new)
+        } else {
+            None
+        }));
 
         let (group, vport, aport) = normalized_multicast_endpoint(&self.prefs);
         let iface_ip = local_ipv4_for_target("");
@@ -1940,6 +1992,7 @@ impl PixelMirrorApp {
             last_haptic_trigger: Instant::now() - Duration::from_secs(1),
             secure_ui: None,
             secure_ui_pinned: false,
+            secure_ui_dismissed: false,
             last_health_sensitive: false,
             secure_secret_draft: String::new(),
             secure_target_node: -1,
@@ -1956,6 +2009,7 @@ impl PixelMirrorApp {
             pending_uninstall_pkg: None,
             is_fullscreen: false,
             restore_pin_after_fs: self.prefs.always_on_top,
+            last_os_fullscreen: None,
             last_toolbar_reveal: Instant::now(),
             toolbar_alpha: 1.0,
             pending_launch_pkg: None,
@@ -1970,6 +2024,7 @@ impl PixelMirrorApp {
             last_pinch_dist: 8000.0,
             pinch_dots: None,
             pinch_idle_frames: 0,
+            pinch_last_zoom_at: None,
             last_keepalive: Instant::now(),
             last_ping: Instant::now(),
             last_sent_vm_dims: (0, 0),
@@ -1999,12 +2054,29 @@ impl PixelMirrorApp {
             return;
         };
         let peers = cp.get_peers();
-        let target = peers
-            .iter()
-            .find(|p| !device_ip.is_empty() && p.ip == device_ip)
-            .or_else(|| peers.iter().find(|p| p.role.eq_ignore_ascii_case("agent")))
-            .map(|p| (p.ip.clone(), p.tcp_port))
-            .unwrap_or_else(|| (device_ip.to_string(), CONTINUITY_DEFAULT_PORT));
+        let target = if !device_ip.is_empty() {
+            peers
+                .iter()
+                .find(|p| p.ip == device_ip)
+                .map(|p| (p.ip.clone(), p.tcp_port))
+                .unwrap_or_else(|| (device_ip.to_string(), CONTINUITY_DEFAULT_PORT))
+        } else {
+            let active_name = self.active.as_ref().map(|m| m.device.name.as_str()).unwrap_or("");
+            let agents: Vec<&PeerInfo> = peers
+                .iter()
+                .filter(|p| p.role.eq_ignore_ascii_case("agent"))
+                .collect();
+            if let Some(p) = agents
+                .iter()
+                .find(|p| !active_name.is_empty() && p.name.eq_ignore_ascii_case(active_name))
+            {
+                (p.ip.clone(), p.tcp_port)
+            } else if agents.len() == 1 {
+                (agents[0].ip.clone(), agents[0].tcp_port)
+            } else {
+                return;
+            }
+        };
         if target.0.is_empty() || target.0 == "127.0.0.1" {
             return;
         }
@@ -2043,7 +2115,8 @@ impl PixelMirrorApp {
             if let Some(vr) = m.video_rx.take() {
                 vr.stop();
             }
-            if let Some(ar) = m.audio_rx.take() {
+            let prev_aud_rx = m.audio_rx.take();
+            if let Some(ref ar) = prev_aud_rx {
                 ar.stop();
             }
 
@@ -2053,6 +2126,9 @@ impl PixelMirrorApp {
                     UdpAudioReceiver::bind_multicast(&group, aport, &iface_ip, al.clone()),
                 ) {
                     (Ok(mut vr), Ok(mut ar)) => {
+                        if let Some(AudioRxHandle::Udp(old_u)) = prev_aud_rx.as_ref() {
+                            ar.copy_peer_addr_from(old_u);
+                        }
                         vr.start();
                         ar.start();
                         m.video_rx = Some(VideoRxHandle::Udp(vr));
@@ -2076,6 +2152,9 @@ impl PixelMirrorApp {
                             m.video_rx = Some(VideoRxHandle::Udp(vr));
                         }
                         if let Ok(mut ar) = UdpAudioReceiver::bind_on_port(m.unicast_aud_port, al) {
+                            if let Some(AudioRxHandle::Udp(old_u)) = prev_aud_rx.as_ref() {
+                                ar.copy_peer_addr_from(old_u);
+                            }
                             ar.start();
                             m.audio_rx = Some(AudioRxHandle::Udp(Arc::new(ar)));
                         }
@@ -2084,30 +2163,54 @@ impl PixelMirrorApp {
                     }
                 }
             } else {
-                match (
+                let (vr, ar, new_vport, new_aport) = match (
                     UdpVideoReceiver::bind_on_port(m.unicast_vid_port, vl.clone()),
                     UdpAudioReceiver::bind_on_port(m.unicast_aud_port, al.clone()),
                 ) {
                     (Ok(mut vr), Ok(mut ar)) => {
+                        let vp = vr.local_port;
+                        let ap = ar.local_port;
+                        if let Some(AudioRxHandle::Udp(old_u)) = prev_aud_rx.as_ref() {
+                            ar.copy_peer_addr_from(old_u);
+                        }
                         vr.start();
                         ar.start();
-                        m.video_rx = Some(VideoRxHandle::Udp(vr));
-                        m.audio_rx = Some(AudioRxHandle::Udp(Arc::new(ar)));
+                        (Some(vr), Some(ar), vp, ap)
                     }
                     _ => {
+                        let (mut vr_opt, mut vp) = (None, 0u16);
                         if let Ok(mut vr) = UdpVideoReceiver::bind(vl) {
+                            vp = vr.local_port;
                             vr.start();
-                            m.video_rx = Some(VideoRxHandle::Udp(vr));
+                            vr_opt = Some(vr);
                         }
+                        let (mut ar_opt, mut ap) = (None, 0u16);
                         if let Ok(mut ar) = UdpAudioReceiver::bind(al) {
+                            ap = ar.local_port;
+                            if let Some(AudioRxHandle::Udp(old_u)) = prev_aud_rx.as_ref() {
+                                ar.copy_peer_addr_from(old_u);
+                            }
                             ar.start();
-                            m.audio_rx = Some(AudioRxHandle::Udp(Arc::new(ar)));
+                            ar_opt = Some(ar);
                         }
+                        (vr_opt, ar_opt, vp, ap)
                     }
+                };
+                if let Some(vr) = vr {
+                    m.video_rx = Some(VideoRxHandle::Udp(vr));
+                }
+                if let Some(ar) = ar {
+                    m.audio_rx = Some(AudioRxHandle::Udp(Arc::new(ar)));
+                }
+                if new_vport > 0 {
+                    m.unicast_vid_port = new_vport;
+                }
+                if new_aport > 0 {
+                    m.unicast_aud_port = new_aport;
                 }
                 m.multicast_active_local = false;
                 if let Some(cc) = &m.ctrl {
-                    cc.send_set_multicast(false, 0, 0, 0);
+                    cc.send_set_multicast(false, 0, m.unicast_vid_port, m.unicast_aud_port);
                     cc.send_request_idr();
                 }
                 ok_flag = true;
@@ -2338,6 +2441,7 @@ impl PixelMirrorApp {
             last_haptic_trigger: Instant::now() - Duration::from_secs(1),
             secure_ui: None,
             secure_ui_pinned: false,
+            secure_ui_dismissed: false,
             last_health_sensitive: false,
             secure_secret_draft: String::new(),
             secure_target_node: -1,
@@ -2354,6 +2458,7 @@ impl PixelMirrorApp {
             pending_uninstall_pkg: None,
             is_fullscreen: false,
             restore_pin_after_fs: self.prefs.always_on_top,
+            last_os_fullscreen: None,
             last_toolbar_reveal: Instant::now(),
             toolbar_alpha: 1.0,
             pending_launch_pkg: None,
@@ -2368,6 +2473,7 @@ impl PixelMirrorApp {
             last_pinch_dist: 8000.0,
             pinch_dots: None,
             pinch_idle_frames: 0,
+            pinch_last_zoom_at: None,
             last_keepalive: Instant::now(),
             last_ping: Instant::now(),
             last_sent_vm_dims: (0, 0),
@@ -2549,9 +2655,15 @@ impl PixelMirrorApp {
                         let chunk = String::from_utf8_lossy(&buf[..n]);
                         let mut g = log_ref.lock().unwrap();
                         if g.len() < 1024 {
-                            g.push_str(&chunk);
-                            if g.len() > 1024 {
-                                g.truncate(1024);
+                            let remain = 1024 - g.len();
+                            if chunk.len() <= remain {
+                                g.push_str(&chunk);
+                            } else {
+                                let mut cut = remain;
+                                while cut > 0 && !chunk.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                g.push_str(&chunk[..cut]);
                             }
                         }
                     }
@@ -2739,10 +2851,11 @@ impl PixelMirrorApp {
     pub(crate) fn ensure_audio_player_if_needed(&mut self) {
         let want = self.prefs.media_audio_mode > 0 || self.prefs.call_audio_mode > 0;
         let Some(m) = &self.active else { return; };
+        let mut slot = m.audio_player_slot.lock().unwrap();
         if !want {
+            *slot = None;
             return;
         }
-        let mut slot = m.audio_player_slot.lock().unwrap();
         if slot.is_none() {
             if let Ok(p) = AudioPlayer::new_with_smooth(self.prefs.smooth_mode) {
                 *slot = Some(Arc::new(p));
@@ -2839,17 +2952,6 @@ impl PixelMirrorApp {
     }
 
     pub(crate) fn open_app_from_notif(&mut self, payload: NotificationPayload, ctx: &egui::Context) {
-        if let Some((ip, port)) = self.resolve_peer_for_notif(&payload) {
-            if let Some(cp) = &self.continuity {
-                let cp = Arc::clone(cp);
-                let nk = payload.notif_key.clone();
-                let pkg = payload.pkg.clone();
-                std::thread::spawn(move || {
-                    let _ = cp.send_notif_action(&ip, port, &nk, &pkg, "open", None);
-                });
-            }
-        }
-
         let target_host = if !payload.adb_host.is_empty() {
             payload.adb_host.clone()
         } else {
@@ -2861,9 +2963,42 @@ impl PixelMirrorApp {
             5555
         };
 
+        let peer_target = self.resolve_peer_for_notif(&payload);
         let launched_msg = if let Some(m) = &self.active {
-            if m.connected && !m.watch_only_multicast {
-                if let Some(cc) = &m.ctrl {
+            let matches_active = m.connected
+                && !m.watch_only_multicast
+                && (target_host.is_empty()
+                    || m.device.ip == target_host
+                    || (m.mode == ConnectionMode::Usb
+                        && (payload.from_name.is_empty()
+                            || m.device.name.eq_ignore_ascii_case(&payload.from_name))));
+            if matches_active {
+                let app_label = if payload.app_name.is_empty() {
+                    payload.pkg.clone()
+                } else {
+                    payload.app_name.clone()
+                };
+                if let (Some(cp), Some((ip, port))) = (&self.continuity, peer_target) {
+                    if !payload.notif_key.is_empty() {
+                        let cp = Arc::clone(cp);
+                        let cc_opt = m.ctrl.clone();
+                        let nk = payload.notif_key.clone();
+                        let pkg = payload.pkg.clone();
+                        std::thread::spawn(move || {
+                            if cp.send_notif_action(&ip, port, &nk, &pkg, "open", None).is_err() {
+                                if let Some(cc) = cc_opt {
+                                    cc.send_launch_package(&pkg, Some(nk.as_str()));
+                                }
+                            }
+                        });
+                        Some(format!("Đang mở {} trên {}", app_label, m.device.name))
+                    } else if let Some(cc) = &m.ctrl {
+                        cc.send_launch_package(&payload.pkg, None);
+                        Some(format!("Đang mở {} trên {}", app_label, m.device.name))
+                    } else {
+                        None
+                    }
+                } else if let Some(cc) = &m.ctrl {
                     cc.send_launch_package(
                         &payload.pkg,
                         if payload.notif_key.is_empty() {
@@ -2872,15 +3007,7 @@ impl PixelMirrorApp {
                             Some(payload.notif_key.as_str())
                         },
                     );
-                    Some(format!(
-                        "Đang mở {} trên {}",
-                        if payload.app_name.is_empty() {
-                            &payload.pkg
-                        } else {
-                            &payload.app_name
-                        },
-                        m.device.name
-                    ))
+                    Some(format!("Đang mở {} trên {}", app_label, m.device.name))
                 } else {
                     None
                 }
@@ -2983,17 +3110,20 @@ impl PixelMirrorApp {
             let ctx = self.ctx_ref.clone();
             let label = if app_name.is_empty() { pkg.clone() } else { app_name };
             std::thread::spawn(move || {
-                let msg = match cp.send_notif_action(&ip, port, &nk, &pkg, "reply", Some(&txt)) {
-                    Ok(()) => format!("Đã gửi trả lời nhanh tới {label}"),
-                    Err(e) => format!("Lỗi gửi trả lời: {e}"),
+                let (ok, msg) = match cp.send_notif_action(&ip, port, &nk, &pkg, "reply", Some(&txt)) {
+                    Ok(()) => (true, format!("Đã gửi trả lời nhanh tới {label}")),
+                    Err(e) => (false, format!("Lỗi gửi trả lời: {e}")),
                 };
-                ev.lock().unwrap().push_back(UiEvent::Status(msg));
+                ev.lock().unwrap().push_back(UiEvent::NotifReplyResult {
+                    notif_key: nk,
+                    ok,
+                    msg,
+                });
                 if let Some(c) = ctx {
                     c.request_repaint();
                 }
             });
         }
-        self.notifications.retain(|n| n.payload.notif_key != notif_key);
     }
 
     pub(crate) fn send_clipboard_image_now(&mut self, target_peer: Option<(String, u16, String)>) {
@@ -3154,6 +3284,26 @@ impl PixelMirrorApp {
                     }
                     if let Some(m) = &mut self.active {
                         m.connected = false;
+                        m.pointer_down = false;
+                        m.pinch_active = false;
+                        m.pinch_last_zoom_at = None;
+                        m.mic_capture.take();
+                        if let Some(cc) = m.ctrl.take() {
+                            cc.send_stop_and_close();
+                        }
+                        if let Some(vr) = m.video_rx.take() {
+                            vr.stop();
+                        }
+                        if let Some(ar) = m.audio_rx.take() {
+                            ar.stop();
+                        }
+                        m.audio_player_slot.lock().unwrap().take();
+                        if let Some(sh) = m.shell_stream.take() {
+                            sh.close();
+                        }
+                        if let Some(adb) = m.adb.take() {
+                            adb.close();
+                        }
                         m.status = msg.clone();
                     }
                     self.set_toast(msg);
@@ -3197,9 +3347,14 @@ impl PixelMirrorApp {
                     if let Some(m) = &mut self.active {
                         m.device_health = Some(health);
                         let sensitive = health.keyguard_locked || health.secure_screen;
-                        if sensitive && !m.last_health_sensitive && !m.watch_only_multicast {
-                            trigger_refresh = true;
-                            peer_ip = m.device.ip.clone();
+                        if sensitive && !m.last_health_sensitive {
+                            m.secure_ui_dismissed = false;
+                            if !m.watch_only_multicast {
+                                trigger_refresh = true;
+                                peer_ip = m.device.ip.clone();
+                            }
+                        } else if !sensitive && m.last_health_sensitive {
+                            m.secure_ui_dismissed = false;
                         }
                         m.last_health_sensitive = sensitive;
                     }
@@ -3220,8 +3375,12 @@ impl PixelMirrorApp {
                                     break;
                                 }
                             }
-                            if !snapshot.secure && m.secure_ui.as_ref().map(|s| s.secure).unwrap_or(false) {
+                            let was_secure = m.secure_ui.as_ref().map(|s| s.secure).unwrap_or(false);
+                            if snapshot.secure && !was_secure {
+                                m.secure_ui_dismissed = false;
+                            } else if !snapshot.secure && was_secure {
                                 m.secure_secret_draft.clear();
+                                m.secure_ui_dismissed = false;
                             }
                             if snapshot.w <= 0 {
                                 snapshot.w = 1440;
@@ -3232,6 +3391,12 @@ impl PixelMirrorApp {
                             m.secure_ui = Some(snapshot);
                         }
                     }
+                }
+                UiEvent::NotifReplyResult { notif_key, ok, msg } => {
+                    if ok {
+                        self.notifications.retain(|n| n.payload.notif_key != notif_key);
+                    }
+                    self.set_toast(msg);
                 }
                 UiEvent::HapticTriggered(event) => {
                     if event.kind != HAPTIC_OFF && event.duration_ms > 0 && event.intensity > 0 {
@@ -3269,8 +3434,14 @@ impl PixelMirrorApp {
                         if let Some(cb) = &mut self.clipboard {
                             let _ = cb.set_text(text.clone());
                         }
+                        self.refresh_pb_change_count();
+                        let exclude_ip = self
+                            .active
+                            .as_ref()
+                            .map(|m| m.device.ip.as_str())
+                            .unwrap_or("");
                         if let Some(cp) = &self.continuity {
-                            cp.broadcast_clipboard(&text);
+                            cp.broadcast_clipboard_excluding(&text, exclude_ip);
                         }
                         self.set_toast("Đã đồng bộ clipboard từ VM");
                     }
@@ -3287,7 +3458,7 @@ impl PixelMirrorApp {
                         .filter(|p| p.role.eq_ignore_ascii_case("agent"))
                         .map(|p| format!("{}|{}|{}", p.id, p.ip, p.adb_port))
                         .collect();
-                    let mut store_dirty = false;
+                    let mut reconcile_candidates: Vec<(String, u16, String, String, String)> = Vec::new();
                     for p in &list {
                         if p.role.eq_ignore_ascii_case("agent") && !p.ip.is_empty() {
                             if let Some(cp) = &self.continuity {
@@ -3298,29 +3469,61 @@ impl PixelMirrorApp {
                                     d.ip == p.ip
                                         || (!p.name.is_empty() && d.name.eq_ignore_ascii_case(&p.name))
                                 });
-                                let needs_save = match name_match {
-                                    Some(d) => (d.ip != p.ip || d.port != p.adb_port) && probe_tcp_port(&p.ip, p.adb_port, 200),
-                                    None => probe_tcp_port(&p.ip, p.adb_port, 200),
+                                let needs_check = match name_match {
+                                    Some(d) => d.ip != p.ip || d.port != p.adb_port,
+                                    None => true,
                                 };
-                                if needs_save {
+                                if needs_check {
                                     if let Some(d) = name_match {
-                                        self.store.upsert_device_with_serial(
-                                            &d.name,
-                                            &p.ip,
+                                        reconcile_candidates.push((
+                                            p.ip.clone(),
                                             p.adb_port,
-                                            &d.android_version.replace("Android ", ""),
-                                            &d.serial,
-                                        );
+                                            d.name.clone(),
+                                            d.android_version.replace("Android ", ""),
+                                            d.serial.clone(),
+                                        ));
                                     } else {
-                                        self.store.upsert_device(&p.name, &p.ip, p.adb_port, "");
+                                        reconcile_candidates.push((
+                                            p.ip.clone(),
+                                            p.adb_port,
+                                            p.name.clone(),
+                                            String::new(),
+                                            String::new(),
+                                        ));
                                     }
-                                    store_dirty = true;
                                 }
                             }
                         }
                     }
-                    if store_dirty {
-                        self.devices = self.store.load_devices();
+                    if !reconcile_candidates.is_empty() {
+                        let ev_bg = Arc::clone(&self.events);
+                        let ctx_bg = ctx.clone();
+                        std::thread::spawn(move || {
+                            let st = DeviceStore::open_default();
+                            let mut changed = false;
+                            let mut last_ip = String::new();
+                            for (pip, pport, name, rel, ser) in reconcile_candidates {
+                                if probe_tcp_port(&pip, pport, 200) {
+                                    if ser.is_empty() {
+                                        st.upsert_device(&name, &pip, pport, &rel);
+                                    } else {
+                                        st.upsert_device_with_serial(&name, &pip, pport, &rel, &ser);
+                                    }
+                                    last_ip = pip;
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                let mut devs = st.load_devices();
+                                for d in &mut devs {
+                                    d.online = probe_tcp_port(&d.ip, d.port, 200);
+                                }
+                                let usbs = list_usb_devices().unwrap_or_default();
+                                let lip = local_ipv4_for_target(&last_ip);
+                                ev_bg.lock().unwrap().push_back(UiEvent::DevicesRefreshed(devs, usbs, lip));
+                                ctx_bg.request_repaint();
+                            }
+                        });
                     }
                     for d in &mut self.devices {
                         if list.iter().any(|p| p.role.eq_ignore_ascii_case("agent") && p.adb_port > 0 && p.ip == d.ip && p.adb_port == d.port) {
@@ -3338,6 +3541,7 @@ impl PixelMirrorApp {
                         if let Some(cb) = &mut self.clipboard {
                             let _ = cb.set_text(text.clone());
                         }
+                        self.refresh_pb_change_count();
                         if let Some(m) = &self.active {
                             if let Some(cc) = &m.ctrl {
                                 cc.send_set_clipboard(&text);
@@ -3363,6 +3567,7 @@ impl PixelMirrorApp {
                                     bytes: Cow::Borrowed(&rgba),
                                 });
                             }
+                            self.refresh_pb_change_count();
                             let card_id = self.next_omnidrop_id();
                             let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                             let thumb = Some(ctx.load_texture(
@@ -3476,6 +3681,7 @@ impl PixelMirrorApp {
                         if let Some(cb) = &mut self.clipboard {
                             let _ = cb.set_text(payload.otp.clone());
                         }
+                        self.refresh_pb_change_count();
                         self.set_toast(format!("Đã tự động copy OTP: {}", payload.otp));
                     }
                     if self.prefs.native_notifications {
@@ -3549,12 +3755,10 @@ impl PixelMirrorApp {
                 self.last_pb_change_count = pb_cc;
                 if let Some(cb) = &mut self.clipboard {
                     let has_file_url = macos_native::pasteboard_has_file_url();
-                    let mut synced_image = false;
                     if !has_file_url {
                         if let Ok(img) = cb.get_image() {
                             if img.width > 0 && img.height > 0 && img.width * img.height <= 4096 * 4096 {
                                 let h_val = hash_rgba(img.width, img.height, &img.bytes);
-                                synced_image = true;
                                 if h_val != self.last_synced_image_hash {
                                     self.last_synced_image_hash = h_val;
                                     if let Some(cp) = &self.continuity {
@@ -3572,18 +3776,16 @@ impl PixelMirrorApp {
                             }
                         }
                     }
-                    if !synced_image {
-                        if let Some(txt) = cb.get_text().ok().filter(|t| !t.is_empty()) {
-                            if txt != self.last_synced_clip {
-                                self.last_synced_clip = txt.clone();
-                                if let Some(m) = &self.active {
-                                    if let Some(cc) = &m.ctrl {
-                                        cc.send_set_clipboard(&txt);
-                                    }
+                    if let Some(txt) = cb.get_text().ok().filter(|t| !t.is_empty()) {
+                        if txt != self.last_synced_clip {
+                            self.last_synced_clip = txt.clone();
+                            if let Some(m) = &self.active {
+                                if let Some(cc) = &m.ctrl {
+                                    cc.send_set_clipboard(&txt);
                                 }
-                                if let Some(cp) = &self.continuity {
-                                    cp.broadcast_clipboard(&txt);
-                                }
+                            }
+                            if let Some(cp) = &self.continuity {
+                                cp.broadcast_clipboard(&txt);
                             }
                         }
                     }
@@ -3641,21 +3843,39 @@ impl PixelMirrorApp {
         std::thread::spawn(move || {
             let dl_dir = ContinuityPeer::default_download_dir();
             let _ = std::fs::create_dir_all(&dl_dir);
-            let dst = dl_dir.join(pixel_core::continuity::sanitize_filename(&filename));
-            match File::create(&dst) {
-                Ok(mut f) => match adb.pull_file_sync_to(&remote_path, &mut f) {
-                    Ok(()) => {
-                        notifications::reveal_in_file_manager(&dst);
-                        events
-                            .lock()
-                            .unwrap()
-                            .push_back(UiEvent::Status(format!("Đã tải về {}", dst.display())));
+            let safe_name = pixel_core::continuity::sanitize_filename(&filename);
+            let dst = dl_dir.join(&safe_name);
+            let tmp_dst = dl_dir.join(format!("{safe_name}.part"));
+            match File::create(&tmp_dst) {
+                Ok(mut f) => {
+                    let res = adb.pull_file_sync_to(&remote_path, &mut f);
+                    drop(f);
+                    match res {
+                        Ok(()) => match std::fs::rename(&tmp_dst, &dst) {
+                            Ok(()) => {
+                                notifications::reveal_in_file_manager(&dst);
+                                events
+                                    .lock()
+                                    .unwrap()
+                                    .push_back(UiEvent::Status(format!("Đã tải về {}", dst.display())));
+                            }
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&tmp_dst);
+                                events
+                                    .lock()
+                                    .unwrap()
+                                    .push_back(UiEvent::Status(format!("Lỗi lưu {filename}: {e}")));
+                            }
+                        },
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp_dst);
+                            events
+                                .lock()
+                                .unwrap()
+                                .push_back(UiEvent::Status(format!("Lỗi tải {filename}: {e}")));
+                        }
                     }
-                    Err(e) => events
-                        .lock()
-                        .unwrap()
-                        .push_back(UiEvent::Status(format!("Lỗi tải {filename}: {e}"))),
-                },
+                }
                 Err(e) => events
                     .lock()
                     .unwrap()
@@ -3742,31 +3962,49 @@ impl PixelMirrorApp {
     }
 
     pub(crate) fn capture_screenshot_async(&self, adb: AdbSession) {
+        static SHOT_SEQ: AtomicU64 = AtomicU64::new(1);
         let events = Arc::clone(&self.events);
         let ctx = self.ctx_ref.clone();
+        let seq = SHOT_SEQ.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
-            let tmp_remote = format!("/data/local/tmp/shot_{}.png", std::process::id());
-            let _ = adb.exec_shell(&format!("screencap -p '{tmp_remote}'"), Duration::from_secs(6));
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let tmp_remote = format!("/data/local/tmp/shot_{}_{}_{}.png", std::process::id(), ts_ms, seq);
+            if let Err(e) = adb.exec_shell(&format!("screencap -p '{tmp_remote}'"), Duration::from_secs(6)) {
+                events
+                    .lock()
+                    .unwrap()
+                    .push_back(UiEvent::Status(format!("Lỗi chụp ảnh: {e}")));
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+                return;
+            }
             match adb.pull_file_sync(&tmp_remote) {
                 Ok(png) => {
                     let _ = adb.exec_shell(&format!("rm -f '{tmp_remote}'"), Duration::from_secs(2));
                     let dl = ContinuityPeer::default_download_dir();
                     let _ = std::fs::create_dir_all(&dl);
-                    let out = dl.join(format!(
-                        "pixel_shot_{}.png",
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0)
-                    ));
-                    if std::fs::write(&out, &png).is_ok() {
-                        events.lock().unwrap().push_back(UiEvent::Status(format!(
-                            "Đã lưu ảnh VM: {}",
-                            out.display()
-                        )));
+                    let out = dl.join(format!("pixel_shot_{ts_ms}_{seq}.png"));
+                    match std::fs::write(&out, &png) {
+                        Ok(()) => {
+                            notifications::reveal_in_file_manager(&out);
+                            events.lock().unwrap().push_back(UiEvent::Status(format!(
+                                "Đã lưu ảnh VM: {}",
+                                out.display()
+                            )));
+                        }
+                        Err(e) => {
+                            events.lock().unwrap().push_back(UiEvent::Status(format!(
+                                "Lỗi lưu ảnh VM: {e}"
+                            )));
+                        }
                     }
                 }
                 Err(e) => {
+                    let _ = adb.exec_shell(&format!("rm -f '{tmp_remote}'"), Duration::from_secs(2));
                     events
                         .lock()
                         .unwrap()

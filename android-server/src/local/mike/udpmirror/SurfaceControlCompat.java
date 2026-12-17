@@ -18,6 +18,10 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 public final class SurfaceControlCompat {
     public static final int POWER_MODE_OFF = 0;
@@ -37,6 +41,11 @@ public final class SurfaceControlCompat {
     private static volatile boolean forceIgnoreAppApplied = false;
     private static volatile boolean lastPowerModeOff = false;
     private static volatile boolean virtualDisplaySecure = false;
+    private static final ExecutorService orientExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "orient-exec");
+        t.setDaemon(true);
+        return t;
+    });
 
     public static final class DisplayInfoData {
         public final int width;
@@ -386,7 +395,7 @@ public final class SurfaceControlCompat {
                         continue;
                     }
                     String trimmed = line.trim();
-                    if (trimmed.startsWith("fl=") && (hasFlagToken(trimmed, "SECURE") || hasFlagToken(trimmed, "FLAG_SECURE"))) {
+                    if (trimmed.contains("fl=") && hasSecureFlagToken(trimmed)) {
                         hasSecureFlag = true;
                     } else if (trimmed.contains("isOnScreen=true")) {
                         onScreen = true;
@@ -422,7 +431,7 @@ public final class SurfaceControlCompat {
                 && !winName.contains("StatusBar");
     }
 
-    private static boolean hasFlagToken(String line, String token) {
+    private static boolean hasSecureFlagToken(String line) {
         int start = line.indexOf("fl=");
         if (start < 0) return false;
         int len = line.length();
@@ -431,8 +440,22 @@ public final class SurfaceControlCompat {
             while (i < len && Character.isWhitespace(line.charAt(i))) i++;
             int s = i;
             while (i < len && !Character.isWhitespace(line.charAt(i))) i++;
-            if (i > s && token.equals(line.substring(s, i))) {
-                return true;
+            if (i > s) {
+                String tok = line.substring(s, i);
+                if ("SECURE".equals(tok) || "FLAG_SECURE".equals(tok) || tok.contains("FLAG_SECURE")) {
+                    return true;
+                }
+                if (tok.startsWith("0x") || tok.startsWith("0X")) {
+                    try {
+                        long v = Long.parseLong(tok.substring(2), 16);
+                        if ((v & 0x2000L) != 0L) {
+                            return true;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                if (tok.endsWith("}")) {
+                    break;
+                }
             }
         }
         return false;
@@ -596,7 +619,8 @@ public final class SurfaceControlCompat {
 
                     VirtualDisplay vd = invokeDmgCreateVirtualDisplay(ctx, cfg);
                     if (vd != null) {
-                        virtualDisplaySecure = (flags & DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE) != 0;
+                        virtualDisplaySecure = ((flags & DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE) != 0)
+                                && (android.os.Process.myUid() == 0 || Build.VERSION.SDK_INT <= 30);
                         return new VirtualDisplayHandle(null, vd);
                     }
                 } catch (Throwable t) {
@@ -614,7 +638,8 @@ public final class SurfaceControlCompat {
                         try {
                             VirtualDisplay vd = dm.createVirtualDisplay(name, width, height, dpi, surface, flags);
                             if (vd != null) {
-                                virtualDisplaySecure = (flags & DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE) != 0;
+                                virtualDisplaySecure = ((flags & DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE) != 0)
+                                        && (android.os.Process.myUid() == 0 || Build.VERSION.SDK_INT <= 30);
                                 return new VirtualDisplayHandle(null, vd);
                             }
                         } catch (Throwable ignored) {}
@@ -737,11 +762,76 @@ public final class SurfaceControlCompat {
         }
     }
 
-    private static void execQuiet(String... cmd) {
+    private static int execQuietExitCode(String... cmd) {
         try {
             Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-            p.waitFor();
-        } catch (Throwable ignored) {}
+            return p.waitFor();
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static void execQuiet(String... cmd) {
+        execQuietExitCode(cmd);
+    }
+
+    private static boolean freezeDisplayRotationCompat(int rot) {
+        Object wm = getWindowManagerInterface();
+        if (wm != null) {
+            try {
+                wm.getClass().getMethod("freezeDisplayRotation", int.class, int.class, String.class)
+                        .invoke(wm, 0, rot, "omni-cute");
+                return true;
+            } catch (Throwable ignored) {}
+            try {
+                wm.getClass().getMethod("freezeDisplayRotation", int.class, int.class)
+                        .invoke(wm, 0, rot);
+                return true;
+            } catch (Throwable ignored) {}
+            try {
+                wm.getClass().getMethod("freezeRotation", int.class)
+                        .invoke(wm, rot);
+                return true;
+            } catch (Throwable ignored) {}
+        }
+        if (execQuietExitCode("wm", "user-rotation", "-d", "0", "lock", String.valueOf(rot)) == 0) {
+            return true;
+        }
+        return execQuietExitCode("wm", "user-rotation", "lock", String.valueOf(rot)) == 0;
+    }
+
+    private static boolean thawDisplayRotationCompat() {
+        Object wm = getWindowManagerInterface();
+        if (wm != null) {
+            try {
+                wm.getClass().getMethod("thawDisplayRotation", int.class, String.class)
+                        .invoke(wm, 0, "omni-cute");
+                return true;
+            } catch (Throwable ignored) {}
+            try {
+                wm.getClass().getMethod("thawDisplayRotation", int.class)
+                        .invoke(wm, 0);
+                return true;
+            } catch (Throwable ignored) {}
+            try {
+                wm.getClass().getMethod("thawRotation")
+                        .invoke(wm);
+                return true;
+            } catch (Throwable ignored) {}
+        }
+        if (execQuietExitCode("wm", "user-rotation", "-d", "0", "free") == 0) {
+            return true;
+        }
+        return execQuietExitCode("wm", "user-rotation", "free") == 0;
+    }
+
+    private static void setForceIgnoreAppSync(boolean enable) {
+        forceIgnoreAppApplied = enable;
+        String fixedVal = enable ? "enabled" : "disabled";
+        if (execQuietExitCode("wm", "fixed-to-user-rotation", "-d", "0", fixedVal) != 0) {
+            execQuiet("wm", "fixed-to-user-rotation", fixedVal);
+        }
+        execQuiet("cmd", "window", "set-ignore-orientation-request", enable ? "true" : "false");
     }
 
     public static void setVmDisplay(int rawW, int rawH, int rawDpi) {
@@ -753,14 +843,9 @@ public final class SurfaceControlCompat {
         boolean sizedViaBinder = false;
         boolean densityViaBinder = false;
 
+        freezeDisplayRotationCompat(0);
+
         if (wm != null) {
-            try {
-                wm.getClass().getMethod("freezeDisplayRotation", int.class, int.class).invoke(wm, 0, 0);
-            } catch (NoSuchMethodException ignored) {
-                try {
-                    wm.getClass().getMethod("freezeRotation", int.class).invoke(wm, 0);
-                } catch (Throwable ignored2) {}
-            } catch (Throwable ignored) {}
 
             try {
                 wm.getClass().getMethod("setForcedDisplaySize", int.class, int.class, int.class).invoke(wm, 0, w, h);
@@ -849,150 +934,96 @@ public final class SurfaceControlCompat {
     }
 
     public static boolean applyOrientationMode(int mode, boolean forceIgnoreApp) {
+        return applyOrientationMode(mode, forceIgnoreApp, false);
+    }
+
+    public static boolean applyOrientationMode(int mode, boolean forceIgnoreApp, boolean isInitialStartup) {
         captureOriginalOrientation();
+        if (isInitialStartup && mode == ORIENT_FOLLOW_SOURCE && !forceIgnoreApp && !orientModified) {
+            return true;
+        }
         if (mode == ORIENT_INDEPENDENT_REMOTE) {
+            if (orientModified) {
+                orientExec.execute(SurfaceControlCompat::restoreOriginalOrientationSync);
+            }
             return true;
         }
         orientModified = true;
-        try {
-            Object wm = getWindowManagerInterface();
-            if (mode == ORIENT_FOLLOW_SOURCE) {
-                if (forceIgnoreAppApplied) {
-                    setForceIgnoreAppAsync(false);
-                }
-                if (wm != null) {
-                    try {
-                        wm.getClass().getMethod("thawDisplayRotation", int.class).invoke(wm, 0);
-                    } catch (NoSuchMethodException ignored) {
-                        try {
-                            wm.getClass().getMethod("thawRotation").invoke(wm);
-                        } catch (Throwable ignored2) {
-                            execQuietAsync("wm", "user-rotation", "free");
-                        }
+        orientExec.execute(() -> {
+            try {
+                if (mode == ORIENT_FOLLOW_SOURCE) {
+                    if (forceIgnoreAppApplied) {
+                        setForceIgnoreAppSync(false);
                     }
-                } else {
-                    execQuietAsync("wm", "user-rotation", "free");
+                    thawDisplayRotationCompat();
+                    return;
                 }
-                return true;
-            }
 
-            int rot;
-            switch (mode) {
-                case ORIENT_FORCE_LANDSCAPE:
-                    rot = 1;
-                    break;
-                case ORIENT_FORCE_REVERSE_PORTRAIT:
-                    rot = 2;
-                    break;
-                case ORIENT_FORCE_REVERSE_LANDSCAPE:
-                    rot = 3;
-                    break;
-                case ORIENT_FORCE_PORTRAIT:
-                default:
-                    rot = 0;
-                    break;
-            }
-
-            boolean froze = false;
-            if (wm != null) {
-                try {
-                    wm.getClass().getMethod("freezeDisplayRotation", int.class, int.class).invoke(wm, 0, rot);
-                    froze = true;
-                } catch (NoSuchMethodException ignored) {
-                    try {
-                        wm.getClass().getMethod("freezeRotation", int.class).invoke(wm, rot);
-                        froze = true;
-                    } catch (Throwable ignored2) {}
+                int rot;
+                switch (mode) {
+                    case ORIENT_FORCE_LANDSCAPE:
+                        rot = 1;
+                        break;
+                    case ORIENT_FORCE_REVERSE_PORTRAIT:
+                        rot = 2;
+                        break;
+                    case ORIENT_FORCE_REVERSE_LANDSCAPE:
+                        rot = 3;
+                        break;
+                    case ORIENT_FORCE_PORTRAIT:
+                    default:
+                        rot = 0;
+                        break;
                 }
+
+                // Apply fixed-to-user-rotation and ignore-orientation-request BEFORE locking rotation
+                // so Android 12+ portrait-locked apps and Launcher rotate cleanly.
+                if (forceIgnoreApp || forceIgnoreAppApplied) {
+                    setForceIgnoreAppSync(forceIgnoreApp);
+                }
+                freezeDisplayRotationCompat(rot);
+                pokeUserActivity();
+            } catch (Throwable t) {
+                System.err.println("applyOrientationMode error: " + t);
             }
-            if (!froze) {
-                execQuietAsync("wm", "user-rotation", "lock", String.valueOf(rot));
-            }
-            if (forceIgnoreApp != forceIgnoreAppApplied) {
-                setForceIgnoreAppAsync(forceIgnoreApp);
-            }
-            return true;
-        } catch (Throwable t) {
-            System.err.println("applyOrientationMode error: " + t);
-            return false;
-        }
+        });
+        return true;
     }
 
-    public static void restoreOriginalOrientation() {
+    private static void restoreOriginalOrientationSync() {
         if (!orientModified) return;
         orientModified = false;
         try {
             if (forceIgnoreAppApplied) {
-                execQuiet("wm", "fixed-to-user-rotation", "disabled");
-                execQuiet("cmd", "window", "set-ignore-orientation-request", "false");
-                forceIgnoreAppApplied = false;
+                setForceIgnoreAppSync(false);
             }
-            Object wm = getWindowManagerInterface();
             if (origAccelRotation == 0) {
-                if (wm != null) {
-                    try {
-                        wm.getClass().getMethod("freezeDisplayRotation", int.class, int.class).invoke(wm, 0, origUserRotation);
-                        return;
-                    } catch (NoSuchMethodException ignored) {
-                        try {
-                            wm.getClass().getMethod("freezeRotation", int.class).invoke(wm, origUserRotation);
-                            return;
-                        } catch (Throwable ignored2) {}
-                    }
-                }
-                execQuiet("wm", "user-rotation", "lock", String.valueOf(origUserRotation));
+                freezeDisplayRotationCompat(origUserRotation);
             } else {
-                if (wm != null) {
-                    try {
-                        wm.getClass().getMethod("thawDisplayRotation", int.class).invoke(wm, 0);
-                        return;
-                    } catch (NoSuchMethodException ignored) {
-                        try {
-                            wm.getClass().getMethod("thawRotation").invoke(wm);
-                            return;
-                        } catch (Throwable ignored2) {}
-                    }
-                }
-                execQuiet("wm", "user-rotation", "free");
+                thawDisplayRotationCompat();
             }
         } catch (Throwable ignored) {}
     }
 
-    private static void setForceIgnoreAppAsync(boolean enable) {
-        forceIgnoreAppApplied = enable;
-        Thread t = new Thread(() -> {
-            execQuiet("wm", "fixed-to-user-rotation", enable ? "enabled" : "disabled");
-            execQuiet("cmd", "window", "set-ignore-orientation-request", enable ? "true" : "false");
-        }, "orient-cmd");
-        t.setDaemon(true);
-        t.start();
-    }
-
-    private static void execQuietAsync(String... cmd) {
-        Thread t = new Thread(() -> execQuiet(cmd), "wm-cmd");
-        t.setDaemon(true);
-        t.start();
+    public static void restoreOriginalOrientation() {
+        if (!orientModified) return;
+        try {
+            Future<?> f = orientExec.submit(SurfaceControlCompat::restoreOriginalOrientationSync);
+            f.get(1200L, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            restoreOriginalOrientationSync();
+        }
     }
 
     public static boolean toggleRotation(int currentRot) {
-        try {
-            Object wm = getWindowManagerInterface();
-            if (wm == null) return false;
-
-            int nextRot = (currentRot == 0) ? 1 : 0;
-            try {
-                Method m = wm.getClass().getMethod("freezeDisplayRotation", int.class, int.class);
-                m.invoke(wm, 0, nextRot);
-                return true;
-            } catch (NoSuchMethodException ignored) {
-                Method m = wm.getClass().getMethod("freezeRotation", int.class);
-                m.invoke(wm, nextRot);
-                return true;
-            }
-        } catch (Throwable t) {
-            System.err.println("toggleRotation error: " + t);
-            return false;
-        }
+        captureOriginalOrientation();
+        orientModified = true;
+        final int nextRot = (currentRot == 0) ? 1 : 0;
+        orientExec.execute(() -> {
+            freezeDisplayRotationCompat(nextRot);
+            pokeUserActivity();
+        });
+        return true;
     }
 
     public static void pokeUserActivity() {
