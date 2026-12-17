@@ -12,12 +12,19 @@ OUT_JAR_CTRL="$REPO_ROOT/android-controller/assets/udp-mirror-server.jar"
 
 cd "$PROJECT_DIR"
 rm -rf build
-mkdir -p build/classes build/dex
+mkdir -p build/classes build/test-classes build/dex
 
 javac --release 11 \
   -classpath "$ANDROID_JAR" \
   -d build/classes \
   src/local/mike/udpmirror/*.java
+
+javac --release 11 \
+  -classpath "build/classes" \
+  -d build/test-classes \
+  test/ServerV7SelfTest.java
+
+java -cp "build/classes:build/test-classes" ServerV7SelfTest
 
 "$BUILD_TOOLS/d8" \
   --min-api 30 \
@@ -26,8 +33,10 @@ javac --release 11 \
   build/classes/local/mike/udpmirror/*.class
 
 (cd build/dex && zip -q -r ../udp-mirror-server.jar classes.dex)
-mkdir -p "$(dirname "$OUT_JAR_RUST")" "$(dirname "$OUT_JAR_CTRL")" "$APP_RES"
-cp build/udp-mirror-server.jar "$OUT_JAR_RUST"
-cp build/udp-mirror-server.jar "$OUT_JAR_CTRL"
-cp build/udp-mirror-server.jar "$APP_RES/udp-mirror-server.jar"
+if [[ "${SKIP_ASSET_SYNC:-0}" != "1" ]]; then
+  mkdir -p "$(dirname "$OUT_JAR_RUST")" "$(dirname "$OUT_JAR_CTRL")" "$APP_RES"
+  cp build/udp-mirror-server.jar "$OUT_JAR_RUST"
+  cp build/udp-mirror-server.jar "$OUT_JAR_CTRL"
+  cp build/udp-mirror-server.jar "$APP_RES/udp-mirror-server.jar"
+fi
 ls -lh build/udp-mirror-server.jar

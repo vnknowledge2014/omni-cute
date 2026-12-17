@@ -1,0 +1,1648 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use futures_util::stream;
+use gap_core::error::{NgcErrorCode, NgcErrorInfo};
+use gap_ngc_sdk::connector::{BoxStream, CallScope, Connector, NgcResult};
+use gap_ngc_sdk::error::{json_map_to_prost_struct, prost_struct_to_json_map_strict};
+use gap_proto::NGC_WIRE_VERSION;
+use gap_proto::ngc::v1::{
+    Capabilities as ProtoCapabilities, Complete, ConnectorDescription, DescribeRequest,
+    DescribeResponse, Example, HealthRequest, HealthResponse, Limits, MetaSummary, MutateRequest,
+    MutateResponse, MutationOutcome, OpKind, OperationDescriptor, Protocol as ProtoProtocol,
+    QueryRequest, QueryResponse, RowSetChunk, ServingStatus, SideEffectHint, query_response,
+};
+use serde_json::{Map, Value, json};
+
+use crate::bridge::{BridgeError, OrientationMode, SharedDeviceBridge};
+use crate::policy::SensitiveActionGuard;
+
+/// GraphQL SDL exposed by [`OmniCuteDeviceConnector`] under branch `"omni_cute"`.
+pub const OMNI_CUTE_SCHEMA_SDL: &str = r#"
+type DeviceInfo {
+  serial: String!
+  name: String!
+  model: String!
+  ip: String!
+  port: Int!
+  online: Boolean!
+  batteryPct: Int!
+  tempTenthsC: Int!
+  freeRamMb: Int!
+  wifiRssi: Int!
+  keyguardLocked: Boolean!
+  secureScreen: Boolean!
+  codec: String!
+  fps: Int!
+}
+
+type UiNode {
+  id: Int!
+  kind: String!
+  text: String!
+  hint: String!
+  desc: String!
+  resId: String!
+  focused: Boolean!
+  clickable: Boolean!
+  editable: Boolean!
+  checked: Boolean!
+  bounds: [Int!]!
+}
+
+type ScreenTree {
+  deviceId: String!
+  packageName: String!
+  title: String!
+  secureScreen: Boolean!
+  keyguardLocked: Boolean!
+  width: Int!
+  height: Int!
+  seq: Int!
+  nodes: [UiNode!]!
+}
+
+type DeviceNotification {
+  notifKey: String!
+  pkg: String!
+  appName: String!
+  title: String!
+  text: String!
+  subText: String!
+  postTime: String!
+  canReply: Boolean!
+  taintedPayload: String!
+}
+
+type ScreenshotResult {
+  deviceId: String!
+  mimeType: String!
+  width: Int!
+  height: Int!
+  base64: String!
+  byteLen: Int!
+  secureScreen: Boolean!
+}
+
+type ActionReceipt {
+  ok: Boolean!
+  deviceId: String!
+  action: String!
+  message: String!
+  auditHash: String!
+}
+
+type WorkflowStepReceipt {
+  stepIndex: Int!
+  action: String!
+  ok: Boolean!
+  message: String!
+  auditHash: String!
+}
+
+type WorkflowReceipt {
+  ok: Boolean!
+  deviceId: String!
+  completedSteps: Int!
+  totalSteps: Int!
+  steps: [WorkflowStepReceipt!]!
+}
+
+input WorkflowStepInput {
+  action: String!
+  x: Int
+  y: Int
+  x2: Int
+  y2: Int
+  durationMs: Int
+  nodeId: Int
+  label: String
+  text: String
+  keycode: Int
+  pkg: String
+  mode: String
+  notifKey: String
+  approved: Boolean
+}
+
+type Query {
+  devices: [DeviceInfo!]! @cost(weight: 1)
+  deviceHealth(deviceId: String!): DeviceInfo! @cost(weight: 1)
+  screenTree(deviceId: String!, approved: Boolean): ScreenTree! @cost(weight: 2)
+  notifications(deviceId: String!): [DeviceNotification!]! @cost(weight: 1)
+  installedApps(deviceId: String!): [String!]! @cost(weight: 1)
+  clipboard(deviceId: String!, approved: Boolean): String! @cost(weight: 1)
+  screenshot(deviceId: String!, approved: Boolean): ScreenshotResult! @cost(weight: 3)
+}
+
+type Mutation {
+  tap(deviceId: String!, x: Int!, y: Int!, approved: Boolean): ActionReceipt! @cost(weight: 1)
+  tapNode(deviceId: String!, nodeId: Int!, approved: Boolean): ActionReceipt! @cost(weight: 1)
+  swipe(deviceId: String!, x1: Int!, y1: Int!, x2: Int!, y2: Int!, durationMs: Int): ActionReceipt! @cost(weight: 1)
+  typeText(deviceId: String!, text: String!): ActionReceipt! @cost(weight: 1)
+  pressKey(deviceId: String!, keycode: Int!): ActionReceipt! @cost(weight: 1)
+  launchApp(deviceId: String!, pkg: String!): ActionReceipt! @cost(weight: 1)
+  setOrientation(deviceId: String!, mode: String!): ActionReceipt! @cost(weight: 1)
+  setClipboard(deviceId: String!, text: String!): ActionReceipt! @cost(weight: 1)
+  dismissNotification(deviceId: String!, notifKey: String!): ActionReceipt! @cost(weight: 1)
+  runWorkflow(deviceId: String!, steps: [WorkflowStepInput!]!, approved: Boolean): WorkflowReceipt! @cost(weight: 3)
+}
+"#;
+
+const MAX_REPLAY_CACHE: usize = 256;
+
+/// Native Graph Connector (`gap_ngc_sdk::connector::Connector`) exposing Omni-Cute Android
+/// device telemetry, Rule-of-Two tainted notifications, and guarded device mutations.
+#[derive(Clone, Debug)]
+pub struct OmniCuteDeviceConnector {
+    bridge: SharedDeviceBridge,
+    guard: SensitiveActionGuard,
+    spec_hash: String,
+    replay_cache: Arc<Mutex<ReplayCache>>,
+}
+
+#[derive(Debug, Default)]
+struct ReplayCache {
+    order: VecDeque<String>,
+    entries: HashMap<String, Map<String, Value>>,
+}
+
+impl ReplayCache {
+    fn get(&self, key: &str) -> Option<&Map<String, Value>> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: String, result: Map<String, Value>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        if self.order.len() >= MAX_REPLAY_CACHE
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, result);
+    }
+}
+
+impl OmniCuteDeviceConnector {
+    /// Creates a new [`OmniCuteDeviceConnector`] backed by `bridge` and protected by `guard`.
+    #[must_use]
+    pub fn new(bridge: SharedDeviceBridge, guard: SensitiveActionGuard) -> Self {
+        let spec_hash = blake3::hash(OMNI_CUTE_SCHEMA_SDL.as_bytes())
+            .to_hex()
+            .to_string();
+        Self {
+            bridge,
+            guard,
+            spec_hash,
+            replay_cache: Arc::new(Mutex::new(ReplayCache::default())),
+        }
+    }
+
+    /// Borrows the underlying [`SharedDeviceBridge`].
+    #[must_use]
+    pub const fn bridge(&self) -> &SharedDeviceBridge {
+        &self.bridge
+    }
+
+    /// Borrows the attached [`SensitiveActionGuard`].
+    #[must_use]
+    pub const fn guard(&self) -> &SensitiveActionGuard {
+        &self.guard
+    }
+
+    fn map_bridge_err(err: BridgeError) -> NgcErrorInfo {
+        match err {
+            BridgeError::NotFound(m) => NgcErrorInfo::new(NgcErrorCode::NotFound, m),
+            BridgeError::InvalidArgument(m) => NgcErrorInfo::new(NgcErrorCode::InvalidArgument, m),
+            BridgeError::Unavailable(m) => NgcErrorInfo::new(NgcErrorCode::Unavailable, m),
+            BridgeError::PermissionDenied(m) => {
+                NgcErrorInfo::new(NgcErrorCode::PermissionDenied, m)
+            }
+            BridgeError::Internal(m) => NgcErrorInfo::new(NgcErrorCode::Internal, m),
+        }
+    }
+
+    fn execute_single_query(
+        &self,
+        operation: &str,
+        args: &Map<String, Value>,
+    ) -> NgcResult<Vec<Map<String, Value>>> {
+        let op = operation.strip_prefix("omni_cute.").unwrap_or(operation);
+        match op {
+            "devices" => {
+                let devices = self
+                    .bridge
+                    .list_devices()
+                    .map_err(Self::map_bridge_err)?;
+                Ok(devices.iter().map(|d| d.to_graphql_map()).collect())
+            }
+            "deviceHealth" => {
+                let device_id = required_str(args, "deviceId")?;
+                let dev = self
+                    .bridge
+                    .device_health(device_id)
+                    .map_err(Self::map_bridge_err)?;
+                Ok(vec![dev.to_graphql_map()])
+            }
+            "screenTree" => {
+                let device_id = required_str(args, "deviceId")?;
+                let approved = optional_bool(args, "approved").unwrap_or(false);
+                let tree = self
+                    .bridge
+                    .screen_tree(device_id)
+                    .map_err(Self::map_bridge_err)?;
+                let device_secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map(|d| d.secure_screen)
+                    .unwrap_or(false);
+                let secure = tree.secure_screen || device_secure;
+                self.guard
+                    .check_read("screenTree", device_id, &tree.package_name, secure, approved)
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                Ok(vec![tree.to_graphql_map()])
+            }
+            "notifications" => {
+                let device_id = required_str(args, "deviceId")?;
+                let notifs = self
+                    .bridge
+                    .notifications_tainted(device_id)
+                    .map_err(Self::map_bridge_err)?;
+                Ok(notifs.iter().map(|n| n.to_graphql_map()).collect())
+            }
+            "installedApps" => {
+                let device_id = required_str(args, "deviceId")?;
+                let apps = self
+                    .bridge
+                    .installed_apps(device_id)
+                    .map_err(Self::map_bridge_err)?;
+                Ok(apps
+                    .into_iter()
+                    .map(|pkg| {
+                        let mut m = Map::new();
+                        m.insert("value".to_owned(), Value::String(pkg));
+                        m
+                    })
+                    .collect())
+            }
+            "clipboard" => {
+                let device_id = required_str(args, "deviceId")?;
+                let approved = optional_bool(args, "approved").unwrap_or(false);
+                let device_secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map(|d| d.secure_screen)
+                    .unwrap_or(false);
+                self.guard
+                    .check_read("clipboard", device_id, "clipboard", device_secure, approved)
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                let clip = self
+                    .bridge
+                    .clipboard(device_id)
+                    .map_err(Self::map_bridge_err)?;
+                let mut m = Map::new();
+                m.insert("value".to_owned(), Value::String(clip));
+                Ok(vec![m])
+            }
+            "screenshot" => {
+                let device_id = required_str(args, "deviceId")?;
+                let approved = optional_bool(args, "approved").unwrap_or(false);
+                let shot = self
+                    .bridge
+                    .screenshot(device_id)
+                    .map_err(Self::map_bridge_err)?;
+                let device_secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map(|d| d.secure_screen)
+                    .unwrap_or(false);
+                let secure = shot.secure_screen || device_secure;
+                self.guard
+                    .check_read("screenshot", device_id, "screenshot", secure, approved)
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                Ok(vec![shot.to_graphql_map()])
+            }
+            other => Err(NgcErrorInfo::new(
+                NgcErrorCode::NotFound,
+                format!("unknown query operation `{other}`"),
+            )),
+        }
+    }
+
+    fn precheck_workflow(
+        &self,
+        device_id: &str,
+        steps: &[ParsedWorkflowStep],
+        global_approved: bool,
+    ) -> NgcResult<()> {
+        let device_secure = self
+            .bridge
+            .device_health(device_id)
+            .map_err(Self::map_bridge_err)?
+            .secure_screen;
+        let tree = self.bridge.screen_tree(device_id).ok();
+        let tree_secure = tree.as_ref().is_some_and(|t| t.secure_screen);
+        let screen_secure = device_secure || tree_secure;
+
+        for step in steps {
+            let approved = step.approved || global_approved;
+            match step.action.as_str() {
+                "tap" => {
+                    let (Some(x), Some(y)) = (step.x, step.y) else {
+                        return Err(NgcErrorInfo::new(
+                            NgcErrorCode::InvalidArgument,
+                            "workflow `tap` step requires `x` and `y`",
+                        ));
+                    };
+                    let hit_labels = collect_hit_labels(tree.as_ref(), x, y);
+                    let refs: Vec<&str> = hit_labels.iter().map(String::as_str).collect();
+                    let target = format!("({x},{y})");
+                    self.guard
+                        .check_action("workflow:tap", device_id, &target, refs, screen_secure, approved)
+                        .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                }
+                "tapNode" | "tapLabel" => {
+                    let mut labels = Vec::new();
+                    let target = if let Some(node_id) = step.node_id {
+                        if let Some(node) = tree.as_ref().and_then(|t| t.find_node_by_id(node_id)) {
+                            labels = node.labels().into_iter().map(str::to_owned).collect();
+                        }
+                        format!("node#{node_id}")
+                    } else if let Some(ref lbl) = step.label {
+                        if let Some(node) = tree.as_ref().and_then(|t| t.find_node_by_label(lbl)) {
+                            labels = node.labels().into_iter().map(str::to_owned).collect();
+                        }
+                        lbl.clone()
+                    } else {
+                        return Err(NgcErrorInfo::new(
+                            NgcErrorCode::InvalidArgument,
+                            "workflow `tapNode` step requires `nodeId` or `label`",
+                        ));
+                    };
+                    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                    self.guard
+                        .check_action(
+                            "workflow:tapNode",
+                            device_id,
+                            &target,
+                            refs,
+                            screen_secure,
+                            approved,
+                        )
+                        .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                }
+                "swipe" => {
+                    if step.x.is_none() || step.y.is_none() || step.x2.is_none() || step.y2.is_none()
+                    {
+                        return Err(NgcErrorInfo::new(
+                            NgcErrorCode::InvalidArgument,
+                            "workflow `swipe` step requires `x`, `y`, `x2`, `y2`",
+                        ));
+                    }
+                    self.guard
+                        .check_action(
+                            "workflow:swipe",
+                            device_id,
+                            "swipe",
+                            std::iter::empty::<&str>(),
+                            screen_secure,
+                            approved,
+                        )
+                        .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                }
+                "typeText" => {
+                    let Some(ref text) = step.text else {
+                        return Err(NgcErrorInfo::new(
+                            NgcErrorCode::InvalidArgument,
+                            "workflow `typeText` step requires `text`",
+                        ));
+                    };
+                    self.guard
+                        .check_action(
+                            "workflow:typeText",
+                            device_id,
+                            text,
+                            std::iter::empty::<&str>(),
+                            screen_secure,
+                            approved,
+                        )
+                        .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                }
+                "pressKey" => {
+                    if step.keycode.is_none() {
+                        return Err(NgcErrorInfo::new(
+                            NgcErrorCode::InvalidArgument,
+                            "workflow `pressKey` step requires `keycode`",
+                        ));
+                    }
+                    self.guard
+                        .check_action(
+                            "workflow:pressKey",
+                            device_id,
+                            "keycode",
+                            std::iter::empty::<&str>(),
+                            false,
+                            approved,
+                        )
+                        .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                }
+                "launchApp" => {
+                    let Some(ref pkg) = step.pkg else {
+                        return Err(NgcErrorInfo::new(
+                            NgcErrorCode::InvalidArgument,
+                            "workflow `launchApp` step requires `pkg`",
+                        ));
+                    };
+                    self.guard
+                        .check_action(
+                            "workflow:launchApp",
+                            device_id,
+                            pkg,
+                            std::iter::empty::<&str>(),
+                            false,
+                            approved,
+                        )
+                        .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                }
+                "setOrientation" => {
+                    let Some(ref mode) = step.mode else {
+                        return Err(NgcErrorInfo::new(
+                            NgcErrorCode::InvalidArgument,
+                            "workflow `setOrientation` step requires `mode`",
+                        ));
+                    };
+                    OrientationMode::parse(mode).map_err(Self::map_bridge_err)?;
+                    self.guard
+                        .check_action(
+                            "workflow:setOrientation",
+                            device_id,
+                            mode,
+                            std::iter::empty::<&str>(),
+                            false,
+                            approved,
+                        )
+                        .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                }
+                "setClipboard" => {
+                    let Some(ref text) = step.text else {
+                        return Err(NgcErrorInfo::new(
+                            NgcErrorCode::InvalidArgument,
+                            "workflow `setClipboard` step requires `text`",
+                        ));
+                    };
+                    self.guard
+                        .check_action(
+                            "workflow:setClipboard",
+                            device_id,
+                            text,
+                            std::iter::empty::<&str>(),
+                            screen_secure,
+                            approved,
+                        )
+                        .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                }
+                "dismissNotification" => {
+                    let Some(ref key) = step.notif_key else {
+                        return Err(NgcErrorInfo::new(
+                            NgcErrorCode::InvalidArgument,
+                            "workflow `dismissNotification` step requires `notifKey`",
+                        ));
+                    };
+                    self.guard
+                        .check_action(
+                            "workflow:dismissNotification",
+                            device_id,
+                            key,
+                            std::iter::empty::<&str>(),
+                            false,
+                            approved,
+                        )
+                        .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                }
+                other => {
+                    return Err(NgcErrorInfo::new(
+                        NgcErrorCode::InvalidArgument,
+                        format!("unsupported workflow step action `{other}`"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Connector for OmniCuteDeviceConnector {
+    async fn describe(
+        &self,
+        request: DescribeRequest,
+        _scope: CallScope,
+    ) -> NgcResult<DescribeResponse> {
+        if !request.known_spec_hash.is_empty() && request.known_spec_hash == self.spec_hash {
+            return Ok(DescribeResponse {
+                not_modified: true,
+                description: None,
+            });
+        }
+        let desc = ConnectorDescription {
+            connector_id: "omni_cute".to_owned(),
+            connector_version: env!("CARGO_PKG_VERSION").to_owned(),
+            ngc_version: NGC_WIRE_VERSION.to_owned(),
+            protocol: ProtoProtocol::Mcp as i32,
+            spec_hash: self.spec_hash.clone(),
+            capabilities: Some(ProtoCapabilities {
+                foreach_batch: true,
+                idempotency: true,
+                dry_run: true,
+                ..ProtoCapabilities::default()
+            }),
+            limits: Some(Limits {
+                max_batch_size: 32,
+                max_in_flight: 64,
+                max_page_size: 200,
+                default_timeout_ms: 15_000,
+                max_response_bytes: 8 * 1024 * 1024,
+            }),
+            schema_sdl: OMNI_CUTE_SCHEMA_SDL.to_owned(),
+            operations: build_operation_descriptors(),
+            meta: Some(MetaSummary {
+                node_categories: vec![
+                    "AndroidDevice".to_owned(),
+                    "UiNode".to_owned(),
+                    "Notification".to_owned(),
+                ],
+                edge_predicates: vec!["HAS_UI_NODE".to_owned(), "HAS_NOTIFICATION".to_owned()],
+                synopsis_hint: "Android device mirroring, UI tree, notifications, and input control"
+                    .to_owned(),
+            }),
+            auth: None,
+        };
+        Ok(DescribeResponse {
+            not_modified: false,
+            description: Some(desc),
+        })
+    }
+
+    async fn query(
+        &self,
+        request: QueryRequest,
+        scope: CallScope,
+    ) -> NgcResult<BoxStream<QueryResponse>> {
+        if scope.cancel.is_cancelled() {
+            return Err(NgcErrorInfo::new(
+                NgcErrorCode::Cancelled,
+                "query cancelled before execution",
+            ));
+        }
+
+        let base_args = match request.arguments.as_ref() {
+            Some(st) => prost_struct_to_json_map_strict(st)?,
+            None => Map::new(),
+        };
+
+        let mut chunks = Vec::new();
+        let mut total_rows = 0_u64;
+
+        if request.foreach.is_empty() {
+            let rows = self.execute_single_query(&request.operation, &base_args)?;
+            total_rows = rows.len() as u64;
+            let proto_rows = rows.iter().map(json_map_to_prost_struct).collect();
+            chunks.push(Ok(QueryResponse {
+                chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                    foreach_index: 0,
+                    rows: proto_rows,
+                    last_for_index: true,
+                    error: None,
+                })),
+            }));
+        } else {
+            for vs in &request.foreach {
+                let mut merged = base_args.clone();
+                if let Some(ref vals) = vs.values {
+                    let extra = prost_struct_to_json_map_strict(vals)?;
+                    for (k, v) in extra {
+                        merged.insert(k, v);
+                    }
+                }
+                match self.execute_single_query(&request.operation, &merged) {
+                    Ok(rows) => {
+                        total_rows += rows.len() as u64;
+                        let proto_rows = rows.iter().map(json_map_to_prost_struct).collect();
+                        chunks.push(Ok(QueryResponse {
+                            chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                                foreach_index: vs.index,
+                                rows: proto_rows,
+                                last_for_index: true,
+                                error: None,
+                            })),
+                        }));
+                    }
+                    Err(err) => {
+                        chunks.push(Ok(QueryResponse {
+                            chunk: Some(query_response::Chunk::Rows(RowSetChunk {
+                                foreach_index: vs.index,
+                                rows: Vec::new(),
+                                last_for_index: true,
+                                error: Some(gap_ngc_sdk::error::ngc_error_to_proto(&err)),
+                            })),
+                        }));
+                    }
+                }
+            }
+        }
+
+        chunks.push(Ok(QueryResponse {
+            chunk: Some(query_response::Chunk::Complete(Complete {
+                next_cursor: String::new(),
+                truncated: false,
+                rows_total: total_rows,
+                upstream_calls: 1,
+                latency_us: 100,
+            })),
+        }));
+
+        Ok(Box::pin(stream::iter(chunks)))
+    }
+
+    async fn mutate(
+        &self,
+        request: MutateRequest,
+        scope: CallScope,
+    ) -> NgcResult<MutateResponse> {
+        if scope.cancel.is_cancelled() {
+            return Err(NgcErrorInfo::new(
+                NgcErrorCode::Cancelled,
+                "mutation cancelled before execution",
+            ));
+        }
+
+        let idem_key = request
+            .ctx
+            .as_ref()
+            .map(|c| c.idempotency_key.trim().to_owned())
+            .filter(|k| !k.is_empty());
+
+        if !request.dry_run
+            && let Some(ref key) = idem_key
+            && let Some(cached) = self
+                .replay_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(key)
+                .cloned()
+        {
+            return Ok(MutateResponse {
+                result: Some(json_map_to_prost_struct(&cached)),
+                outcome: MutationOutcome::OutcomeApplied as i32,
+                was_replayed: true,
+                compensation_token: String::new(),
+                error: None,
+                dry_run_report: None,
+            });
+        }
+
+        let args = match request.arguments.as_ref() {
+            Some(st) => prost_struct_to_json_map_strict(st)?,
+            None => Map::new(),
+        };
+        let device_id = required_str(&args, "deviceId")?;
+
+        let op = request
+            .operation
+            .strip_prefix("omni_cute.")
+            .unwrap_or(request.operation.as_str());
+        let result_map = match op {
+            "tap" => {
+                let x = required_i32(&args, "x")?;
+                let y = required_i32(&args, "y")?;
+                let approved = optional_bool(&args, "approved").unwrap_or(false);
+                let device_secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map_err(Self::map_bridge_err)?
+                    .secure_screen;
+                let tree = self.bridge.screen_tree(device_id).ok();
+                let secure = device_secure || tree.as_ref().is_some_and(|t| t.secure_screen);
+                let hit_labels = collect_hit_labels(tree.as_ref(), x, y);
+                let label_refs: Vec<&str> = hit_labels.iter().map(String::as_str).collect();
+                let audit_hash = self
+                    .guard
+                    .check_action(
+                        "tap",
+                        device_id,
+                        &format!("({x},{y})"),
+                        label_refs,
+                        secure,
+                        approved,
+                    )
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                if request.dry_run {
+                    return Ok(dry_run_response("tap", device_id, &audit_hash));
+                }
+                let out = self
+                    .bridge
+                    .tap(device_id, x, y)
+                    .map_err(Self::map_bridge_err)?;
+                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+            }
+            "tapNode" => {
+                let node_id = required_i32(&args, "nodeId")?;
+                let approved = optional_bool(&args, "approved").unwrap_or(false);
+                let device_secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map_err(Self::map_bridge_err)?
+                    .secure_screen;
+                let tree = self
+                    .bridge
+                    .screen_tree(device_id)
+                    .map_err(Self::map_bridge_err)?;
+                let node = tree.find_node_by_id(node_id).ok_or_else(|| {
+                    NgcErrorInfo::new(NgcErrorCode::NotFound, format!("ui node `{node_id}`"))
+                })?;
+                let secure = device_secure || tree.secure_screen;
+                let target = node
+                    .labels()
+                    .into_iter()
+                    .next()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("node#{node_id}"));
+                let audit_hash = self
+                    .guard
+                    .check_action(
+                        "tapNode",
+                        device_id,
+                        &target,
+                        node.labels(),
+                        secure,
+                        approved,
+                    )
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                if request.dry_run {
+                    return Ok(dry_run_response("tapNode", device_id, &audit_hash));
+                }
+                let out = self
+                    .bridge
+                    .tap_node(device_id, node_id)
+                    .map_err(Self::map_bridge_err)?;
+                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+            }
+            "swipe" => {
+                let x1 = required_i32(&args, "x1")?;
+                let y1 = required_i32(&args, "y1")?;
+                let x2 = required_i32(&args, "x2")?;
+                let y2 = required_i32(&args, "y2")?;
+                let duration_ms = optional_i32(&args, "durationMs")
+                    .unwrap_or(280)
+                    .clamp(10, 10_000) as u32;
+                let device_secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map_err(Self::map_bridge_err)?
+                    .secure_screen;
+                let tree_secure = self
+                    .bridge
+                    .screen_tree(device_id)
+                    .map(|t| t.secure_screen)
+                    .unwrap_or(false);
+                let audit_hash = self
+                    .guard
+                    .check_action(
+                        "swipe",
+                        device_id,
+                        &format!("({x1},{y1})->({x2},{y2})"),
+                        std::iter::empty::<&str>(),
+                        device_secure || tree_secure,
+                        false,
+                    )
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                if request.dry_run {
+                    return Ok(dry_run_response("swipe", device_id, &audit_hash));
+                }
+                let out = self
+                    .bridge
+                    .swipe(device_id, x1, y1, x2, y2, duration_ms)
+                    .map_err(Self::map_bridge_err)?;
+                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+            }
+            "typeText" => {
+                let text = required_str(&args, "text")?;
+                let device_secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map_err(Self::map_bridge_err)?
+                    .secure_screen;
+                let tree_secure = self
+                    .bridge
+                    .screen_tree(device_id)
+                    .map(|t| t.secure_screen)
+                    .unwrap_or(false);
+                let audit_hash = self
+                    .guard
+                    .check_action(
+                        "typeText",
+                        device_id,
+                        text,
+                        std::iter::empty::<&str>(),
+                        device_secure || tree_secure,
+                        false,
+                    )
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                if request.dry_run {
+                    return Ok(dry_run_response("typeText", device_id, &audit_hash));
+                }
+                let out = self
+                    .bridge
+                    .type_text(device_id, text)
+                    .map_err(Self::map_bridge_err)?;
+                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+            }
+            "pressKey" => {
+                let keycode = required_i32(&args, "keycode")?;
+                self.bridge
+                    .device_health(device_id)
+                    .map_err(Self::map_bridge_err)?;
+                let audit_hash = self
+                    .guard
+                    .check_action(
+                        "pressKey",
+                        device_id,
+                        &keycode.to_string(),
+                        std::iter::empty::<&str>(),
+                        false,
+                        false,
+                    )
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                if request.dry_run {
+                    return Ok(dry_run_response("pressKey", device_id, &audit_hash));
+                }
+                let out = self
+                    .bridge
+                    .press_key(device_id, keycode)
+                    .map_err(Self::map_bridge_err)?;
+                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+            }
+            "launchApp" => {
+                let pkg = required_str(&args, "pkg")?;
+                self.bridge
+                    .device_health(device_id)
+                    .map_err(Self::map_bridge_err)?;
+                let audit_hash = self
+                    .guard
+                    .check_action(
+                        "launchApp",
+                        device_id,
+                        pkg,
+                        std::iter::empty::<&str>(),
+                        false,
+                        false,
+                    )
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                if request.dry_run {
+                    return Ok(dry_run_response("launchApp", device_id, &audit_hash));
+                }
+                let out = self
+                    .bridge
+                    .launch_app(device_id, pkg)
+                    .map_err(Self::map_bridge_err)?;
+                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+            }
+            "setOrientation" => {
+                let mode_raw = required_str(&args, "mode")?;
+                let mode = OrientationMode::parse(mode_raw).map_err(Self::map_bridge_err)?;
+                self.bridge
+                    .device_health(device_id)
+                    .map_err(Self::map_bridge_err)?;
+                let audit_hash = self
+                    .guard
+                    .check_action(
+                        "setOrientation",
+                        device_id,
+                        mode.as_str(),
+                        std::iter::empty::<&str>(),
+                        false,
+                        false,
+                    )
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                if request.dry_run {
+                    return Ok(dry_run_response("setOrientation", device_id, &audit_hash));
+                }
+                let out = self
+                    .bridge
+                    .set_orientation(device_id, mode)
+                    .map_err(Self::map_bridge_err)?;
+                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+            }
+            "setClipboard" => {
+                let text = required_str(&args, "text")?;
+                let device_secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map_err(Self::map_bridge_err)?
+                    .secure_screen;
+                let audit_hash = self
+                    .guard
+                    .check_action(
+                        "setClipboard",
+                        device_id,
+                        text,
+                        std::iter::empty::<&str>(),
+                        device_secure,
+                        false,
+                    )
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                if request.dry_run {
+                    return Ok(dry_run_response("setClipboard", device_id, &audit_hash));
+                }
+                let out = self
+                    .bridge
+                    .set_clipboard(device_id, text)
+                    .map_err(Self::map_bridge_err)?;
+                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+            }
+            "dismissNotification" => {
+                let notif_key = required_str(&args, "notifKey")?;
+                self.bridge
+                    .device_health(device_id)
+                    .map_err(Self::map_bridge_err)?;
+                let audit_hash = self
+                    .guard
+                    .check_action(
+                        "dismissNotification",
+                        device_id,
+                        notif_key,
+                        std::iter::empty::<&str>(),
+                        false,
+                        false,
+                    )
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                if request.dry_run {
+                    return Ok(dry_run_response(
+                        "dismissNotification",
+                        device_id,
+                        &audit_hash,
+                    ));
+                }
+                let out = self
+                    .bridge
+                    .dismiss_notification(device_id, notif_key)
+                    .map_err(Self::map_bridge_err)?;
+                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+            }
+            "runWorkflow" => {
+                let global_approved = optional_bool(&args, "approved").unwrap_or(false);
+                let steps = parse_workflow_steps(&args)?;
+                self.precheck_workflow(device_id, &steps, global_approved)?;
+                if request.dry_run {
+                    let mut report = Map::new();
+                    report.insert("dryRun".to_owned(), json!(true));
+                    report.insert("deviceId".to_owned(), json!(device_id));
+                    report.insert("stepCount".to_owned(), json!(steps.len()));
+                    return Ok(MutateResponse {
+                        result: None,
+                        outcome: MutationOutcome::OutcomeDryRun as i32,
+                        was_replayed: false,
+                        compensation_token: String::new(),
+                        error: None,
+                        dry_run_report: Some(json_map_to_prost_struct(&report)),
+                    });
+                }
+                let mut step_receipts = Vec::with_capacity(steps.len());
+                for (idx, step) in steps.iter().enumerate() {
+                    let approved = step.approved || global_approved;
+                    let (outcome, audit_hash) = match step.action.as_str() {
+                        "tap" => {
+                            let (x, y) = (step.x.unwrap_or(0), step.y.unwrap_or(0));
+                            let hash = self
+                                .guard
+                                .check_action(
+                                    "workflow:exec:tap",
+                                    device_id,
+                                    &format!("({x},{y})"),
+                                    std::iter::empty::<&str>(),
+                                    false,
+                                    true,
+                                )
+                                .map_err(|d| {
+                                    NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason)
+                                })?;
+                            let o = self
+                                .bridge
+                                .tap(device_id, x, y)
+                                .map_err(Self::map_bridge_err)?;
+                            (o, hash)
+                        }
+                        "tapNode" | "tapLabel" => {
+                            let resolved_id = if let Some(nid) = step.node_id {
+                                nid
+                            } else {
+                                let lbl = step.label.as_deref().unwrap_or("");
+                                let tree = self
+                                    .bridge
+                                    .screen_tree(device_id)
+                                    .map_err(Self::map_bridge_err)?;
+                                tree.find_node_by_label(lbl)
+                                    .ok_or_else(|| {
+                                        NgcErrorInfo::new(
+                                            NgcErrorCode::NotFound,
+                                            format!("ui node `{lbl}`"),
+                                        )
+                                    })?
+                                    .id
+                            };
+                            let hash = self
+                                .guard
+                                .check_action(
+                                    "workflow:exec:tapNode",
+                                    device_id,
+                                    &format!("node#{resolved_id}"),
+                                    std::iter::empty::<&str>(),
+                                    false,
+                                    approved || true,
+                                )
+                                .map_err(|d| {
+                                    NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason)
+                                })?;
+                            let o = self
+                                .bridge
+                                .tap_node(device_id, resolved_id)
+                                .map_err(Self::map_bridge_err)?;
+                            (o, hash)
+                        }
+                        "swipe" => {
+                            let (x1, y1) = (step.x.unwrap_or(0), step.y.unwrap_or(0));
+                            let (x2, y2) = (step.x2.unwrap_or(0), step.y2.unwrap_or(0));
+                            let dur = step.duration_ms.unwrap_or(280).clamp(10, 10_000) as u32;
+                            let hash = self
+                                .guard
+                                .check_action(
+                                    "workflow:exec:swipe",
+                                    device_id,
+                                    "swipe",
+                                    std::iter::empty::<&str>(),
+                                    false,
+                                    true,
+                                )
+                                .map_err(|d| {
+                                    NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason)
+                                })?;
+                            let o = self
+                                .bridge
+                                .swipe(device_id, x1, y1, x2, y2, dur)
+                                .map_err(Self::map_bridge_err)?;
+                            (o, hash)
+                        }
+                        "typeText" => {
+                            let txt = step.text.as_deref().unwrap_or("");
+                            let hash = self
+                                .guard
+                                .check_action(
+                                    "workflow:exec:typeText",
+                                    device_id,
+                                    txt,
+                                    std::iter::empty::<&str>(),
+                                    false,
+                                    true,
+                                )
+                                .map_err(|d| {
+                                    NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason)
+                                })?;
+                            let o = self
+                                .bridge
+                                .type_text(device_id, txt)
+                                .map_err(Self::map_bridge_err)?;
+                            (o, hash)
+                        }
+                        "pressKey" => {
+                            let kc = step.keycode.unwrap_or(0);
+                            let hash = self
+                                .guard
+                                .check_action(
+                                    "workflow:exec:pressKey",
+                                    device_id,
+                                    &kc.to_string(),
+                                    std::iter::empty::<&str>(),
+                                    false,
+                                    true,
+                                )
+                                .map_err(|d| {
+                                    NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason)
+                                })?;
+                            let o = self
+                                .bridge
+                                .press_key(device_id, kc)
+                                .map_err(Self::map_bridge_err)?;
+                            (o, hash)
+                        }
+                        "launchApp" => {
+                            let pkg = step.pkg.as_deref().unwrap_or("");
+                            let hash = self
+                                .guard
+                                .check_action(
+                                    "workflow:exec:launchApp",
+                                    device_id,
+                                    pkg,
+                                    std::iter::empty::<&str>(),
+                                    false,
+                                    true,
+                                )
+                                .map_err(|d| {
+                                    NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason)
+                                })?;
+                            let o = self
+                                .bridge
+                                .launch_app(device_id, pkg)
+                                .map_err(Self::map_bridge_err)?;
+                            (o, hash)
+                        }
+                        "setOrientation" => {
+                            let mode =
+                                OrientationMode::parse(step.mode.as_deref().unwrap_or("auto"))
+                                    .map_err(Self::map_bridge_err)?;
+                            let hash = self
+                                .guard
+                                .check_action(
+                                    "workflow:exec:setOrientation",
+                                    device_id,
+                                    mode.as_str(),
+                                    std::iter::empty::<&str>(),
+                                    false,
+                                    true,
+                                )
+                                .map_err(|d| {
+                                    NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason)
+                                })?;
+                            let o = self
+                                .bridge
+                                .set_orientation(device_id, mode)
+                                .map_err(Self::map_bridge_err)?;
+                            (o, hash)
+                        }
+                        "setClipboard" => {
+                            let txt = step.text.as_deref().unwrap_or("");
+                            let hash = self
+                                .guard
+                                .check_action(
+                                    "workflow:exec:setClipboard",
+                                    device_id,
+                                    txt,
+                                    std::iter::empty::<&str>(),
+                                    false,
+                                    true,
+                                )
+                                .map_err(|d| {
+                                    NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason)
+                                })?;
+                            let o = self
+                                .bridge
+                                .set_clipboard(device_id, txt)
+                                .map_err(Self::map_bridge_err)?;
+                            (o, hash)
+                        }
+                        "dismissNotification" => {
+                            let key = step.notif_key.as_deref().unwrap_or("");
+                            let hash = self
+                                .guard
+                                .check_action(
+                                    "workflow:exec:dismissNotification",
+                                    device_id,
+                                    key,
+                                    std::iter::empty::<&str>(),
+                                    false,
+                                    true,
+                                )
+                                .map_err(|d| {
+                                    NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason)
+                                })?;
+                            let o = self
+                                .bridge
+                                .dismiss_notification(device_id, key)
+                                .map_err(Self::map_bridge_err)?;
+                            (o, hash)
+                        }
+                        other => {
+                            return Err(NgcErrorInfo::new(
+                                NgcErrorCode::InvalidArgument,
+                                format!("unsupported workflow step `{other}`"),
+                            ));
+                        }
+                    };
+                    step_receipts.push(json!({
+                        "stepIndex": i32::try_from(idx).unwrap_or(i32::MAX),
+                        "action": outcome.action,
+                        "ok": outcome.ok,
+                        "message": outcome.message,
+                        "auditHash": audit_hash,
+                    }));
+                }
+                let mut map = Map::new();
+                map.insert("ok".to_owned(), json!(true));
+                map.insert("deviceId".to_owned(), json!(device_id));
+                map.insert(
+                    "completedSteps".to_owned(),
+                    json!(i32::try_from(step_receipts.len()).unwrap_or(i32::MAX)),
+                );
+                map.insert(
+                    "totalSteps".to_owned(),
+                    json!(i32::try_from(steps.len()).unwrap_or(i32::MAX)),
+                );
+                map.insert("steps".to_owned(), Value::Array(step_receipts));
+                map
+            }
+            other => {
+                return Err(NgcErrorInfo::new(
+                    NgcErrorCode::NotFound,
+                    format!("unknown mutation operation `{other}`"),
+                ));
+            }
+        };
+
+        if let Some(key) = idem_key {
+            self.replay_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, result_map.clone());
+        }
+
+        Ok(MutateResponse {
+            result: Some(json_map_to_prost_struct(&result_map)),
+            outcome: MutationOutcome::OutcomeApplied as i32,
+            was_replayed: false,
+            compensation_token: String::new(),
+            error: None,
+            dry_run_report: None,
+        })
+    }
+
+    async fn health(
+        &self,
+        _request: HealthRequest,
+        _scope: CallScope,
+    ) -> NgcResult<HealthResponse> {
+        let mut details = Map::new();
+        let dev_count = self.bridge.list_devices().map_or(0, |v| v.len());
+        details.insert("deviceCount".to_owned(), json!(dev_count));
+        details.insert(
+            "safetyProfile".to_owned(),
+            json!(self.guard.profile().as_str()),
+        );
+        Ok(HealthResponse {
+            status: ServingStatus::Serving as i32,
+            version: NGC_WIRE_VERSION.to_owned(),
+            details: Some(json_map_to_prost_struct(&details)),
+        })
+    }
+}
+
+struct ParsedWorkflowStep {
+    action: String,
+    x: Option<i32>,
+    y: Option<i32>,
+    x2: Option<i32>,
+    y2: Option<i32>,
+    duration_ms: Option<i32>,
+    node_id: Option<i32>,
+    label: Option<String>,
+    text: Option<String>,
+    keycode: Option<i32>,
+    pkg: Option<String>,
+    mode: Option<String>,
+    notif_key: Option<String>,
+    approved: bool,
+}
+
+fn parse_workflow_steps(args: &Map<String, Value>) -> NgcResult<Vec<ParsedWorkflowStep>> {
+    let raw_steps = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            NgcErrorInfo::new(
+                NgcErrorCode::InvalidArgument,
+                "`runWorkflow` requires non-empty `steps` array",
+            )
+        })?;
+    if raw_steps.is_empty() {
+        return Err(NgcErrorInfo::new(
+            NgcErrorCode::InvalidArgument,
+            "`runWorkflow` requires at least 1 step",
+        ));
+    }
+    let mut parsed = Vec::with_capacity(raw_steps.len());
+    for (idx, item) in raw_steps.iter().enumerate() {
+        let obj = item.as_object().ok_or_else(|| {
+            NgcErrorInfo::new(
+                NgcErrorCode::InvalidArgument,
+                format!("workflow step {idx} must be an object"),
+            )
+        })?;
+        let action = obj
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                NgcErrorInfo::new(
+                    NgcErrorCode::InvalidArgument,
+                    format!("workflow step {idx} missing `action`"),
+                )
+            })?
+            .to_owned();
+        parsed.push(ParsedWorkflowStep {
+            action,
+            x: optional_i32(obj, "x"),
+            y: optional_i32(obj, "y"),
+            x2: optional_i32(obj, "x2"),
+            y2: optional_i32(obj, "y2"),
+            duration_ms: optional_i32(obj, "durationMs"),
+            node_id: optional_i32(obj, "nodeId"),
+            label: obj.get("label").and_then(Value::as_str).map(str::to_owned),
+            text: obj.get("text").and_then(Value::as_str).map(str::to_owned),
+            keycode: optional_i32(obj, "keycode"),
+            pkg: obj.get("pkg").and_then(Value::as_str).map(str::to_owned),
+            mode: obj.get("mode").and_then(Value::as_str).map(str::to_owned),
+            notif_key: obj
+                .get("notifKey")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            approved: optional_bool(obj, "approved").unwrap_or(false),
+        });
+    }
+    Ok(parsed)
+}
+
+fn collect_hit_labels(tree: Option<&crate::bridge::SecureUiTree>, x: i32, y: i32) -> Vec<String> {
+    let Some(tree) = tree else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for node in &tree.nodes {
+        let [l, t, r, b] = node.bounds;
+        if x >= l && x <= r && y >= t && y <= b {
+            for lbl in node.labels() {
+                out.push(lbl.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn required_str<'a>(args: &'a Map<String, Value>, key: &str) -> NgcResult<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            NgcErrorInfo::new(
+                NgcErrorCode::InvalidArgument,
+                format!("missing required string argument `{key}`"),
+            )
+        })
+}
+
+fn required_i32(args: &Map<String, Value>, key: &str) -> NgcResult<i32> {
+    optional_i32(args, key).ok_or_else(|| {
+        NgcErrorInfo::new(
+            NgcErrorCode::InvalidArgument,
+            format!("missing or invalid integer argument `{key}`"),
+        )
+    })
+}
+
+fn optional_i32(args: &Map<String, Value>, key: &str) -> Option<i32> {
+    let val = args.get(key)?;
+    if let Some(i) = val.as_i64() {
+        return i32::try_from(i).ok();
+    }
+    if let Some(f) = val.as_f64()
+        && f.is_finite()
+        && f.fract() == 0.0
+        && f >= f64::from(i32::MIN)
+        && f <= f64::from(i32::MAX)
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        return Some(f as i32);
+    }
+    None
+}
+
+fn optional_bool(args: &Map<String, Value>, key: &str) -> Option<bool> {
+    args.get(key).and_then(Value::as_bool)
+}
+
+fn receipt_map(
+    ok: bool,
+    device_id: &str,
+    action: &str,
+    message: &str,
+    audit_hash: &str,
+) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("ok".to_owned(), json!(ok));
+    map.insert("deviceId".to_owned(), json!(device_id));
+    map.insert("action".to_owned(), json!(action));
+    map.insert("message".to_owned(), json!(message));
+    map.insert("auditHash".to_owned(), json!(audit_hash));
+    map
+}
+
+fn dry_run_response(action: &str, device_id: &str, audit_hash: &str) -> MutateResponse {
+    let mut report = Map::new();
+    report.insert("dryRun".to_owned(), json!(true));
+    report.insert("action".to_owned(), json!(action));
+    report.insert("deviceId".to_owned(), json!(device_id));
+    report.insert("auditHash".to_owned(), json!(audit_hash));
+    MutateResponse {
+        result: None,
+        outcome: MutationOutcome::OutcomeDryRun as i32,
+        was_replayed: false,
+        compensation_token: String::new(),
+        error: None,
+        dry_run_report: Some(json_map_to_prost_struct(&report)),
+    }
+}
+
+fn mk_op(
+    name: &str,
+    kind: OpKind,
+    description: &str,
+    cost_weight: u32,
+    idempotent_hint: bool,
+    intent: &str,
+    gapql: &str,
+) -> OperationDescriptor {
+    OperationDescriptor {
+        name: name.to_owned(),
+        kind: kind as i32,
+        description: description.to_owned(),
+        side_effect_hint: SideEffectHint::SeNone as i32,
+        idempotent_hint,
+        supports_dry_run: kind == OpKind::Mutation,
+        cost_weight,
+        examples: vec![Example {
+            intent: intent.to_owned(),
+            gapql: gapql.to_owned(),
+            negative: false,
+        }],
+        ..OperationDescriptor::default()
+    }
+}
+
+fn build_operation_descriptors() -> Vec<OperationDescriptor> {
+    vec![
+        mk_op(
+            "devices",
+            OpKind::Query,
+            "List known and connected Android devices",
+            1,
+            true,
+            "list android devices",
+            "{ devices { serial name online batteryPct } }",
+        ),
+        mk_op(
+            "deviceHealth",
+            OpKind::Query,
+            "Inspect Android device battery, thermal, RAM, Wi-Fi, and FLAG_SECURE state",
+            1,
+            true,
+            "check device battery and health",
+            "{ deviceHealth(deviceId: \"pixel-demo-01\") { serial batteryPct tempTenthsC freeRamMb secureScreen } }",
+        ),
+        mk_op(
+            "screenTree",
+            OpKind::Query,
+            "Read latest accessibility UI hierarchy (blocked on FLAG_SECURE unless allowed)",
+            2,
+            true,
+            "inspect active screen ui nodes",
+            "{ screenTree(deviceId: \"pixel-demo-01\") { packageName secureScreen nodes { id text bounds } } }",
+        ),
+        mk_op(
+            "notifications",
+            OpKind::Query,
+            "Read recent Android notifications wrapped in <gap:untrusted> Rule-of-Two envelopes",
+            1,
+            true,
+            "read android notifications",
+            "{ notifications(deviceId: \"pixel-demo-01\") { notifKey pkg title text taintedPayload } }",
+        ),
+        mk_op(
+            "installedApps",
+            OpKind::Query,
+            "List installed Android package identifiers",
+            1,
+            true,
+            "list installed android apps",
+            "{ installedApps(deviceId: \"pixel-demo-01\") }",
+        ),
+        mk_op(
+            "clipboard",
+            OpKind::Query,
+            "Read Android clipboard text (guarded on FLAG_SECURE)",
+            1,
+            true,
+            "read device clipboard",
+            "{ clipboard(deviceId: \"pixel-demo-01\") }",
+        ),
+        mk_op(
+            "screenshot",
+            OpKind::Query,
+            "Capture latest Android screen image base64 (blocked on FLAG_SECURE unless allowed)",
+            3,
+            true,
+            "take android screenshot",
+            "{ screenshot(deviceId: \"pixel-demo-01\") { mimeType width height byteLen base64 } }",
+        ),
+        mk_op(
+            "tap",
+            OpKind::Mutation,
+            "Tap device screen coordinates (x, y)",
+            1,
+            false,
+            "tap screen coordinates",
+            "mutation { tap(deviceId: \"pixel-demo-01\", x: 200, y: 400) { ok message auditHash } }",
+        ),
+        mk_op(
+            "tapNode",
+            OpKind::Mutation,
+            "Tap a UI node by nodeId (blocked on sensitive payment/destructive labels)",
+            1,
+            false,
+            "tap ui button node",
+            "mutation { tapNode(deviceId: \"pixel-demo-01\", nodeId: 1) { ok message auditHash } }",
+        ),
+        mk_op(
+            "swipe",
+            OpKind::Mutation,
+            "Swipe gesture from (x1, y1) to (x2, y2)",
+            1,
+            false,
+            "swipe on android screen",
+            "mutation { swipe(deviceId: \"pixel-demo-01\", x1: 500, y1: 1800, x2: 500, y2: 600) { ok message } }",
+        ),
+        mk_op(
+            "typeText",
+            OpKind::Mutation,
+            "Commit UTF-8 text into focused Android input field",
+            1,
+            false,
+            "type text on device",
+            "mutation { typeText(deviceId: \"pixel-demo-01\", text: \"hello\") { ok message } }",
+        ),
+        mk_op(
+            "pressKey",
+            OpKind::Mutation,
+            "Press Android hardware/navigation keycode",
+            1,
+            false,
+            "press android keycode",
+            "mutation { pressKey(deviceId: \"pixel-demo-01\", keycode: 4) { ok message } }",
+        ),
+        mk_op(
+            "launchApp",
+            OpKind::Mutation,
+            "Launch an Android application package",
+            1,
+            true,
+            "launch android app package",
+            "mutation { launchApp(deviceId: \"pixel-demo-01\", pkg: \"com.android.settings\") { ok message } }",
+        ),
+        mk_op(
+            "setOrientation",
+            OpKind::Mutation,
+            "Set Android screen orientation mode",
+            1,
+            true,
+            "rotate android screen",
+            "mutation { setOrientation(deviceId: \"pixel-demo-01\", mode: \"landscape\") { ok message } }",
+        ),
+        mk_op(
+            "setClipboard",
+            OpKind::Mutation,
+            "Set Android clipboard text",
+            1,
+            true,
+            "set device clipboard",
+            "mutation { setClipboard(deviceId: \"pixel-demo-01\", text: \"copied\") { ok message } }",
+        ),
+        mk_op(
+            "dismissNotification",
+            OpKind::Mutation,
+            "Dismiss an Android notification by notifKey",
+            1,
+            true,
+            "dismiss notification",
+            "mutation { dismissNotification(deviceId: \"pixel-demo-01\", notifKey: \"k1\") { ok message } }",
+        ),
+        mk_op(
+            "runWorkflow",
+            OpKind::Mutation,
+            "Run a multi-step device automation sequence with pre-checks and step receipts",
+            3,
+            false,
+            "run multi-step android workflow",
+            "mutation { runWorkflow(deviceId: \"pixel-demo-01\", steps: [{ action: \"launchApp\", pkg: \"com.android.settings\" }]) { ok completedSteps } }",
+        ),
+    ]
+}

@@ -1,5 +1,8 @@
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
+use pixel_core::VideoCodec;
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -66,6 +69,8 @@ pub struct DecodedFrame {
     pub y_plane: Vec<u8>,
     pub uv_plane: Vec<u8>, // NV12 interleaved UV OR I420 U plane
     pub v_plane: Vec<u8>,  // Empty for NV12; V plane for I420
+    #[cfg(target_os = "macos")]
+    pub hw_surface: Option<Arc<crate::decoder_vt::ZeroCopySurface>>,
     pub seq_id: u64,
 }
 
@@ -79,21 +84,57 @@ impl DecodedFrame {
             y_plane: Vec::new(),
             uv_plane: Vec::new(),
             v_plane: Vec::new(),
+            #[cfg(target_os = "macos")]
+            hw_surface: None,
             seq_id: 0,
         }
     }
 
+    pub fn clear_hw_surface(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.hw_surface = None;
+        }
+    }
+
+    /// Populates CPU YUV planes from a zero-copy GPU surface on demand (e.g. screenshots / `--check`).
+    pub fn readback_cpu_planes(&mut self) -> bool {
+        if !self.y_plane.is_empty() {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(surface) = &self.hw_surface {
+            if surface.readback_nv12(&mut self.y_plane, &mut self.uv_plane) {
+                self.v_plane.clear();
+                self.format = PixelFormat::Nv12;
+                self.width = surface.width();
+                self.height = surface.height();
+                self.full_range = surface.full_range();
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn sample_non_black_luma(&self, max_samples: usize) -> u64 {
-        if self.y_plane.is_empty() || max_samples == 0 {
+        if max_samples == 0 {
             return 0;
         }
-        let step = (self.y_plane.len() / max_samples).max(1);
-        self.y_plane
-            .iter()
-            .step_by(step)
-            .take(max_samples)
-            .filter(|&&y| y > 20)
-            .count() as u64
+        if !self.y_plane.is_empty() {
+            let step = (self.y_plane.len() / max_samples).max(1);
+            return self
+                .y_plane
+                .iter()
+                .step_by(step)
+                .take(max_samples)
+                .filter(|&&y| y > 20)
+                .count() as u64;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(surface) = &self.hw_surface {
+            return surface.sample_non_black_luma(max_samples);
+        }
+        0
     }
 }
 
@@ -177,6 +218,17 @@ enum BackendEngine {
     OpenH264(Decoder),
 }
 
+#[allow(dead_code)]
+pub type VideoDecoder = H264Decoder;
+
+pub fn video_codec_label(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "H.264",
+        VideoCodec::Hevc => "HEVC",
+        VideoCodec::Av1 => "AV1",
+    }
+}
+
 pub struct H264Decoder {
     session_id: u64,
     #[allow(dead_code)]
@@ -195,6 +247,7 @@ pub struct H264Decoder {
     needs_idr: std::sync::atomic::AtomicBool,
     cached_sps_pps: Mutex<(Vec<u8>, Vec<u8>)>,
     latest_format: Mutex<PixelFormat>,
+    active_codec: Mutex<VideoCodec>,
 }
 
 impl H264Decoder {
@@ -230,7 +283,11 @@ impl H264Decoder {
             Some(v) => v,
             None => {
                 let sw = Decoder::new().map_err(|e| format!("OpenH264 init failed: {e}"))?;
-                (BackendEngine::OpenH264(sw), "OpenH264 SIMD (CPU -> GPU YUV Shader)".to_string(), false)
+                (
+                    BackendEngine::OpenH264(sw),
+                    "OpenH264 SIMD (CPU -> GPU YUV Shader)".to_string(),
+                    false,
+                )
             }
         };
 
@@ -251,6 +308,7 @@ impl H264Decoder {
             needs_idr: std::sync::atomic::AtomicBool::new(false),
             cached_sps_pps: Mutex::new((Vec::new(), Vec::new())),
             latest_format: Mutex::new(if hw { PixelFormat::Nv12 } else { PixelFormat::I420 }),
+            active_codec: Mutex::new(VideoCodec::H264),
         })
     }
 
@@ -260,6 +318,11 @@ impl H264Decoder {
 
     pub fn session_id(&self) -> u64 {
         self.session_id
+    }
+
+    #[allow(dead_code)]
+    pub fn active_codec(&self) -> VideoCodec {
+        *self.active_codec.lock().unwrap()
     }
 
     pub fn backend_label(&self) -> String {
@@ -295,14 +358,19 @@ impl H264Decoder {
     }
 
     pub fn decode_annexb(&self, annexb: &[u8]) -> Result<bool, String> {
-        if annexb.len() < 4 {
+        self.decode_frame(annexb, VideoCodec::H264)
+    }
+
+    pub fn decode_frame(&self, payload: &[u8], codec: VideoCodec) -> Result<bool, String> {
+        if payload.len() < 4 {
             return Ok(false);
         }
+        *self.active_codec.lock().unwrap() = codec;
 
-        // Cache SPS/PPS so if an engine needs to hot-fallback to OpenH264 mid-stream, it has parameter sets.
-        {
+        if codec == VideoCodec::H264 {
+            // Cache H.264 SPS/PPS so hot-fallback to OpenH264 mid-stream has parameter sets.
             let mut g = self.cached_sps_pps.lock().unwrap();
-            for nal in split_annexb_nals(annexb) {
+            for nal in split_annexb_nals(payload) {
                 if !nal.is_empty() {
                     match nal[0] & 0x1F {
                         7 => g.0 = nal.to_vec(),
@@ -319,6 +387,7 @@ impl H264Decoder {
             .unwrap()
             .take()
             .unwrap_or_else(DecodedFrame::new_empty);
+        frame.clear_hw_surface();
 
         let t0 = Instant::now();
         let mut engine = self.inner.lock().unwrap();
@@ -326,7 +395,7 @@ impl H264Decoder {
         let decode_res: Result<bool, String> = match &mut *engine {
             #[cfg(target_os = "macos")]
             BackendEngine::VideoToolbox(vt) => {
-                let r = vt.decode_annexb(annexb, &mut frame);
+                let r = vt.decode_frame(payload, codec, &mut frame);
                 if vt.take_needs_idr() {
                     self.needs_idr.store(true, Ordering::Relaxed);
                 }
@@ -337,10 +406,27 @@ impl H264Decoder {
                 r
             }
             #[cfg(target_os = "linux")]
-            BackendEngine::LinuxHw(lh) => lh.decode_annexb(annexb, &mut frame),
+            BackendEngine::LinuxHw(lh) => {
+                let r = lh.decode_frame(payload, codec, &mut frame);
+                *self.backend_desc.lock().unwrap() = lh.backend_label();
+                r
+            }
             #[cfg(target_os = "windows")]
-            BackendEngine::WinMfHw(wh) => wh.decode_annexb(annexb, &mut frame),
-            BackendEngine::OpenH264(dec) => decode_openh264_i420(dec, annexb, &mut frame),
+            BackendEngine::WinMfHw(wh) => {
+                let r = wh.decode_frame(payload, codec, &mut frame);
+                *self.backend_desc.lock().unwrap() = wh.backend_label();
+                r
+            }
+            BackendEngine::OpenH264(dec) => {
+                if codec != VideoCodec::H264 {
+                    Err(format!(
+                        "OpenH264 software backend only supports H.264 (got {})",
+                        video_codec_label(codec)
+                    ))
+                } else {
+                    decode_openh264_i420(dec, payload, &mut frame)
+                }
+            }
         };
 
         let got = match decode_res {
@@ -350,20 +436,25 @@ impl H264Decoder {
             }
             Err(hw_err) if !matches!(&*engine, BackendEngine::OpenH264(_)) => {
                 let err_streak = self.hw_consec_errors.fetch_add(1, Ordering::Relaxed) + 1;
-                if err_streak < 5 {
+                if err_streak < 5 || codec != VideoCodec::H264 {
                     #[cfg(target_os = "macos")]
-                    if matches!(&*engine, BackendEngine::VideoToolbox(_)) {
+                    if err_streak < 5 && matches!(&*engine, BackendEngine::VideoToolbox(_)) {
                         if let Ok(mut fresh_vt) = crate::decoder_vt::VideoToolboxDecoder::new(self.gpu_pref) {
-                            let (sps, pps) = self.cached_sps_pps.lock().unwrap().clone();
-                            fresh_vt.seed_sps_pps(&sps, &pps);
+                            if codec == VideoCodec::H264 {
+                                let (sps, pps) = self.cached_sps_pps.lock().unwrap().clone();
+                                fresh_vt.seed_sps_pps(&sps, &pps);
+                            }
                             *engine = BackendEngine::VideoToolbox(fresh_vt);
                             self.needs_idr.store(true, Ordering::Relaxed);
                         }
                     }
                     *self.recycled.lock().unwrap() = Some(frame);
+                    if codec != VideoCodec::H264 && err_streak >= 5 {
+                        return Err(hw_err);
+                    }
                     return Ok(false);
                 }
-                // Automatic safe fallback to OpenH264 after repeated unrecoverable HW failures
+                // Automatic safe fallback to OpenH264 after repeated unrecoverable H.264 HW failures
                 let mut sw = match Decoder::new() {
                     Ok(d) => d,
                     Err(e) => {
@@ -380,7 +471,7 @@ impl H264Decoder {
                     cfg.extend_from_slice(&pps);
                     let _ = sw.decode(&cfg);
                 }
-                let ok = decode_openh264_i420(&mut sw, annexb, &mut frame);
+                let ok = decode_openh264_i420(&mut sw, payload, &mut frame);
                 *engine = BackendEngine::OpenH264(sw);
                 self.hw_active.store(false, Ordering::Relaxed);
                 *self.backend_desc.lock().unwrap() = "OpenH264 SIMD Fallback (CPU -> GPU YUV)".to_string();
@@ -412,6 +503,24 @@ impl H264Decoder {
         }
     }
 
+    /// Reads back the latest decoded frame into CPU NV12/I420 planes on-demand (used for PNG screenshots).
+    pub fn snapshot_latest_cpu_frame(&self) -> Option<(usize, usize, PixelFormat, bool, Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let mut g = self.latest.lock().unwrap();
+        let frame = g.as_mut()?;
+        if !frame.readback_cpu_planes() && frame.y_plane.is_empty() {
+            return None;
+        }
+        Some((
+            frame.width,
+            frame.height,
+            frame.format,
+            frame.full_range,
+            frame.y_plane.clone(),
+            frame.uv_plane.clone(),
+            frame.v_plane.clone(),
+        ))
+    }
+
     pub fn take_latest_if_newer(&self, last_seen_seq: u64) -> Option<DecodedFrame> {
         let mut g = self.latest.lock().unwrap();
         match g.as_ref() {
@@ -426,6 +535,7 @@ impl H264Decoder {
 }
 
 fn decode_openh264_i420(dec: &mut Decoder, annexb: &[u8], out: &mut DecodedFrame) -> Result<bool, String> {
+    out.clear_hw_surface();
     match dec.decode(annexb) {
         Ok(Some(yuv)) => {
             let (w, h) = yuv.dimensions();
@@ -468,8 +578,23 @@ mod tests {
     }
 
     #[test]
+    fn hevc_parameter_set_nals_parsed() {
+        let stream: Vec<u8> = vec![
+            0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, // VPS (type 32: (0x40 >> 1) & 0x3F = 32)
+            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, // SPS (type 33)
+            0, 0, 0, 1, 0x44, 0x01, 0xC0, 0xF3, // PPS (type 34)
+            0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x08, // IDR_W_RADL (type 19)
+        ];
+        let nals = split_annexb_nals(&stream);
+        assert_eq!(nals.len(), 4);
+        assert_eq!((nals[0][0] >> 1) & 0x3F, 32);
+        assert_eq!((nals[1][0] >> 1) & 0x3F, 33);
+        assert_eq!((nals[2][0] >> 1) & 0x3F, 34);
+        assert_eq!((nals[3][0] >> 1) & 0x3F, 19);
+    }
+
+    #[test]
     fn strided_plane_copy_compacts_tightly() {
-        // 4x2 plane with stride=6
         let src = vec![
             10, 11, 12, 13, 99, 99,
             20, 21, 22, 23, 88, 88,
@@ -484,13 +609,11 @@ mod tests {
         use openh264::encoder::Encoder;
         use openh264::formats::{RgbSliceU8, YUVBuffer};
 
-        // Generate a standards-compliant H.264 Baseline Annex-B bitstream (SPS + PPS + IDR)
         let raw_rgb = vec![128u8; 64 * 64 * 3];
         let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&raw_rgb, (64, 64)));
         let mut enc = Encoder::new().expect("encoder init");
         let bs = enc.encode(&yuv).expect("encode test frame").to_vec();
 
-        // Extract standalone SPS+PPS prefix (all NALs before IDR) to verify config-only path too
         let mut cfg_prefix = Vec::new();
         for nal in split_annexb_nals(&bs) {
             if nal.is_empty() {
@@ -543,8 +666,8 @@ mod tests {
         let dec = H264Decoder::new(GpuPreference::Auto).expect("vt decoder");
         assert_eq!(dec.decode_annexb(&bs_p_idr), Ok(true));
         assert_eq!(dec.current_video_dims(), (64, 96));
+        assert!(dec.snapshot_latest_cpu_frame().is_some());
 
-        // Simulate new landscape SPS/PPS config followed by a pre-IDR P-frame, then landscape IDR.
         assert_eq!(dec.decode_annexb(&cfg_land), Ok(false));
         let pre_idr = dec.decode_annexb(&bs_l_p);
         assert!(pre_idr.is_ok());

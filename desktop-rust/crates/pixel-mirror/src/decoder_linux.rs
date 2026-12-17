@@ -1,7 +1,8 @@
 #![allow(non_camel_case_types)]
 
-use crate::decoder::{copy_plane_tight, DecodedFrame, GpuPreference, PixelFormat};
+use crate::decoder::{copy_plane_tight, video_codec_label, DecodedFrame, GpuPreference, PixelFormat};
 use libloading::{Library, Symbol};
+use pixel_core::VideoCodec;
 use std::ffi::{c_void, CStr, CString};
 use std::fs;
 use std::os::raw::{c_char, c_int, c_uint, c_ulong};
@@ -98,10 +99,16 @@ pub struct LinuxHwDecoder {
     _gst_lib: Library,
     _gst_app_lib: Library,
     _gst_video_lib: Option<Library>,
+    pref: GpuPreference,
+    nodes: Vec<DrmRenderNode>,
+    active_codec: VideoCodec,
     pipeline: *mut c_void,
     appsrc: *mut c_void,
     appsink: *mut c_void,
     label: String,
+    fn_parse: FnGstParseLaunch,
+    fn_bin_get: FnGstBinGetByName,
+    fn_factory_find: FnGstElementFactoryFind,
     fn_set_state: FnGstElementSetState,
     fn_obj_unref: FnGstObjectUnref,
     fn_g_malloc: FnGMalloc,
@@ -121,6 +128,76 @@ pub struct LinuxHwDecoder {
 
 unsafe impl Send for LinuxHwDecoder {}
 
+fn build_codec_candidates(
+    pref: GpuPreference,
+    nodes: &[DrmRenderNode],
+    codec: VideoCodec,
+) -> Vec<(String, String)> {
+    let mut candidates = Vec::new();
+    let discrete_va = nodes.iter().find(|n| n.vendor_id == 0x1002 || n.vendor_id == 0x10de);
+    let integrated_va = nodes.iter().find(|n| n.vendor_id == 0x8086);
+
+    let (va_sfx, nv_base, va_legacy, vk_base, v4l2_base, sw_fallbacks): (
+        &str,
+        &str,
+        &str,
+        &str,
+        &str,
+        &[&str],
+    ) = match codec {
+        VideoCodec::H264 => ("h264dec", "nvh264dec", "vaapih264dec", "vulkanh264dec", "v4l2h264dec", &[]),
+        VideoCodec::Hevc => ("h265dec", "nvh265dec", "vaapih265dec", "vulkanh265dec", "v4l2h265dec", &["avdec_h265"]),
+        VideoCodec::Av1 => ("av1dec", "nvav1dec", "vaapiav1dec", "vulkanav1dec", "v4l2av1dec", &["dav1ddec", "av1dec"]),
+    };
+
+    let add_va_node = |list: &mut Vec<(String, String)>, node: &DrmRenderNode, tag: &str| {
+        if node.node_name == "renderD128" {
+            list.push((format!("va{va_sfx}"), format!("VA-API ({tag})")));
+        } else {
+            list.push((
+                format!("va{}{va_sfx}", node.node_name),
+                format!("VA-API {} ({tag})", node.node_name),
+            ));
+        }
+    };
+
+    match pref {
+        GpuPreference::Discrete => {
+            candidates.push((nv_base.into(), "NVDEC dGPU".into()));
+            if codec == VideoCodec::H264 {
+                candidates.push(("nvh264sldec".into(), "NVDEC Stateless dGPU".into()));
+            }
+            if let Some(dn) = discrete_va {
+                add_va_node(&mut candidates, dn, "dGPU");
+            }
+            candidates.push((vk_base.into(), "Vulkan Video dGPU".into()));
+            candidates.push((format!("va{va_sfx}"), "VA-API".into()));
+            candidates.push((va_legacy.into(), "VAAPI Legacy".into()));
+        }
+        GpuPreference::Integrated => {
+            if let Some(ig) = integrated_va {
+                add_va_node(&mut candidates, ig, "iGPU Intel");
+            }
+            candidates.push((format!("va{va_sfx}"), "VA-API iGPU".into()));
+            candidates.push((va_legacy.into(), "VAAPI iGPU".into()));
+            candidates.push((v4l2_base.into(), "V4L2 HW".into()));
+            candidates.push((vk_base.into(), "Vulkan Video".into()));
+            candidates.push((nv_base.into(), "NVDEC".into()));
+        }
+        _ => {
+            candidates.push((format!("va{va_sfx}"), "VA-API HW".into()));
+            candidates.push((nv_base.into(), "NVDEC dGPU".into()));
+            candidates.push((va_legacy.into(), "VAAPI HW".into()));
+            candidates.push((vk_base.into(), "Vulkan Video".into()));
+            candidates.push((v4l2_base.into(), "V4L2 HW".into()));
+        }
+    }
+    for sw in sw_fallbacks {
+        candidates.push(((*sw).to_string(), "GStreamer SW".into()));
+    }
+    candidates
+}
+
 impl LinuxHwDecoder {
     pub fn try_new(pref: GpuPreference) -> Result<Self, String> {
         let nodes = scan_drm_render_nodes();
@@ -137,134 +214,84 @@ impl LinuxHwDecoder {
                 .map(|sym| *sym);
 
             let fn_init: Symbol<FnGstInit> = gst_lib.get(b"gst_init\0").map_err(|e| e.to_string())?;
-            let fn_parse: Symbol<FnGstParseLaunch> = gst_lib.get(b"gst_parse_launch\0").map_err(|e| e.to_string())?;
-            let fn_bin_get: Symbol<FnGstBinGetByName> = gst_lib.get(b"gst_bin_get_by_name\0").map_err(|e| e.to_string())?;
-            let fn_factory_find: Symbol<FnGstElementFactoryFind> =
-                gst_lib.get(b"gst_element_factory_find\0").map_err(|e| e.to_string())?;
-            let fn_set_state: FnGstElementSetState = *gst_lib.get::<FnGstElementSetState>(b"gst_element_set_state\0").map_err(|e| e.to_string())?;
-            let fn_obj_unref: FnGstObjectUnref = *gst_lib.get::<FnGstObjectUnref>(b"gst_object_unref\0").map_err(|e| e.to_string())?;
+            let fn_parse: FnGstParseLaunch = *gst_lib
+                .get::<FnGstParseLaunch>(b"gst_parse_launch\0")
+                .map_err(|e| e.to_string())?;
+            let fn_bin_get: FnGstBinGetByName = *gst_lib
+                .get::<FnGstBinGetByName>(b"gst_bin_get_by_name\0")
+                .map_err(|e| e.to_string())?;
+            let fn_factory_find: FnGstElementFactoryFind = *gst_lib
+                .get::<FnGstElementFactoryFind>(b"gst_element_factory_find\0")
+                .map_err(|e| e.to_string())?;
+            let fn_set_state: FnGstElementSetState = *gst_lib
+                .get::<FnGstElementSetState>(b"gst_element_set_state\0")
+                .map_err(|e| e.to_string())?;
+            let fn_obj_unref: FnGstObjectUnref = *gst_lib
+                .get::<FnGstObjectUnref>(b"gst_object_unref\0")
+                .map_err(|e| e.to_string())?;
             let fn_g_malloc: FnGMalloc = *gst_lib.get::<FnGMalloc>(b"g_malloc\0").map_err(|e| e.to_string())?;
-            let fn_buf_new_wrapped: FnGstBufferNewWrapped =
-                *gst_lib.get::<FnGstBufferNewWrapped>(b"gst_buffer_new_wrapped\0").map_err(|e| e.to_string())?;
-            let fn_buf_map: FnGstBufferMap = *gst_lib.get::<FnGstBufferMap>(b"gst_buffer_map\0").map_err(|e| e.to_string())?;
-            let fn_buf_unmap: FnGstBufferUnmap = *gst_lib.get::<FnGstBufferUnmap>(b"gst_buffer_unmap\0").map_err(|e| e.to_string())?;
-            let fn_sample_get_buffer: FnGstSampleGetBuffer =
-                *gst_lib.get::<FnGstSampleGetBuffer>(b"gst_sample_get_buffer\0").map_err(|e| e.to_string())?;
-            let fn_sample_get_caps: FnGstSampleGetCaps =
-                *gst_lib.get::<FnGstSampleGetCaps>(b"gst_sample_get_caps\0").map_err(|e| e.to_string())?;
-            let fn_sample_unref: FnGstSampleUnref =
-                *gst_lib.get::<FnGstSampleUnref>(b"gst_mini_object_unref\0").map_err(|e| e.to_string())?;
-            let fn_caps_get_structure: FnGstCapsGetStructure =
-                *gst_lib.get::<FnGstCapsGetStructure>(b"gst_caps_get_structure\0").map_err(|e| e.to_string())?;
-            let fn_struct_get_int: FnGstStructureGetInt =
-                *gst_lib.get::<FnGstStructureGetInt>(b"gst_structure_get_int\0").map_err(|e| e.to_string())?;
-            let fn_push_buffer: FnGstAppSrcPushBuffer =
-                *gst_app_lib.get::<FnGstAppSrcPushBuffer>(b"gst_app_src_push_buffer\0").map_err(|e| e.to_string())?;
-            let fn_try_pull_sample: FnGstAppSinkTryPullSample =
-                *gst_app_lib.get::<FnGstAppSinkTryPullSample>(b"gst_app_sink_try_pull_sample\0").map_err(|e| e.to_string())?;
+            let fn_buf_new_wrapped: FnGstBufferNewWrapped = *gst_lib
+                .get::<FnGstBufferNewWrapped>(b"gst_buffer_new_wrapped\0")
+                .map_err(|e| e.to_string())?;
+            let fn_buf_map: FnGstBufferMap =
+                *gst_lib.get::<FnGstBufferMap>(b"gst_buffer_map\0").map_err(|e| e.to_string())?;
+            let fn_buf_unmap: FnGstBufferUnmap =
+                *gst_lib.get::<FnGstBufferUnmap>(b"gst_buffer_unmap\0").map_err(|e| e.to_string())?;
+            let fn_sample_get_buffer: FnGstSampleGetBuffer = *gst_lib
+                .get::<FnGstSampleGetBuffer>(b"gst_sample_get_buffer\0")
+                .map_err(|e| e.to_string())?;
+            let fn_sample_get_caps: FnGstSampleGetCaps = *gst_lib
+                .get::<FnGstSampleGetCaps>(b"gst_sample_get_caps\0")
+                .map_err(|e| e.to_string())?;
+            let fn_sample_unref: FnGstSampleUnref = *gst_lib
+                .get::<FnGstSampleUnref>(b"gst_mini_object_unref\0")
+                .map_err(|e| e.to_string())?;
+            let fn_caps_get_structure: FnGstCapsGetStructure = *gst_lib
+                .get::<FnGstCapsGetStructure>(b"gst_caps_get_structure\0")
+                .map_err(|e| e.to_string())?;
+            let fn_struct_get_int: FnGstStructureGetInt = *gst_lib
+                .get::<FnGstStructureGetInt>(b"gst_structure_get_int\0")
+                .map_err(|e| e.to_string())?;
+            let fn_push_buffer: FnGstAppSrcPushBuffer = *gst_app_lib
+                .get::<FnGstAppSrcPushBuffer>(b"gst_app_src_push_buffer\0")
+                .map_err(|e| e.to_string())?;
+            let fn_try_pull_sample: FnGstAppSinkTryPullSample = *gst_app_lib
+                .get::<FnGstAppSinkTryPullSample>(b"gst_app_sink_try_pull_sample\0")
+                .map_err(|e| e.to_string())?;
 
             let _unused: Option<Symbol<FnGstBufferUnref>> = gst_lib.get(b"gst_mini_object_unref\0").ok();
             fn_init(ptr::null_mut(), ptr::null_mut());
             let video_meta_api: usize = gst_video_lib
                 .as_ref()
-                .and_then(|lib| unsafe {
-                    lib.get::<FnGstVideoMetaApiGetType>(b"gst_video_meta_api_get_type\0")
-                        .ok()
-                })
-                .map(|sym| unsafe { (*sym)() })
+                .and_then(|lib| lib.get::<FnGstVideoMetaApiGetType>(b"gst_video_meta_api_get_type\0").ok())
+                .map(|sym| (*sym)())
                 .unwrap_or(0);
 
-            let mut candidates: Vec<(String, String)> = Vec::new();
-            let discrete_va = nodes.iter().find(|n| n.vendor_id == 0x1002 || n.vendor_id == 0x10de);
-            let integrated_va = nodes.iter().find(|n| n.vendor_id == 0x8086);
-
-            let add_va_node = |list: &mut Vec<(String, String)>, node: &DrmRenderNode, tag: &str| {
-                if node.node_name == "renderD128" {
-                    list.push(("vah264dec".into(), format!("VA-API ({tag})")));
-                } else {
-                    list.push((format!("va{}h264dec", node.node_name), format!("VA-API {node_name} ({tag})", node_name = node.node_name)));
-                }
-            };
-
-            match pref {
-                GpuPreference::Discrete => {
-                    candidates.push(("nvh264dec".into(), "NVDEC dGPU".into()));
-                    candidates.push(("nvh264sldec".into(), "NVDEC Stateless dGPU".into()));
-                    if let Some(dn) = discrete_va {
-                        add_va_node(&mut candidates, dn, "dGPU");
-                    }
-                    candidates.push(("vulkanh264dec".into(), "Vulkan Video dGPU".into()));
-                    candidates.push(("vah264dec".into(), "VA-API".into()));
-                    candidates.push(("vaapih264dec".into(), "VAAPI Legacy".into()));
-                }
-                GpuPreference::Integrated => {
-                    if let Some(ig) = integrated_va {
-                        add_va_node(&mut candidates, ig, "iGPU Intel");
-                    }
-                    candidates.push(("vah264dec".into(), "VA-API iGPU".into()));
-                    candidates.push(("vaapih264dec".into(), "VAAPI iGPU".into()));
-                    candidates.push(("v4l2h264dec".into(), "V4L2 HW".into()));
-                    candidates.push(("vulkanh264dec".into(), "Vulkan Video".into()));
-                    candidates.push(("nvh264dec".into(), "NVDEC".into()));
-                }
-                _ => {
-                    candidates.push(("vah264dec".into(), "VA-API HW".into()));
-                    candidates.push(("nvh264dec".into(), "NVDEC dGPU".into()));
-                    candidates.push(("vaapih264dec".into(), "VAAPI HW".into()));
-                    candidates.push(("vulkanh264dec".into(), "Vulkan Video".into()));
-                    candidates.push(("v4l2h264dec".into(), "V4L2 HW".into()));
-                }
-            }
-
-            let mut chosen: Option<(String, String)> = None;
-            for (factory, tag) in candidates {
-                let c_name = CString::new(factory.as_str()).unwrap();
-                let fac = fn_factory_find(c_name.as_ptr());
-                if !fac.is_null() {
-                    fn_obj_unref(fac);
-                    chosen = Some((factory, tag));
-                    break;
-                }
-            }
-            let (elem, tag) = chosen.ok_or_else(|| "No GStreamer HW H264 decoder plugin found".to_string())?;
-
-            let pipe_desc = format!(
-                "appsrc name=src is-live=true format=time caps=\"video/x-h264,stream-format=byte-stream\" \
-                 ! h264parse ! {elem} ! videoconvert ! video/x-raw,format=NV12 \
-                 ! appsink name=sink sync=false max-buffers=2 drop=true"
-            );
-            let c_pipe = CString::new(pipe_desc).unwrap();
-            let mut gerr: *mut c_void = ptr::null_mut();
-            let pipeline = fn_parse(c_pipe.as_ptr(), &mut gerr);
-            if pipeline.is_null() {
-                return Err(format!("GStreamer pipeline parse failed for {elem}"));
-            }
-
-            let c_src = CString::new("src").unwrap();
-            let c_sink = CString::new("sink").unwrap();
-            let appsrc = fn_bin_get(pipeline, c_src.as_ptr());
-            let appsink = fn_bin_get(pipeline, c_sink.as_ptr());
-            if appsrc.is_null() || appsink.is_null() {
-                if !appsrc.is_null() {
-                    fn_obj_unref(appsrc);
-                }
-                if !appsink.is_null() {
-                    fn_obj_unref(appsink);
-                }
-                fn_obj_unref(pipeline);
-                return Err("Missing appsrc/appsink".to_string());
-            }
-
-            fn_set_state(pipeline, GST_STATE_PLAYING);
+            let (pipeline, appsrc, appsink, label) = Self::open_pipeline_for_codec(
+                pref,
+                &nodes,
+                VideoCodec::H264,
+                fn_factory_find,
+                fn_parse,
+                fn_bin_get,
+                fn_obj_unref,
+                fn_set_state,
+            )?;
 
             Ok(Self {
                 _gst_lib: gst_lib,
                 _gst_app_lib: gst_app_lib,
                 _gst_video_lib: gst_video_lib,
+                pref,
+                nodes,
+                active_codec: VideoCodec::H264,
                 pipeline,
                 appsrc,
                 appsink,
-                label: format!("GStreamer {tag} ({elem} • NV12)"),
+                label,
+                fn_parse,
+                fn_bin_get,
+                fn_factory_find,
                 fn_set_state,
                 fn_obj_unref,
                 fn_g_malloc,
@@ -284,27 +311,139 @@ impl LinuxHwDecoder {
         }
     }
 
+    unsafe fn open_pipeline_for_codec(
+        pref: GpuPreference,
+        nodes: &[DrmRenderNode],
+        codec: VideoCodec,
+        fn_factory_find: FnGstElementFactoryFind,
+        fn_parse: FnGstParseLaunch,
+        fn_bin_get: FnGstBinGetByName,
+        fn_obj_unref: FnGstObjectUnref,
+        fn_set_state: FnGstElementSetState,
+    ) -> Result<(*mut c_void, *mut c_void, *mut c_void, String), String> {
+        let candidates = build_codec_candidates(pref, nodes, codec);
+        let mut chosen: Option<(String, String)> = None;
+        for (factory, tag) in candidates {
+            let c_name = CString::new(factory.as_str()).unwrap();
+            let fac = fn_factory_find(c_name.as_ptr());
+            if !fac.is_null() {
+                fn_obj_unref(fac);
+                chosen = Some((factory, tag));
+                break;
+            }
+        }
+        let (elem, tag) = chosen
+            .ok_or_else(|| format!("No GStreamer {} decoder plugin found", video_codec_label(codec)))?;
+
+        let (src_caps, parser) = match codec {
+            VideoCodec::H264 => ("video/x-h264,stream-format=byte-stream", "h264parse"),
+            VideoCodec::Hevc => ("video/x-h265,stream-format=byte-stream", "h265parse"),
+            VideoCodec::Av1 => ("video/x-av1", "av1parse"),
+        };
+
+        let pipe_desc = format!(
+            "appsrc name=src is-live=true format=time caps=\"{src_caps}\" \
+             ! {parser} ! {elem} ! videoconvert ! video/x-raw,format=NV12 \
+             ! appsink name=sink sync=false max-buffers=2 drop=true"
+        );
+        let c_pipe = CString::new(pipe_desc).unwrap();
+        let mut gerr: *mut c_void = ptr::null_mut();
+        let pipeline = fn_parse(c_pipe.as_ptr(), &mut gerr);
+        if pipeline.is_null() {
+            return Err(format!("GStreamer pipeline parse failed for {elem}"));
+        }
+
+        let c_src = CString::new("src").unwrap();
+        let c_sink = CString::new("sink").unwrap();
+        let appsrc = fn_bin_get(pipeline, c_src.as_ptr());
+        let appsink = fn_bin_get(pipeline, c_sink.as_ptr());
+        if appsrc.is_null() || appsink.is_null() {
+            if !appsrc.is_null() {
+                fn_obj_unref(appsrc);
+            }
+            if !appsink.is_null() {
+                fn_obj_unref(appsink);
+            }
+            fn_obj_unref(pipeline);
+            return Err("Missing appsrc/appsink".to_string());
+        }
+
+        fn_set_state(pipeline, GST_STATE_PLAYING);
+        let label = format!("GStreamer {tag} ({} • {elem} • NV12)", video_codec_label(codec));
+        Ok((pipeline, appsrc, appsink, label))
+    }
+
+    fn teardown_pipeline(&mut self) {
+        unsafe {
+            if !self.pipeline.is_null() {
+                (self.fn_set_state)(self.pipeline, GST_STATE_NULL);
+            }
+            if !self.appsrc.is_null() {
+                (self.fn_obj_unref)(self.appsrc);
+                self.appsrc = ptr::null_mut();
+            }
+            if !self.appsink.is_null() {
+                (self.fn_obj_unref)(self.appsink);
+                self.appsink = ptr::null_mut();
+            }
+            if !self.pipeline.is_null() {
+                (self.fn_obj_unref)(self.pipeline);
+                self.pipeline = ptr::null_mut();
+            }
+        }
+    }
+
     pub fn backend_label(&self) -> String {
         self.label.clone()
     }
 
+    #[allow(dead_code)]
     pub fn decode_annexb(&mut self, annexb: &[u8], out: &mut DecodedFrame) -> Result<bool, String> {
-        if annexb.is_empty() {
+        self.decode_frame(annexb, VideoCodec::H264, out)
+    }
+
+    pub fn decode_frame(
+        &mut self,
+        payload: &[u8],
+        codec: VideoCodec,
+        out: &mut DecodedFrame,
+    ) -> Result<bool, String> {
+        if payload.is_empty() {
             return Ok(false);
         }
+        if codec != self.active_codec {
+            self.teardown_pipeline();
+            let (pipeline, appsrc, appsink, label) = unsafe {
+                Self::open_pipeline_for_codec(
+                    self.pref,
+                    &self.nodes,
+                    codec,
+                    self.fn_factory_find,
+                    self.fn_parse,
+                    self.fn_bin_get,
+                    self.fn_obj_unref,
+                    self.fn_set_state,
+                )?
+            };
+            self.pipeline = pipeline;
+            self.appsrc = appsrc;
+            self.appsink = appsink;
+            self.label = label;
+            self.active_codec = codec;
+        }
         unsafe {
-            let mem = (self.fn_g_malloc)(annexb.len() as c_ulong);
+            let mem = (self.fn_g_malloc)(payload.len() as c_ulong);
             if mem.is_null() {
                 return Err("g_malloc failed".to_string());
             }
-            ptr::copy_nonoverlapping(annexb.as_ptr(), mem as *mut u8, annexb.len());
-            let gst_buf = (self.fn_buf_new_wrapped)(mem, annexb.len());
+            ptr::copy_nonoverlapping(payload.as_ptr(), mem as *mut u8, payload.len());
+            let gst_buf = (self.fn_buf_new_wrapped)(mem, payload.len());
             let ret = (self.fn_push_buffer)(self.appsrc, gst_buf);
             if ret != 0 {
                 return Err(format!("appsrc push failed: {ret}"));
             }
 
-            let sample = (self.fn_try_pull_sample)(self.appsink, 25_000_000); // 25ms max wait
+            let sample = (self.fn_try_pull_sample)(self.appsink, 25_000_000);
             if sample.is_null() {
                 return Ok(false);
             }
@@ -382,17 +521,6 @@ impl LinuxHwDecoder {
 
 impl Drop for LinuxHwDecoder {
     fn drop(&mut self) {
-        unsafe {
-            (self.fn_set_state)(self.pipeline, GST_STATE_NULL);
-            if !self.appsrc.is_null() {
-                (self.fn_obj_unref)(self.appsrc);
-            }
-            if !self.appsink.is_null() {
-                (self.fn_obj_unref)(self.appsink);
-            }
-            if !self.pipeline.is_null() {
-                (self.fn_obj_unref)(self.pipeline);
-            }
-        }
+        self.teardown_pipeline();
     }
 }

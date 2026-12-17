@@ -1,0 +1,736 @@
+use std::fmt;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use gap_core::config::GapConfig;
+use gap_core::context::{Budget, Principal, PrincipalKind, RequestContext, TraceCtx};
+use gap_core::ids::TenantId;
+use gap_core::snapshot::TrustTier;
+use gap_core::traits::GraphqlResponse;
+use gap_core::transport_mode::{
+    HttpServerModeConfig, LocalIpcModeConfig, OfflineLanModeConfig, TransportModesConfig,
+};
+use gap_sec::authz::{DEFAULT_CEDAR_SCHEMA, PolicyStore};
+use gap_sec::crypto::{Ed25519SigningKey, blake3_hash, hex_encode};
+use gap_server::{EmbeddedGateway, EmbeddedGatewayBuilder, LanPqcServerMaterial, Uuid};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::a2a_agent::{A2aPromptResult, OmniCuteA2aAgent};
+use crate::bridge::SharedDeviceBridge;
+use crate::connector::OmniCuteDeviceConnector;
+use crate::policy::{AuditRecord, GapSafetyProfile, SensitiveActionGuard};
+
+/// Errors produced while spawning or interacting with [`GapAgentRuntime`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeError {
+    Config(String),
+    Gateway(String),
+    Transport(String),
+    Execution(String),
+    Stopped(String),
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(msg) => write!(f, "configuration error: {msg}"),
+            Self::Gateway(msg) => write!(f, "gateway error: {msg}"),
+            Self::Transport(msg) => write!(f, "transport error: {msg}"),
+            Self::Execution(msg) => write!(f, "execution error: {msg}"),
+            Self::Stopped(msg) => write!(f, "runtime stopped: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeError {}
+
+/// Configuration for [`GapAgentRuntime`].
+#[derive(Clone)]
+pub struct GapAgentConfig {
+    /// HTTP server listen address serving `/graphql`, `/a2a`, `/.well-known/agent-card.json`, and `/mcp`.
+    /// Defaults to `127.0.0.1:5577`.
+    pub http_addr: SocketAddr,
+    /// Optional local IPC endpoint path (Unix domain socket on Unix, named pipe name on Windows).
+    pub ipc_path: Option<PathBuf>,
+    /// Enables the `lan+pqc://` post-quantum TLS 1.3 LAN mesh listener.
+    pub enable_lan_pqc: bool,
+    /// Listen address used when `enable_lan_pqc` is `true` (defaults to `127.0.0.1:9444`).
+    pub lan_listen_addr: SocketAddr,
+    /// Active Cedar + [`SensitiveActionGuard`] safety profile.
+    pub safety_profile: GapSafetyProfile,
+    /// Optional explicit advertised A2A base URL in `/.well-known/agent-card.json`.
+    pub a2a_base_url: Option<String>,
+    /// Optional persistent directory for SQLite audit/task/idempotency stores.
+    /// When `None`, an isolated temporary directory is created and cleaned up on shutdown.
+    pub state_dir: Option<PathBuf>,
+    /// Logical GAP federation node identifier.
+    pub node_id: String,
+    /// Optional bearer API key registered alongside local loopback dev access.
+    pub api_key: Option<String>,
+    /// Optional explicit TLS certificate/key material for `offline_lan`.
+    pub lan_tls_material: Option<LanPqcServerMaterial>,
+}
+
+impl fmt::Debug for GapAgentConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GapAgentConfig")
+            .field("http_addr", &self.http_addr)
+            .field("ipc_path", &self.ipc_path)
+            .field("enable_lan_pqc", &self.enable_lan_pqc)
+            .field("lan_listen_addr", &self.lan_listen_addr)
+            .field("safety_profile", &self.safety_profile)
+            .field("a2a_base_url", &self.a2a_base_url)
+            .field("state_dir", &self.state_dir)
+            .field("node_id", &self.node_id)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("has_lan_tls_material", &self.lan_tls_material.is_some())
+            .finish()
+    }
+}
+
+impl Default for GapAgentConfig {
+    fn default() -> Self {
+        Self {
+            http_addr: SocketAddr::from(([127, 0, 0, 1], 5577)),
+            ipc_path: None,
+            enable_lan_pqc: false,
+            lan_listen_addr: SocketAddr::from(([127, 0, 0, 1], 9444)),
+            safety_profile: GapSafetyProfile::Standard,
+            a2a_base_url: None,
+            state_dir: None,
+            node_id: "omni-cute-gap".to_owned(),
+            api_key: None,
+            lan_tls_material: None,
+        }
+    }
+}
+
+/// Live status snapshot of [`GapAgentRuntime`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GapAgentStatus {
+    pub running: bool,
+    pub safety_profile: GapSafetyProfile,
+    pub http_endpoint: Option<String>,
+    pub ipc_endpoint: Option<String>,
+    pub lan_pqc_endpoint: Option<String>,
+    pub active_mode_count: u8,
+    pub warnings_count: usize,
+    pub warnings: Vec<String>,
+    pub audit_entries: usize,
+    pub snapshot_generation: u64,
+}
+
+/// Isolated background Tokio runtime hosting an embedded GAP gateway for Omni-Cute.
+pub struct GapAgentRuntime {
+    rt_handle: tokio::runtime::Handle,
+    gateway: Arc<EmbeddedGateway>,
+    bridge: SharedDeviceBridge,
+    guard: SensitiveActionGuard,
+    policy_store: Arc<PolicyStore>,
+    a2a_agent: OmniCuteA2aAgent,
+    warnings: Vec<String>,
+    shutdown_tx: Mutex<Option<mpsc::Sender<()>>>,
+    host_thread: Mutex<Option<JoinHandle<()>>>,
+    owned_temp_dir: Option<PathBuf>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl fmt::Debug for GapAgentRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GapAgentRuntime")
+            .field("status", &self.status())
+            .finish_non_exhaustive()
+    }
+}
+
+struct SpawnReady {
+    rt_handle: tokio::runtime::Handle,
+    gateway: Arc<EmbeddedGateway>,
+    warnings: Vec<String>,
+}
+
+impl GapAgentRuntime {
+    /// Spawns an isolated background Tokio runtime, assembles [`EmbeddedGateway`] with
+    /// [`OmniCuteDeviceConnector`] and [`OmniCuteA2aAgent`], and enables configured transport modes.
+    pub fn spawn(config: GapAgentConfig, bridge: SharedDeviceBridge) -> Result<Self, RuntimeError> {
+        let (state_dir, owned_temp_dir) = match &config.state_dir {
+            Some(dir) => {
+                fs::create_dir_all(dir)
+                    .map_err(|e| RuntimeError::Config(format!("create state_dir failed: {e}")))?;
+                (dir.clone(), None)
+            }
+            None => {
+                let dir = std::env::temp_dir().join(format!("pixel-gap-{}", Uuid::now_v7()));
+                fs::create_dir_all(&dir)
+                    .map_err(|e| RuntimeError::Config(format!("create temp state_dir failed: {e}")))?;
+                (dir.clone(), Some(dir))
+            }
+        };
+
+        let guard = SensitiveActionGuard::new(config.safety_profile);
+        let policy_store = Arc::new(
+            config
+                .safety_profile
+                .compile_policy_store()
+                .map_err(|e| RuntimeError::Config(format!("Cedar policy compile failed: {e}")))?,
+        );
+        guard.attach_policy_store(Arc::clone(&policy_store));
+
+        let connector = OmniCuteDeviceConnector::new(bridge.clone(), guard.clone());
+        let a2a_agent = OmniCuteA2aAgent::new(bridge.clone(), guard.clone());
+        let gap_cfg = build_gap_config(&config, &state_dir)?;
+        let a2a_base_url = config
+            .a2a_base_url
+            .clone()
+            .unwrap_or_else(|| format!("http://{}", config.http_addr));
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SpawnReady, RuntimeError>>(1);
+        let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+
+        let ps_clone = Arc::clone(&policy_store);
+        let a2a_clone = a2a_agent.clone();
+        let cfg_clone = config.clone();
+        let state_dir_clone = state_dir.clone();
+
+        let host_thread = std::thread::Builder::new()
+            .name("pixel-gap-host".to_owned())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .thread_name("pixel-gap-rt")
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(RuntimeError::Gateway(format!(
+                            "failed to start tokio runtime: {err}"
+                        ))));
+                        return;
+                    }
+                };
+                let rt_handle = rt.handle().clone();
+
+                let boot_res: Result<(Arc<EmbeddedGateway>, Vec<String>), RuntimeError> = rt
+                    .block_on(async move {
+                        let gw = EmbeddedGatewayBuilder::from_config(gap_cfg)
+                            .with_base_dir(&state_dir_clone)
+                            .with_sqlite_path(state_dir_clone.join("context.db"))
+                            .with_branch("omni_cute", TrustTier::T1, connector)
+                            .map_err(|e| RuntimeError::Gateway(e.to_string()))?
+                            .with_a2a_text_agent(Arc::new(a2a_clone))
+                            .with_a2a_base_url(a2a_base_url)
+                            .with_policy_store(ps_clone)
+                            .build()
+                            .await
+                            .map_err(|e| RuntimeError::Gateway(e.to_string()))?;
+
+                        let warnings: Vec<String> = gw
+                            .warnings()
+                            .iter()
+                            .map(|w| format!("[{}] {}: {}", w.branch_id, w.code, w.message))
+                            .collect();
+
+                        if cfg_clone.enable_lan_pqc {
+                            let mat = match cfg_clone.lan_tls_material {
+                                Some(m) => m,
+                                None => generate_dev_lan_tls_material(&cfg_clone.node_id)?,
+                            };
+                            gw.transport_controller().set_lan_tls_material(mat);
+                        }
+
+                        let mut modes = TransportModesConfig {
+                            local_ipc: LocalIpcModeConfig::default(),
+                            offline_lan: OfflineLanModeConfig::default(),
+                            http_server: HttpServerModeConfig {
+                                enabled: true,
+                                listen_override: Some(cfg_clone.http_addr.to_string()),
+                            },
+                        };
+
+                        if let Some(ref ipc) = cfg_clone.ipc_path {
+                            #[cfg(unix)]
+                            {
+                                modes.local_ipc = LocalIpcModeConfig {
+                                    enabled: true,
+                                    unix_socket: Some(ipc.display().to_string()),
+                                    ..LocalIpcModeConfig::default()
+                                };
+                            }
+                            #[cfg(windows)]
+                            {
+                                modes.local_ipc = LocalIpcModeConfig {
+                                    enabled: true,
+                                    named_pipe: Some(ipc.display().to_string()),
+                                    ..LocalIpcModeConfig::default()
+                                };
+                            }
+                        }
+
+                        if cfg_clone.enable_lan_pqc {
+                            modes.offline_lan = OfflineLanModeConfig {
+                                enabled: true,
+                                listen: cfg_clone.lan_listen_addr.to_string(),
+                                lan_allow_cidrs: vec![
+                                    "127.0.0.0/8".to_owned(),
+                                    "10.0.0.0/8".to_owned(),
+                                    "172.16.0.0/12".to_owned(),
+                                    "192.168.0.0/16".to_owned(),
+                                ],
+                                ..OfflineLanModeConfig::default()
+                            };
+                        }
+
+                        gw.set_transport_modes(modes)
+                            .await
+                            .map_err(|e| RuntimeError::Transport(e.to_string()))?;
+
+                        Ok((Arc::new(gw), warnings))
+                    });
+
+                match boot_res {
+                    Ok((gateway, warnings)) => {
+                        let gw_for_shutdown = Arc::clone(&gateway);
+                        if ready_tx
+                            .send(Ok(SpawnReady {
+                                rt_handle,
+                                gateway,
+                                warnings,
+                            }))
+                            .is_err()
+                        {
+                            rt.block_on(async move {
+                                gw_for_shutdown.transport_controller().shutdown().await;
+                            });
+                            return;
+                        }
+                        let _ = shutdown_rx.recv();
+                        rt.block_on(async move {
+                            gw_for_shutdown.transport_controller().shutdown().await;
+                        });
+                        drop(rt);
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        drop(rt);
+                    }
+                }
+            })
+            .map_err(|e| RuntimeError::Gateway(format!("failed to spawn host thread: {e}")))?;
+
+        let ready = match ready_rx.recv() {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                let _ = host_thread.join();
+                if let Some(ref dir) = owned_temp_dir {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = host_thread.join();
+                if let Some(ref dir) = owned_temp_dir {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                return Err(RuntimeError::Gateway(
+                    "host runtime thread exited unexpectedly".to_owned(),
+                ));
+            }
+        };
+
+        Ok(Self {
+            rt_handle: ready.rt_handle,
+            gateway: ready.gateway,
+            bridge,
+            guard,
+            policy_store,
+            a2a_agent,
+            warnings: ready.warnings,
+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            host_thread: Mutex::new(Some(host_thread)),
+            owned_temp_dir,
+            stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    /// Returns a point-in-time status snapshot of active transports, safety profile, warnings,
+    /// and audit count.
+    #[must_use]
+    pub fn status(&self) -> GapAgentStatus {
+        let running = !self.stopped.load(std::sync::atomic::Ordering::Acquire);
+        let t_status = self.gateway.transport_controller().status();
+        GapAgentStatus {
+            running,
+            safety_profile: self.guard.profile(),
+            http_endpoint: t_status.http_server.bound_endpoint,
+            ipc_endpoint: t_status.local_ipc.bound_endpoint,
+            lan_pqc_endpoint: t_status.offline_lan.bound_endpoint,
+            active_mode_count: t_status.active_mode_count,
+            warnings_count: self.warnings.len(),
+            warnings: self.warnings.clone(),
+            audit_entries: self.guard.audit_log().len(),
+            snapshot_generation: self.gateway.assembled().snapshot_handle.generation(),
+        }
+    }
+
+    /// Returns composition and `FED-013` warnings recorded at gateway assembly (empty on clean setup).
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Borrows the shared [`SharedDeviceBridge`].
+    #[must_use]
+    pub const fn bridge(&self) -> &SharedDeviceBridge {
+        &self.bridge
+    }
+
+    /// Borrows the [`SensitiveActionGuard`].
+    #[must_use]
+    pub const fn guard(&self) -> &SensitiveActionGuard {
+        &self.guard
+    }
+
+    /// Borrows the underlying [`EmbeddedGateway`].
+    #[must_use]
+    pub const fn gateway(&self) -> &Arc<EmbeddedGateway> {
+        &self.gateway
+    }
+
+    /// Borrows the live Cedar [`PolicyStore`].
+    #[must_use]
+    pub const fn policy_store(&self) -> &Arc<PolicyStore> {
+        &self.policy_store
+    }
+
+    /// Atomically updates [`GapSafetyProfile`] for both [`SensitiveActionGuard`] and Cedar [`PolicyStore`].
+    pub fn set_safety_profile(&self, profile: GapSafetyProfile) -> Result<(), RuntimeError> {
+        self.guard
+            .set_profile(profile)
+            .map_err(|e| RuntimeError::Config(format!("failed to reload Cedar profile: {e}")))
+    }
+
+    /// Returns the BLAKE3 hash-chained audit log recorded by [`SensitiveActionGuard`].
+    #[must_use]
+    pub fn audit_log(&self) -> Vec<AuditRecord> {
+        self.guard.audit_log()
+    }
+
+    /// Executes a GAP-QL document in process on the isolated background Tokio runtime.
+    pub fn execute_graphql(
+        &self,
+        query: &str,
+        variables: Value,
+    ) -> Result<GraphqlResponse, RuntimeError> {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeError::Stopped(
+                "cannot execute GraphQL after shutdown".to_owned(),
+            ));
+        }
+        let gw = Arc::clone(&self.gateway);
+        let q = query.to_owned();
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.rt_handle.spawn(async move {
+            let ctx = build_in_process_context(&gw);
+            let resp = gw.execute(ctx, &q, variables, None).await;
+            let _ = tx.send(resp);
+        });
+        rx.recv().map_err(|_| {
+            RuntimeError::Execution("background runtime dropped GraphQL response".to_owned())
+        })
+    }
+
+    /// Async variant of [`Self::execute_graphql`].
+    pub async fn execute_graphql_async(
+        &self,
+        query: &str,
+        variables: Value,
+    ) -> Result<GraphqlResponse, RuntimeError> {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeError::Stopped(
+                "cannot execute GraphQL after shutdown".to_owned(),
+            ));
+        }
+        let gw = Arc::clone(&self.gateway);
+        let q = query.to_owned();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt_handle.spawn(async move {
+            let ctx = build_in_process_context(&gw);
+            let resp = gw.execute(ctx, &q, variables, None).await;
+            let _ = tx.send(resp);
+        });
+        rx.await.map_err(|_| {
+            RuntimeError::Execution("background runtime dropped GraphQL response".to_owned())
+        })
+    }
+
+    /// Executes a Vietnamese or English natural-language prompt through [`OmniCuteA2aAgent`].
+    pub fn send_prompt(&self, prompt: &str) -> Result<A2aPromptResult, RuntimeError> {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeError::Stopped(
+                "cannot send prompt after shutdown".to_owned(),
+            ));
+        }
+        match self
+            .a2a_agent
+            .execute_prompt(prompt, None, false)
+            .map_err(|e| RuntimeError::Execution(e.to_string()))?
+        {
+            Some(res) => Ok(res),
+            None => Err(RuntimeError::Execution(format!(
+                "unrecognized automation prompt: `{prompt}`"
+            ))),
+        }
+    }
+
+    /// Gracefully drains all active transport listeners, stops the background Tokio runtime,
+    /// and removes any auto-created temporary state directory.
+    pub fn shutdown(&self) {
+        if self
+            .stopped
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        if let Some(tx) = self
+            .shutdown_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self
+            .host_thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
+        if let Some(ref dir) = self.owned_temp_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+impl Drop for GapAgentRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn build_in_process_context(gw: &EmbeddedGateway) -> RequestContext {
+    let tenant = TenantId::default_tenant();
+    let mut principal = Principal::new("omni-cute-runtime", PrincipalKind::Agent, tenant.clone());
+    principal.scopes = [
+        "read".to_owned(),
+        "read:all".to_owned(),
+        "mutate:run".to_owned(),
+        "write".to_owned(),
+    ]
+    .into_iter()
+    .collect();
+    RequestContext::try_new(
+        Uuid::now_v7(),
+        tenant,
+        principal,
+        Instant::now() + Duration::from_secs(30),
+        Budget::new(10_000),
+        TraceCtx::generate_root(true),
+        0,
+        None,
+        gw.assembled().snapshot_handle.pin(),
+    )
+    .expect("valid default RequestContext")
+}
+
+fn build_gap_config(config: &GapAgentConfig, state_dir: &std::path::Path) -> Result<GapConfig, RuntimeError> {
+    let escaped_sqlite = state_dir
+        .join("context.db")
+        .display()
+        .to_string()
+        .replace('\\', "\\\\");
+    let escaped_node = config.node_id.replace('"', "\\\"");
+    let mut toml = format!(
+        r#"
+profile = "dev"
+
+[auth]
+allow_anonymous = true
+
+[storage]
+sqlite_path = "{escaped_sqlite}"
+
+[server]
+listen = "{}"
+shutdown_grace_ms = 2000
+
+[federation]
+node_id = "{escaped_node}"
+max_hops = 4
+"#,
+        config.http_addr
+    );
+
+    if let Some(ref raw_key) = config.api_key {
+        let key_hash = hex_encode(&blake3_hash(raw_key.as_bytes()));
+        toml.push_str(&format!(
+            r#"
+[[api_keys]]
+id = "omni-cute-client"
+key_hash = "{key_hash}"
+tenant = "default"
+scopes = ["read", "read:all", "mutate:run", "tasks:decide", "admin:schema", "write"]
+"#
+        ));
+    }
+
+    GapConfig::from_toml_str(&toml)
+        .map_err(|e| RuntimeError::Config(format!("invalid GapConfig: {e}")))
+}
+
+/// Generates a self-signed Ed25519 X.509 v3 certificate + PKCS#8 v1 private key in DER
+/// (using [`Ed25519SigningKey`] from `gap_sec`) so `enable_lan_pqc` works without `http3`/`rcgen`.
+fn generate_dev_lan_tls_material(node_id: &str) -> Result<LanPqcServerMaterial, RuntimeError> {
+    let seed: [u8; 32] = *blake3::Hasher::new()
+        .update(b"pixel-gap-lan-tls-v1\0")
+        .update(node_id.as_bytes())
+        .update(Uuid::now_v7().as_bytes())
+        .finalize()
+        .as_bytes();
+    let sk = Ed25519SigningKey::from_seed(seed)
+        .map_err(|e| RuntimeError::Transport(format!("Ed25519 keygen failed: {e}")))?;
+    let vk = sk
+        .verifying_key()
+        .map_err(|e| RuntimeError::Transport(format!("Ed25519 pubkey failed: {e}")))?;
+
+    // PKCS#8 v1 PrivateKeyInfo for Ed25519 (RFC 8410):
+    // 30 2e 02 01 00 30 05 06 03 2b 65 70 04 22 04 20 <32-byte seed>
+    let mut pkcs8_der = Vec::with_capacity(48);
+    pkcs8_der.extend_from_slice(&[
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ]);
+    pkcs8_der.extend_from_slice(&seed);
+
+    let cert_der = build_ed25519_self_signed_cert(&sk, vk.as_bytes(), node_id)?;
+    Ok(LanPqcServerMaterial {
+        cert_chain_der: vec![cert_der],
+        private_key_der: pkcs8_der,
+    })
+}
+
+fn build_ed25519_self_signed_cert(
+    sk: &Ed25519SigningKey,
+    pub_bytes: &[u8; 32],
+    cn: &str,
+) -> Result<Vec<u8>, RuntimeError> {
+    let der_tlv = |tag: u8, body: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + body.len());
+        out.push(tag);
+        let len = body.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xff) as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    };
+
+    // AlgorithmIdentifier for Ed25519 (OID 1.3.101.112 = 06 03 2B 65 70)
+    let alg_id = der_tlv(0x30, &[0x06, 0x03, 0x2b, 0x65, 0x70]);
+
+    // Version v3: [0] EXPLICIT INTEGER 2
+    let version = der_tlv(0xa0, &[0x02, 0x01, 0x02]);
+
+    // Serial number (positive 8-byte integer)
+    let mut serial_bytes = [0u8; 8];
+    serial_bytes.copy_from_slice(&blake3::hash(pub_bytes).as_bytes()[..8]);
+    serial_bytes[0] &= 0x7f;
+    if serial_bytes[0] == 0 {
+        serial_bytes[0] = 0x01;
+    }
+    let serial = der_tlv(0x02, &serial_bytes);
+
+    // Name: SEQUENCE { SET { SEQUENCE { OID 2.5.4.3 (CN), UTF8String cn } } }
+    let cn_clean = if cn.trim().is_empty() {
+        "omni-cute-gap"
+    } else {
+        cn.trim()
+    };
+    let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
+    atv.extend_from_slice(&der_tlv(0x0c, cn_clean.as_bytes()));
+    let rdn = der_tlv(0x31, &der_tlv(0x30, &atv));
+    let name = der_tlv(0x30, &rdn);
+
+    // Validity: UTCTime 2025-01-01 to 2049-12-31
+    let mut validity_body = der_tlv(0x17, b"250101000000Z");
+    validity_body.extend_from_slice(&der_tlv(0x17, b"491231235959Z"));
+    let validity = der_tlv(0x30, &validity_body);
+
+    // SubjectPublicKeyInfo
+    let mut spk_bits = Vec::with_capacity(33);
+    spk_bits.push(0x00);
+    spk_bits.extend_from_slice(pub_bytes);
+    let mut spki_body = alg_id.clone();
+    spki_body.extend_from_slice(&der_tlv(0x03, &spk_bits));
+    let spki = der_tlv(0x30, &spki_body);
+
+    // Extensions: SubjectAltName (DNS:localhost, IP:127.0.0.1) + KeyUsage (digitalSignature)
+    let mut san_items = der_tlv(0x82, b"localhost");
+    san_items.extend_from_slice(&der_tlv(0x87, &[127, 0, 0, 1]));
+    let san_seq = der_tlv(0x30, &san_items);
+    let mut san_ext = vec![0x06, 0x03, 0x55, 0x1d, 0x11]; // OID 2.5.29.17
+    san_ext.extend_from_slice(&der_tlv(0x04, &san_seq));
+    let san_ext_seq = der_tlv(0x30, &san_ext);
+
+    let ku_val = der_tlv(0x03, &[0x07, 0x80]); // digitalSignature (bit 0)
+    let mut ku_ext = vec![0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff]; // OID 2.5.29.15, critical=true
+    ku_ext.extend_from_slice(&der_tlv(0x04, &ku_val));
+    let ku_ext_seq = der_tlv(0x30, &ku_ext);
+
+    let mut exts_body = san_ext_seq;
+    exts_body.extend_from_slice(&ku_ext_seq);
+    let exts = der_tlv(0xa3, &der_tlv(0x30, &exts_body));
+
+    let mut tbs_body = Vec::new();
+    tbs_body.extend_from_slice(&version);
+    tbs_body.extend_from_slice(&serial);
+    tbs_body.extend_from_slice(&alg_id);
+    tbs_body.extend_from_slice(&name);
+    tbs_body.extend_from_slice(&validity);
+    tbs_body.extend_from_slice(&name);
+    tbs_body.extend_from_slice(&spki);
+    tbs_body.extend_from_slice(&exts);
+    let tbs = der_tlv(0x30, &tbs_body);
+
+    let sig = sk
+        .sign(&tbs)
+        .map_err(|e| RuntimeError::Transport(format!("Ed25519 cert sign failed: {e}")))?;
+    let mut sig_bits = Vec::with_capacity(65);
+    sig_bits.push(0x00);
+    sig_bits.extend_from_slice(&sig);
+
+    let mut cert_body = tbs;
+    cert_body.extend_from_slice(&alg_id);
+    cert_body.extend_from_slice(&der_tlv(0x03, &sig_bits));
+    Ok(der_tlv(0x30, &cert_body))
+}
+
+#[allow(dead_code)]
+fn _assert_cedar_schema_compiles() {
+    let _ = DEFAULT_CEDAR_SCHEMA;
+}

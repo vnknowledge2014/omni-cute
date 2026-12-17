@@ -1,16 +1,22 @@
 use crate::audio::{AudioPlayer, MicCapture};
-use crate::decoder::{GpuPreference, H264Decoder};
+use crate::decoder::{video_codec_label, GpuPreference, H264Decoder, PixelFormat};
 use crate::fonts::{configure_vietnamese_fonts, font_semibold};
+use crate::gamepad::GamepadState;
+#[cfg(feature = "gap-agent")]
+use crate::gap_host::GapHost;
 use crate::gpu_video::GpuAdapterSummary;
 use crate::icons::{self, ACCENT_BLUE, BG_CANVAS, BG_CARD, BG_WELL, BORDER_BTN, BORDER_SUBTLE};
 use crate::macos_native;
 use crate::notifications;
+use crate::tray::{SystemTray, TrayAction, TrayDeviceEntry, TraySnapshot};
+use crate::v7_prefs::V7Prefs;
 use crate::{GuiLaunchArgs, EMBEDDED_SERVER_JAR};
 use eframe::egui;
 use pixel_core::adb::RemoteFile;
 use pixel_core::adb_usb::{
-    adb_host_connect, connect_wifi_preferred, list_adb_host_wireless_devices, list_usb_devices,
-    AdbByteStream, AdbHostClient, AdbSession, UsbAdbDevice,
+    adb_host_connect, connect_wifi_preferred, detect_usb_direct_iface_ips,
+    list_adb_host_wireless_devices, list_usb_devices, AdbByteStream, AdbHostClient, AdbSession,
+    UsbAdbDevice,
 };
 use pixel_core::audio_proto::{
     AudioHeader, AudioListener, StreamAudioReceiver, UdpAudioReceiver,
@@ -34,8 +40,9 @@ use pixel_core::discovery::{
     MdnsHandle, SavedDevice, StreamPrefs,
 };
 use pixel_core::qr::{build_adb_qr_payload, generate_qr_matrix};
+use pixel_core::tunnel::RelayEndpoint;
 use pixel_core::video::{
-    StreamVideoReceiver, UdpVideoReceiver, VideoListener, VideoTelemetry,
+    StreamVideoReceiver, UdpVideoReceiver, VideoCodec, VideoListener, VideoTelemetry,
     DEFAULT_MULTICAST_AUDIO_PORT, DEFAULT_MULTICAST_GROUP, DEFAULT_MULTICAST_VIDEO_PORT,
 };
 use std::borrow::Cow;
@@ -295,7 +302,7 @@ impl ConnectionMode {
     pub(crate) fn desc_vi(self) -> &'static str {
         match self {
             Self::Usb => "Cắm cáp USB-C (Native LMAX 28 Mbps 2K) — độ trễ ≈ 0, âm thanh PCM 3 chế độ & xoay độc lập.",
-            Self::WifiSmooth => "Không dây Omni-Cute v6.0 (Aeron ABR/FEC + Haptics + Device Health + Multicast 1→N) — tự ẩn thanh trên, kéo thả 2 chiều.",
+            Self::WifiSmooth => "Không dây Omni-Cute v7.0 (HEVC + Cauchy RS-FEC + VRR + Thermal ABR + Gamepad + Multicast 1→N) — tự ẩn thanh trên, kéo thả 2 chiều.",
             Self::WifiFull => "Không dây sắc nét (Native TCP 16 Mbps) — video không mất gói, âm thanh 3 chế độ & xoay độc lập.",
         }
     }
@@ -622,6 +629,8 @@ pub(crate) enum UiEvent {
     ContinuityNotifPosted(NotificationPayload),
     ContinuityNotifRemoved { notif_key: String },
     DevicesRefreshed(Vec<SavedDevice>, Vec<UsbAdbDevice>, String),
+    UsbDirectIps(Vec<String>),
+    GapScreenshotReady { device_id: String, width: i32, height: i32, png_bytes: Vec<u8> },
     ScrcpyExited { label: String, err: Option<String> },
 }
 
@@ -751,6 +760,11 @@ pub(crate) struct ActiveMirror {
     pub(crate) last_sent_vm_dims: (i32, i32),
     pub(crate) last_resize_check: Instant,
     pub(crate) last_fitted_aspect: f32,
+    pub(crate) virtual_display_active: bool,
+    pub(crate) active_camera_mode: u8,
+    pub(crate) active_video_codec: VideoCodec,
+    pub(crate) gamepad: GamepadState,
+    pub(crate) last_gap_shot_sync: Instant,
 }
 
 impl Drop for ActiveMirror {
@@ -847,6 +861,16 @@ pub struct PixelMirrorApp {
     pub(crate) qa_panel_pending: Option<String>,
     pub(crate) last_applied_window_top: Option<bool>,
     pub(crate) app_icon_tex: Option<egui::TextureHandle>,
+    pub(crate) v7_prefs: V7Prefs,
+    pub(crate) fleet_grid_mode: bool,
+    pub(crate) usb_direct_ips: Vec<String>,
+    pub(crate) add_relay_spec: String,
+    pub(crate) tray: Option<SystemTray>,
+    pub(crate) force_quit: bool,
+    pub(crate) show_gap_modal: bool,
+    pub(crate) gap_prompt_draft: String,
+    #[cfg(feature = "gap-agent")]
+    pub(crate) gap_host: GapHost,
 }
 
 impl PixelMirrorApp {
@@ -1083,9 +1107,13 @@ impl PixelMirrorApp {
 
         let mcast_vid_port_edit = prefs.multicast_video_port.to_string();
         let mcast_aud_port_edit = prefs.multicast_audio_port.to_string();
+        let v7_prefs = V7Prefs::load_default();
+        let usb_direct_ips = detect_usb_direct_iface_ips();
         let pending_auto_connect = launch_args.connect.clone();
         let mut qa_panel_pending = launch_args.qa_panel.clone();
         let mut show_oem_guide = false;
+        let mut fleet_grid_mode = false;
+        let mut show_gap_modal = false;
         if pending_auto_connect.is_none() {
             match qa_panel_pending.as_deref() {
                 Some("modes-usb") => {
@@ -1100,7 +1128,33 @@ impl PixelMirrorApp {
                     show_oem_guide = true;
                     qa_panel_pending = None;
                 }
+                Some("fleet") => {
+                    fleet_grid_mode = true;
+                    qa_panel_pending = None;
+                }
+                Some("agent") => {
+                    show_gap_modal = true;
+                    qa_panel_pending = None;
+                }
                 _ => {}
+            }
+        }
+
+        // System tray MUST stay disabled in headless `--qa-panel` automation mode.
+        let tray = if launch_args.qa_panel.is_none() && v7_prefs.tray_enabled {
+            let ctx_tray = cc.egui_ctx.clone();
+            Some(SystemTray::new(Some(Arc::new(move || ctx_tray.request_repaint()))))
+        } else {
+            None
+        };
+
+        #[cfg(feature = "gap-agent")]
+        let mut gap_host = GapHost::new();
+        #[cfg(feature = "gap-agent")]
+        {
+            gap_host.sync_devices(&devices);
+            if v7_prefs.gap_auto_start && launch_args.qa_panel.is_none() {
+                let _ = gap_host.start(&v7_prefs);
             }
         }
 
@@ -1168,6 +1222,16 @@ impl PixelMirrorApp {
             qa_panel_pending,
             last_applied_window_top: None,
             app_icon_tex,
+            add_relay_spec: v7_prefs.relay_target.clone(),
+            v7_prefs,
+            fleet_grid_mode,
+            usb_direct_ips,
+            tray,
+            force_quit: false,
+            show_gap_modal,
+            gap_prompt_draft: String::new(),
+            #[cfg(feature = "gap-agent")]
+            gap_host,
         };
         if app.pending_auto_connect.is_none() && app.qa_panel_pending.as_deref() == Some("qr") {
             app.qa_panel_pending = None;
@@ -1344,9 +1408,11 @@ impl PixelMirrorApp {
             scanning.store(false, Ordering::SeqCst);
             probing.store(false, Ordering::SeqCst);
             let awdl_on = macos_native::is_awdl_active();
+            let usb_direct = detect_usb_direct_iface_ips();
             {
                 let mut g = events.lock().unwrap();
                 g.push_back(UiEvent::AwdlStatus(awdl_on));
+                g.push_back(UiEvent::UsbDirectIps(usb_direct));
                 g.push_back(UiEvent::DevicesRefreshed(devs, usb_devs, lip));
             }
             if let Some(c) = ctx {
@@ -1821,8 +1887,20 @@ impl PixelMirrorApp {
             last_idr_req_ms: AtomicU64,
         }
         impl VideoListener for VL {
-            fn on_annexb_frame(&self, data: &[u8], _w: i32, _h: i32, _cfg: bool, _key: bool) {
-                if let Ok(true) = self.dec.decode_annexb(data) {
+            fn on_annexb_frame(&self, data: &[u8], w: i32, h: i32, cfg: bool, key: bool) {
+                self.on_video_frame(data, w, h, cfg, key, VideoCodec::H264, false);
+            }
+            fn on_video_frame(
+                &self,
+                data: &[u8],
+                _w: i32,
+                _h: i32,
+                _cfg: bool,
+                _key: bool,
+                codec: VideoCodec,
+                _is_camera: bool,
+            ) {
+                if let Ok(true) = self.dec.decode_frame(data, codec) {
                     self.ctx.request_repaint();
                 }
                 if self.dec.take_needs_idr() {
@@ -2046,6 +2124,11 @@ impl PixelMirrorApp {
             last_sent_vm_dims: (0, 0),
             last_resize_check: Instant::now(),
             last_fitted_aspect: 0.0,
+            virtual_display_active: false,
+            active_camera_mode: self.v7_prefs.virtual_camera_mode,
+            active_video_codec: VideoCodec::H264,
+            gamepad: GamepadState::default(),
+            last_gap_shot_sync: Instant::now(),
         });
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(380.0, 380.0)));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(456.0, 896.0)));
@@ -2398,6 +2481,7 @@ impl PixelMirrorApp {
         let ip = dev.ip.clone();
         let port = dev.port;
         let prefs = self.prefs.clone();
+        let v7_prefs = self.v7_prefs.clone();
         let (mon_w, mon_h) = ctx
             .input(|i| i.viewport().monitor_size.map(|s| (s.x, s.y)))
             .unwrap_or((1512.0, 982.0));
@@ -2512,6 +2596,11 @@ impl PixelMirrorApp {
             },
             last_resize_check: Instant::now(),
             last_fitted_aspect: 0.0,
+            virtual_display_active: false,
+            active_camera_mode: v7_prefs.virtual_camera_mode,
+            active_video_codec: VideoCodec::H264,
+            gamepad: GamepadState::with_active(v7_prefs.gamepad_enabled),
+            last_gap_shot_sync: Instant::now(),
         });
 
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(380.0, 380.0)));
@@ -2669,6 +2758,10 @@ impl PixelMirrorApp {
             cmd.push_str(&audio_mode_arg);
             cmd.push(' ');
             cmd.push_str(&orient_arg);
+            for arg in v7_prefs.server_launch_args() {
+                cmd.push(' ');
+                cmd.push_str(&arg);
+            }
 
             let shell = match adb.open_stream(&cmd, Duration::from_secs(5)) {
                 Ok(s) => s,
@@ -2867,6 +2960,19 @@ impl PixelMirrorApp {
                 })),
             ));
             *ctrl_slot.lock().unwrap() = Some(Arc::clone(&ctrl));
+            ctrl.send_set_video_codec(v7_prefs.video_codec_mode, v7_prefs.feature_mask());
+            ctrl.send_set_thermal_policy(
+                v7_prefs.thermal_cap_tenths_c,
+                if v7_prefs.vrr_idle_enabled { 1 } else { 0 },
+            );
+            if !v7_prefs.relay_target.trim().is_empty() {
+                if let Ok(ep) = RelayEndpoint::parse(&v7_prefs.relay_target) {
+                    let ip_be = parse_ipv4_be(&ep.host);
+                    if ip_be != 0 {
+                        ctrl.send_set_relay_target(ip_be, ep.port);
+                    }
+                }
+            }
             if prefs.turn_screen_off {
                 ctrl.send_screen_power(false);
             }
@@ -3282,6 +3388,8 @@ impl PixelMirrorApp {
                         continue;
                     }
                     let mut qa_action_to_run: Option<String> = None;
+                    #[cfg(feature = "gap-agent")]
+                    let mut connected_snap: Option<(SavedDevice, Arc<ControlClient>)> = None;
                     if let Some(m) = &mut self.active {
                         m.adb = Some(adb.clone());
                         m.ctrl = Some(Arc::clone(&ctrl));
@@ -3312,6 +3420,16 @@ impl PixelMirrorApp {
                             );
                         }
                         qa_action_to_run = self.qa_panel_pending.take();
+                        #[cfg(feature = "gap-agent")]
+                        {
+                            connected_snap = Some((m.device.clone(), Arc::clone(&ctrl)));
+                        }
+                    }
+                    #[cfg(feature = "gap-agent")]
+                    if let Some((dev_snap, c_arc)) = connected_snap {
+                        let gap_id = gap_device_key(&dev_snap);
+                        self.gap_host.sync_devices(&[dev_snap]);
+                        self.gap_host.attach_control(&gap_id, c_arc);
                     }
                     self.sync_mic_capture();
                     if let Some(qa) = qa_action_to_run {
@@ -3362,6 +3480,7 @@ impl PixelMirrorApp {
                             m.video_w = t.video_width;
                             m.video_h = t.video_height;
                         }
+                        m.active_video_codec = t.active_codec;
                         m.telemetry = t;
                     }
                 }
@@ -3392,6 +3511,8 @@ impl PixelMirrorApp {
                 UiEvent::DeviceHealthUpdated(health) => {
                     let mut trigger_refresh = false;
                     let mut peer_ip = String::new();
+                    #[cfg(feature = "gap-agent")]
+                    let mut gap_sync: Option<(SavedDevice, String, u32, i32, i32)> = None;
                     if let Some(m) = &mut self.active {
                         m.device_health = Some(health);
                         let sensitive = health.keyguard_locked || health.secure_screen;
@@ -3405,12 +3526,28 @@ impl PixelMirrorApp {
                             m.secure_ui_dismissed = false;
                         }
                         m.last_health_sensitive = sensitive;
+                        #[cfg(feature = "gap-agent")]
+                        {
+                            gap_sync = Some((
+                                m.device.clone(),
+                                video_codec_label(m.active_video_codec).to_string(),
+                                m.telemetry.fps.max(0) as u32,
+                                m.video_w,
+                                m.video_h,
+                            ));
+                        }
+                    }
+                    #[cfg(feature = "gap-agent")]
+                    if let Some((dev, codec_lbl, fps, w, h)) = gap_sync {
+                        self.gap_host.sync_health(&dev, health, &codec_lbl, fps, w, h);
                     }
                     if trigger_refresh {
                         self.dispatch_secure_ui_action(&peer_ip, "refresh", -1, -1.0, -1.0, false, 0, "");
                     }
                 }
                 UiEvent::SecureUiUpdated { from_ip, mut snapshot } => {
+                    #[cfg(feature = "gap-agent")]
+                    let mut gap_tree_sync: Option<(String, SecureUiSnapshot)> = None;
                     if let Some(m) = &mut self.active {
                         let target_matches = m.device.ip.is_empty()
                             || from_ip.is_empty()
@@ -3436,8 +3573,16 @@ impl PixelMirrorApp {
                             if snapshot.h <= 0 {
                                 snapshot.h = 2960;
                             }
+                            #[cfg(feature = "gap-agent")]
+                            {
+                                gap_tree_sync = Some((gap_device_key(&m.device), snapshot.clone()));
+                            }
                             m.secure_ui = Some(snapshot);
                         }
+                    }
+                    #[cfg(feature = "gap-agent")]
+                    if let Some((dev_id, snap)) = gap_tree_sync {
+                        self.gap_host.sync_secure_ui(&dev_id, &snap);
                     }
                 }
                 UiEvent::NotifReplyResult { notif_key, ok, msg } => {
@@ -3595,6 +3740,11 @@ impl PixelMirrorApp {
                                 cc.send_set_clipboard(&text);
                             }
                         }
+                        #[cfg(feature = "gap-agent")]
+                        {
+                            let dev_id = self.active_gap_device_id();
+                            self.gap_host.sync_clipboard(&dev_id, &text);
+                        }
                         self.set_toast(format!("Nhận clipboard từ {from}"));
                     }
                 }
@@ -3751,6 +3901,16 @@ impl PixelMirrorApp {
                         self.notifications
                             .retain(|n| n.payload.notif_key != payload.notif_key);
                     }
+                    #[cfg(feature = "gap-agent")]
+                    {
+                        let dev_id = self
+                            .devices
+                            .iter()
+                            .find(|d| !payload.from_ip.is_empty() && d.ip == payload.from_ip)
+                            .map(gap_device_key)
+                            .unwrap_or_else(|| self.active_gap_device_id());
+                        self.gap_host.push_notification(&dev_id, payload.clone());
+                    }
                     self.notifications.push_front(MirroredNotif {
                         payload,
                         received_at: Instant::now(),
@@ -3778,9 +3938,26 @@ impl PixelMirrorApp {
                             d.online = true;
                         }
                     }
+                    #[cfg(feature = "gap-agent")]
+                    self.gap_host.sync_devices(&devs);
                     self.devices = devs;
                     self.usb_devices = usb_devs;
                     self.local_ip = lip;
+                }
+                UiEvent::UsbDirectIps(ips) => {
+                    self.usb_direct_ips = ips;
+                }
+                UiEvent::GapScreenshotReady {
+                    device_id,
+                    width,
+                    height,
+                    png_bytes,
+                } => {
+                    #[cfg(feature = "gap-agent")]
+                    self.gap_host
+                        .sync_screenshot(&device_id, width, height, png_bytes);
+                    #[cfg(not(feature = "gap-agent"))]
+                    let _ = (device_id, width, height, png_bytes);
                 }
                 UiEvent::ScrcpyExited { label, err } => {
                     if let Some(e) = err {
@@ -3834,6 +4011,11 @@ impl PixelMirrorApp {
                             }
                             if let Some(cp) = &self.continuity {
                                 cp.broadcast_clipboard(&txt);
+                            }
+                            #[cfg(feature = "gap-agent")]
+                            {
+                                let dev_id = self.active_gap_device_id();
+                                self.gap_host.sync_clipboard(&dev_id, &txt);
                             }
                         }
                     }
@@ -4013,6 +4195,12 @@ impl PixelMirrorApp {
         static SHOT_SEQ: AtomicU64 = AtomicU64::new(1);
         let events = Arc::clone(&self.events);
         let ctx = self.ctx_ref.clone();
+        let device_id = self.active_gap_device_id();
+        let (vw, vh) = self
+            .active
+            .as_ref()
+            .map(|m| (m.video_w, m.video_h))
+            .unwrap_or((1440, 2960));
         let seq = SHOT_SEQ.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
             let ts_ms = std::time::SystemTime::now()
@@ -4039,6 +4227,12 @@ impl PixelMirrorApp {
                     match std::fs::write(&out, &png) {
                         Ok(()) => {
                             notifications::reveal_in_file_manager(&out);
+                            events.lock().unwrap().push_back(UiEvent::GapScreenshotReady {
+                                device_id: device_id.clone(),
+                                width: vw.max(1),
+                                height: vh.max(1),
+                                png_bytes: png,
+                            });
                             events.lock().unwrap().push_back(UiEvent::Status(format!(
                                 "Đã lưu ảnh VM: {}",
                                 out.display()
@@ -4209,15 +4403,293 @@ impl PixelMirrorApp {
             }
         }
     }
+
+    pub(crate) fn active_gap_device_id(&self) -> String {
+        if let Some(m) = &self.active {
+            return gap_device_key(&m.device);
+        }
+        self.devices
+            .iter()
+            .find(|d| d.online)
+            .or_else(|| self.devices.first())
+            .map(gap_device_key)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn sync_v7_control_policies(&self) {
+        if let Some(m) = &self.active {
+            if let Some(cc) = &m.ctrl {
+                cc.send_set_video_codec(self.v7_prefs.video_codec_mode, self.v7_prefs.feature_mask());
+                cc.send_set_thermal_policy(
+                    self.v7_prefs.thermal_cap_tenths_c,
+                    if self.v7_prefs.vrr_idle_enabled { 1 } else { 0 },
+                );
+                if !self.v7_prefs.relay_target.trim().is_empty() {
+                    if let Ok(ep) = RelayEndpoint::parse(&self.v7_prefs.relay_target) {
+                        let ip_be = parse_ipv4_be(&ep.host);
+                        if ip_be != 0 {
+                            cc.send_set_relay_target(ip_be, ep.port);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn sync_active_frame_to_gap(&mut self) {
+        #[cfg(feature = "gap-agent")]
+        {
+            if !self.gap_host.is_running() {
+                return;
+            }
+            let Some(m) = &mut self.active else {
+                return;
+            };
+            if m.last_gap_shot_sync.elapsed() < Duration::from_secs(2) {
+                return;
+            }
+            m.last_gap_shot_sync = Instant::now();
+            let dev_id = gap_device_key(&m.device);
+            let Some((w, h, fmt, full_range, y, uv, v)) = m.decoder.snapshot_latest_cpu_frame()
+            else {
+                return;
+            };
+            if let Some((png, pw, ph)) = yuv_frame_to_scaled_png(w, h, fmt, full_range, &y, &uv, &v)
+            {
+                self.gap_host.sync_screenshot(&dev_id, pw, ph, png);
+            }
+        }
+    }
+
+    fn process_tray_actions_and_sync(&mut self, ctx: &egui::Context) {
+        if !self.tray.as_ref().is_some_and(|t| t.is_active()) {
+            return;
+        }
+        let actions = self
+            .tray
+            .as_ref()
+            .map(SystemTray::poll_actions)
+            .unwrap_or_default();
+
+        let online_count = self
+            .devices
+            .iter()
+            .filter(|d| d.online)
+            .count()
+            .max(self.usb_devices.iter().filter(|u| u.is_ready()).count());
+        let gap_running = {
+            #[cfg(feature = "gap-agent")]
+            {
+                self.gap_host.is_running()
+            }
+            #[cfg(not(feature = "gap-agent"))]
+            {
+                false
+            }
+        };
+        let status_line = if let Some(m) = &self.active {
+            format!("Đang mirror: {} ({}fps)", m.device.name, m.telemetry.fps)
+        } else if gap_running {
+            format!("GAP AI Agent chạy • {online_count} thiết bị online")
+        } else {
+            format!("Omni-Cute v7.0 • {online_count} thiết bị online")
+        };
+        let tray_devices: Vec<TrayDeviceEntry> = self
+            .build_unified_devices()
+            .into_iter()
+            .map(|d| {
+                let is_on = d.wifi_online || d.usb.as_ref().map(|u| u.is_ready()).unwrap_or(false);
+                TrayDeviceEntry {
+                    id_or_ip: if !d.ip.is_empty() && d.port > 0 {
+                        format_host_port(&d.ip, d.port)
+                    } else {
+                        d.id
+                    },
+                    label: d.name,
+                    online: is_on,
+                }
+            })
+            .collect();
+        if let Some(tray) = &mut self.tray {
+            tray.update(TraySnapshot {
+                status_line,
+                gap_running,
+                devices: tray_devices,
+            });
+        }
+
+        for action in actions {
+            match action {
+                TrayAction::ShowDashboard => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    SystemTray::activate_window();
+                }
+                TrayAction::QuickConnect(target) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    SystemTray::activate_window();
+                    if self.active.is_some() {
+                        self.handle_exit_mirror(ctx);
+                    }
+                    let unified = self.build_unified_devices();
+                    if let Some(u) = unified.into_iter().find(|d| {
+                        d.id == target || d.serial == target || format_host_port(&d.ip, d.port) == target
+                    }) {
+                        if let Some(usb) = u.usb.filter(|uu| uu.is_ready()) {
+                            self.start_mirror_session(LaunchTarget::Usb(usb), ctx);
+                        } else if !u.ip.is_empty() {
+                            self.start_mirror_session(
+                                LaunchTarget::Wifi {
+                                    device: SavedDevice {
+                                        id: u.id,
+                                        name: u.name,
+                                        ip: u.ip,
+                                        port: u.port,
+                                        serial: u.serial,
+                                        android_version: u.android_version,
+                                        last_seen_ms: u.last_seen_ms,
+                                        online: u.wifi_online,
+                                    },
+                                    reliable_tcp: self.prefs.connection_mode == "tcp",
+                                },
+                                ctx,
+                            );
+                        }
+                    }
+                }
+                TrayAction::SyncClipboard => {
+                    if let Some(cb) = &mut self.clipboard {
+                        if let Ok(txt) = cb.get_text() {
+                            if !txt.trim().is_empty() {
+                                self.last_synced_clip = txt.clone();
+                                if let Some(m) = &self.active {
+                                    if let Some(cc) = &m.ctrl {
+                                        cc.send_set_clipboard(&txt);
+                                    }
+                                }
+                                if let Some(cp) = &self.continuity {
+                                    cp.broadcast_clipboard(&txt);
+                                }
+                                #[cfg(feature = "gap-agent")]
+                                {
+                                    let did = self.active_gap_device_id();
+                                    self.gap_host.sync_clipboard(&did, &txt);
+                                }
+                                self.set_toast("Đã đồng bộ Clipboard từ khay hệ thống");
+                            }
+                        }
+                    }
+                }
+                TrayAction::ToggleGapAgent => {
+                    #[cfg(feature = "gap-agent")]
+                    {
+                        if self.gap_host.is_running() {
+                            self.gap_host.stop();
+                            self.set_toast("Đã tắt GAP AI Agent");
+                        } else {
+                            match self.gap_host.start(&self.v7_prefs) {
+                                Ok(_) => self.set_toast("Đã khởi động GAP AI Agent"),
+                                Err(e) => self.set_toast(format!("Lỗi GAP AI Agent: {e}")),
+                            }
+                        }
+                    }
+                }
+                TrayAction::Quit => {
+                    self.force_quit = true;
+                    #[cfg(feature = "gap-agent")]
+                    self.gap_host.stop();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn gap_device_key(dev: &SavedDevice) -> String {
+    if !dev.serial.trim().is_empty() {
+        dev.serial.clone()
+    } else {
+        dev.id.clone()
+    }
+}
+
+fn yuv_frame_to_scaled_png(
+    w: usize,
+    h: usize,
+    fmt: PixelFormat,
+    full_range: bool,
+    y_plane: &[u8],
+    uv_plane: &[u8],
+    v_plane: &[u8],
+) -> Option<(Vec<u8>, i32, i32)> {
+    if w == 0 || h == 0 || y_plane.len() < w * h {
+        return None;
+    }
+    let scale = if w > 640 { (w / 480).max(2) } else { 1 };
+    let out_w = (w / scale).max(1);
+    let out_h = (h / scale).max(1);
+    let cw = (w + 1) / 2;
+    let mut rgba = Vec::with_capacity(out_w * out_h * 4);
+    for oy in 0..out_h {
+        let sy = (oy * scale).min(h - 1);
+        let cy = sy / 2;
+        for ox in 0..out_w {
+            let sx = (ox * scale).min(w - 1);
+            let cx = sx / 2;
+            let raw_y = y_plane[sy * w + sx] as f32;
+            let (raw_u, raw_v) = match fmt {
+                PixelFormat::Nv12 => {
+                    let idx = cy * cw * 2 + cx * 2;
+                    let u = *uv_plane.get(idx).unwrap_or(&128) as f32;
+                    let vv = *uv_plane.get(idx + 1).unwrap_or(&128) as f32;
+                    (u, vv)
+                }
+                PixelFormat::I420 => {
+                    let idx = cy * cw + cx;
+                    let u = *uv_plane.get(idx).unwrap_or(&128) as f32;
+                    let vv = *v_plane.get(idx).unwrap_or(&128) as f32;
+                    (u, vv)
+                }
+            };
+            let (yv, uv, vv) = if full_range {
+                (raw_y, raw_u - 128.0, raw_v - 128.0)
+            } else {
+                (
+                    (raw_y - 16.0) * (255.0 / 219.0),
+                    (raw_u - 128.0) * (255.0 / 224.0),
+                    (raw_v - 128.0) * (255.0 / 224.0),
+                )
+            };
+            let r = (yv + 1.5748 * vv).clamp(0.0, 255.0) as u8;
+            let g = (yv - 0.187324 * uv - 0.468124 * vv).clamp(0.0, 255.0) as u8;
+            let b = (yv + 1.8556 * uv).clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    let png = encode_rgba_to_png(&rgba, out_w as u32, out_h as u32).ok()?;
+    Some((png, out_w as i32, out_h as i32))
 }
 
 impl eframe::App for PixelMirrorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        self.process_tray_actions_and_sync(ctx);
+        self.sync_active_frame_to_gap();
 
-        if self.active.is_some() && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.handle_exit_mirror(ctx);
+        let close_req = ctx.input(|i| i.viewport().close_requested());
+        if close_req && !self.force_quit {
+            if self.active.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.handle_exit_mirror(ctx);
+            } else if self.tray.as_ref().is_some_and(|t| t.is_active()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                return;
+            }
         }
 
         if self.active.is_none() {
@@ -4318,6 +4790,12 @@ impl eframe::App for PixelMirrorApp {
                     "adv" => {
                         self.show_advanced_settings = true;
                     }
+                    "fleet" => {
+                        self.fleet_grid_mode = true;
+                    }
+                    "agent" => {
+                        self.show_gap_modal = true;
+                    }
                     _ => {}
                 }
             }
@@ -4337,6 +4815,12 @@ impl eframe::App for PixelMirrorApp {
         }
         self.ui_render_modals_and_toast(ctx);
         ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    fn on_exit(&mut self) {
+        #[cfg(feature = "gap-agent")]
+        self.gap_host.stop();
+        self.tray = None;
     }
 }
 

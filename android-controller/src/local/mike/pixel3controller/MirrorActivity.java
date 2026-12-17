@@ -122,6 +122,12 @@ public final class MirrorActivity extends Activity {
     private boolean forceIgnoreAppOrient;
     private int remoteLocalRot;
     private int lockFoldRotation;
+    private int videoCodecMode = ControlClient.VIDEO_CODEC_AUTO;
+    private boolean rsFecEnabled = true;
+    private boolean vrrIdleEnabled = true;
+    private int thermalCapTenthsC = 400;
+    private boolean virtualDisplayActive = false;
+    private String virtualDisplayPkg = "";
     private ControlClient.AudioStatus lastAudioStatus;
     private UdpVideoReceiver.Telemetry lastTelemetry;
     private ControlClient.TransportStats lastTransportStats;
@@ -159,6 +165,12 @@ public final class MirrorActivity extends Activity {
     private TextView sheetStatsHeader;
     private TextView sheetHealthText;
     private TextView aeronStatsLabel;
+    private final Button[] codecBtns = new Button[3];
+    private Button rsFecToggleBtn;
+    private Button vrrToggleBtn;
+    private final Button[] thermalBtns = new Button[4];
+    private Button vdToggleBtn;
+    private Button vdAppLaunchBtn;
     private Button abrToggleBtn;
     private Button mcastToggleBtn;
     private Button sheetScreenBtn;
@@ -332,6 +344,7 @@ public final class MirrorActivity extends Activity {
             lastTransportStats = stats;
             if (stats != null && !watchOnlyMulticast) {
                 multicastEnabled = stats.multicastActive;
+                virtualDisplayActive = stats.virtualDisplayActive;
             }
             if (sheetOverlay != null && sheetOverlay.getVisibility() == View.VISIBLE) {
                 refreshSheetHeaders();
@@ -420,6 +433,8 @@ public final class MirrorActivity extends Activity {
             }
             lastTelemetry = boundService.getLastTelemetry();
             lastTransportStats = boundService.getLastTransportStats();
+            virtualDisplayActive = (lastTransportStats != null && lastTransportStats.virtualDisplayActive)
+                    || boundService.isVirtualDisplayActive();
             lastRttMs = boundService.getLastRttMs();
             refreshAeronControls();
             dispatchPendingNotificationLaunch();
@@ -481,6 +496,11 @@ public final class MirrorActivity extends Activity {
         forceIgnoreAppOrient = prefs.forceIgnoreAppOrient;
         remoteLocalRot = prefs.remoteLocalRot;
         lockFoldRotation = prefs.lockFoldRotation;
+        videoCodecMode = prefs.videoCodecMode;
+        rsFecEnabled = prefs.rsFecEnabled;
+        vrrIdleEnabled = prefs.vrrIdleEnabled;
+        thermalCapTenthsC = prefs.thermalCapTenthsC;
+        virtualDisplayPkg = prefs.virtualDisplayPkg != null ? prefs.virtualDisplayPkg : "";
 
         initOrientationListener();
         applyFoldOrientationLock();
@@ -1110,7 +1130,7 @@ public final class MirrorActivity extends Activity {
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(0, dp(10), 0, 0);
 
-        body.addView(makeSectionTitle("Omni-Cute Transport v6.0", R.drawable.ic_ui_rocket));
+        body.addView(makeSectionTitle("Omni-Cute Transport v7.0", R.drawable.ic_ui_rocket));
         aeronStatsLabel = new TextView(this);
         aeronStatsLabel.setTextColor(0xFFBFDBFE);
         aeronStatsLabel.setTextSize(11.5f);
@@ -1125,9 +1145,34 @@ public final class MirrorActivity extends Activity {
         lpAeron.bottomMargin = dp(6);
         body.addView(aeronStatsLabel, lpAeron);
 
+        body.addView(makeSubLabel("Video Codec (HEVC / H.264), RS-FEC & Idle-Zero VRR:"));
+        codecBtns[0] = makeSheetButton("Auto", R.drawable.ic_ui_zap, COLOR_IDLE_BTN, v -> selectVideoCodec(ControlClient.VIDEO_CODEC_AUTO));
+        codecBtns[1] = makeSheetButton("HEVC", R.drawable.ic_ui_film, COLOR_IDLE_BTN, v -> selectVideoCodec(ControlClient.VIDEO_CODEC_HEVC));
+        codecBtns[2] = makeSheetButton("H.264", R.drawable.ic_ui_film, COLOR_IDLE_BTN, v -> selectVideoCodec(ControlClient.VIDEO_CODEC_H264));
+        body.addView(makeButtonRow(codecBtns[0], codecBtns[1], codecBtns[2]));
+
+        rsFecToggleBtn = makeSheetButton("RS-FEC: Bật", R.drawable.ic_ui_shield, COLOR_ACTIVE_BTN, v -> toggleRsFec());
+        vrrToggleBtn = makeSheetButton("Idle VRR: Bật", R.drawable.ic_ui_zap, COLOR_ACTIVE_BTN, v -> toggleVrrIdle());
+        body.addView(makeButtonRow(rsFecToggleBtn, vrrToggleBtn));
+
+        body.addView(makeSubLabel("Thermal Cap (Giới hạn nhiệt máy nguồn):"));
+        thermalBtns[0] = makeSheetButton("Tắt", R.drawable.ic_ui_thermometer, COLOR_IDLE_BTN, v -> selectThermalCap(0));
+        thermalBtns[1] = makeSheetButton("38°C", COLOR_IDLE_BTN, v -> selectThermalCap(380));
+        thermalBtns[2] = makeSheetButton("40°C", COLOR_IDLE_BTN, v -> selectThermalCap(400));
+        thermalBtns[3] = makeSheetButton("42°C", COLOR_IDLE_BTN, v -> selectThermalCap(420));
+        body.addView(makeButtonRow(thermalBtns[0], thermalBtns[1], thermalBtns[2], thermalBtns[3]));
+
         abrToggleBtn = makeSheetButton("ABR/FEC Tự động: Bật", R.drawable.ic_ui_rocket, COLOR_ACTIVE_BTN, v -> toggleAdaptiveBitrate());
         mcastToggleBtn = makeSheetButton("Multicast 1→N: Tắt", R.drawable.ic_ui_radio, COLOR_IDLE_BTN, v -> toggleMulticast());
         body.addView(makeButtonRow(abrToggleBtn, mcastToggleBtn));
+
+        body.addView(makeSectionTitle("Màn hình ảo phụ (Virtual Display)", R.drawable.ic_ui_monitor));
+        vdToggleBtn = makeSheetButton("Virtual Display: Tắt", R.drawable.ic_ui_monitor, COLOR_IDLE_BTN, v -> toggleVirtualDisplay());
+        vdAppLaunchBtn = makeSheetButton("Mở App trên VD...", R.drawable.ic_ui_package, 0xFF1E3A5F, v -> {
+            closeVmSheet();
+            openVirtualDisplayLauncherDialog();
+        });
+        body.addView(makeButtonRow(vdToggleBtn, vdAppLaunchBtn));
 
         body.addView(makeSectionTitle("Điều hướng thiết bị", R.drawable.ic_ui_smartphone));
         body.addView(makeButtonRow(
@@ -1324,7 +1369,15 @@ public final class MirrorActivity extends Activity {
             }
             lastTelemetry = boundService.getLastTelemetry();
             lastTransportStats = boundService.getLastTransportStats();
+            virtualDisplayActive = (lastTransportStats != null && lastTransportStats.virtualDisplayActive)
+                    || boundService.isVirtualDisplayActive();
             lastRttMs = boundService.getLastRttMs();
+            DeviceStore.Prefs curP = loadCurrentPrefs();
+            videoCodecMode = curP.videoCodecMode;
+            rsFecEnabled = curP.rsFecEnabled;
+            vrrIdleEnabled = curP.vrrIdleEnabled;
+            thermalCapTenthsC = curP.thermalCapTenthsC;
+            virtualDisplayPkg = curP.virtualDisplayPkg != null ? curP.virtualDisplayPkg : "";
         }
         refreshSheetHeaders();
         refreshAeronControls();
@@ -1437,6 +1490,181 @@ public final class MirrorActivity extends Activity {
         }
     }
 
+    private void selectVideoCodec(int mode) {
+        if (watchOnlyMulticast) {
+            Toast.makeText(this, "Chế độ Xem Multicast (không đổi codec máy phát)", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        videoCodecMode = mode;
+        pushV7VideoPolicy();
+        refreshAeronControls();
+    }
+
+    private void toggleRsFec() {
+        if (watchOnlyMulticast) {
+            Toast.makeText(this, "Chế độ Xem Multicast (không điều khiển ADB)", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        rsFecEnabled = !rsFecEnabled;
+        pushV7VideoPolicy();
+        refreshAeronControls();
+    }
+
+    private void toggleVrrIdle() {
+        if (watchOnlyMulticast) {
+            Toast.makeText(this, "Chế độ Xem Multicast (không điều khiển ADB)", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        vrrIdleEnabled = !vrrIdleEnabled;
+        pushV7VideoPolicy();
+        refreshAeronControls();
+    }
+
+    private void selectThermalCap(int tenthsC) {
+        if (watchOnlyMulticast) {
+            Toast.makeText(this, "Chế độ Xem Multicast (không điều khiển ADB)", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        thermalCapTenthsC = Math.max(0, tenthsC);
+        pushV7VideoPolicy();
+        refreshAeronControls();
+    }
+
+    private void pushV7VideoPolicy() {
+        if (boundService != null) {
+            boundService.updateVideoV7Policy(videoCodecMode, rsFecEnabled, vrrIdleEnabled, thermalCapTenthsC);
+        } else {
+            DeviceStore.Prefs p = loadCurrentPrefs();
+            p.videoCodecMode = videoCodecMode;
+            p.rsFecEnabled = rsFecEnabled;
+            p.vrrIdleEnabled = vrrIdleEnabled;
+            p.thermalCapTenthsC = thermalCapTenthsC;
+            saveCurrentPrefs(p);
+        }
+    }
+
+    private void toggleVirtualDisplay() {
+        if (watchOnlyMulticast) {
+            Toast.makeText(this, "Chế độ Xem Multicast không hỗ trợ Virtual Display", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (virtualDisplayActive) {
+            virtualDisplayActive = false;
+            if (boundService != null) {
+                boundService.setVirtualDisplayApp(false, 0, 0, 0, "");
+            }
+            Toast.makeText(this, "Đã quay về màn hình chính (Display 0)", Toast.LENGTH_SHORT).show();
+            refreshAeronControls();
+        } else {
+            closeVmSheet();
+            openVirtualDisplayLauncherDialog();
+        }
+    }
+
+    private void launchVirtualDisplayForPackage(String pkg) {
+        if (watchOnlyMulticast) return;
+        String cleanPkg = (pkg != null) ? pkg.trim() : "";
+        if (!cleanPkg.isEmpty()) {
+            virtualDisplayPkg = cleanPkg;
+        }
+        int[] m = getRealScreenMetrics();
+        virtualDisplayActive = true;
+        if (boundService != null) {
+            boundService.setVirtualDisplayApp(true, m[0], m[1], m[2], cleanPkg);
+        }
+        Toast.makeText(
+                this,
+                cleanPkg.isEmpty()
+                        ? ("Đã bật Virtual Display " + m[0] + "×" + m[1])
+                        : ("Đang mở " + cleanPkg + " trên Virtual Display"),
+                Toast.LENGTH_SHORT
+        ).show();
+        refreshAeronControls();
+    }
+
+    private void openVirtualDisplayLauncherDialog() {
+        if (watchOnlyMulticast) return;
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(12), dp(20), dp(4));
+
+        EditText pkgInput = new EditText(this);
+        pkgInput.setHint("Package name (VD: com.android.chrome)");
+        pkgInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        pkgInput.setSingleLine(true);
+        pkgInput.setText(virtualDisplayPkg);
+        form.addView(pkgInput);
+
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+        Button pickAppBtn = makeSheetButton("Chọn từ danh sách ứng dụng đã cài...", R.drawable.ic_ui_package, 0xFF1E3A5F, v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            openVirtualDisplayAppPicker();
+        });
+        LinearLayout.LayoutParams lpPick = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(38));
+        lpPick.topMargin = dp(8);
+        form.addView(pickAppBtn, lpPick);
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle("Virtual Secondary Display (v7.0)")
+                .setMessage("Chạy ứng dụng trên màn hình ảo độc lập trên " + deviceName + " mà không làm gián đoạn màn hình chính.")
+                .setView(form)
+                .setPositiveButton("Mở trên Virtual Display", (dlg, w) -> launchVirtualDisplayForPackage(pkgInput.getText().toString()))
+                .setNegativeButton("Đóng", null);
+        if (virtualDisplayActive) {
+            builder.setNeutralButton("Về màn hình chính", (dlg, w) -> {
+                virtualDisplayActive = false;
+                if (boundService != null) {
+                    boundService.setVirtualDisplayApp(false, 0, 0, 0, "");
+                }
+                refreshAeronControls();
+            });
+        }
+        dlgRef[0] = builder.show();
+    }
+
+    private void openVirtualDisplayAppPicker() {
+        final AdbTcpClient adb = currentAdb();
+        if (adb == null) {
+            Toast.makeText(this, "Chưa kết nối ADB tới thiết bị", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, "Đang tải danh sách ứng dụng...", Toast.LENGTH_SHORT).show();
+        bgPool.execute(() -> {
+            try {
+                String raw = adb.execShellCommand("pm list packages -3", 5000L);
+                java.util.ArrayList<String> pkgs = new java.util.ArrayList<>();
+                for (String line : raw.split("\n")) {
+                    String t = line.trim();
+                    if (t.startsWith("package:")) {
+                        pkgs.add(t.substring("package:".length()).trim());
+                    }
+                }
+                java.util.Collections.sort(pkgs);
+                mainHandler.post(() -> {
+                    if (pkgs.isEmpty()) {
+                        Toast.makeText(this, "Không thấy ứng dụng người dùng nào trên VM", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    String[] labels = new String[pkgs.size()];
+                    for (int i = 0; i < pkgs.size(); i++) {
+                        String pkg = pkgs.get(i);
+                        int dot = pkg.lastIndexOf('.');
+                        String shortName = (dot >= 0 && dot + 1 < pkg.length()) ? pkg.substring(dot + 1) : pkg;
+                        labels[i] = shortName + "  (" + pkg + ")";
+                    }
+                    new AlertDialog.Builder(this)
+                            .setTitle("Chọn App chạy Virtual Display")
+                            .setItems(labels, (dlg, idx) -> launchVirtualDisplayForPackage(pkgs.get(idx)))
+                            .setNegativeButton("Đóng", null)
+                            .show();
+                });
+            } catch (Throwable t) {
+                mainHandler.post(() -> Toast.makeText(this, "Lỗi tải app: " + t.getMessage(), Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
     private void toggleAdaptiveBitrate() {
         if (watchOnlyMulticast) {
             Toast.makeText(this, "Chế độ Xem Multicast (không điều khiển ADB)", Toast.LENGTH_SHORT).show();
@@ -1483,7 +1711,19 @@ public final class MirrorActivity extends Activity {
             mbpsStr = "-- Mbps";
         }
 
-        String fecStr = (ts != null) ? ("FEC " + formatFecLevel(ts.fecLevel)) : "FEC Norm";
+        String codecStr;
+        if (ts != null) {
+            codecStr = ts.codecLabel();
+        } else if (tel != null) {
+            codecStr = formatCodecId(tel.activeCodec);
+        } else {
+            codecStr = formatCodecId(videoCodecMode);
+        }
+        String fecModeStr = (ts != null && ts.rsFecActive) || (tel != null && tel.rsFecRecovered > 0) ? "RS-FEC" : "XOR";
+        String fecStr = fecModeStr + " " + (ts != null ? formatFecLevel(ts.fecLevel) : "Norm");
+        if (tel != null && tel.rsFecRecovered > 0) {
+            fecStr += " +" + tel.rsFecRecovered;
+        }
         long nackRx = (tel != null) ? tel.nackRecovered : 0L;
         int nackSrv = (ts != null) ? ts.nackRetransmits : 0;
         String nakStr = nackSrv > 0 ? ("NAK +" + nackRx + "/" + nackSrv) : ("NAK +" + nackRx);
@@ -1491,6 +1731,11 @@ public final class MirrorActivity extends Activity {
                 ? String.format(Locale.US, "Jitter %.1fms", tel.jitterMs)
                 : "Jitter --ms";
         String rttStr = (!watchOnlyMulticast && lastRttMs > 0) ? (" • RTT " + lastRttMs + "ms") : "";
+
+        StringBuilder flagsPart = new StringBuilder();
+        if (ts != null && ts.vrrIdle) flagsPart.append(" • VRR Idle");
+        if (ts != null && ts.thermalThrottled) flagsPart.append(" • Thermal Cap!");
+        if ((ts != null && ts.virtualDisplayActive) || virtualDisplayActive) flagsPart.append(" • VD");
 
         String mcastStr;
         if (watchOnlyMulticast) {
@@ -1503,7 +1748,34 @@ public final class MirrorActivity extends Activity {
             mcastStr = "MCAST Tắt";
         }
 
-        aeronStatsLabel.setText("ABR: " + mbpsStr + " (" + fecStr + ") • " + nakStr + " • " + jitterStr + rttStr + "\n" + mcastStr);
+        aeronStatsLabel.setText(codecStr + " • ABR: " + mbpsStr + " (" + fecStr + ") • " + nakStr + "\n"
+                + jitterStr + rttStr + flagsPart.toString() + " • " + mcastStr);
+
+        if (codecBtns[0] != null) {
+            setButtonFill(codecBtns[0], videoCodecMode == ControlClient.VIDEO_CODEC_AUTO ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+            setButtonFill(codecBtns[1], videoCodecMode == ControlClient.VIDEO_CODEC_HEVC ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+            setButtonFill(codecBtns[2], videoCodecMode == ControlClient.VIDEO_CODEC_H264 ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+        }
+        if (rsFecToggleBtn != null) {
+            rsFecToggleBtn.setText(rsFecEnabled ? "RS-FEC: Bật" : "RS-FEC: Tắt");
+            setButtonFill(rsFecToggleBtn, rsFecEnabled ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+        }
+        if (vrrToggleBtn != null) {
+            vrrToggleBtn.setText(vrrIdleEnabled ? "Idle VRR: Bật" : "Idle VRR: Tắt");
+            setButtonFill(vrrToggleBtn, vrrIdleEnabled ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+        }
+        if (thermalBtns[0] != null) {
+            int activeThermColor = (ts != null && ts.thermalThrottled) ? COLOR_WARN_BTN : COLOR_ACTIVE_BTN;
+            setButtonFill(thermalBtns[0], thermalCapTenthsC == 0 ? COLOR_ACTIVE_BTN : COLOR_IDLE_BTN);
+            setButtonFill(thermalBtns[1], thermalCapTenthsC == 380 ? activeThermColor : COLOR_IDLE_BTN);
+            setButtonFill(thermalBtns[2], thermalCapTenthsC == 400 ? activeThermColor : COLOR_IDLE_BTN);
+            setButtonFill(thermalBtns[3], thermalCapTenthsC == 420 ? activeThermColor : COLOR_IDLE_BTN);
+        }
+        if (vdToggleBtn != null) {
+            boolean vdOn = (ts != null && ts.virtualDisplayActive) || virtualDisplayActive;
+            vdToggleBtn.setText(vdOn ? "Virtual Display: Bật" : "Virtual Display: Tắt");
+            setButtonFill(vdToggleBtn, vdOn ? 0xFF0F766E : COLOR_IDLE_BTN);
+        }
 
         if (abrToggleBtn != null) {
             if (watchOnlyMulticast) {
@@ -1522,6 +1794,20 @@ public final class MirrorActivity extends Activity {
                 mcastToggleBtn.setText(multicastEnabled ? "Multicast 1→N: Bật" : "Multicast 1→N: Tắt");
                 setButtonFill(mcastToggleBtn, multicastEnabled ? 0xFF0F766E : COLOR_IDLE_BTN);
             }
+        }
+    }
+
+    private static String formatCodecId(int codecId) {
+        switch (codecId) {
+            case ControlClient.VIDEO_CODEC_HEVC:
+                return "HEVC";
+            case ControlClient.VIDEO_CODEC_AV1:
+                return "AV1";
+            case ControlClient.VIDEO_CODEC_AUTO:
+                return "Auto";
+            case ControlClient.VIDEO_CODEC_H264:
+            default:
+                return "H.264";
         }
     }
 
@@ -1758,11 +2044,16 @@ public final class MirrorActivity extends Activity {
     private void showSingleAppActions(String pkg) {
         List<UiIcons.IconChoice> actions = new java.util.ArrayList<>();
         actions.add(new UiIcons.IconChoice("Mở ứng dụng", R.drawable.ic_ui_rocket, 0xFF38BDF8));
+        actions.add(new UiIcons.IconChoice("Mở trên Virtual Display (v7)", R.drawable.ic_ui_monitor, 0xFF2DD4BF));
         actions.add(new UiIcons.IconChoice("Buộc dừng", R.drawable.ic_ui_square, 0xFFF59E0B));
         actions.add(new UiIcons.IconChoice("Gỡ cài đặt", R.drawable.ic_ui_trash_2, 0xFFF87171));
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(pkg)
                 .setAdapter(UiIcons.makeDialogAdapter(this, actions), (dlg, idx) -> {
+                    if (idx == 1) {
+                        launchVirtualDisplayForPackage(pkg);
+                        return;
+                    }
                     final AdbTcpClient adb = currentAdb();
                     if (adb == null) return;
                     if (idx == 0) {
@@ -1771,14 +2062,14 @@ public final class MirrorActivity extends Activity {
                                 adb.execShellCommand("monkey -p '" + VmSessionService.safeShellArg(pkg) + "' -c android.intent.category.LAUNCHER 1", 4000L);
                             } catch (Throwable ignored) {}
                         });
-                    } else if (idx == 1) {
+                    } else if (idx == 2) {
                         bgPool.execute(() -> {
                             try {
                                 adb.execShellCommand("am force-stop '" + VmSessionService.safeShellArg(pkg) + "'", 4000L);
                                 mainHandler.post(() -> Toast.makeText(this, "Đã dừng " + pkg, Toast.LENGTH_SHORT).show());
                             } catch (Throwable ignored) {}
                         });
-                    } else if (idx == 2) {
+                    } else if (idx == 3) {
                         new AlertDialog.Builder(this)
                                 .setTitle("Gỡ cài đặt " + pkg + "?")
                                 .setPositiveButton("Gỡ", (d2, w2) -> bgPool.execute(() -> {

@@ -1,6 +1,58 @@
 use crate::decoder::{DecodedFrame, H264Decoder, PixelFormat};
 use eframe::egui;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+static ZERO_COPY_METAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_zero_copy_metal_active() -> bool {
+    ZERO_COPY_METAL_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[cfg(target_os = "macos")]
+pub fn probe_zero_copy_metal_descriptor() -> Result<String, String> {
+    use foreign_types::ForeignType;
+    use std::ffi::c_void;
+    use std::os::raw::c_char;
+
+    extern "C" {
+        fn sel_registerName(str: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+
+    let Some(mtl_dev) = metal::Device::system_default() else {
+        return Err("No default Metal GPU device available".to_string());
+    };
+    let desc = metal::TextureDescriptor::new();
+    desc.set_texture_type(metal::MTLTextureType::D2);
+    desc.set_pixel_format(metal::MTLPixelFormat::R8Unorm);
+    desc.set_width(1280);
+    desc.set_height(720);
+    desc.set_mipmap_level_count(1);
+    desc.set_storage_mode(metal::MTLStorageMode::Shared);
+    desc.set_usage(metal::MTLTextureUsage::ShaderRead);
+
+    let responds = unsafe {
+        let sel_resp = sel_registerName(b"respondsToSelector:\0".as_ptr() as *const c_char);
+        let sel_new_io =
+            sel_registerName(b"newTextureWithDescriptor:iosurface:plane:\0".as_ptr() as *const c_char);
+        let fn_resp: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void) -> u8 =
+            std::mem::transmute(objc_msgSend as *const ());
+        fn_resp(mtl_dev.as_ptr() as *mut c_void, sel_resp, sel_new_io) != 0
+    };
+    if !responds {
+        return Err("MTLDevice does not respond to newTextureWithDescriptor:iosurface:plane:".to_string());
+    }
+    Ok(format!(
+        "Zero-Copy IOSurface->Metal ready ({} • R8Unorm/RG8Unorm Shared ShaderRead)",
+        mtl_dev.name()
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn probe_zero_copy_metal_descriptor() -> Result<String, String> {
+    Ok("Zero-Copy IOSurface->Metal N/A on this OS (WGPU YUV upload path active)".to_string())
+}
 
 #[derive(Debug, Clone)]
 pub struct GpuAdapterSummary {
@@ -151,6 +203,8 @@ pub struct GpuVideoResources {
     tex_uv: Option<wgpu::Texture>,
     tex_u: Option<wgpu::Texture>,
     tex_v: Option<wgpu::Texture>,
+    #[cfg(target_os = "macos")]
+    retained_surface: Option<Arc<crate::decoder_vt::ZeroCopySurface>>,
     bind_group: Option<wgpu::BindGroup>,
     cur_w: u32,
     cur_h: u32,
@@ -278,6 +332,8 @@ impl GpuVideoResources {
             tex_uv: None,
             tex_u: None,
             tex_v: None,
+            #[cfg(target_os = "macos")]
+            retained_surface: None,
             bind_group: None,
             cur_w: 0,
             cur_h: 0,
@@ -301,13 +357,238 @@ impl GpuVideoResources {
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
+    #[cfg(target_os = "macos")]
+    fn try_bind_iosurface_metal(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface: &Arc<crate::decoder_vt::ZeroCopySurface>,
+        rot_quarter: u32,
+    ) -> bool {
+        use foreign_types::ForeignType;
+        use std::ffi::c_void;
+        use std::os::raw::c_char;
+
+        extern "C" {
+            fn sel_registerName(str: *const c_char) -> *const c_void;
+            fn objc_msgSend();
+        }
+
+        let iosurface_ptr = surface.iosurface_ptr();
+        let w = surface.width() as u32;
+        let h = surface.height() as u32;
+        if iosurface_ptr.is_null() || w == 0 || h == 0 {
+            return false;
+        }
+        let cw = ((w + 1) / 2).max(1);
+        let ch = ((h + 1) / 2).max(1);
+
+        let hal_pair = unsafe {
+            device.as_hal::<wgpu_hal::api::Metal, _, _>(|hal_dev_opt| {
+                let hal_dev = hal_dev_opt?;
+                let sel_new = sel_registerName(
+                    b"newTextureWithDescriptor:iosurface:plane:\0".as_ptr() as *const c_char,
+                );
+                let fn_new_tex: unsafe extern "C" fn(
+                    *mut c_void,
+                    *const c_void,
+                    *mut c_void,
+                    *mut c_void,
+                    usize,
+                ) -> *mut metal::MTLTexture = std::mem::transmute(objc_msgSend as *const ());
+
+                let desc_y = metal::TextureDescriptor::new();
+                desc_y.set_texture_type(metal::MTLTextureType::D2);
+                desc_y.set_pixel_format(metal::MTLPixelFormat::R8Unorm);
+                desc_y.set_width(w as u64);
+                desc_y.set_height(h as u64);
+                desc_y.set_mipmap_level_count(1);
+                desc_y.set_storage_mode(metal::MTLStorageMode::Shared);
+                desc_y.set_usage(metal::MTLTextureUsage::ShaderRead);
+
+                let desc_uv = metal::TextureDescriptor::new();
+                desc_uv.set_texture_type(metal::MTLTextureType::D2);
+                desc_uv.set_pixel_format(metal::MTLPixelFormat::RG8Unorm);
+                desc_uv.set_width(cw as u64);
+                desc_uv.set_height(ch as u64);
+                desc_uv.set_mipmap_level_count(1);
+                desc_uv.set_storage_mode(metal::MTLStorageMode::Shared);
+                desc_uv.set_usage(metal::MTLTextureUsage::ShaderRead);
+
+                let raw_dev_guard = hal_dev.raw_device().lock();
+                let mtl_dev_ptr = raw_dev_guard.as_ptr() as *mut c_void;
+                let raw_y = fn_new_tex(
+                    mtl_dev_ptr,
+                    sel_new,
+                    desc_y.as_ptr() as *mut c_void,
+                    iosurface_ptr,
+                    0,
+                );
+                let raw_uv = fn_new_tex(
+                    mtl_dev_ptr,
+                    sel_new,
+                    desc_uv.as_ptr() as *mut c_void,
+                    iosurface_ptr,
+                    1,
+                );
+                drop(raw_dev_guard);
+
+                if raw_y.is_null() || raw_uv.is_null() {
+                    if !raw_y.is_null() {
+                        drop(metal::Texture::from_ptr(raw_y));
+                    }
+                    if !raw_uv.is_null() {
+                        drop(metal::Texture::from_ptr(raw_uv));
+                    }
+                    return None;
+                }
+
+                let tex_y = metal::Texture::from_ptr(raw_y);
+                let tex_uv = metal::Texture::from_ptr(raw_uv);
+                let hal_y = wgpu_hal::metal::Device::texture_from_raw(
+                    tex_y,
+                    wgpu::TextureFormat::R8Unorm,
+                    metal::MTLTextureType::D2,
+                    1,
+                    1,
+                    wgpu_hal::CopyExtent {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    },
+                );
+                let hal_uv = wgpu_hal::metal::Device::texture_from_raw(
+                    tex_uv,
+                    wgpu::TextureFormat::Rg8Unorm,
+                    metal::MTLTextureType::D2,
+                    1,
+                    1,
+                    wgpu_hal::CopyExtent {
+                        width: cw,
+                        height: ch,
+                        depth: 1,
+                    },
+                );
+                Some((hal_y, hal_uv))
+            })
+        };
+
+        let Some(Some((hal_y, hal_uv))) = hal_pair else {
+            return false;
+        };
+
+        let y_tex = unsafe {
+            device.create_texture_from_hal::<wgpu_hal::api::Metal>(
+                hal_y,
+                &wgpu::TextureDescriptor {
+                    label: Some("iosurface_y"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            )
+        };
+        let uv_tex = unsafe {
+            device.create_texture_from_hal::<wgpu_hal::api::Metal>(
+                hal_uv,
+                &wgpu::TextureDescriptor {
+                    label: Some("iosurface_uv"),
+                    size: wgpu::Extent3d {
+                        width: cw,
+                        height: ch,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rg8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            )
+        };
+
+        let y_view = y_tex.create_view(&Default::default());
+        let uv_view = uv_tex.create_view(&Default::default());
+        let dummy_u = self.dummy_r8.create_view(&Default::default());
+        let dummy_v = self.dummy_r8.create_view(&Default::default());
+
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pixel_mirror_iosurface_bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&y_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&uv_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&dummy_u),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&dummy_v),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+
+        self.tex_y = Some(y_tex);
+        self.tex_uv = Some(uv_tex);
+        self.tex_u = None;
+        self.tex_v = None;
+        self.retained_surface = Some(Arc::clone(surface));
+        self.bind_group = Some(bg);
+        self.cur_w = w;
+        self.cur_h = h;
+        self.cur_format = PixelFormat::Nv12;
+        self.cur_full_range = surface.full_range();
+        self.update_uniforms(queue, rot_quarter);
+        ZERO_COPY_METAL_ACTIVE.store(true, Ordering::Relaxed);
+        true
+    }
+
     fn ensure_textures_and_upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        frame: &DecodedFrame,
+        frame: &mut DecodedFrame,
         rot_quarter: u32,
     ) {
+        #[cfg(target_os = "macos")]
+        if let Some(surface) = frame.hw_surface.as_ref() {
+            if self.try_bind_iosurface_metal(device, queue, surface, rot_quarter) {
+                self.last_uploaded_seq = frame.seq_id;
+                return;
+            }
+            let _ = frame.readback_cpu_planes();
+        }
+
+        ZERO_COPY_METAL_ACTIVE.store(false, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        {
+            self.retained_surface = None;
+        }
+
         let w = frame.width as u32;
         let h = frame.height as u32;
         if w == 0 || h == 0 {
@@ -316,7 +597,12 @@ impl GpuVideoResources {
         let cw = ((w + 1) / 2).max(1);
         let ch = ((h + 1) / 2).max(1);
 
-        if self.cur_w != w || self.cur_h != h || self.cur_format != frame.format || self.bind_group.is_none() {
+        if self.cur_w != w
+            || self.cur_h != h
+            || self.cur_format != frame.format
+            || self.bind_group.is_none()
+            || self.tex_y.is_none()
+        {
             let y_tex = create_2d_texture(device, "yuv_y", w, h, wgpu::TextureFormat::R8Unorm);
             let y_view = y_tex.create_view(&Default::default());
 
@@ -485,10 +771,15 @@ impl egui_wgpu::CallbackTrait for VideoPaintCallback {
                 res.cur_session_id = self.session_id;
                 res.last_uploaded_seq = 0;
                 res.bind_group = None;
+                #[cfg(target_os = "macos")]
+                {
+                    res.retained_surface = None;
+                }
+                ZERO_COPY_METAL_ACTIVE.store(false, Ordering::Relaxed);
             }
             let rq = (self.rot_quarter & 3) as u32;
-            if let Some(frame) = self.decoder.take_latest_if_newer(res.last_uploaded_seq) {
-                res.ensure_textures_and_upload(device, queue, &frame, rq);
+            if let Some(mut frame) = self.decoder.take_latest_if_newer(res.last_uploaded_seq) {
+                res.ensure_textures_and_upload(device, queue, &mut frame, rq);
                 self.decoder.recycle_frame(frame);
             } else if res.cur_rot_quarter != rq && res.bind_group.is_some() {
                 res.update_uniforms(queue, rq);

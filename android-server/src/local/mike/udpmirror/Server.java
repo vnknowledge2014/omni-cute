@@ -1,5 +1,7 @@
 package local.mike.udpmirror;
 
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Rect;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
@@ -13,10 +15,12 @@ import android.view.Surface;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
@@ -77,6 +81,12 @@ public final class Server {
     private static final int CMD_WAKE_UNLOCK = 31;
     private static final int CMD_TYPE_SECRET = 32;
     private static final int CMD_SET_BITRATE = 33;
+    private static final int CMD_SET_VIDEO_CODEC = 34;
+    private static final int CMD_SET_VIRTUAL_DISPLAY = 35;
+    private static final int CMD_SET_CAMERA_STREAM = 36;
+    private static final int CMD_GAMEPAD_EVENT = 37;
+    private static final int CMD_SET_THERMAL_POLICY = 38;
+    private static final int CMD_SET_RELAY_TARGET = 39;
 
     private static final int DEFAULT_MCAST_GROUP_BE = 0xEFFF2A01; // 239.255.42.1
     private static final int DEFAULT_MCAST_VIDEO_PORT = 5600;
@@ -123,12 +133,41 @@ public final class Server {
     private static final Object secureProbeSignal = new Object();
     private static final AtomicLong nextEarlySecureProbeMs = new AtomicLong(0L);
 
+    // v7.0 Codec, RS-FEC, VRR, Thermal ABR, VirtualDisplay, Camera2, and Relay state
+    private static final AtomicBoolean v7Negotiated = new AtomicBoolean(false);
+    private static final AtomicInteger requestedCodecMode = new AtomicInteger(UdpPacketizer.CODEC_H264);
+    private static final AtomicInteger activeVideoCodecId = new AtomicInteger(UdpPacketizer.CODEC_H264);
+    private static final AtomicBoolean intraRefreshEnabled = new AtomicBoolean(true);
+    private static final AtomicBoolean lowLatencyEnabled = new AtomicBoolean(true);
+    private static final AtomicBoolean vrrEnabled = new AtomicBoolean(false);
+    private static final AtomicBoolean vrrIdleState = new AtomicBoolean(false);
+    private static final AtomicBoolean encoderSuspendedForVrr = new AtomicBoolean(false);
+    private static final AtomicBoolean suppressedWhileVrrIdle = new AtomicBoolean(false);
+    private static final AtomicLong lastMotionOrFrameChangeMs = new AtomicLong(System.currentTimeMillis());
+
+    private static final AtomicBoolean virtualDisplayActive = new AtomicBoolean(false);
+    private static final AtomicInteger activeVirtualDisplayId = new AtomicInteger(0);
+    private static final AtomicInteger virtualDispReqW = new AtomicInteger(1080);
+    private static final AtomicInteger virtualDispReqH = new AtomicInteger(1920);
+    private static final AtomicInteger virtualDispReqDpi = new AtomicInteger(420);
+    private static final AtomicReference<String> virtualDisplayPendingPkg = new AtomicReference<>("");
+
+    private static final AtomicInteger cameraStreamMode = new AtomicInteger(CameraStreamer.MODE_SCREEN);
+    private static final AtomicInteger cameraReqW = new AtomicInteger(1280);
+    private static final AtomicInteger cameraReqH = new AtomicInteger(720);
+    private static final AtomicInteger cameraReqFps = new AtomicInteger(30);
+    private static volatile CameraStreamer activeCameraStreamer = null;
+
+    private static volatile InetAddress initialMacAddr = null;
+    private static volatile int initialMacVideoPort = 0;
+
     private static void stopServer() {
         running.set(false);
         frameRing.close();
     }
 
     private static void requestSyncFrameNow() {
+        noteUserActivityForVrr(true);
         requestIdr.set(true);
         synchronized (codecLock) {
             MediaCodec c = activeCodec;
@@ -143,15 +182,39 @@ public final class Server {
         }
     }
 
+    private static void noteUserActivityForVrr(boolean forceIdrOnWake) {
+        lastMotionOrFrameChangeMs.set(System.currentTimeMillis());
+        if (vrrIdleState.compareAndSet(true, false) || encoderSuspendedForVrr.get()) {
+            synchronized (codecLock) {
+                MediaCodec c = activeCodec;
+                if (c != null) {
+                    Bundle params = new Bundle();
+                    params.putInt(MediaCodec.PARAMETER_KEY_SUSPEND, 0);
+                    if (forceIdrOnWake || suppressedWhileVrrIdle.getAndSet(false)) {
+                        params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                    }
+                    try {
+                        c.setParameters(params);
+                        encoderSuspendedForVrr.set(false);
+                    } catch (Throwable ignored) {}
+                }
+            }
+            pushTransportStatsNow();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
-        if (args.length < 7) {
-            System.err.println("Usage: Server <macIp|local> <macVideoPort|0> <ctrlSpec(port|localabstract:name)> <maxSize> <bitrateBps> <fps> <turnScreenOff(0|1)> [WxH dpi] [audio_port=N] [audio_sock=name] [audio_mode=m,c,d,f] [orient=mode,ignore]");
+        if (args.length < 1 || (args.length < 7 && !args[0].contains("="))) {
+            System.err.println("Usage: Server <macIp|local> <macVideoPort|0> <ctrlSpec(port|localabstract:name)> <maxSize> <bitrateBps> <fps> <turnScreenOff(0|1)> [WxH dpi] [audio_port=N] [audio_sock=name] [audio_mode=m,c,d,f] [orient=mode,ignore] [codec=h264|hevc|av1|auto] [fec_mode=rs|xor] [vrr=1|0] [intra_refresh=1|0] [thermal_cap=400]");
             System.exit(1);
         }
 
         SurfaceControlCompat.ensureMainLooper();
         SurfaceControlCompat.captureOriginalOrientation();
         SurfaceControlCompat.setDisplayGeometryChangedCallback(() -> {
+            if (virtualDisplayActive.get()) {
+                return;
+            }
             SurfaceControlCompat.DisplayInfoData info = SurfaceControlCompat.getDisplayInfo();
             int oldW = dispW.getAndSet(info.width);
             int oldH = dispH.getAndSet(info.height);
@@ -165,28 +228,33 @@ public final class Server {
             }
         });
 
-        final String macIp = args[0];
-        final int macVideoPort = Integer.parseInt(args[1]);
-        final String ctrlSpec = args[2];
-        final int maxSize = Integer.parseInt(args[3]);
-        final int bitrateBps = Integer.parseInt(args[4]);
-        final int fps = Integer.parseInt(args[5]);
-        final boolean initialScreenOff = "1".equals(args[6]);
+        String parsedMacIp = "local";
+        int parsedVideoPort = 0;
+        String parsedCtrlSpec = "localabstract:udpmirror_ctrl";
+        int parsedMaxSize = 1440;
+        int parsedBitrateBps = 8_000_000;
+        int parsedFps = 60;
+        boolean parsedScreenOff = false;
 
-        final boolean localVideoStreamMode = "local".equalsIgnoreCase(macIp) || macVideoPort == 0;
-        localVideoModeFlag.set(localVideoStreamMode);
-        currentBitrateBps.set(bitrateBps);
-        AeronRateController rateCtrl = new AeronRateController(bitrateBps);
-        rateCtrl.markInitialApplied(System.currentTimeMillis());
-        rateCtrl.setAbrEnabled(!localVideoStreamMode);
-        activeRateController = rateCtrl;
+        int kvStartIdx = 0;
+        if (args.length >= 7 && !args[0].contains("=")) {
+            parsedMacIp = args[0];
+            parsedVideoPort = Integer.parseInt(args[1]);
+            parsedCtrlSpec = args[2];
+            parsedMaxSize = Integer.parseInt(args[3]);
+            parsedBitrateBps = Integer.parseInt(args[4]);
+            parsedFps = Integer.parseInt(args[5]);
+            parsedScreenOff = "1".equals(args[6]) || "true".equalsIgnoreCase(args[6]);
+            kvStartIdx = 7;
+        }
 
         int audioUdpPort = 0;
         String audioSockName = null;
         int initMediaMode = AudioEngine.MODE_SOURCE_ONLY;
         int initCallMode = AudioEngine.MODE_SOURCE_ONLY;
         int initSyncDelay = 25;
-        int initAudioFlags = 0x04 | (localVideoStreamMode ? 0x02 : 0x00);
+        int initAudioFlags = 0x04;
+        boolean audioFlagsSpecified = false;
         int initOrientMode = -1;
         boolean initOrientIgnore = false;
         boolean initMcastEnable = false;
@@ -197,10 +265,33 @@ public final class Server {
         int initVmW = 0;
         int initVmH = 0;
         int initVmDpi = 420;
+        Boolean abrOverride = null;
 
-        for (int i = 7; i < args.length; i++) {
+        int initCodecMode = UdpPacketizer.CODEC_H264;
+        boolean initRsFec = false;
+        boolean initVrr = false;
+        boolean initIntraRefresh = true;
+        int initThermalCapTenthsC = AeronRateController.DEFAULT_THERMAL_CAP_TENTHS_C;
+        boolean initV7Negotiated = false;
+
+        for (int i = kvStartIdx; i < args.length; i++) {
             String a = args[i];
-            if (a.startsWith("audio_port=")) {
+            if (a.startsWith("ip=") || a.startsWith("host=") || a.startsWith("mac_ip=")) {
+                parsedMacIp = a.substring(a.indexOf('=') + 1).trim();
+            } else if (a.startsWith("udp_port=") || a.startsWith("video_port=")) {
+                parsedVideoPort = parseIntSafe(a.substring(a.indexOf('=') + 1), parsedVideoPort);
+            } else if (a.startsWith("ctrl_port=") || a.startsWith("ctrl=")) {
+                parsedCtrlSpec = a.substring(a.indexOf('=') + 1).trim();
+            } else if (a.startsWith("max_size=")) {
+                parsedMaxSize = parseIntSafe(a.substring("max_size=".length()), parsedMaxSize);
+            } else if (a.startsWith("bitrate=")) {
+                parsedBitrateBps = parseIntSafe(a.substring("bitrate=".length()), parsedBitrateBps);
+            } else if (a.startsWith("fps=")) {
+                parsedFps = parseIntSafe(a.substring("fps=".length()), parsedFps);
+            } else if (a.startsWith("screen_off=")) {
+                String v = a.substring("screen_off=".length()).trim();
+                parsedScreenOff = "1".equals(v) || "true".equalsIgnoreCase(v);
+            } else if (a.startsWith("audio_port=")) {
                 try { audioUdpPort = Integer.parseInt(a.substring("audio_port=".length())); } catch (Throwable ignored) {}
             } else if (a.startsWith("audio_sock=")) {
                 String v = a.substring("audio_sock=".length());
@@ -211,13 +302,50 @@ public final class Server {
                 if (parts.length >= 1) initMediaMode = parseIntSafe(parts[0], 0);
                 if (parts.length >= 2) initCallMode = parseIntSafe(parts[1], 0);
                 if (parts.length >= 3) initSyncDelay = parseIntSafe(parts[2], 25);
-                if (parts.length >= 4) initAudioFlags = parseIntSafe(parts[3], initAudioFlags);
+                if (parts.length >= 4) {
+                    initAudioFlags = parseIntSafe(parts[3], initAudioFlags);
+                    audioFlagsSpecified = true;
+                }
             } else if (a.startsWith("orient=")) {
                 String[] parts = a.substring("orient=".length()).split(",");
                 if (parts.length >= 1) initOrientMode = parseIntSafe(parts[0], -1);
                 if (parts.length >= 2) initOrientIgnore = "1".equals(parts[1]) || "true".equalsIgnoreCase(parts[1]);
             } else if (a.startsWith("abr=")) {
-                rateCtrl.setAbrEnabled(!"0".equals(a.substring("abr=".length()).trim()));
+                abrOverride = !"0".equals(a.substring("abr=".length()).trim());
+            } else if (a.startsWith("codec=")) {
+                String v = a.substring("codec=".length()).trim().toLowerCase();
+                if ("hevc".equals(v) || "h265".equals(v) || "1".equals(v)) {
+                    initCodecMode = UdpPacketizer.CODEC_HEVC;
+                    initV7Negotiated = true;
+                } else if ("av1".equals(v) || "2".equals(v)) {
+                    initCodecMode = UdpPacketizer.CODEC_AV1;
+                    initV7Negotiated = true;
+                } else if ("auto".equals(v) || "3".equals(v)) {
+                    initCodecMode = UdpPacketizer.CODEC_AUTO;
+                    initV7Negotiated = true;
+                } else {
+                    initCodecMode = UdpPacketizer.CODEC_H264;
+                }
+            } else if (a.startsWith("fec_mode=")) {
+                String v = a.substring("fec_mode=".length()).trim().toLowerCase();
+                if ("rs".equals(v) || "reedsolomon".equals(v) || "cauchy".equals(v)) {
+                    initRsFec = true;
+                    initV7Negotiated = true;
+                } else {
+                    initRsFec = false;
+                }
+            } else if (a.startsWith("vrr=")) {
+                String v = a.substring("vrr=".length()).trim();
+                initVrr = "1".equals(v) || "true".equalsIgnoreCase(v);
+                if (initVrr) initV7Negotiated = true;
+            } else if (a.startsWith("intra_refresh=")) {
+                String v = a.substring("intra_refresh=".length()).trim();
+                initIntraRefresh = !"0".equals(v) && !"false".equalsIgnoreCase(v);
+            } else if (a.startsWith("thermal_cap=")) {
+                initThermalCapTenthsC = Math.max(0, parseIntSafe(a.substring("thermal_cap=".length()), initThermalCapTenthsC));
+                if (initThermalCapTenthsC != AeronRateController.DEFAULT_THERMAL_CAP_TENTHS_C) {
+                    initV7Negotiated = true;
+                }
             } else if (a.startsWith("mcast=")) {
                 String[] parts = a.substring("mcast=".length()).split(":");
                 if (parts.length >= 1 && !parts[0].isEmpty()) {
@@ -252,6 +380,32 @@ public final class Server {
             }
         }
 
+        final String macIp = parsedMacIp;
+        final int macVideoPort = parsedVideoPort;
+        final String ctrlSpec = parsedCtrlSpec;
+        final int maxSize = parsedMaxSize;
+        final int bitrateBps = parsedBitrateBps;
+        final int fps = parsedFps;
+        final boolean initialScreenOff = parsedScreenOff;
+
+        final boolean localVideoStreamMode = "local".equalsIgnoreCase(macIp) || macVideoPort == 0;
+        if (!audioFlagsSpecified) {
+            initAudioFlags = 0x04 | (localVideoStreamMode ? 0x02 : 0x00);
+        }
+        localVideoModeFlag.set(localVideoStreamMode);
+        currentBitrateBps.set(bitrateBps);
+
+        v7Negotiated.set(initV7Negotiated);
+        requestedCodecMode.set(initCodecMode);
+        vrrEnabled.set(initVrr);
+        intraRefreshEnabled.set(initIntraRefresh);
+
+        AeronRateController rateCtrl = new AeronRateController(bitrateBps);
+        rateCtrl.markInitialApplied(System.currentTimeMillis());
+        rateCtrl.setAbrEnabled(abrOverride != null ? abrOverride : !localVideoStreamMode);
+        rateCtrl.setThermalCapTenthsC(initThermalCapTenthsC);
+        activeRateController = rateCtrl;
+
         if (initVmW >= 480 && initVmH >= 480) {
             vmDisplayModified.set(true);
         }
@@ -262,6 +416,8 @@ public final class Server {
         final InetAddress macAddr = (!localVideoStreamMode || audioUdpPort > 0) && !"local".equalsIgnoreCase(macIp)
                 ? InetAddress.getByName(macIp)
                 : null;
+        initialMacAddr = macAddr;
+        initialMacVideoPort = macVideoPort;
 
         final DatagramSocket videoSocket;
         final UdpPacketizer packetizer;
@@ -285,11 +441,10 @@ public final class Server {
             localVideoServer = null;
             videoSocket = new DatagramSocket();
             videoSocket.setSendBufferSize(2 * 1024 * 1024);
-            try {
-                videoSocket.setTrafficClass(0x80);
-            } catch (Throwable ignored) {}
+            UdpPacketizer.applyDscpTrafficClass(videoSocket);
             packetizer = new UdpPacketizer(videoSocket, macAddr, macVideoPort);
             packetizer.setPacingBitrateBps(bitrateBps);
+            packetizer.setRsFecEnabled(initRsFec);
         }
         activePacketizer = packetizer;
 
@@ -327,6 +482,7 @@ public final class Server {
             udpCtrlSocket = new DatagramSocket(deviceCtrlPort);
             udpCtrlSocket.setReceiveBufferSize(512 * 1024);
             udpCtrlSocket.setSoTimeout(500);
+            UdpPacketizer.applyDscpTrafficClass(udpCtrlSocket);
         }
 
         // Bind AudioEngine sockets BEFORE printing "UDPMirror control ready:" so clients can connect immediately
@@ -419,6 +575,15 @@ public final class Server {
 
     private static void cleanupResources(boolean restoreInitialScreenOff) {
         stopServer();
+        CameraStreamer cs = activeCameraStreamer;
+        activeCameraStreamer = null;
+        if (cs != null) {
+            try { cs.stop(); } catch (Throwable ignored) {}
+        }
+        InputInjector inj = activeInputInjector;
+        if (inj != null) {
+            try { inj.setTargetDisplayId(0); } catch (Throwable ignored) {}
+        }
         VibratorBridge vb = activeVibratorBridge;
         activeVibratorBridge = null;
         if (vb != null) {
@@ -474,6 +639,7 @@ public final class Server {
     private static void runNetSenderLoop(UdpPacketizer packetizer, boolean localVideoStreamMode) {
         frameRing.setConsumerThread(Thread.currentThread());
         byte[] cachedConfig = null;
+        int cachedConfigCodecId = -1;
         byte[] keyScratch = new byte[256 * 1024];
         byte[] vidHdr = new byte[18];
         int localFrameSeq = 0;
@@ -487,12 +653,18 @@ public final class Server {
                 if (localVideoStreamMode) {
                     if (slot.isConfig) {
                         cachedConfig = Arrays.copyOf(slot.data, slot.length);
+                        cachedConfigCodecId = slot.codecId;
+                    } else if (cachedConfig != null && cachedConfigCodecId != slot.codecId) {
+                        cachedConfig = null;
+                        cachedConfigCodecId = -1;
                     }
                     DataOutputStream vOut = activeLocalVideoOut;
                     if (vOut != null && slot.length > 0) {
                         byte[] payload = slot.data;
                         int totalLen = slot.length;
-                        if (slot.isKey && cachedConfig != null && cachedConfig.length > 0 && !startsWith(slot.data, slot.length, cachedConfig)) {
+                        if (slot.isKey && cachedConfig != null && cachedConfig.length > 0
+                                && cachedConfigCodecId == slot.codecId
+                                && !startsWith(slot.data, slot.length, cachedConfig)) {
                             int needed = cachedConfig.length + slot.length;
                             if (keyScratch.length < needed) {
                                 keyScratch = new byte[Math.max(needed, keyScratch.length * 2)];
@@ -502,7 +674,9 @@ public final class Server {
                             payload = keyScratch;
                             totalLen = needed;
                         }
-                        int flags = (slot.isConfig ? 0x01 : 0) | (slot.isKey ? 0x02 : 0);
+                        int flags = (slot.isConfig ? UdpPacketizer.FLAG_CONFIG : 0)
+                                | (slot.isKey ? UdpPacketizer.FLAG_KEYFRAME : 0)
+                                | UdpPacketizer.codecAndSourceFlags(slot.codecId, slot.isCameraStream);
                         int seq = ++localFrameSeq;
                         writeIntBE(vidHdr, 0, VIDEO_STREAM_MAGIC);
                         writeIntBE(vidHdr, 4, seq);
@@ -519,9 +693,6 @@ public final class Server {
                         vOut.flush();
                     }
                 } else if (packetizer != null) {
-                    if (slot.isConfig) {
-                        packetizer.updateConfig(slot.data, slot.length);
-                    }
                     packetizer.sendFrame(
                             slot.data,
                             slot.length,
@@ -529,7 +700,9 @@ public final class Server {
                             slot.isKey,
                             slot.rotation,
                             slot.vidW,
-                            slot.vidH
+                            slot.vidH,
+                            slot.codecId,
+                            slot.isCameraStream
                     );
                 }
             } catch (IOException io) {
@@ -564,6 +737,7 @@ public final class Server {
         final long startMs = System.currentTimeMillis();
         long lastUserActivityPokeMs = startMs;
         int tickCount = 0;
+        boolean lastThermalThrottled = false;
         while (running.get()) {
             try {
                 Thread.sleep(200L);
@@ -603,22 +777,50 @@ public final class Server {
                 SurfaceControlCompat.pokeUserActivity();
             }
 
-            SurfaceControlCompat.DisplayInfoData info = SurfaceControlCompat.getDisplayInfo();
-            int oldW = dispW.get();
-            int oldH = dispH.get();
-            int oldRot = dispRot.get();
-            if (info.width != oldW || info.height != oldH || info.rotation != oldRot) {
-                dispW.set(info.width);
-                dispH.set(info.height);
-                dispRot.set(info.rotation);
-                dispLayerStack.set(info.layerStack);
+            if (!virtualDisplayActive.get() && cameraStreamMode.get() == CameraStreamer.MODE_SCREEN) {
+                SurfaceControlCompat.DisplayInfoData info = SurfaceControlCompat.getDisplayInfo(0);
+                int oldW = dispW.get();
+                int oldH = dispH.get();
+                int oldRot = dispRot.get();
                 if (info.width != oldW || info.height != oldH || info.rotation != oldRot) {
+                    dispW.set(info.width);
+                    dispH.set(info.height);
+                    dispRot.set(info.rotation);
+                    dispLayerStack.set(info.layerStack);
                     reconfigNeeded.set(true);
-                }
-                if (info.rotation != oldRot) {
-                    pushAudioStatusNow();
+                    if (info.rotation != oldRot) {
+                        pushAudioStatusNow();
+                    }
                 }
             }
+
+            if ((tickCount % 10) == 0) {
+                DeviceHealthMonitor mon = activeHealthMonitor;
+                AeronRateController rc = activeRateController;
+                if (mon != null && rc != null) {
+                    try {
+                        DeviceHealthMonitor.HealthSnapshot snap = mon.sample(
+                                cachedKeyguardLocked.get(),
+                                cachedSecureScreen.get(),
+                                cachedInteractive.get()
+                        );
+                        rc.onTemperatureSample(snap.tempTenthsC);
+                        int newBps = rc.pollPendingBitrateUpdate(now);
+                        if (newBps > 0) {
+                            applyVideoBitrateNow(newBps);
+                            UdpPacketizer pkt = activePacketizer;
+                            if (pkt != null) {
+                                pkt.setPacingBitrateBps(newBps);
+                            }
+                            pushTransportStatsNow();
+                        } else if (rc.isThermalThrottled() != lastThermalThrottled) {
+                            pushTransportStatsNow();
+                        }
+                        lastThermalThrottled = rc.isThermalThrottled();
+                    } catch (Throwable ignored) {}
+                }
+            }
+
             if ((tickCount % 5) == 0 && ctrlConnected.get()) {
                 pushTransportStatsNow();
             }
@@ -736,8 +938,8 @@ public final class Server {
 
             if (isVariableTextCmd(cmd)) {
                 int textLen = Math.min(Math.max(0, p1), len - 16);
-                if (textLen > 0) {
-                    String text = new String(buf, 16, textLen, StandardCharsets.UTF_8);
+                if (textLen > 0 || cmd == CMD_SET_VIRTUAL_DISPLAY) {
+                    String text = textLen > 0 ? new String(buf, 16, textLen, StandardCharsets.UTF_8) : "";
                     handleVariableTextCommand(cmd, text, inputInjector);
                 }
                 continue;
@@ -768,21 +970,26 @@ public final class Server {
                 case CMD_DOWN:
                     ensureAwakeBeforeInput(inputInjector);
                     pokeActivityThrottled();
+                    noteUserActivityForVrr(false);
                     inputInjector.touchDown(p1, p2, w, h);
                     break;
                 case CMD_MOVE:
+                    noteUserActivityForVrr(false);
                     inputInjector.touchMove(p1, p2, w, h);
                     break;
                 case CMD_UP:
+                    noteUserActivityForVrr(false);
                     inputInjector.touchUp(p1, p2, w, h);
                     requestSecureProbeSoon();
                     break;
                 case CMD_SCROLL:
+                    noteUserActivityForVrr(false);
                     inputInjector.scroll(p1 & 0xFFFF, (p1 >>> 16) & 0xFFFF, p2, p3, w, h);
                     break;
                 case CMD_KEY:
                     ensureAwakeBeforeInput(inputInjector);
                     pokeActivityThrottled();
+                    noteUserActivityForVrr(false);
                     inputInjector.keyAction(p1, p2, p3);
                     requestSecureProbeSoon();
                     break;
@@ -801,12 +1008,15 @@ public final class Server {
                 case CMD_PINCH_DOWN:
                     ensureAwakeBeforeInput(inputInjector);
                     pokeActivityThrottled();
+                    noteUserActivityForVrr(false);
                     inputInjector.pinchDown(p1 & 0xFFFF, (p1 >>> 16) & 0xFFFF, p2 & 0xFFFF, (p2 >>> 16) & 0xFFFF, w, h);
                     break;
                 case CMD_PINCH_MOVE:
+                    noteUserActivityForVrr(false);
                     inputInjector.pinchMove(p1 & 0xFFFF, (p1 >>> 16) & 0xFFFF, p2 & 0xFFFF, (p2 >>> 16) & 0xFFFF, w, h);
                     break;
                 case CMD_PINCH_UP:
+                    noteUserActivityForVrr(false);
                     inputInjector.pinchUp(p1 & 0xFFFF, (p1 >>> 16) & 0xFFFF, p2 & 0xFFFF, (p2 >>> 16) & 0xFFFF, w, h);
                     requestSecureProbeSoon();
                     break;
@@ -817,9 +1027,11 @@ public final class Server {
                         SurfaceControlCompat.dismissKeyguardAsync();
                     }
                     cachedInteractive.set(true);
+                    noteUserActivityForVrr(true);
                     requestSecureProbeSoon();
                     break;
                 case CMD_ROTATE:
+                    noteUserActivityForVrr(false);
                     SurfaceControlCompat.toggleRotation(dispRot.get());
                     break;
                 case CMD_COPY_SYNC:
@@ -902,6 +1114,113 @@ public final class Server {
                 case CMD_INJECT_LOCATION:
                     relayAgentGps(p1, p2, p3);
                     break;
+                case CMD_SET_VIDEO_CODEC: {
+                    v7Negotiated.set(true);
+                    int codecId = (p1 >= 0 && p1 <= 3) ? p1 : UdpPacketizer.CODEC_AUTO;
+                    boolean newIntra = (p2 & 0x01) != 0;
+                    boolean newLowLat = (p2 & 0x02) != 0;
+                    boolean newVrr = (p2 & 0x04) != 0;
+                    boolean newTherm = (p2 & 0x08) != 0;
+                    boolean newRsFec = (p2 & 0x10) != 0;
+
+                    boolean codecChanged = requestedCodecMode.getAndSet(codecId) != codecId
+                            || intraRefreshEnabled.getAndSet(newIntra) != newIntra
+                            || lowLatencyEnabled.getAndSet(newLowLat) != newLowLat;
+                    vrrEnabled.set(newVrr);
+                    if (!newVrr) {
+                        noteUserActivityForVrr(true);
+                    }
+                    AeronRateController rc = activeRateController;
+                    if (rc != null) {
+                        rc.setThermalAbrEnabled(newTherm);
+                    }
+                    UdpPacketizer pkt = activePacketizer;
+                    if (pkt != null) {
+                        boolean prevRs = pkt.isRsFecEnabled();
+                        pkt.setRsFecEnabled(newRsFec);
+                        if (newRsFec && !prevRs) {
+                            requestSyncFrameNow();
+                        }
+                    }
+                    if (codecChanged) {
+                        reconfigNeeded.set(true);
+                    }
+                    pushTransportStatsNow();
+                    break;
+                }
+                case CMD_SET_CAMERA_STREAM: {
+                    v7Negotiated.set(true);
+                    int mode = (p1 == CameraStreamer.MODE_REAR_CAM || p1 == CameraStreamer.MODE_FRONT_CAM)
+                            ? p1 : CameraStreamer.MODE_SCREEN;
+                    int reqW = p2 & 0xFFFF;
+                    int reqH = (p2 >>> 16) & 0xFFFF;
+                    int reqFps = p3 > 0 ? Math.max(15, Math.min(60, p3)) : 30;
+                    cameraReqW.set(reqW > 0 ? reqW : 1280);
+                    cameraReqH.set(reqH > 0 ? reqH : 720);
+                    cameraReqFps.set(reqFps);
+                    cameraStreamMode.set(mode);
+                    if (mode != CameraStreamer.MODE_SCREEN) {
+                        virtualDisplayActive.set(false);
+                        activeVirtualDisplayId.set(0);
+                        inputInjector.setTargetDisplayId(0);
+                    }
+                    noteUserActivityForVrr(true);
+                    reconfigNeeded.set(true);
+                    pushTransportStatsNow();
+                    break;
+                }
+                case CMD_GAMEPAD_EVENT:
+                    v7Negotiated.set(true);
+                    ensureAwakeBeforeInput(inputInjector);
+                    pokeActivityThrottled();
+                    noteUserActivityForVrr(false);
+                    inputInjector.injectGamepadEvent(p1, p2, p3);
+                    break;
+                case CMD_SET_THERMAL_POLICY: {
+                    v7Negotiated.set(true);
+                    AeronRateController rc = activeRateController;
+                    if (rc != null) {
+                        rc.setThermalCapTenthsC(Math.max(0, p1));
+                        int newBps = rc.pollPendingBitrateUpdate(System.currentTimeMillis());
+                        if (newBps > 0) {
+                            applyVideoBitrateNow(newBps);
+                            UdpPacketizer pkt = activePacketizer;
+                            if (pkt != null) pkt.setPacingBitrateBps(newBps);
+                        }
+                    }
+                    boolean enableVrr = (p2 != 0);
+                    vrrEnabled.set(enableVrr);
+                    if (!enableVrr) {
+                        noteUserActivityForVrr(true);
+                    }
+                    pushTransportStatsNow();
+                    break;
+                }
+                case CMD_SET_RELAY_TARGET: {
+                    v7Negotiated.set(true);
+                    UdpPacketizer pkt = activePacketizer;
+                    if (pkt != null && !localVideoModeFlag.get()) {
+                        if (p1 == 0 && p2 == 0) {
+                            pkt.setUnicastTarget(initialMacAddr, initialMacVideoPort);
+                            requestSyncFrameNow();
+                        } else {
+                            InetAddress targetAddr = null;
+                            if (p1 != 0) {
+                                byte[] ab = {
+                                        (byte) ((p1 >>> 24) & 0xFF),
+                                        (byte) ((p1 >>> 16) & 0xFF),
+                                        (byte) ((p1 >>> 8) & 0xFF),
+                                        (byte) (p1 & 0xFF)
+                                };
+                                targetAddr = InetAddress.getByAddress(ab);
+                            }
+                            int targetPort = (p2 > 0 && p2 <= 65535) ? p2 : 0;
+                            pkt.setUnicastTarget(targetAddr, targetPort);
+                            requestSyncFrameNow();
+                        }
+                    }
+                    break;
+                }
                 default:
                     break;
             }
@@ -916,7 +1235,8 @@ public final class Server {
                 || cmd == CMD_LAUNCH_PACKAGE
                 || cmd == CMD_DISMISS_NOTIF
                 || cmd == CMD_COMMIT_TEXT
-                || cmd == CMD_TYPE_SECRET;
+                || cmd == CMD_TYPE_SECRET
+                || cmd == CMD_SET_VIRTUAL_DISPLAY;
     }
 
     private static void handleVariableTextCommand(int cmd, String text, InputInjector inputInjector) {
@@ -925,6 +1245,7 @@ public final class Server {
                 case CMD_TEXT_PASTE:
                     ensureAwakeBeforeInput(inputInjector);
                     pokeActivityThrottled();
+                    noteUserActivityForVrr(false);
                     lastSyncedClipboard.set(text);
                     inputInjector.pasteText(text);
                     break;
@@ -934,6 +1255,7 @@ public final class Server {
                     inputInjector.setClipboardText(text);
                     break;
                 case CMD_LAUNCH_PACKAGE:
+                    noteUserActivityForVrr(false);
                     SurfaceControlCompat.wakeDeviceAndPreservePanel(desiredPanelOff.get(), inputInjector);
                     handleLaunchPackage(text);
                     break;
@@ -943,14 +1265,20 @@ public final class Server {
                 case CMD_COMMIT_TEXT:
                     ensureAwakeBeforeInput(inputInjector);
                     pokeActivityThrottled();
+                    noteUserActivityForVrr(false);
                     inputInjector.commitUnicodeText(text);
                     requestSecureProbeSoon();
                     break;
                 case CMD_TYPE_SECRET:
                     ensureAwakeBeforeInput(inputInjector);
                     pokeActivityThrottled();
+                    noteUserActivityForVrr(false);
                     inputInjector.typeSecretText(text);
                     requestSecureProbeSoon();
+                    break;
+                case CMD_SET_VIRTUAL_DISPLAY:
+                    v7Negotiated.set(true);
+                    handleSetVirtualDisplay(text, inputInjector);
                     break;
                 default:
                     break;
@@ -958,6 +1286,59 @@ public final class Server {
         } catch (Throwable t) {
             System.err.println("UDPMirror text error cmd=" + cmd + ": " + t);
         }
+    }
+
+    private static void handleSetVirtualDisplay(String payload, InputInjector inputInjector) {
+        String[] parts = (payload != null ? payload : "").split("\\|", 5);
+        int action = parts.length >= 1 ? parseIntSafe(parts[0], 0) : 0;
+        int reqW = parts.length >= 2 ? parseIntSafe(parts[1], 0) : 0;
+        int reqH = parts.length >= 3 ? parseIntSafe(parts[2], 0) : 0;
+        int reqDpi = parts.length >= 4 ? parseIntSafe(parts[3], 420) : 420;
+        String pkg = parts.length >= 5 ? parts[4].trim() : "";
+
+        if (action == 0) {
+            virtualDisplayActive.set(false);
+            virtualDisplayPendingPkg.set("");
+            activeVirtualDisplayId.set(0);
+            inputInjector.setTargetDisplayId(0);
+            reconfigNeeded.set(true);
+            noteUserActivityForVrr(true);
+            pushTransportStatsNow();
+            return;
+        }
+
+        if (reqW <= 0 || reqH <= 0) {
+            SurfaceControlCompat.DisplayInfoData cur = SurfaceControlCompat.getDisplayInfo(0);
+            reqW = cur.width;
+            reqH = cur.height;
+        }
+        reqW = Math.max(320, Math.min(2560, reqW & ~1));
+        reqH = Math.max(320, Math.min(2560, reqH & ~1));
+        reqDpi = Math.max(120, Math.min(640, reqDpi > 0 ? reqDpi : 420));
+
+        int curVdId = activeVirtualDisplayId.get();
+        if (virtualDisplayActive.get()
+                && curVdId > 0
+                && cameraStreamMode.get() == CameraStreamer.MODE_SCREEN
+                && virtualDispReqW.get() == reqW
+                && virtualDispReqH.get() == reqH
+                && virtualDispReqDpi.get() == reqDpi) {
+            if (!pkg.isEmpty() && isSafePackageName(pkg)) {
+                launchPackageOnDisplayAsync(pkg, curVdId);
+            }
+            noteUserActivityForVrr(false);
+            return;
+        }
+
+        virtualDispReqW.set(reqW);
+        virtualDispReqH.set(reqH);
+        virtualDispReqDpi.set(reqDpi);
+        virtualDisplayPendingPkg.set(pkg);
+        cameraStreamMode.set(CameraStreamer.MODE_SCREEN);
+        virtualDisplayActive.set(true);
+        reconfigNeeded.set(true);
+        noteUserActivityForVrr(true);
+        pushTransportStatsNow();
     }
 
     private static void relayAgentGps(int latE6, int lonE6, int p3) {
@@ -1034,6 +1415,77 @@ public final class Server {
         }, "launch-pkg");
         t.setDaemon(true);
         t.start();
+    }
+
+    private static void launchPackageOnDisplayAsync(String pkg, int displayId) {
+        if (pkg == null || pkg.isEmpty() || !isSafePackageName(pkg)) return;
+        Thread t = new Thread(() -> {
+            try {
+                String component = resolveLaunchComponent(pkg);
+                ProcessBuilder pb;
+                if (component != null && !component.isEmpty()) {
+                    pb = new ProcessBuilder(
+                            "am", "start",
+                            "--display", String.valueOf(displayId),
+                            "-a", "android.intent.action.MAIN",
+                            "-c", "android.intent.category.LAUNCHER",
+                            "-f", "0x10000000",
+                            "-n", component
+                    );
+                } else {
+                    pb = new ProcessBuilder(
+                            "am", "start",
+                            "--display", String.valueOf(displayId),
+                            "-a", "android.intent.action.MAIN",
+                            "-c", "android.intent.category.LAUNCHER",
+                            "-f", "0x10000000",
+                            "-p", pkg
+                    );
+                }
+                Process p = pb.redirectErrorStream(true).start();
+                p.waitFor();
+            } catch (Throwable ignored) {}
+        }, "launch-vd-pkg");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static String resolveLaunchComponent(String pkg) {
+        try {
+            FakeContext ctx = FakeContext.get();
+            if (ctx != null) {
+                PackageManager pm = ctx.getPackageManager();
+                if (pm != null) {
+                    Intent launch = pm.getLaunchIntentForPackage(pkg);
+                    if (launch != null && launch.getComponent() != null) {
+                        return launch.getComponent().flattenToShortString();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Process p = new ProcessBuilder(
+                    "cmd", "package", "resolve-activity", "--brief",
+                    "-a", "android.intent.action.MAIN",
+                    "-c", "android.intent.category.LAUNCHER",
+                    pkg
+            ).redirectErrorStream(true).start();
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String lastValid = null;
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (trimmed.contains("/") && !trimmed.contains(" ")) {
+                        lastValid = trimmed;
+                    }
+                }
+                p.waitFor();
+                return lastValid;
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static void handleReceiverStatus(int p1, int p2, int p3) {
@@ -1124,7 +1576,23 @@ public final class Server {
         int mPort = mActive ? multicastVidPort.get() : 0;
         int mGroup = mActive ? multicastGroupBE.get() : 0;
 
-        int w1 = (fecLvl & 0xFF) | ((nackTotal & 0xFFFFFF) << 8);
+        final int w1;
+        if (v7Negotiated.get()) {
+            int codecBits = activeVideoCodecId.get() & 0x03;
+            boolean rsActive = p != null && p.isRsFecEnabled();
+            boolean thermThrot = rc != null && rc.isThermalThrottled();
+            boolean vrrIdleNow = vrrIdleState.get();
+            boolean vdActiveNow = virtualDisplayActive.get() && activeVirtualDisplayId.get() > 0;
+            w1 = (fecLvl & 0x03)
+                    | (codecBits << 2)
+                    | (rsActive ? 0x10 : 0)
+                    | (thermThrot ? 0x20 : 0)
+                    | (vrrIdleNow ? 0x40 : 0)
+                    | (vdActiveNow ? 0x80 : 0)
+                    | ((nackTotal & 0xFFFFFF) << 8);
+        } else {
+            w1 = (fecLvl & 0xFF) | ((nackTotal & 0xFFFFFF) << 8);
+        }
         int w2 = (mActive ? 1 : 0) | ((mPort & 0xFFFF) << 8) | ((pacingUs & 0xFF) << 24);
         try {
             synchronized (out) {
@@ -1317,68 +1785,226 @@ public final class Server {
 
     private static void runEncodeLoop(int maxSize, int bitrateBps, int fps) throws Exception {
         while (running.get()) {
-            SurfaceControlCompat.DisplayInfoData info = SurfaceControlCompat.getDisplayInfo();
-            dispW.set(info.width);
-            dispH.set(info.height);
-            dispRot.set(info.rotation);
-            dispLayerStack.set(info.layerStack);
             reconfigNeeded.set(false);
             boolean needKeyFrameAfterDrop = false;
 
-            int[] scaled = computeAlignedVideoSize(info.width, info.height, maxSize);
-            int vidW = scaled[0];
-            int vidH = scaled[1];
+            int desiredCodecMode = requestedCodecMode.get();
+            int camMode = cameraStreamMode.get();
+            CameraStreamer.CameraSelection camSel = null;
+            if (camMode != CameraStreamer.MODE_SCREEN) {
+                camSel = CameraStreamer.probeCamera(camMode, cameraReqW.get(), cameraReqH.get());
+                if (camSel == null) {
+                    System.err.println("CameraStreamer unavailable for mode=" + camMode + ", falling back to screen");
+                    cameraStreamMode.set(CameraStreamer.MODE_SCREEN);
+                    camMode = CameraStreamer.MODE_SCREEN;
+                    pushTransportStatsNow();
+                }
+            }
 
-            MediaCodec codec = createVideoEncoder();
-            Surface inputSurface = null;
-            SurfaceControlCompat.VirtualDisplayHandle virtualDisplay = null;
+            final boolean cameraActive = (camMode != CameraStreamer.MODE_SCREEN && camSel != null);
+            final boolean useIsolatedVd = !cameraActive && virtualDisplayActive.get();
 
-            try {
-                int configuredW = vidW;
-                int configuredH = vidH;
-                Throwable lastCfgErr = null;
-                int[] fallbackMaxSizes = (maxSize > 0)
+            int srcW;
+            int srcH;
+            int layerStack = 0;
+            int sessionFps = fps;
+            if (cameraActive) {
+                srcW = camSel.width;
+                srcH = camSel.height;
+                dispW.set(srcW);
+                dispH.set(srcH);
+                dispRot.set(0);
+                sessionFps = cameraReqFps.get();
+            } else if (useIsolatedVd) {
+                srcW = virtualDispReqW.get();
+                srcH = virtualDispReqH.get();
+                dispW.set(srcW);
+                dispH.set(srcH);
+                dispRot.set(0);
+            } else {
+                SurfaceControlCompat.DisplayInfoData info = SurfaceControlCompat.getDisplayInfo(0);
+                srcW = info.width;
+                srcH = info.height;
+                layerStack = info.layerStack;
+                dispW.set(info.width);
+                dispH.set(info.height);
+                dispRot.set(info.rotation);
+                dispLayerStack.set(info.layerStack);
+            }
+
+            int[] fallbackMaxSizes = cameraActive
+                    ? new int[]{0}
+                    : ((maxSize > 0)
                         ? new int[]{maxSize, Math.min(maxSize, 1600), 1280}
-                        : new int[]{0, 1920, 1600, 1280};
+                        : new int[]{0, 1920, 1600, 1280});
+
+            int[] codecCandidates = selectCodecCandidateOrder(desiredCodecMode);
+            MediaCodec codec = null;
+            int actualCodecId = UdpPacketizer.CODEC_H264;
+            int vidW = srcW;
+            int vidH = srcH;
+            Throwable lastCfgErr = null;
+
+            for (int candCodec : codecCandidates) {
+                MediaCodec candEncoder = createEncoderForCodec(candCodec);
+                if (candEncoder == null) continue;
                 boolean configured = false;
                 for (int candMax : fallbackMaxSizes) {
-                    int[] candSz = computeAlignedVideoSize(info.width, info.height, candMax);
+                    int[] candSz = cameraActive
+                            ? new int[]{srcW, srcH}
+                            : computeAlignedVideoSize(srcW, srcH, candMax);
                     try {
-                        codec.reset();
-                        configureVideoCodec(codec, candSz[0], candSz[1], currentBitrateBps.get(), fps);
-                        configuredW = candSz[0];
-                        configuredH = candSz[1];
+                        candEncoder.reset();
+                        configureVideoCodec(candEncoder, candCodec, candSz[0], candSz[1], currentBitrateBps.get(), sessionFps);
+                        vidW = candSz[0];
+                        vidH = candSz[1];
                         configured = true;
                         break;
                     } catch (Throwable t) {
                         lastCfgErr = t;
                     }
                 }
-                if (!configured) {
-                    throw (lastCfgErr instanceof Exception) ? (Exception) lastCfgErr : new RuntimeException(lastCfgErr);
+                if (configured) {
+                    codec = candEncoder;
+                    actualCodecId = candCodec;
+                    break;
                 }
-                vidW = configuredW;
-                vidH = configuredH;
+                try { candEncoder.release(); } catch (Throwable ignored) {}
+            }
+
+            if (codec == null) {
+                throw (lastCfgErr instanceof Exception) ? (Exception) lastCfgErr : new RuntimeException("No video encoder available", lastCfgErr);
+            }
+
+            activeVideoCodecId.set(actualCodecId);
+            Surface inputSurface = null;
+            SurfaceControlCompat.VirtualDisplayHandle virtualDisplay = null;
+            CameraStreamer camStreamer = null;
+
+            try {
                 inputSurface = codec.createInputSurface();
                 codec.start();
                 synchronized (codecLock) {
                     activeCodec = codec;
                 }
+                if (activePacketizer != null) {
+                    activePacketizer.clearCachedConfig();
+                }
 
-                Rect srcRect = new Rect(0, 0, info.width, info.height);
-                Rect dstRect = new Rect(0, 0, vidW, vidH);
-                virtualDisplay = SurfaceControlCompat.createVirtualDisplay(
-                        "udpmirror",
-                        inputSurface,
-                        srcRect,
-                        dstRect,
-                        info.layerStack
-                );
+                if (cameraActive) {
+                    camStreamer = new CameraStreamer();
+                    activeCameraStreamer = camStreamer;
+                    boolean camOk = camStreamer.start(camSel.cameraId, inputSurface, sessionFps, reason -> {
+                        System.err.println("CameraStream runtime fallback: " + reason);
+                        cameraStreamMode.set(CameraStreamer.MODE_SCREEN);
+                        reconfigNeeded.set(true);
+                    });
+                    if (!camOk) {
+                        System.err.println("CameraStreamer start failed for mode=" + camMode + ", falling back to screen");
+                        cameraStreamMode.set(CameraStreamer.MODE_SCREEN);
+                        reconfigNeeded.set(true);
+                        pushTransportStatsNow();
+                        continue;
+                    }
+                } else if (useIsolatedVd) {
+                    virtualDisplay = SurfaceControlCompat.createIsolatedVirtualDisplay(
+                            "udpmirror-app",
+                            inputSurface,
+                            srcW,
+                            srcH,
+                            virtualDispReqDpi.get()
+                    );
+                    if (virtualDisplay == null || virtualDisplay.getDisplayId() <= 0) {
+                        System.err.println("Isolated VirtualDisplay unavailable, falling back to display 0");
+                        if (virtualDisplay != null) {
+                            SurfaceControlCompat.destroyVirtualDisplay(virtualDisplay);
+                            virtualDisplay = null;
+                        }
+                        virtualDisplayActive.set(false);
+                        activeVirtualDisplayId.set(0);
+                        if (activeInputInjector != null) {
+                            activeInputInjector.setTargetDisplayId(0);
+                        }
+                        reconfigNeeded.set(true);
+                        pushTransportStatsNow();
+                        continue;
+                    }
+                    int vdId = virtualDisplay.getDisplayId();
+                    activeVirtualDisplayId.set(vdId);
+                    if (activeInputInjector != null) {
+                        activeInputInjector.setTargetDisplayId(vdId);
+                    }
+                    String pendingPkg = virtualDisplayPendingPkg.getAndSet("");
+                    if (pendingPkg != null && !pendingPkg.isEmpty() && isSafePackageName(pendingPkg)) {
+                        launchPackageOnDisplayAsync(pendingPkg, vdId);
+                    }
+                } else {
+                    activeVirtualDisplayId.set(0);
+                    if (activeInputInjector != null) {
+                        activeInputInjector.setTargetDisplayId(0);
+                    }
+                    Rect srcRect = new Rect(0, 0, srcW, srcH);
+                    Rect dstRect = new Rect(0, 0, vidW, vidH);
+                    virtualDisplay = SurfaceControlCompat.createVirtualDisplay(
+                            "udpmirror",
+                            inputSurface,
+                            srcRect,
+                            dstRect,
+                            layerStack
+                    );
+                }
 
-                System.err.println("UDPMirror streaming " + info.width + "x" + info.height + " -> " + vidW + "x" + vidH + " @ " + (bitrateBps / 1_000_000) + "Mbps");
+                pushTransportStatsNow();
+                System.err.println("UDPMirror streaming [" + codecLabel(actualCodecId)
+                        + (cameraActive ? ",cam=" + camMode : (useIsolatedVd ? ",vd=" + activeVirtualDisplayId.get() : ""))
+                        + "] " + srcW + "x" + srcH + " -> " + vidW + "x" + vidH
+                        + " @ " + (currentBitrateBps.get() / 1_000_000) + "Mbps");
+
+                lastMotionOrFrameChangeMs.set(System.currentTimeMillis());
+                vrrIdleState.set(false);
+                encoderSuspendedForVrr.set(false);
+                suppressedWhileVrrIdle.set(false);
+                long lastVrrEmitMs = System.currentTimeMillis();
+                int prevOutputSize = -1;
+                final int staticByteThreshold = Math.max(512, (vidW * vidH) / 2048);
 
                 MediaCodec.BufferInfo bufInfo = new MediaCodec.BufferInfo();
                 while (running.get() && !reconfigNeeded.get()) {
+                    long nowMs = System.currentTimeMillis();
+                    boolean vrrActive = vrrEnabled.get() && !cameraActive;
+
+                    if (!vrrActive) {
+                        if (encoderSuspendedForVrr.compareAndSet(true, false)) {
+                            setCodecSuspend(codec, false);
+                            if (suppressedWhileVrrIdle.getAndSet(false)) {
+                                requestIdr.set(true);
+                            }
+                        }
+                        if (vrrIdleState.compareAndSet(true, false)) {
+                            pushTransportStatsNow();
+                        }
+                    } else if (vrrIdleState.get()) {
+                        if ((nowMs - lastMotionOrFrameChangeMs.get()) <= 1500L) {
+                            vrrIdleState.set(false);
+                            if (encoderSuspendedForVrr.compareAndSet(true, false)) {
+                                setCodecSuspend(codec, false);
+                            }
+                            if (suppressedWhileVrrIdle.getAndSet(false)) {
+                                requestIdr.set(true);
+                            }
+                            pushTransportStatsNow();
+                        } else if ((nowMs - lastVrrEmitMs) >= 1000L && encoderSuspendedForVrr.compareAndSet(true, false)) {
+                            setCodecSuspend(codec, false);
+                        }
+                    } else if ((nowMs - lastMotionOrFrameChangeMs.get()) > 1500L) {
+                        vrrIdleState.set(true);
+                        lastVrrEmitMs = nowMs;
+                        if (encoderSuspendedForVrr.compareAndSet(false, true)) {
+                            setCodecSuspend(codec, true);
+                        }
+                        pushTransportStatsNow();
+                    }
+
                     if (requestIdr.getAndSet(false)) {
                         Bundle params = new Bundle();
                         params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
@@ -1393,27 +2019,66 @@ public final class Server {
                             if (bufInfo.size > 0) {
                                 boolean isConfig = (bufInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
                                 boolean isKey = (bufInfo.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
-                                if (needKeyFrameAfterDrop && !isConfig && !isKey) {
-                                    // Skip trailing P-frames until encoder emits a fresh IDR after ring drop
-                                } else {
-                                    ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
-                                    if (outBuf != null) {
-                                        outBuf.position(bufInfo.offset);
-                                        outBuf.limit(bufInfo.offset + bufInfo.size);
-                                        boolean ok = frameRing.tryPublishFromByteBuffer(
-                                                outBuf,
-                                                bufInfo.size,
-                                                isConfig,
-                                                isKey,
-                                                dispRot.get(),
-                                                vidW,
-                                                vidH
-                                        );
-                                        if (!ok && !isConfig) {
-                                            needKeyFrameAfterDrop = true;
-                                            requestSyncFrameNow();
-                                        } else if (ok && isKey) {
-                                            needKeyFrameAfterDrop = false;
+                                boolean isStaticRepeat = !isConfig && !isKey && vrrActive
+                                        && prevOutputSize > 0
+                                        && bufInfo.size <= staticByteThreshold
+                                        && Math.abs(bufInfo.size - prevOutputSize) <= 24;
+                                prevOutputSize = bufInfo.size;
+
+                                long frameNowMs = System.currentTimeMillis();
+                                if (!isConfig && !isStaticRepeat) {
+                                    lastMotionOrFrameChangeMs.set(frameNowMs);
+                                    if (vrrIdleState.compareAndSet(true, false)) {
+                                        if (encoderSuspendedForVrr.compareAndSet(true, false)) {
+                                            setCodecSuspend(codec, false);
+                                        }
+                                        pushTransportStatsNow();
+                                    }
+                                }
+
+                                boolean skipForVrr = false;
+                                if (vrrActive && vrrIdleState.get() && isStaticRepeat) {
+                                    if ((frameNowMs - lastVrrEmitMs) < 950L) {
+                                        suppressedWhileVrrIdle.set(true);
+                                        skipForVrr = true;
+                                    } else {
+                                        lastVrrEmitMs = frameNowMs;
+                                        if (suppressedWhileVrrIdle.getAndSet(false)) {
+                                            requestIdr.set(true);
+                                        }
+                                        if (encoderSuspendedForVrr.compareAndSet(false, true)) {
+                                            setCodecSuspend(codec, true);
+                                        }
+                                    }
+                                } else if (suppressedWhileVrrIdle.getAndSet(false) && !isConfig && !isKey) {
+                                    requestIdr.set(true);
+                                }
+
+                                if (!skipForVrr) {
+                                    if (needKeyFrameAfterDrop && !isConfig && !isKey) {
+                                        // Skip trailing P-frames until encoder emits a fresh IDR after ring drop
+                                    } else {
+                                        ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
+                                        if (outBuf != null) {
+                                            outBuf.position(bufInfo.offset);
+                                            outBuf.limit(bufInfo.offset + bufInfo.size);
+                                            boolean ok = frameRing.tryPublishFromByteBuffer(
+                                                    outBuf,
+                                                    bufInfo.size,
+                                                    isConfig,
+                                                    isKey,
+                                                    dispRot.get(),
+                                                    vidW,
+                                                    vidH,
+                                                    actualCodecId,
+                                                    cameraActive
+                                            );
+                                            if (!ok && !isConfig) {
+                                                needKeyFrameAfterDrop = true;
+                                                requestSyncFrameNow();
+                                            } else if (ok && isKey) {
+                                                needKeyFrameAfterDrop = false;
+                                            }
                                         }
                                     }
                                 }
@@ -1431,7 +2096,10 @@ public final class Server {
                             byte[] combined = new byte[b0.length + b1.length];
                             System.arraycopy(b0, 0, combined, 0, b0.length);
                             System.arraycopy(b1, 0, combined, b0.length, b1.length);
-                            frameRing.tryPublishBytes(combined, combined.length, true, false, dispRot.get(), vidW, vidH);
+                            frameRing.tryPublishBytes(
+                                    combined, combined.length, true, false,
+                                    dispRot.get(), vidW, vidH, actualCodecId, cameraActive
+                            );
                         }
                     }
                 }
@@ -1439,34 +2107,146 @@ public final class Server {
                 synchronized (codecLock) {
                     activeCodec = null;
                 }
+                if (camStreamer != null) {
+                    activeCameraStreamer = null;
+                    camStreamer.stop();
+                }
+                activeVirtualDisplayId.set(0);
+                if (activeInputInjector != null && !virtualDisplayActive.get()) {
+                    activeInputInjector.setTargetDisplayId(0);
+                }
                 if (virtualDisplay != null) {
                     SurfaceControlCompat.destroyVirtualDisplay(virtualDisplay);
                 }
                 if (inputSurface != null) {
                     try { inputSurface.release(); } catch (Throwable ignored) {}
                 }
-                if (codec != null) {
-                    try { codec.stop(); } catch (Throwable ignored) {}
-                    try { codec.release(); } catch (Throwable ignored) {}
+                try { codec.stop(); } catch (Throwable ignored) {}
+                try { codec.release(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static void setCodecSuspend(MediaCodec codec, boolean suspend) {
+        if (codec == null) return;
+        Bundle params = new Bundle();
+        params.putInt(MediaCodec.PARAMETER_KEY_SUSPEND, suspend ? 1 : 0);
+        try {
+            codec.setParameters(params);
+        } catch (Throwable ignored) {}
+    }
+
+    private static String codecLabel(int codecId) {
+        switch (codecId) {
+            case UdpPacketizer.CODEC_HEVC:
+                return "HEVC";
+            case UdpPacketizer.CODEC_AV1:
+                return "AV1";
+            default:
+                return "H264";
+        }
+    }
+
+    private static int[] selectCodecCandidateOrder(int requestedMode) {
+        switch (requestedMode) {
+            case UdpPacketizer.CODEC_AV1:
+                return new int[]{UdpPacketizer.CODEC_AV1, UdpPacketizer.CODEC_HEVC, UdpPacketizer.CODEC_H264};
+            case UdpPacketizer.CODEC_HEVC:
+            case UdpPacketizer.CODEC_AUTO:
+                return new int[]{UdpPacketizer.CODEC_HEVC, UdpPacketizer.CODEC_H264};
+            default:
+                return new int[]{UdpPacketizer.CODEC_H264};
+        }
+    }
+
+    private static boolean isSoftwareCodecName(String name) {
+        return name != null && (name.startsWith("c2.android.") || name.startsWith("OMX.google."));
+    }
+
+    private static boolean isHardwareEncoderInfo(MediaCodecInfo info) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                if (!info.isHardwareAccelerated() || info.isSoftwareOnly()) {
+                    return false;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return !isSoftwareCodecName(info.getName());
+    }
+
+    private static boolean supportsMimeType(MediaCodecInfo info, String mime) {
+        for (String t : info.getSupportedTypes()) {
+            if (mime.equalsIgnoreCase(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static MediaCodec createEncoderForCodec(int codecId) {
+        try {
+            MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            MediaCodecInfo[] infos = list.getCodecInfos();
+            if (codecId == UdpPacketizer.CODEC_AV1) {
+                if (Build.VERSION.SDK_INT < 34) {
+                    return null;
+                }
+                for (MediaCodecInfo info : infos) {
+                    if (!info.isEncoder()) continue;
+                    if (!supportsMimeType(info, MediaFormat.MIMETYPE_VIDEO_AV1)) continue;
+                    if (!isHardwareEncoderInfo(info)) continue;
+                    return MediaCodec.createByCodecName(info.getName());
+                }
+                return null;
+            }
+            if (codecId == UdpPacketizer.CODEC_HEVC) {
+                String hwFallbackName = null;
+                for (MediaCodecInfo info : infos) {
+                    if (!info.isEncoder()) continue;
+                    if (!supportsMimeType(info, MediaFormat.MIMETYPE_VIDEO_HEVC)) continue;
+                    String name = info.getName();
+                    if ("c2.qti.hevc.encoder".equals(name)) {
+                        return MediaCodec.createByCodecName(name);
+                    }
+                    if (hwFallbackName == null && isHardwareEncoderInfo(info)) {
+                        hwFallbackName = name;
+                    }
+                }
+                if (hwFallbackName != null) {
+                    return MediaCodec.createByCodecName(hwFallbackName);
+                }
+                return null;
+            }
+            String hwAvcName = null;
+            for (MediaCodecInfo info : infos) {
+                if (!info.isEncoder()) continue;
+                if (!supportsMimeType(info, MediaFormat.MIMETYPE_VIDEO_AVC)) continue;
+                String name = info.getName();
+                if ("c2.qti.avc.encoder".equals(name)) {
+                    return MediaCodec.createByCodecName(name);
+                }
+                if (hwAvcName == null && isHardwareEncoderInfo(info)) {
+                    hwAvcName = name;
                 }
             }
-        }
-    }
-
-    private static MediaCodec createVideoEncoder() throws Exception {
-        MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
-        for (MediaCodecInfo info : list.getCodecInfos()) {
-            if (!info.isEncoder()) continue;
-            String name = info.getName();
-            if ("c2.qti.avc.encoder".equals(name)) {
-                return MediaCodec.createByCodecName(name);
+            if (hwAvcName != null) {
+                return MediaCodec.createByCodecName(hwAvcName);
             }
+            return MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        } catch (Throwable t) {
+            System.err.println("createEncoderForCodec(" + codecId + ") warning: " + t.getMessage());
+            return null;
         }
-        return MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
     }
 
-    private static MediaFormat buildBaseVideoFormat(int w, int h, int bitrateBps, int fps) {
-        MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
+    private static String mimeForCodec(int codecId) {
+        if (codecId == UdpPacketizer.CODEC_HEVC) return MediaFormat.MIMETYPE_VIDEO_HEVC;
+        if (codecId == UdpPacketizer.CODEC_AV1) return MediaFormat.MIMETYPE_VIDEO_AV1;
+        return MediaFormat.MIMETYPE_VIDEO_AVC;
+    }
+
+    private static MediaFormat buildBaseVideoFormat(String mime, int w, int h, int bitrateBps, int fps) {
+        MediaFormat fmt = MediaFormat.createVideoFormat(mime, w, h);
         fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps);
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
@@ -1475,23 +2255,82 @@ public final class Server {
         return fmt;
     }
 
-    private static void configureVideoCodec(MediaCodec codec, int w, int h, int bitrateBps, int fps) {
-        final int level = (w * h > 2_088_960)
-                ? MediaCodecInfo.CodecProfileLevel.AVCLevel51
-                : MediaCodecInfo.CodecProfileLevel.AVCLevel42;
-        final int[] profiles = {
-                MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
-                MediaCodecInfo.CodecProfileLevel.AVCProfileMain
-        };
-        for (int profile : profiles) {
-            MediaFormat fmt = buildBaseVideoFormat(w, h, bitrateBps, fps);
-            fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
-            fmt.setInteger(MediaFormat.KEY_PROFILE, profile);
-            fmt.setInteger(MediaFormat.KEY_LEVEL, level);
+    private static void applyDefensiveEncoderKeys(MediaFormat fmt, int fps, boolean includeLowLatency, boolean includeIntraRefresh) {
+        try {
             fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
-            if (Build.VERSION.SDK_INT >= 29) {
+        } catch (Throwable ignored) {}
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
                 fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+            } catch (Throwable ignored) {}
+        }
+        if (includeLowLatency && lowLatencyEnabled.get()) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    fmt.setInteger(MediaFormat.KEY_LATENCY, 1);
+                } catch (Throwable ignored) {}
             }
+            try {
+                fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Math.max(fps, 60));
+            } catch (Throwable ignored) {}
+        }
+        if (includeIntraRefresh && intraRefreshEnabled.get()) {
+            try {
+                fmt.setInteger(MediaFormat.KEY_INTRA_REFRESH_PERIOD, Math.max(15, fps * 2));
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void configureVideoCodec(MediaCodec codec, int codecId, int w, int h, int bitrateBps, int fps) {
+        String mime = mimeForCodec(codecId);
+        int[] profiles;
+        int level;
+        if (codecId == UdpPacketizer.CODEC_HEVC) {
+            profiles = new int[]{MediaCodecInfo.CodecProfileLevel.HEVCProfileMain};
+            level = (w * h > 2_088_960)
+                    ? MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5
+                    : MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41;
+        } else if (codecId == UdpPacketizer.CODEC_AV1) {
+            profiles = new int[]{MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8};
+            level = 0;
+        } else {
+            profiles = new int[]{
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileMain
+            };
+            level = (w * h > 2_088_960)
+                    ? MediaCodecInfo.CodecProfileLevel.AVCLevel51
+                    : MediaCodecInfo.CodecProfileLevel.AVCLevel42;
+        }
+
+        for (int profile : profiles) {
+            for (int pass = 0; pass < 3; pass++) {
+                MediaFormat fmt = buildBaseVideoFormat(mime, w, h, bitrateBps, fps);
+                try {
+                    fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
+                } catch (Throwable ignored) {}
+                try {
+                    fmt.setInteger(MediaFormat.KEY_PROFILE, profile);
+                    if (level > 0 && pass < 2) {
+                        fmt.setInteger(MediaFormat.KEY_LEVEL, level);
+                    }
+                } catch (Throwable ignored) {}
+                applyDefensiveEncoderKeys(fmt, fps, true, pass == 0);
+                try {
+                    codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                    return;
+                } catch (Throwable ignored) {
+                    try { codec.reset(); } catch (Throwable ignored2) {}
+                }
+            }
+        }
+
+        for (int pass = 0; pass < 2; pass++) {
+            MediaFormat fmt = buildBaseVideoFormat(mime, w, h, bitrateBps, fps);
+            try {
+                fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
+            } catch (Throwable ignored) {}
+            applyDefensiveEncoderKeys(fmt, fps, pass == 0, false);
             try {
                 codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                 return;
@@ -1500,7 +2339,7 @@ public final class Server {
             }
         }
 
-        codec.configure(buildBaseVideoFormat(w, h, bitrateBps, fps), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+        codec.configure(buildBaseVideoFormat(mime, w, h, bitrateBps, fps), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
     }
 
     private static int[] computeAlignedVideoSize(int srcW, int srcH, int maxSize) {

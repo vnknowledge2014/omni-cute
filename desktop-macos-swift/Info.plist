@@ -9,9 +9,9 @@
   <key>CFBundleIdentifier</key>
   <string>local.mike.pixel3xl-mirror</string>
   <key>CFBundleVersion</key>
-  <string>6.0</string>
+  <string>7.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>6.0</string>
+  <string>7.0</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Omni-Cute cần quyền mạng cục bộ để nhận luồng video độ trễ thấp, đồng bộ thông báo, OmniDrop và điều khiển thiết bị Android trong cùng Wi-Fi.</string>
   <key>NSMicrophoneUsageDescription</key>
@@ -23,6 +23,6 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>LSMinimumSystemVersion</key>
-  <string>12.0</string>
+  <string>13.0</string>
 </dict>
 </plist>

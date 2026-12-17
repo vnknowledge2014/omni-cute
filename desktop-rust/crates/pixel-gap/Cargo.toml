@@ -1,0 +1,28 @@
+[package]
+name = "pixel-gap"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+license = "Apache-2.0"
+description = "Embedded Graph Agent Protocol (GAP) gateway, Android device connector, Cedar/BLAKE3 safety guard, and Vietnamese/English A2A agent for Omni-Cute"
+
+[dependencies]
+pixel-core = { path = "../pixel-core" }
+gap-core = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "78d355d" }
+gap-sec = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "78d355d" }
+gap-ngc-sdk = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "78d355d" }
+gap-proto = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "78d355d" }
+gap-transport = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "78d355d", default-features = false, features = ["embed-ipc"] }
+gap-server = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "78d355d", default-features = false, features = ["embed-minimal", "embed-ipc"] }
+
+axum = "0.8.9"
+blake3 = "1.8.9"
+futures-util = "0.3.34"
+prost-types = "0.14.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+tower = { version = "0.5.3", features = ["util"] }

@@ -13,21 +13,37 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
 /**
- * Aeron-style UDP Video Packetizer:
- * - Adaptive 4-group interleaved XOR FEC (Lean / Normal / High)
+ * Aeron-style UDP Video Packetizer (v7.0):
+ * - Adaptive Cauchy GF(2^8) Reed-Solomon FEC (1..4 parity shards, <= 250 data shards)
+ *   with automatic fallback to legacy 4-group interleaved XOR when dataCount > 250 or disabled
+ * - Codec & stream flags (HEVC, AV1, RS-FEC, Camera Stream)
+ * - DSCP QoS TrafficClass 0xB8 (EF) with 0x80 (CS4) fallback
  * - Token-bucket burst pacer eliminating Wi-Fi router bufferbloat
  * - Zero-GC 2-slot Keyframe/Config retransmit buffer for selective NACK recovery (FLAG_RETRANSMIT)
- * - Runtime Unicast <-> Multicast 1->N publication switching (TTL=1, WLAN-pinned)
+ * - Runtime Unicast relay target switching & Multicast 1->N publication switching (TTL=1, WLAN-pinned)
  */
 public final class UdpPacketizer {
     public static final int MAGIC = 0x5544504D; // "UDPM"
     public static final int HEADER_SIZE = 20;
     public static final int MAX_CHUNK_SIZE = 1340;
+    public static final int MAX_RS_FEC_PAYLOAD = 2 + MAX_CHUNK_SIZE; // 1342 bytes
 
     public static final int FLAG_CONFIG = 0x01;
     public static final int FLAG_KEYFRAME = 0x02;
     public static final int FLAG_FEC = 0x04;
     public static final int FLAG_RETRANSMIT = 0x08;
+    public static final int FLAG_CODEC_HEVC = 0x10;
+    public static final int FLAG_CODEC_AV1 = 0x20;
+    public static final int FLAG_RS_FEC = 0x40;
+    public static final int FLAG_CAMERA_STREAM = 0x80;
+
+    public static final int CODEC_H264 = 0;
+    public static final int CODEC_HEVC = 1;
+    public static final int CODEC_AV1 = 2;
+    public static final int CODEC_AUTO = 3;
+
+    public static final int DSCP_EF = 0xB8;
+    public static final int DSCP_CS4 = 0x80;
 
     private static final int MAX_FEC_GROUPS = 4;
 
@@ -49,24 +65,27 @@ public final class UdpPacketizer {
     }
 
     private final DatagramSocket unicastSocket;
-    private final InetAddress unicastAddr;
+    private volatile InetAddress unicastAddr;
     private volatile int unicastPort;
 
     private volatile MulticastSocket multicastSocket = null;
     private volatile InetAddress multicastAddr = null;
     private volatile int multicastPort = 0;
 
-    private final byte[] packetBuf = new byte[HEADER_SIZE + MAX_CHUNK_SIZE];
+    private final byte[] packetBuf = new byte[HEADER_SIZE + MAX_RS_FEC_PAYLOAD];
     private final DatagramPacket reusablePkt;
     private final byte[][] fecPayloads = new byte[MAX_FEC_GROUPS][MAX_CHUNK_SIZE];
+    private final byte[][] rsFecPayloads = new byte[MAX_FEC_GROUPS][MAX_RS_FEC_PAYLOAD];
     private final int[] fecLenXors = new int[MAX_FEC_GROUPS];
     private final int[] fecMaxLens = new int[MAX_FEC_GROUPS];
     private byte[] keyScratch = new byte[256 * 1024];
     private byte[] cachedConfig = null;
+    private int cachedConfigCodecId = -1;
     private int frameSeq = 0;
 
-    // Aeron Adaptive FEC + Token-bucket pacer
+    // Aeron Adaptive FEC + RS-FEC + Token-bucket pacer
     private volatile int fecProfile = AeronRateController.FEC_NORMAL;
+    private volatile boolean rsFecEnabled = false;
     private volatile long pacingRateBps = 8_000_000L;
     private long nextSendNs = 0L;
 
@@ -81,7 +100,19 @@ public final class UdpPacketizer {
         this.unicastSocket = socket;
         this.unicastAddr = destAddr;
         this.unicastPort = destPort;
+        applyDscpTrafficClass(socket);
         this.reusablePkt = new DatagramPacket(packetBuf, HEADER_SIZE, destAddr, destPort);
+    }
+
+    public static void applyDscpTrafficClass(DatagramSocket socket) {
+        if (socket == null) return;
+        try {
+            socket.setTrafficClass(DSCP_EF);
+        } catch (Throwable t1) {
+            try {
+                socket.setTrafficClass(DSCP_CS4);
+            } catch (Throwable ignored) {}
+        }
     }
 
     public synchronized void setUnicastPort(int port) {
@@ -91,8 +122,35 @@ public final class UdpPacketizer {
         }
     }
 
+    public synchronized void setUnicastTarget(InetAddress addr, int port) {
+        if (addr != null) {
+            this.unicastAddr = addr;
+            this.reusablePkt.setAddress(addr);
+        }
+        if (port > 0) {
+            this.unicastPort = port;
+            this.reusablePkt.setPort(port);
+        }
+    }
+
+    public synchronized InetAddress getUnicastAddress() {
+        return unicastAddr;
+    }
+
+    public synchronized int getUnicastPort() {
+        return unicastPort;
+    }
+
     public void setFecProfile(int level) {
         this.fecProfile = Math.max(0, Math.min(2, level));
+    }
+
+    public void setRsFecEnabled(boolean enabled) {
+        this.rsFecEnabled = enabled;
+    }
+
+    public boolean isRsFecEnabled() {
+        return rsFecEnabled;
     }
 
     public void setPacingBitrateBps(int bitrateBps) {
@@ -117,7 +175,7 @@ public final class UdpPacketizer {
             MulticastSocket ms = new MulticastSocket();
             ms.setTimeToLive(1);
             ms.setSendBufferSize(2 * 1024 * 1024);
-            try { ms.setTrafficClass(0x80); } catch (Throwable ignored) {}
+            applyDscpTrafficClass(ms);
             NetworkInterface wlan = findWlanInterface();
             if (wlan != null) {
                 try { ms.setNetworkInterface(wlan); } catch (Throwable ignored) {}
@@ -170,11 +228,21 @@ public final class UdpPacketizer {
     }
 
     public synchronized void updateConfig(byte[] configBytes) {
-        updateConfig(configBytes, configBytes.length);
+        updateConfig(configBytes, configBytes.length, CODEC_H264);
     }
 
     public synchronized void updateConfig(byte[] configBytes, int len) {
+        updateConfig(configBytes, len, CODEC_H264);
+    }
+
+    public synchronized void updateConfig(byte[] configBytes, int len, int codecId) {
         this.cachedConfig = Arrays.copyOf(configBytes, len);
+        this.cachedConfigCodecId = codecId;
+    }
+
+    public synchronized void clearCachedConfig() {
+        this.cachedConfig = null;
+        this.cachedConfigCodecId = -1;
     }
 
     public synchronized void sendFrame(
@@ -185,7 +253,7 @@ public final class UdpPacketizer {
             int videoWidth,
             int videoHeight
     ) throws IOException {
-        sendFrame(frameBytes, frameBytes.length, isConfig, isKeyFrame, rotation, videoWidth, videoHeight);
+        sendFrame(frameBytes, frameBytes.length, isConfig, isKeyFrame, rotation, videoWidth, videoHeight, CODEC_H264, false);
     }
 
     public synchronized void sendFrame(
@@ -197,13 +265,36 @@ public final class UdpPacketizer {
             int videoWidth,
             int videoHeight
     ) throws IOException {
+        sendFrame(frameBytes, frameLen, isConfig, isKeyFrame, rotation, videoWidth, videoHeight, CODEC_H264, false);
+    }
+
+    public synchronized void sendFrame(
+            byte[] frameBytes,
+            int frameLen,
+            boolean isConfig,
+            boolean isKeyFrame,
+            int rotation,
+            int videoWidth,
+            int videoHeight,
+            int codecId,
+            boolean isCameraStream
+    ) throws IOException {
+        if (isConfig) {
+            updateConfig(frameBytes, frameLen, codecId);
+        } else if (cachedConfig != null && cachedConfigCodecId != codecId) {
+            clearCachedConfig();
+        }
+
         byte[] payloadToSend = frameBytes;
         int totalLen = frameLen;
-        int flags = 0;
+        int flags = codecAndSourceFlags(codecId, isCameraStream);
         if (isConfig) flags |= FLAG_CONFIG;
         if (isKeyFrame) {
             flags |= FLAG_KEYFRAME;
-            if (cachedConfig != null && cachedConfig.length > 0 && !startsWithBytes(frameBytes, frameLen, cachedConfig)) {
+            if (cachedConfig != null
+                    && cachedConfig.length > 0
+                    && cachedConfigCodecId == codecId
+                    && !startsWithBytes(frameBytes, frameLen, cachedConfig)) {
                 int needed = cachedConfig.length + frameLen;
                 if (keyScratch.length < needed) {
                     keyScratch = new byte[Math.max(needed, keyScratch.length * 2)];
@@ -219,6 +310,7 @@ public final class UdpPacketizer {
 
         int dataCount = (totalLen + MAX_CHUNK_SIZE - 1) / MAX_CHUNK_SIZE;
         int fecCount = selectFecCount(dataCount, fecProfile);
+        boolean useRsFec = rsFecEnabled && ReedSolomonGf256.isSupported(dataCount, fecCount);
         int rotAndFec = ((fecCount & 0x0F) << 4) | (rotation & 0x0F);
         int seq = ++frameSeq;
 
@@ -226,10 +318,20 @@ public final class UdpPacketizer {
             recordIdrSlot(seq, payloadToSend, totalLen, dataCount, flags, rotAndFec, videoWidth, videoHeight);
         }
 
-        for (int g = 0; g < fecCount; g++) {
-            Arrays.fill(fecPayloads[g], 0, MAX_CHUNK_SIZE, (byte) 0);
-            fecLenXors[g] = 0;
-            fecMaxLens[g] = 0;
+        int rsMaxDataLen = 0;
+        int rsParityLen = 0;
+        if (useRsFec) {
+            rsMaxDataLen = (dataCount == 1) ? totalLen : MAX_CHUNK_SIZE;
+            rsParityLen = 2 + rsMaxDataLen;
+            for (int p = 0; p < fecCount; p++) {
+                Arrays.fill(rsFecPayloads[p], 0, rsParityLen, (byte) 0);
+            }
+        } else {
+            for (int g = 0; g < fecCount; g++) {
+                Arrays.fill(fecPayloads[g], 0, MAX_CHUNK_SIZE, (byte) 0);
+                fecLenXors[g] = 0;
+                fecMaxLens[g] = 0;
+            }
         }
 
         DatagramSocket activeSock = unicastSocket;
@@ -255,31 +357,63 @@ public final class UdpPacketizer {
             reusablePkt.setData(packetBuf, 0, HEADER_SIZE + chunkLen);
             activeSock.send(reusablePkt);
 
-            int g = idx % fecCount;
-            for (int b = 0; b < chunkLen; b++) {
-                fecPayloads[g][b] ^= payloadToSend[offset + b];
-            }
-            fecLenXors[g] ^= chunkLen;
-            if (chunkLen > fecMaxLens[g]) {
-                fecMaxLens[g] = chunkLen;
+            if (useRsFec) {
+                ReedSolomonGf256.accumulateDataShard(idx, payloadToSend, offset, chunkLen, fecCount, rsFecPayloads);
+            } else {
+                int g = idx % fecCount;
+                for (int b = 0; b < chunkLen; b++) {
+                    fecPayloads[g][b] ^= payloadToSend[offset + b];
+                }
+                fecLenXors[g] ^= chunkLen;
+                if (chunkLen > fecMaxLens[g]) {
+                    fecMaxLens[g] = chunkLen;
+                }
             }
         }
 
-        int fecFlags = flags | FLAG_FEC;
         boolean doubleFec = (fecProfile == AeronRateController.FEC_HIGH) && isKeyFrame;
-        for (int g = 0; g < fecCount; g++) {
-            int sendLen = fecMaxLens[g];
-            if (sendLen <= 0) continue;
-            writeHeader(packetBuf, seq, dataCount + g, dataCount, fecFlags, rotAndFec, fecLenXors[g], videoWidth, videoHeight);
-            System.arraycopy(fecPayloads[g], 0, packetBuf, HEADER_SIZE, sendLen);
-            paceBeforeSend(HEADER_SIZE + sendLen);
-            reusablePkt.setData(packetBuf, 0, HEADER_SIZE + sendLen);
-            activeSock.send(reusablePkt);
-            if (doubleFec) {
-                paceBeforeSend(HEADER_SIZE + sendLen);
+        if (useRsFec) {
+            int rsFlags = flags | FLAG_FEC | FLAG_RS_FEC;
+            for (int p = 0; p < fecCount; p++) {
+                writeHeader(packetBuf, seq, dataCount + p, dataCount, rsFlags, rotAndFec, rsParityLen, videoWidth, videoHeight);
+                System.arraycopy(rsFecPayloads[p], 0, packetBuf, HEADER_SIZE, rsParityLen);
+                paceBeforeSend(HEADER_SIZE + rsParityLen);
+                reusablePkt.setData(packetBuf, 0, HEADER_SIZE + rsParityLen);
                 activeSock.send(reusablePkt);
+                if (doubleFec) {
+                    paceBeforeSend(HEADER_SIZE + rsParityLen);
+                    activeSock.send(reusablePkt);
+                }
+            }
+        } else {
+            int fecFlags = flags | FLAG_FEC;
+            for (int g = 0; g < fecCount; g++) {
+                int sendLen = fecMaxLens[g];
+                if (sendLen <= 0) continue;
+                writeHeader(packetBuf, seq, dataCount + g, dataCount, fecFlags, rotAndFec, fecLenXors[g], videoWidth, videoHeight);
+                System.arraycopy(fecPayloads[g], 0, packetBuf, HEADER_SIZE, sendLen);
+                paceBeforeSend(HEADER_SIZE + sendLen);
+                reusablePkt.setData(packetBuf, 0, HEADER_SIZE + sendLen);
+                activeSock.send(reusablePkt);
+                if (doubleFec) {
+                    paceBeforeSend(HEADER_SIZE + sendLen);
+                    activeSock.send(reusablePkt);
+                }
             }
         }
+    }
+
+    public static int codecAndSourceFlags(int codecId, boolean isCameraStream) {
+        int flags = 0;
+        if (codecId == CODEC_HEVC) {
+            flags |= FLAG_CODEC_HEVC;
+        } else if (codecId == CODEC_AV1) {
+            flags |= FLAG_CODEC_AV1;
+        }
+        if (isCameraStream) {
+            flags |= FLAG_CAMERA_STREAM;
+        }
+        return flags;
     }
 
     private int selectFecCount(int dataCount, int profile) {

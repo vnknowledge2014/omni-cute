@@ -10,12 +10,62 @@ pub const MAGIC_VIDEO_STREAM: u32 = 0x55445056; // "UDPV"
 pub const HEADER_SIZE: usize = 20;
 pub const STREAM_HEADER_SIZE: usize = 18;
 pub const MAX_CHUNK_SIZE: usize = 1340;
+pub const MAX_RS_FEC_PAYLOAD: usize = MAX_CHUNK_SIZE + 2;
 pub const MAX_FEC_GROUPS: usize = 4;
 
 pub const FLAG_CONFIG: u8 = 0x01;
 pub const FLAG_KEYFRAME: u8 = 0x02;
 pub const FLAG_FEC: u8 = 0x04;
 pub const FLAG_RETRANSMIT: u8 = 0x08;
+pub const FLAG_CODEC_HEVC: u8 = 0x10;
+pub const FLAG_CODEC_AV1: u8 = 0x20;
+pub const FLAG_RS_FEC: u8 = 0x40;
+pub const FLAG_CAMERA_STREAM: u8 = 0x80;
+
+const FRAME_FLAGS_MASK: u8 =
+    FLAG_CONFIG | FLAG_KEYFRAME | FLAG_CODEC_HEVC | FLAG_CODEC_AV1 | FLAG_RS_FEC | FLAG_CAMERA_STREAM;
+
+pub const DSCP_EF_TOS: u32 = 0xB8;
+pub const DSCP_CS4_TOS: u32 = 0x80;
+
+pub(crate) fn apply_udp_dscp_tos(sock: &socket2::Socket) -> u32 {
+    if sock.set_tos(DSCP_EF_TOS).is_ok() {
+        DSCP_EF_TOS
+    } else if sock.set_tos(DSCP_CS4_TOS).is_ok() {
+        DSCP_CS4_TOS
+    } else {
+        0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum VideoCodec {
+    #[default]
+    H264 = 0,
+    Hevc = 1,
+    Av1 = 2,
+}
+
+impl VideoCodec {
+    pub fn from_flags(flags: u8) -> Self {
+        if (flags & FLAG_CODEC_AV1) != 0 {
+            Self::Av1
+        } else if (flags & FLAG_CODEC_HEVC) != 0 {
+            Self::Hevc
+        } else {
+            Self::H264
+        }
+    }
+
+    pub fn from_id(id: u8) -> Self {
+        match id {
+            1 => Self::Hevc,
+            2 => Self::Av1,
+            _ => Self::H264,
+        }
+    }
+}
 
 pub const DEFAULT_MULTICAST_GROUP: &str = "239.255.42.1";
 pub const DEFAULT_MULTICAST_VIDEO_PORT: u16 = 5600;
@@ -36,6 +86,7 @@ pub struct VideoTelemetry {
     pub fps: i32,
     pub mbps: f64,
     pub fec_recovered: u64,
+    pub rs_fec_recovered: u64,
     pub dropped_frames: u64,
     pub corrupt_gaps: u64,
     pub delivered_frames: u64,
@@ -46,10 +97,24 @@ pub struct VideoTelemetry {
     pub fec_permille: u16,
     pub video_width: i32,
     pub video_height: i32,
+    pub active_codec: VideoCodec,
 }
 
 pub trait VideoListener: Send + Sync {
     fn on_annexb_frame(&self, data: &[u8], vid_w: i32, vid_h: i32, is_config: bool, is_key: bool);
+    #[allow(clippy::too_many_arguments)]
+    fn on_video_frame(
+        &self,
+        data: &[u8],
+        vid_w: i32,
+        vid_h: i32,
+        is_config: bool,
+        is_key: bool,
+        _codec: VideoCodec,
+        _is_camera: bool,
+    ) {
+        self.on_annexb_frame(data, vid_w, vid_h, is_config, is_key);
+    }
     fn on_request_idr(&self);
     fn on_telemetry(&self, telemetry: VideoTelemetry);
     fn on_source_rotation(&self, _rot: u8) {}
@@ -85,10 +150,12 @@ pub struct VideoReassemblySlot {
     chunk_lens: Vec<i32>,
     received_count: usize,
 
-    fec_bufs: Vec<[u8; MAX_CHUNK_SIZE]>,
+    fec_bufs: Vec<[u8; MAX_RS_FEC_PAYLOAD]>,
+    fec_lens: [usize; MAX_FEC_GROUPS],
     fec_len_xors: [i32; MAX_FEC_GROUPS],
     fec_received: [bool; MAX_FEC_GROUPS],
     last_fec_recovered: bool,
+    last_rs_fec_recovered: bool,
     pub last_nack_ns: u64,
     pub nack_retries: u8,
     pub saw_fec_or_tail: bool,
@@ -109,10 +176,12 @@ impl VideoReassemblySlot {
             chunk_bufs: vec![[0u8; MAX_CHUNK_SIZE]; 64],
             chunk_lens: vec![-1; 64],
             received_count: 0,
-            fec_bufs: vec![[0u8; MAX_CHUNK_SIZE]; MAX_FEC_GROUPS],
+            fec_bufs: vec![[0u8; MAX_RS_FEC_PAYLOAD]; MAX_FEC_GROUPS],
+            fec_lens: [0; MAX_FEC_GROUPS],
             fec_len_xors: [0; MAX_FEC_GROUPS],
             fec_received: [false; MAX_FEC_GROUPS],
             last_fec_recovered: false,
+            last_rs_fec_recovered: false,
             last_nack_ns: 0,
             nack_retries: 0,
             saw_fec_or_tail: false,
@@ -148,12 +217,14 @@ impl VideoReassemblySlot {
         self.created_at_ns = now_ns;
         self.received_count = 0;
         self.last_fec_recovered = false;
+        self.last_rs_fec_recovered = false;
         self.last_nack_ns = 0;
         self.nack_retries = 0;
         self.saw_fec_or_tail = false;
         self.had_retransmit = false;
         self.chunk_lens[..data_count].fill(-1);
         self.fec_received.fill(false);
+        self.fec_lens.fill(0);
         self.fec_len_xors.fill(0);
         self.state = SlotState::Receiving;
     }
@@ -165,10 +236,12 @@ impl VideoReassemblySlot {
         self.flags = 0;
         self.received_count = 0;
         self.last_fec_recovered = false;
+        self.last_rs_fec_recovered = false;
         self.last_nack_ns = 0;
         self.nack_retries = 0;
         self.saw_fec_or_tail = false;
         self.had_retransmit = false;
+        self.fec_lens.fill(0);
     }
 
     pub fn store_data_chunk(&mut self, frag_idx: usize, payload: &[u8]) -> bool {
@@ -222,8 +295,9 @@ impl VideoReassemblySlot {
             return;
         }
         self.fec_bufs[group_idx].fill(0);
-        let take = payload.len().min(MAX_CHUNK_SIZE);
+        let take = payload.len().min(MAX_RS_FEC_PAYLOAD);
         self.fec_bufs[group_idx][..take].copy_from_slice(&payload[..take]);
+        self.fec_lens[group_idx] = take;
         self.fec_len_xors[group_idx] = len_xor;
         self.fec_received[group_idx] = true;
     }
@@ -234,6 +308,60 @@ impl VideoReassemblySlot {
         }
         if self.received_count == self.data_count {
             return true;
+        }
+        if (self.flags & FLAG_RS_FEC) != 0
+            && self.data_count <= crate::reed_solomon::RS_MAX_DATA_SHARDS
+            && self.fec_count <= crate::reed_solomon::RS_MAX_FEC_SHARDS
+        {
+            let missing_count = self.data_count.saturating_sub(self.received_count);
+            let received_rs_parities = self.fec_received[..self.fec_count]
+                .iter()
+                .zip(self.fec_lens[..self.fec_count].iter())
+                .filter(|(&ok, &len)| ok && len >= 2)
+                .count();
+            if missing_count >= 1
+                && missing_count <= received_rs_parities
+                && missing_count <= self.fec_count
+            {
+                let mut parity_opts: [Option<&[u8]>; MAX_FEC_GROUPS] = [None; MAX_FEC_GROUPS];
+                for p in 0..self.fec_count {
+                    if self.fec_received[p] && self.fec_lens[p] >= 2 {
+                        parity_opts[p] = Some(&self.fec_bufs[p][..self.fec_lens[p]]);
+                    }
+                }
+                let dc = self.data_count;
+                let fc = self.fec_count;
+                let chunk_bufs = &self.chunk_bufs;
+                let chunk_lens = &self.chunk_lens;
+                if let Ok(recovered) = crate::reed_solomon::decode_missing_shards_in_place(
+                    dc,
+                    fc,
+                    |idx| {
+                        let l = chunk_lens[idx];
+                        if l >= 0 {
+                            Some(&chunk_bufs[idx][..l as usize])
+                        } else {
+                            None
+                        }
+                    },
+                    &parity_opts[..fc],
+                ) {
+                    if recovered
+                        .iter()
+                        .all(|(_, bytes)| bytes.len() <= MAX_CHUNK_SIZE)
+                    {
+                        for (idx, bytes) in recovered {
+                            let rlen = bytes.len();
+                            self.chunk_bufs[idx][..rlen].copy_from_slice(&bytes);
+                            self.chunk_lens[idx] = rlen as i32;
+                            self.received_count += 1;
+                        }
+                        self.last_fec_recovered = true;
+                        self.last_rs_fec_recovered = true;
+                    }
+                }
+            }
+            return self.received_count == self.data_count;
         }
         let mut recovered_any = false;
         for g in 0..self.fec_count {
@@ -311,6 +439,7 @@ struct ReceiverCore {
     bytes_in_window: u64,
     delivered_total: u64,
     fec_total: u64,
+    rs_fec_recovered_total: u64,
     dropped_total: u64,
     corrupt_gaps_prevented: u64,
     nack_recovered_total: u64,
@@ -329,6 +458,7 @@ struct ReceiverCore {
     jitter_ms: f32,
     last_vid_w: i32,
     last_vid_h: i32,
+    last_active_codec: VideoCodec,
     last_source_rot: Option<u8>,
     listener: Arc<dyn VideoListener>,
 }
@@ -349,6 +479,7 @@ impl ReceiverCore {
             bytes_in_window: 0,
             delivered_total: 0,
             fec_total: 0,
+            rs_fec_recovered_total: 0,
             dropped_total: 0,
             corrupt_gaps_prevented: 0,
             nack_recovered_total: 0,
@@ -367,6 +498,7 @@ impl ReceiverCore {
             jitter_ms: 0.0,
             last_vid_w: 0,
             last_vid_h: 0,
+            last_active_codec: VideoCodec::H264,
             last_source_rot: None,
             listener,
         }
@@ -463,7 +595,7 @@ impl ReceiverCore {
                 frame_seq,
                 data_count,
                 fec_count,
-                flags & (FLAG_CONFIG | FLAG_KEYFRAME),
+                flags & FRAME_FLAGS_MASK,
                 vid_w,
                 vid_h,
                 now_ns,
@@ -479,7 +611,7 @@ impl ReceiverCore {
                     frame_seq,
                     data_count,
                     fec_count,
-                    flags & (FLAG_CONFIG | FLAG_KEYFRAME),
+                    flags & FRAME_FLAGS_MASK,
                     vid_w,
                     vid_h,
                     now_ns,
@@ -489,7 +621,7 @@ impl ReceiverCore {
                 return;
             }
         } else {
-            slot.flags |= flags & (FLAG_CONFIG | FLAG_KEYFRAME);
+            slot.flags |= flags & FRAME_FLAGS_MASK;
             if vid_w > 0 && vid_h > 0 {
                 slot.video_width = vid_w;
                 slot.video_height = vid_h;
@@ -501,7 +633,12 @@ impl ReceiverCore {
             self.slots[slot_idx].saw_fec_or_tail = true;
             if frag_idx >= data_count {
                 let group_idx = frag_idx - data_count;
-                let take = body.len().min(MAX_CHUNK_SIZE);
+                let take = if (flags & FLAG_RS_FEC) != 0 && payload_len >= 2 && payload_len <= body.len() {
+                    payload_len
+                } else {
+                    body.len()
+                }
+                .min(MAX_RS_FEC_PAYLOAD);
                 if group_idx < self.slots[slot_idx].fec_count && take > 0 {
                     self.slots[slot_idx].store_fec_chunk(group_idx, payload_len as i32, &body[..take]);
                 }
@@ -520,12 +657,18 @@ impl ReceiverCore {
             if self.slots[slot_idx].last_fec_recovered {
                 self.fec_total += 1;
                 self.win_fec_recovered += 1;
+                if self.slots[slot_idx].last_rs_fec_recovered {
+                    self.rs_fec_recovered_total += 1;
+                }
             }
             if self.slots[slot_idx].had_retransmit {
                 self.nack_recovered_total += 1;
             }
-            let is_config = (self.slots[slot_idx].flags & FLAG_CONFIG) != 0;
-            let is_key = (self.slots[slot_idx].flags & FLAG_KEYFRAME) != 0;
+            let slot_flags = self.slots[slot_idx].flags;
+            let is_config = (slot_flags & FLAG_CONFIG) != 0;
+            let is_key = (slot_flags & FLAG_KEYFRAME) != 0;
+            let codec = VideoCodec::from_flags(slot_flags);
+            let is_camera = (slot_flags & FLAG_CAMERA_STREAM) != 0;
             let is_strictly_next = self.last_delivered_seq == 0 || frame_seq == self.last_delivered_seq + 1;
 
             if is_key || is_strictly_next {
@@ -546,7 +689,7 @@ impl ReceiverCore {
                     self.win_dropped += cleared;
                 }
 
-                self.deliver_assembled(fw, fh, is_config, is_key, now_ns);
+                self.deliver_assembled(fw, fh, is_config, is_key, codec, is_camera, now_ns);
                 self.last_delivered_seq = frame_seq;
                 self.drain_consecutive_ready(now_ns);
             } else if !self.synced_first_idr {
@@ -588,7 +731,17 @@ impl ReceiverCore {
         self.listener.on_nack_idr(frame_seq, base_frag_idx, missing_mask32);
     }
 
-    fn deliver_assembled(&mut self, vid_w: i32, vid_h: i32, is_config: bool, is_key: bool, now_ns: u64) {
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_assembled(
+        &mut self,
+        vid_w: i32,
+        vid_h: i32,
+        is_config: bool,
+        is_key: bool,
+        codec: VideoCodec,
+        is_camera: bool,
+        now_ns: u64,
+    ) {
         if self.scratch.is_empty() {
             return;
         }
@@ -612,13 +765,14 @@ impl ReceiverCore {
             self.request_idr_limited(now_ns);
             return;
         }
+        self.last_active_codec = codec;
         if !is_config {
             self.frames_in_window += 1;
             self.delivered_total += 1;
             self.win_delivered += 1;
         }
         self.listener
-            .on_annexb_frame(&self.scratch, vid_w, vid_h, is_config, is_key);
+            .on_video_frame(&self.scratch, vid_w, vid_h, is_config, is_key, codec, is_camera);
     }
 
     fn drain_consecutive_ready(&mut self, now_ns: u64) {
@@ -629,12 +783,15 @@ impl ReceiverCore {
                 break;
             }
             self.slots[idx].copy_assembled_into(&mut self.scratch);
-            let is_config = (self.slots[idx].flags & FLAG_CONFIG) != 0;
-            let is_key = (self.slots[idx].flags & FLAG_KEYFRAME) != 0;
+            let slot_flags = self.slots[idx].flags;
+            let is_config = (slot_flags & FLAG_CONFIG) != 0;
+            let is_key = (slot_flags & FLAG_KEYFRAME) != 0;
+            let codec = VideoCodec::from_flags(slot_flags);
+            let is_camera = (slot_flags & FLAG_CAMERA_STREAM) != 0;
             let fw = self.slots[idx].video_width;
             let fh = self.slots[idx].video_height;
             self.slots[idx].reset();
-            self.deliver_assembled(fw, fh, is_config, is_key, now_ns);
+            self.deliver_assembled(fw, fh, is_config, is_key, codec, is_camera, now_ns);
             self.last_delivered_seq = next_seq;
         }
     }
@@ -741,6 +898,7 @@ impl ReceiverCore {
             fps,
             mbps,
             fec_recovered: self.fec_total,
+            rs_fec_recovered: self.rs_fec_recovered_total,
             dropped_frames: self.dropped_total,
             corrupt_gaps: self.corrupt_gaps_prevented,
             delivered_frames: self.delivered_total,
@@ -751,6 +909,7 @@ impl ReceiverCore {
             fec_permille: self.last_fec_permille,
             video_width: self.last_vid_w,
             video_height: self.last_vid_h,
+            active_codec: self.last_active_codec,
         });
     }
 }
@@ -788,6 +947,7 @@ pub fn bind_multicast_udp_socket(
         let _ = sock.set_reuse_port(true);
     }
     let _ = sock.set_recv_buffer_size(rcv_buf_bytes);
+    let _ = apply_udp_dscp_tos(&sock);
 
     let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
     sock.bind(&socket2::SockAddr::from(bind_addr))
@@ -833,6 +993,7 @@ impl UdpVideoReceiver {
         .map_err(|e| format!("UDP socket create failed: {e}"))?;
         let _ = sock.set_reuse_address(true);
         let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = apply_udp_dscp_tos(&sock);
         sock.bind(&socket2::SockAddr::from(SocketAddrV4::new(
             Ipv4Addr::UNSPECIFIED,
             port,
@@ -895,6 +1056,10 @@ impl UdpVideoReceiver {
 
     pub fn fec_total(&self) -> u64 {
         self.core.as_ref().map(|c| c.fec_total).unwrap_or(0)
+    }
+
+    pub fn rs_fec_recovered_total(&self) -> u64 {
+        self.core.as_ref().map(|c| c.rs_fec_recovered_total).unwrap_or(0)
     }
 
     pub fn nack_recovered_total(&self) -> u64 {
@@ -1036,6 +1201,8 @@ impl StreamVideoReceiver {
                     }
                     let is_config = (flags & FLAG_CONFIG) != 0;
                     let is_key = (flags & FLAG_KEYFRAME) != 0;
+                    let codec = VideoCodec::from_flags(flags);
+                    let is_camera = (flags & FLAG_CAMERA_STREAM) != 0;
                     if vid_w > 0 && vid_h > 0 {
                         last_w = vid_w;
                         last_h = vid_h;
@@ -1046,7 +1213,7 @@ impl StreamVideoReceiver {
                             delivered_total += 1;
                         }
                         bytes_in_window += (STREAM_HEADER_SIZE + payload_len) as u64;
-                        listener.on_annexb_frame(&payload[..payload_len], vid_w, vid_h, is_config, is_key);
+                        listener.on_video_frame(&payload[..payload_len], vid_w, vid_h, is_config, is_key, codec, is_camera);
                     }
 
                     let elapsed = last_stats.elapsed();
@@ -1061,11 +1228,13 @@ impl StreamVideoReceiver {
                             fps,
                             mbps,
                             fec_recovered: 0,
+                            rs_fec_recovered: 0,
                             dropped_frames: 0,
                             corrupt_gaps: 0,
                             delivered_frames: delivered_total,
                             video_width: last_w,
                             video_height: last_h,
+                            active_codec: codec,
                             ..Default::default()
                         });
                     }
@@ -1545,5 +1714,211 @@ mod tests {
                 (2560, 1440, false, true),
             ]
         );
+    }
+
+    #[test]
+    fn rs_fec_1_to_4_burst_losses_hevc_av1_camera_and_dscp_qos() {
+        use std::sync::Mutex;
+
+        struct V7Listener {
+            frames: Mutex<Vec<(Vec<u8>, i32, i32, bool, bool, VideoCodec, bool)>>,
+            telemetries: Mutex<Vec<VideoTelemetry>>,
+        }
+        impl VideoListener for V7Listener {
+            fn on_annexb_frame(&self, _d: &[u8], _w: i32, _h: i32, _c: bool, _k: bool) {
+                panic!("on_video_frame was overridden and should be called directly");
+            }
+            fn on_video_frame(
+                &self,
+                data: &[u8],
+                vid_w: i32,
+                vid_h: i32,
+                is_config: bool,
+                is_key: bool,
+                codec: VideoCodec,
+                is_camera: bool,
+            ) {
+                self.frames.lock().unwrap().push((
+                    data.to_vec(),
+                    vid_w,
+                    vid_h,
+                    is_config,
+                    is_key,
+                    codec,
+                    is_camera,
+                ));
+            }
+            fn on_request_idr(&self) {}
+            fn on_telemetry(&self, t: VideoTelemetry) {
+                self.telemetries.lock().unwrap().push(t);
+            }
+        }
+
+        let l = Arc::new(V7Listener {
+            frames: Mutex::new(Vec::new()),
+            telemetries: Mutex::new(Vec::new()),
+        });
+        let mut rx = UdpVideoReceiver::new_for_test(l.clone());
+
+        // Frame 1: HEVC + Camera + RS-FEC with 12 chunks (max 1340B + 23B tail) and 4 consecutive lost chunks [3,4,5,6]
+        let f1_chunks: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                let len = if i == 11 { 23 } else { MAX_CHUNK_SIZE };
+                (0..len).map(|b| ((b * 13 + i * 29 + 5) & 0xFF) as u8).collect()
+            })
+            .collect();
+        let f1_orig: Vec<u8> = f1_chunks.iter().flatten().copied().collect();
+        let f1_refs: Vec<&[u8]> = f1_chunks.iter().map(|c| c.as_slice()).collect();
+        let f1_parities = crate::reed_solomon::encode_shards(&f1_refs, 4).unwrap();
+        assert_eq!(f1_parities[0].len(), MAX_RS_FEC_PAYLOAD);
+
+        let mut t = 1_000_000_000u64;
+        let f1_flags = FLAG_CONFIG | FLAG_KEYFRAME | FLAG_CODEC_HEVC | FLAG_CAMERA_STREAM;
+        for (i, ch) in f1_chunks.iter().enumerate() {
+            if !(3..=6).contains(&i) {
+                rx.feed_raw_for_test(
+                    &make_udp_pkt(1, i as u16, 12, f1_flags, 4, ch.len() as u16, ch),
+                    t,
+                );
+            }
+        }
+        for (p, par) in f1_parities.iter().enumerate() {
+            rx.feed_raw_for_test(
+                &make_udp_pkt(
+                    1,
+                    (12 + p) as u16,
+                    12,
+                    f1_flags | FLAG_FEC | FLAG_RS_FEC,
+                    4,
+                    par.len() as u16,
+                    par,
+                ),
+                t,
+            );
+        }
+        assert_eq!(rx.rs_fec_recovered_total(), 1);
+        assert_eq!(rx.fec_total(), 1);
+
+        // Frame 2: HEVC non-camera P-frame losing tail chunk [7] + [0,1] + parity 2 lost
+        let f2_chunks: Vec<Vec<u8>> = (0..8)
+            .map(|i| {
+                let len = if i == 7 { 17 } else { 512 };
+                (0..len).map(|b| ((b * 41 + i * 7 + 9) & 0xFF) as u8).collect()
+            })
+            .collect();
+        let f2_orig: Vec<u8> = f2_chunks.iter().flatten().copied().collect();
+        let f2_refs: Vec<&[u8]> = f2_chunks.iter().map(|c| c.as_slice()).collect();
+        let f2_parities = crate::reed_solomon::encode_shards(&f2_refs, 4).unwrap();
+
+        t += 16_000_000;
+        for (i, ch) in f2_chunks.iter().enumerate() {
+            if i != 0 && i != 1 && i != 7 {
+                rx.feed_raw_for_test(
+                    &make_udp_pkt(2, i as u16, 8, FLAG_CODEC_HEVC, 4, ch.len() as u16, ch),
+                    t,
+                );
+            }
+        }
+        for p in [0usize, 1, 3] {
+            let par = &f2_parities[p];
+            rx.feed_raw_for_test(
+                &make_udp_pkt(
+                    2,
+                    (8 + p) as u16,
+                    8,
+                    FLAG_CODEC_HEVC | FLAG_FEC | FLAG_RS_FEC,
+                    4,
+                    par.len() as u16,
+                    par,
+                ),
+                t,
+            );
+        }
+        assert_eq!(rx.rs_fec_recovered_total(), 2);
+
+        // Frame 3: AV1 frame without FLAG_RS_FEC -> legacy XOR recovery still works seamlessly
+        let f3_c0 = vec![0u8, 0, 0, 1, 0x12, 0x34, 0x56];
+        let f3_c1 = vec![0xAA, 0xBB, 0xCC];
+        let mut f3_xor = f3_c0.clone();
+        for (b, v) in f3_c1.iter().enumerate() {
+            f3_xor[b] ^= *v;
+        }
+        let f3_len_xor = (f3_c0.len() ^ f3_c1.len()) as u16;
+        t += 16_000_000;
+        rx.feed_raw_for_test(
+            &make_udp_pkt(3, 0, 2, FLAG_CODEC_AV1, 1, f3_c0.len() as u16, &f3_c0),
+            t,
+        );
+        rx.feed_raw_for_test(
+            &make_udp_pkt(3, 2, 2, FLAG_CODEC_AV1 | FLAG_FEC, 1, f3_len_xor, &f3_xor),
+            t,
+        );
+        assert_eq!(rx.rs_fec_recovered_total(), 2);
+        assert_eq!(rx.fec_total(), 3);
+
+        // Jump >= 1s to trigger VideoTelemetry
+        t += 1_050_000_000;
+        rx.feed_raw_for_test(&[], t);
+
+        let frames = l.frames.lock().unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].0, f1_orig);
+        assert_eq!(frames[0].5, VideoCodec::Hevc);
+        assert!(frames[0].6); // is_camera
+        assert_eq!(frames[1].0, f2_orig);
+        assert_eq!(frames[1].5, VideoCodec::Hevc);
+        assert!(!frames[1].6);
+        let mut f3_expected = f3_c0.clone();
+        f3_expected.extend_from_slice(&f3_c1);
+        assert_eq!(frames[2].0, f3_expected);
+        assert_eq!(frames[2].5, VideoCodec::Av1);
+        assert!(!frames[2].6);
+
+        let tels = l.telemetries.lock().unwrap();
+        assert!(!tels.is_empty());
+        let last_t = tels.last().unwrap();
+        assert_eq!(last_t.rs_fec_recovered, 2);
+        assert_eq!(last_t.fec_recovered, 3);
+        assert_eq!(last_t.active_codec, VideoCodec::Av1);
+
+        // Verify DSCP IP_TOS on bound UDP video socket (0xB8 or fallback 0x80)
+        let bound_rx = UdpVideoReceiver::bind(l.clone()).unwrap();
+        let tos = socket2::SockRef::from(bound_rx.socket.as_ref().unwrap())
+            .tos()
+            .unwrap();
+        assert!(
+            tos == DSCP_EF_TOS || tos == DSCP_CS4_TOS,
+            "unexpected UDP video IP_TOS: 0x{tos:02x}"
+        );
+
+        // Verify XOR fallback when data_count > 250 (server disables RS-FEC and omits FLAG_RS_FEC)
+        let mut big_slot = VideoReassemblySlot::new();
+        let dc = 251usize;
+        let big_chunks: Vec<Vec<u8>> = (0..dc)
+            .map(|i| vec![(i & 0xFF) as u8, ((i * 3) & 0xFF) as u8, 0x5A, 0xA5])
+            .collect();
+        let mut xor_g1 = [0u8; 4];
+        let mut xor_len1 = 0i32;
+        for (i, ch) in big_chunks.iter().enumerate() {
+            if i % 4 == 1 {
+                for b in 0..4 {
+                    xor_g1[b] ^= ch[b];
+                }
+                xor_len1 ^= 4;
+            }
+        }
+        big_slot.begin(99, dc, 4, FLAG_CODEC_HEVC, 1080, 1920, 0);
+        for (i, ch) in big_chunks.iter().enumerate() {
+            if i != 5 {
+                big_slot.store_data_chunk(i, ch);
+            }
+        }
+        big_slot.store_fec_chunk(1, xor_len1, &xor_g1);
+        assert!(big_slot.try_complete_in_place());
+        assert!(big_slot.last_fec_recovered && !big_slot.last_rs_fec_recovered);
+        let mut big_out = Vec::new();
+        big_slot.copy_assembled_into(&mut big_out);
+        let big_orig: Vec<u8> = big_chunks.iter().flatten().copied().collect();
+        assert_eq!(big_out, big_orig);
     }
 }

@@ -3,8 +3,8 @@ package local.mike.pixel3controller.core;
 import java.util.Arrays;
 
 /**
- * Pre-allocated video frame slot supporting 4-group interleaved XOR FEC recovery
- * in place with zero per-packet heap allocations.
+ * Pre-allocated video frame slot supporting Cauchy GF(2^8) Reed-Solomon FEC (v7.0)
+ * and 4-group interleaved XOR FEC fallback in place.
  */
 public final class VideoReassemblySlot {
     public static final int STATE_EMPTY = 0;
@@ -12,6 +12,7 @@ public final class VideoReassemblySlot {
     public static final int STATE_READY_WAITING_ORDER = 2;
 
     public static final int MAX_CHUNK_SIZE = 1340;
+    public static final int MAX_RS_FEC_PAYLOAD = 2 + MAX_CHUNK_SIZE; // 1342 bytes
     public static final int INITIAL_MAX_CHUNKS = 64;
 
     private int maxChunks = INITIAL_MAX_CHUNKS;
@@ -19,7 +20,7 @@ public final class VideoReassemblySlot {
     public short[] chunkLens = new short[INITIAL_MAX_CHUNKS];
     public byte[] chunkPresent = new byte[INITIAL_MAX_CHUNKS];
 
-    public final byte[] fecBuf = new byte[4 * MAX_CHUNK_SIZE];
+    public final byte[] fecBuf = new byte[4 * MAX_RS_FEC_PAYLOAD];
     public final short[] fecRawLens = new short[4];
     public final short[] fecLenXors = new short[4];
     public int fecPresentMask = 0;
@@ -39,6 +40,7 @@ public final class VideoReassemblySlot {
 
     private boolean lastComplete = false;
     private boolean lastFecRecovered = false;
+    private boolean lastRsFecRecovered = false;
 
     private void ensureCapacity(int chunks) {
         if (chunks <= maxChunks) return;
@@ -68,6 +70,7 @@ public final class VideoReassemblySlot {
         lastNackNs = 0L;
         nackRetries = 0;
         retransmitRecovered = false;
+        lastRsFecRecovered = false;
     }
 
     public void begin(
@@ -96,6 +99,7 @@ public final class VideoReassemblySlot {
         this.lastNackNs = 0L;
         this.nackRetries = 0;
         this.retransmitRecovered = false;
+        this.lastRsFecRecovered = false;
         this.state = STATE_ASSEMBLING;
     }
 
@@ -114,9 +118,10 @@ public final class VideoReassemblySlot {
     }
 
     public void storeFecChunk(int groupIdx, int lenXor, byte[] packetBuf, int offset, int length) {
-        if (groupIdx < 0 || groupIdx >= fecCount || length <= 0 || length > MAX_CHUNK_SIZE) return;
+        if (groupIdx < 0 || groupIdx >= fecCount || length <= 0 || length > MAX_RS_FEC_PAYLOAD) return;
         if (offset < 0 || offset + length > packetBuf.length) return;
-        int dstOff = groupIdx * MAX_CHUNK_SIZE;
+        if ((fecPresentMask & (1 << groupIdx)) != 0) return;
+        int dstOff = groupIdx * MAX_RS_FEC_PAYLOAD;
         System.arraycopy(packetBuf, offset, fecBuf, dstOff, length);
         fecRawLens[groupIdx] = (short) length;
         fecLenXors[groupIdx] = (short) Math.max(0, Math.min(65535, lenXor));
@@ -126,6 +131,7 @@ public final class VideoReassemblySlot {
     public boolean tryCompleteInPlace() {
         lastComplete = false;
         lastFecRecovered = false;
+        lastRsFecRecovered = false;
         if (dataCount <= 0) return false;
         if (dataReceivedCount == dataCount) {
             lastComplete = true;
@@ -134,6 +140,29 @@ public final class VideoReassemblySlot {
 
         int groups = Math.max(1, Math.min(4, fecCount));
         if (dataCount - dataReceivedCount > groups) {
+            return false;
+        }
+
+        if ((flags & UdpVideoReceiver.FLAG_RS_FEC) != 0 && ReedSolomonGf256.isSupported(dataCount, groups)) {
+            if (ReedSolomonGf256.decodeFlatSlot(
+                    dataBuf,
+                    MAX_CHUNK_SIZE,
+                    chunkLens,
+                    chunkPresent,
+                    dataCount,
+                    fecBuf,
+                    MAX_RS_FEC_PAYLOAD,
+                    fecRawLens,
+                    fecPresentMask,
+                    groups,
+                    MAX_CHUNK_SIZE
+            )) {
+                dataReceivedCount = dataCount;
+                lastComplete = true;
+                lastFecRecovered = true;
+                lastRsFecRecovered = true;
+                return true;
+            }
             return false;
         }
 
@@ -188,7 +217,7 @@ public final class VideoReassemblySlot {
             if (missingIdx < 0) continue;
 
             int dstOff = missingIdx * MAX_CHUNK_SIZE;
-            int fecOff = g * MAX_CHUNK_SIZE;
+            int fecOff = g * MAX_RS_FEC_PAYLOAD;
             int fecCopyCap = Math.min(recoveredLen, fecRawLens[g] & 0xFFFF);
             if (fecCopyCap < recoveredLen) {
                 Arrays.fill(dataBuf, dstOff + fecCopyCap, dstOff + recoveredLen, (byte) 0);
@@ -224,6 +253,10 @@ public final class VideoReassemblySlot {
 
     public boolean wasLastFecRecovered() {
         return lastFecRecovered;
+    }
+
+    public boolean wasLastRsFecRecovered() {
+        return lastRsFecRecovered;
     }
 
     public int copyAssembledBytes(byte[][] destRef) {

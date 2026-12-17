@@ -1,9 +1,13 @@
 [Desktop Entry]
+Version=1.0
 Name=Omni-Cute
-Comment=Remote Android Mirror, Pure-Rust ADB & OmniDrop Continuity
+GenericName=Android VM Mirror & Continuity Suite
+Comment=Zero-Copy Multi-GPU Android Mirror, Pure-Rust ADB, GAP AI Agent & LAN Continuity
 Exec=pixel-mirror
 Icon=omni-cute
 Terminal=false
 Type=Application
 Categories=Utility;Network;Development;
+Keywords=android;mirror;adb;continuity;omnidrop;gap;
+StartupWMClass=Omni-Cute
 StartupNotify=true

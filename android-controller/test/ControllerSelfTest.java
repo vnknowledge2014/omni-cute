@@ -5,7 +5,9 @@ import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.ControlEventRing;
 import local.mike.pixel3controller.core.CoordinateMapper;
+import local.mike.pixel3controller.core.ReedSolomonGf256;
 import local.mike.pixel3controller.core.UdpVideoReceiver;
+import local.mike.pixel3controller.core.VideoBitstreamParser;
 import local.mike.pixel3controller.core.VideoReassemblySlot;
 
 import javax.crypto.Cipher;
@@ -29,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -40,13 +43,16 @@ public final class ControllerSelfTest {
         testAdbCrypto();
         testControlEventRing();
         testXorFecAndSequenceGate();
+        testCauchyReedSolomonFec();
+        testVideoBitstreamParserHevcAndH264();
+        testV7ControlOpcodesAndExtendedUdpt();
         testAeronSelectiveIdrNackAndStatusReport();
         testCoordinateMapper();
         testCoordinateMapperRotations();
         testAudioStreamClientAndImaAdpcm();
         testAdbMockServerSyncAndControl();
         testContinuityPeerLoopback();
-        System.out.println("OK: Omni-Cute v6.0 Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Ctrl v6.0 REPLY_HAPTIC/REPLY_DEVICE_HEALTH/INJECT_LOCATION/LAUNCH_PKG/DISMISS_NOTIF/COMMIT_TEXT, Aeron IDR-NAK+StatusReport+Multicast, AudioStreamClient+IMA-ADPCM+Jitter, ContinuityPeer PXDR v2, LMAX ControlEventRing, 16-slot XOR FEC, Sequence-Gap Gate, CoordinateMapper+4Rot)");
+        System.out.println("OK: Omni-Cute v7.0 Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Ctrl v7.0 opcodes 34..39 & UDPT w1, Cauchy GF(2^8) RS-FEC 1..4 burst+tail & >250 XOR fallback, HEVC/H.264 parser, DSCP 0xB8/0x80, Aeron IDR-NAK+StatusReport+Multicast, AudioStreamClient+IMA-ADPCM+Jitter, ContinuityPeer PXDR v2, LMAX ControlEventRing, Sequence-Gap Gate, CoordinateMapper+4Rot)");
     }
 
     private static void assertTrue(boolean cond, String msg) {
@@ -274,6 +280,385 @@ public final class ControllerSelfTest {
                 && readIntBE(txBufRef[0], 20) == locP3_2, "coalesced CMD_INJECT_LOCATION mismatch");
         assertTrue(readIntBE(txBufRef[0], 24 + 8) == ControlEventRing.CMD_LAUNCH_PACKAGE
                 && readIntBE(txBufRef[0], 24 + 12) == pkgBytes.length, "CMD_LAUNCH_PACKAGE wire mismatch");
+    }
+
+    private static void testCauchyReedSolomonFec() throws Exception {
+        // 1. GF(2^8) field axioms & Cauchy matrix non-zero entries
+        for (int a = 1; a < 256; a++) {
+            int inv = ReedSolomonGf256.gfInv(a);
+            assertTrue(ReedSolomonGf256.gfMul(a, inv) == 1, "gfInv mismatch for " + a);
+            assertTrue(ReedSolomonGf256.gfDiv(a, a) == 1, "gfDiv self mismatch for " + a);
+            assertTrue(ReedSolomonGf256.gfMul(a, 0) == 0, "gfMul zero mismatch");
+        }
+        for (int p = 0; p < 4; p++) {
+            for (int d = 0; d < 250; d++) {
+                assertTrue(ReedSolomonGf256.cauchyCoeff(p, d) != 0, "Cauchy coeff zero at p=" + p + ", d=" + d);
+            }
+        }
+
+        // 2. ReedSolomonGf256 1, 2, 3, and 4 consecutive burst losses + short tail chunks
+        Random rng = new Random(0x7007L);
+        int[] shardCounts = {1, 2, 4, 8, 17, 64, 250};
+        for (int dataCount : shardCounts) {
+            for (int fecCount = 1; fecCount <= 4; fecCount++) {
+                byte[][] orig = new byte[dataCount][];
+                int[] origLens = new int[dataCount];
+                for (int d = 0; d < dataCount; d++) {
+                    int len;
+                    if (d == dataCount - 1) {
+                        len = 1 + (d * 13 + fecCount * 7) % 73; // short variable tail shard
+                    } else if (dataCount <= 8 && (d % 3 == 1)) {
+                        len = 250 + d * 41;
+                    } else {
+                        len = VideoReassemblySlot.MAX_CHUNK_SIZE;
+                    }
+                    origLens[d] = len;
+                    orig[d] = new byte[len];
+                    rng.nextBytes(orig[d]);
+                }
+
+                byte[][] parity = ReedSolomonGf256.encode(orig, origLens, dataCount, fecCount);
+                assertTrue(parity.length == fecCount, "RS parity count mismatch");
+
+                int maxBurst = Math.min(fecCount, dataCount);
+                for (int burst = 1; burst <= maxBurst; burst++) {
+                    int[] startCandidates = {
+                            0,
+                            Math.max(0, dataCount / 2 - burst / 2),
+                            dataCount - burst
+                    };
+                    for (int start : startCandidates) {
+                        byte[][] rxData = new byte[dataCount][];
+                        int[] rxLens = new int[dataCount];
+                        for (int d = 0; d < dataCount; d++) {
+                            if (d >= start && d < start + burst) {
+                                rxData[d] = null;
+                                rxLens[d] = -1;
+                            } else {
+                                rxData[d] = Arrays.copyOf(orig[d], origLens[d]);
+                                rxLens[d] = origLens[d];
+                            }
+                        }
+                        byte[][] rxParity = new byte[fecCount][];
+                        for (int p = 0; p < fecCount; p++) {
+                            rxParity[p] = Arrays.copyOf(parity[p], parity[p].length);
+                        }
+                        boolean ok = ReedSolomonGf256.decode(rxData, rxLens, dataCount, rxParity, null, fecCount);
+                        assertTrue(ok, "RS decode failed dc=" + dataCount + " fc=" + fecCount
+                                + " burst=" + burst + " start=" + start);
+                        for (int d = 0; d < dataCount; d++) {
+                            assertTrue(rxLens[d] == origLens[d], "RS recovered length mismatch at " + d);
+                            assertTrue(Arrays.equals(rxData[d], orig[d]), "RS recovered payload mismatch at " + d);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. VideoReassemblySlot in-place RS recovery for 1..4 consecutive burst losses + short tail (1342B parity)
+        VideoReassemblySlot slot = new VideoReassemblySlot();
+        byte[][] outRef = new byte[][]{new byte[64 * VideoReassemblySlot.MAX_CHUNK_SIZE]};
+        int[] rsLens = new int[12];
+        for (int i = 0; i < 11; i++) rsLens[i] = VideoReassemblySlot.MAX_CHUNK_SIZE;
+        rsLens[11] = 23; // short tail chunk
+        for (int burst = 1; burst <= 4; burst++) {
+            int[] drops = new int[burst];
+            for (int k = 0; k < burst; k++) {
+                drops[k] = 12 - burst + k; // consecutive burst covering the 23B short tail
+            }
+            verifyRsBurstSlot(slot, outRef, 100 + burst, rsLens, 4, drops);
+            for (int k = 0; k < burst; k++) {
+                drops[k] = 3 + k; // middle consecutive burst
+            }
+            verifyRsBurstSlot(slot, outRef, 110 + burst, rsLens, 4, drops);
+        }
+
+        // 4. Verify dataCount > 250 falls back cleanly to legacy XOR FEC without FLAG_RS_FEC
+        int[] big251 = new int[251];
+        Arrays.fill(big251, VideoReassemblySlot.MAX_CHUNK_SIZE);
+        big251[250] = 97;
+        verifyBurstFec(slot, outRef, 199, big251, 4, new int[]{247, 248, 249, 250});
+
+        // 5. UdpVideoReceiver end-to-end RS-FEC + HEVC/AV1/Camera flags + DSCP check
+        List<byte[]> rxFrames = new ArrayList<>();
+        List<Integer> rxCodecs = new ArrayList<>();
+        List<Boolean> rxCamera = new ArrayList<>();
+        List<UdpVideoReceiver.Telemetry> rxTelem = new ArrayList<>();
+
+        UdpVideoReceiver rx = new UdpVideoReceiver(0, new UdpVideoReceiver.Listener() {
+            @Override
+            public void onAnnexBFrame(byte[] data, int length, int vidW, int vidH, boolean isConfig, boolean isKey) {}
+
+            @Override
+            public void onVideoFrame(
+                    byte[] data, int length, int vidW, int vidH,
+                    boolean isConfig, boolean isKey, int codecId, boolean isCameraStream
+            ) {
+                rxFrames.add(Arrays.copyOf(data, length));
+                rxCodecs.add(codecId);
+                rxCamera.add(isCameraStream);
+            }
+
+            @Override public void onRequestIDR() {}
+
+            @Override
+            public void onTelemetry(UdpVideoReceiver.Telemetry telemetry) {
+                rxTelem.add(telemetry);
+            }
+        }, null);
+        try {
+            int dscp = rx.getAppliedDscpTrafficClass();
+            assertTrue(dscp == UdpVideoReceiver.DSCP_EF || dscp == UdpVideoReceiver.DSCP_CS4 || dscp == 0,
+                    "Unexpected DSCP TOS: " + dscp);
+
+            // Frame 1: HEVC + Camera + RS-FEC with 12 chunks (11*1340 + 23B tail), drop 4 consecutive [3,4,5,6]
+            byte[][] f1Chunks = new byte[12][];
+            int[] f1Lens = new int[12];
+            ByteArrayOutputStream f1Expected = new ByteArrayOutputStream();
+            for (int i = 0; i < 12; i++) {
+                int len = (i == 11) ? 23 : VideoReassemblySlot.MAX_CHUNK_SIZE;
+                f1Lens[i] = len;
+                f1Chunks[i] = new byte[len];
+                rng.nextBytes(f1Chunks[i]);
+                if (i == 0) {
+                    f1Chunks[0][0] = 0; f1Chunks[0][1] = 0; f1Chunks[0][2] = 0; f1Chunks[0][3] = 1;
+                    f1Chunks[0][4] = 0x40; f1Chunks[0][5] = 0x01; // HEVC VPS
+                }
+                f1Expected.write(f1Chunks[i]);
+            }
+            byte[][] f1Parities = ReedSolomonGf256.encode(f1Chunks, f1Lens, 12, 4);
+            assertTrue(f1Parities[0].length == VideoReassemblySlot.MAX_RS_FEC_PAYLOAD,
+                    "Expected 1342B RS parity payload, got " + f1Parities[0].length);
+
+            int f1Flags = UdpVideoReceiver.FLAG_CONFIG | UdpVideoReceiver.FLAG_KEYFRAME
+                    | UdpVideoReceiver.FLAG_CODEC_HEVC | UdpVideoReceiver.FLAG_CAMERA_STREAM;
+            long tNs = 1_000_000_000L;
+            for (int i = 0; i < 12; i++) {
+                if (i >= 3 && i <= 6) continue;
+                rx.feedRawPacketForTest(makeUdpPkt(1, i, 12, f1Flags, 4, f1Lens[i], f1Chunks[i]), tNs);
+            }
+            for (int p = 0; p < 4; p++) {
+                rx.feedRawPacketForTest(
+                        makeUdpPkt(1, 12 + p, 12, f1Flags | UdpVideoReceiver.FLAG_FEC | UdpVideoReceiver.FLAG_RS_FEC,
+                                4, f1Parities[p].length, f1Parities[p]),
+                        tNs
+                );
+            }
+            assertTrue(rxFrames.size() == 1 && Arrays.equals(rxFrames.get(0), f1Expected.toByteArray()),
+                    "UdpVideoReceiver RS-FEC frame 1 recovery mismatch");
+            assertTrue(rxCodecs.get(0) == UdpVideoReceiver.CODEC_HEVC && rxCamera.get(0),
+                    "Frame 1 HEVC/Camera flags mismatch");
+            assertTrue(rx.getRsFecRecoveredTotal() == 1L, "Expected rsFecRecoveredTotal == 1");
+
+            // Frame 2: HEVC P-frame, 8 chunks (7*1340 + 19B tail), lose tail + 3 preceding [4,5,6,7]
+            byte[][] f2Chunks = new byte[8][];
+            int[] f2Lens = new int[8];
+            ByteArrayOutputStream f2Expected = new ByteArrayOutputStream();
+            for (int i = 0; i < 8; i++) {
+                int len = (i == 7) ? 19 : VideoReassemblySlot.MAX_CHUNK_SIZE;
+                f2Lens[i] = len;
+                f2Chunks[i] = new byte[len];
+                rng.nextBytes(f2Chunks[i]);
+                f2Expected.write(f2Chunks[i]);
+            }
+            byte[][] f2Parities = ReedSolomonGf256.encode(f2Chunks, f2Lens, 8, 4);
+            tNs += 16_000_000L;
+            for (int i = 0; i < 4; i++) {
+                rx.feedRawPacketForTest(makeUdpPkt(2, i, 8, UdpVideoReceiver.FLAG_CODEC_HEVC, 4, f2Lens[i], f2Chunks[i]), tNs);
+            }
+            for (int p = 0; p < 4; p++) {
+                rx.feedRawPacketForTest(
+                        makeUdpPkt(2, 8 + p, 8,
+                                UdpVideoReceiver.FLAG_CODEC_HEVC | UdpVideoReceiver.FLAG_FEC | UdpVideoReceiver.FLAG_RS_FEC,
+                                4, f2Parities[p].length, f2Parities[p]),
+                        tNs
+                );
+            }
+            assertTrue(rxFrames.size() == 2 && Arrays.equals(rxFrames.get(1), f2Expected.toByteArray()),
+                    "UdpVideoReceiver RS-FEC frame 2 tail burst recovery mismatch");
+            assertTrue(rx.getRsFecRecoveredTotal() == 2L, "Expected rsFecRecoveredTotal == 2");
+
+            // Frame 3: AV1 frame without FLAG_RS_FEC uses legacy XOR fallback cleanly
+            byte[] a0 = new byte[]{0x12, 0x00, 0x0A, 0x10, 0x20, 0x30};
+            byte[] a1 = new byte[]{0x44, 0x55, 0x66};
+            byte[] aXor = new byte[a0.length];
+            for (int b = 0; b < a0.length; b++) {
+                aXor[b] = (byte) (a0[b] ^ (b < a1.length ? a1[b] : 0));
+            }
+            tNs += 16_000_000L;
+            rx.feedRawPacketForTest(makeUdpPkt(3, 0, 2, UdpVideoReceiver.FLAG_CODEC_AV1, 1, a0.length, a0), tNs);
+            rx.feedRawPacketForTest(makeUdpPkt(3, 2, 2, UdpVideoReceiver.FLAG_CODEC_AV1 | UdpVideoReceiver.FLAG_FEC, 1, a0.length ^ a1.length, aXor), tNs);
+            assertTrue(rxFrames.size() == 3 && rxCodecs.get(2) == UdpVideoReceiver.CODEC_AV1 && !rxCamera.get(2),
+                    "AV1 XOR fallback delivery mismatch");
+            assertTrue(rx.getFecTotal() == 3L && rx.getRsFecRecoveredTotal() == 2L,
+                    "FEC/RS-FEC counters mismatch");
+
+            tNs += 1_100_000_000L;
+            rx.feedRawPacketForTest(new byte[0], tNs);
+            assertTrue(!rxTelem.isEmpty(), "Expected telemetry emission");
+            UdpVideoReceiver.Telemetry lastT = rxTelem.get(rxTelem.size() - 1);
+            assertTrue(lastT.rsFecRecovered == 2L && lastT.activeCodec == UdpVideoReceiver.CODEC_AV1,
+                    "Telemetry v7 fields mismatch");
+        } finally {
+            rx.stop();
+        }
+    }
+
+    private static void verifyRsBurstSlot(
+            VideoReassemblySlot slot,
+            byte[][] outRef,
+            long seq,
+            int[] lens,
+            int fecCount,
+            int[] drops
+    ) {
+        Random rng = new Random(seq * 1337L + 99L);
+        byte[][] chunks = new byte[lens.length][];
+        ByteArrayOutputStream orig = new ByteArrayOutputStream();
+        for (int i = 0; i < lens.length; i++) {
+            chunks[i] = new byte[lens[i]];
+            rng.nextBytes(chunks[i]);
+            orig.write(chunks[i], 0, lens[i]);
+        }
+        byte[][] parities = ReedSolomonGf256.encode(chunks, lens, lens.length, fecCount);
+        slot.begin(seq, lens.length, fecCount, UdpVideoReceiver.FLAG_RS_FEC | UdpVideoReceiver.FLAG_CODEC_HEVC, 1080, 2160, 0L);
+        boolean[] dropFlags = new boolean[lens.length];
+        for (int d : drops) dropFlags[d] = true;
+        for (int i = 0; i < lens.length; i++) {
+            if (!dropFlags[i]) slot.storeDataChunk(i, chunks[i], 0, lens[i]);
+        }
+        for (int p = 0; p < fecCount; p++) {
+            slot.storeFecChunk(p, parities[p].length, parities[p], 0, parities[p].length);
+        }
+        assertTrue(slot.tryCompleteInPlace() && slot.wasLastFecRecovered() && slot.wasLastRsFecRecovered(),
+                "RS VideoReassemblySlot failed for seq=" + seq);
+        int len = slot.copyAssembledBytes(outRef);
+        byte[] expected = orig.toByteArray();
+        assertTrue(len == expected.length, "RS VideoReassemblySlot length mismatch");
+        for (int i = 0; i < len; i++) {
+            assertTrue(outRef[0][i] == expected[i], "RS VideoReassemblySlot byte mismatch at " + i);
+        }
+        slot.reset();
+    }
+
+    private static void testVideoBitstreamParserHevcAndH264() {
+        // HEVC Annex-B frame: VPS (32 -> 0x40), SPS (33 -> 0x42), PPS (34 -> 0x44), IDR_W_RADL (19 -> 0x26)
+        byte[] hevcIdrFrame = new byte[]{
+                0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01,
+                0, 0, 0, 1, 0x42, 0x01, 0x01, 0x02, 0x20,
+                0, 0, 0, 1, 0x44, 0x01, (byte) 0xC1,
+                0, 0, 1, 0x26, 0x01, (byte) 0xAF, 0x11
+        };
+        VideoBitstreamParser.ParsedFrame hevcIdr = VideoBitstreamParser.parseFrame(
+                hevcIdrFrame, hevcIdrFrame.length, UdpVideoReceiver.CODEC_HEVC, true, false);
+        assertTrue(hevcIdr.vpsWithStart != null && (hevcIdr.vpsWithStart[4] & 0xFF) == 0x40, "HEVC VPS parse mismatch");
+        assertTrue(hevcIdr.spsWithStart != null && (hevcIdr.spsWithStart[4] & 0xFF) == 0x42, "HEVC SPS parse mismatch");
+        assertTrue(hevcIdr.ppsWithStart != null && (hevcIdr.ppsWithStart[4] & 0xFF) == 0x44, "HEVC PPS parse mismatch");
+        assertTrue(hevcIdr.hasIDR && hevcIdr.hasSlice, "HEVC IDR_W_RADL detection mismatch");
+        byte[] csd0 = VideoBitstreamParser.concat(hevcIdr.vpsWithStart, hevcIdr.spsWithStart, hevcIdr.ppsWithStart);
+        assertTrue(csd0.length == hevcIdr.vpsWithStart.length + hevcIdr.spsWithStart.length + hevcIdr.ppsWithStart.length,
+                "HEVC csd-0 concat mismatch");
+
+        // HEVC non-IRAP P-slice (TRAIL_R = 1 -> 0x02) + AUD (35 -> 0x46)
+        byte[] hevcPFrame = new byte[]{0, 0, 0, 1, 0x46, 0x01, 0x10, 0, 0, 0, 1, 0x02, 0x01, 0x55};
+        VideoBitstreamParser.ParsedFrame hevcP = VideoBitstreamParser.parseFrame(
+                hevcPFrame, hevcPFrame.length, UdpVideoReceiver.CODEC_HEVC, false, false);
+        assertTrue(!hevcP.hasIDR && hevcP.hasSlice, "HEVC P-frame slice detection mismatch");
+
+        // H.264 Annex-B SPS (7 -> 0x67), PPS (8 -> 0x68), IDR (5 -> 0x65)
+        byte[] avcFrame = new byte[]{
+                0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A,
+                0, 0, 0, 1, 0x68, (byte) 0xEE, 0x3C,
+                0, 0, 0, 1, 0x65, (byte) 0x88, (byte) 0x84
+        };
+        VideoBitstreamParser.ParsedFrame avc = VideoBitstreamParser.parseFrame(
+                avcFrame, avcFrame.length, UdpVideoReceiver.CODEC_H264, true, false);
+        assertTrue(avc.spsWithStart != null && avc.ppsWithStart != null && avc.hasIDR && avc.hasSlice,
+                "H.264 NALU parse mismatch");
+    }
+
+    private static void testV7ControlOpcodesAndExtendedUdpt() {
+        assertTrue(ControlEventRing.isVariablePayloadCmd(ControlEventRing.CMD_SET_VIRTUAL_DISPLAY),
+                "CMD_SET_VIRTUAL_DISPLAY must be variable-text");
+        assertTrue(!ControlEventRing.isVariablePayloadCmd(ControlEventRing.CMD_SET_VIDEO_CODEC),
+                "CMD_SET_VIDEO_CODEC must be fixed 24B");
+        assertTrue(!ControlEventRing.isVariablePayloadCmd(ControlEventRing.CMD_SET_THERMAL_POLICY),
+                "CMD_SET_THERMAL_POLICY must be fixed 24B");
+
+        ControlEventRing ring = new ControlEventRing();
+        List<ControlEventRing.Event> drained = ControlEventRing.makeDrainList();
+        List<ControlEventRing.Event> coalesced = ControlEventRing.makeDrainList();
+        byte[][] txBufRef = new byte[][]{new byte[4096]};
+
+        int featMask = ControlClient.buildCodecFeatureMask(true, true, true, true, true);
+        assertTrue(featMask == 0x1F, "Codec featureMask mismatch: " + featMask);
+        ring.push(1, ControlEventRing.CMD_SET_VIDEO_CODEC, ControlClient.VIDEO_CODEC_HEVC, featMask, 0, null);
+        byte[] vdBytes = "1|1080|2160|420|com.android.settings".getBytes(StandardCharsets.UTF_8);
+        ring.push(2, ControlEventRing.CMD_SET_VIRTUAL_DISPLAY, vdBytes.length, 0, 0, vdBytes);
+        ring.push(3, ControlEventRing.CMD_SET_CAMERA_STREAM, ControlClient.CAMERA_STREAM_REAR, (1280 & 0xFFFF) | (720 << 16), 30, null);
+        ring.push(4, ControlEventRing.CMD_GAMEPAD_EVENT, ControlClient.GAMEPAD_KIND_AXES, ((-12345 & 0xFFFF) << 16) | (20000 & 0xFFFF), ((32767 & 0xFFFF) << 16) | ((-32767) & 0xFFFF), null);
+        ring.push(5, ControlEventRing.CMD_SET_THERMAL_POLICY, 400, 1, 0, null);
+        ring.push(6, ControlEventRing.CMD_SET_RELAY_TARGET, ControlClient.parseIpv4BE("192.168.42.129"), 5570, 0, null);
+
+        ring.drain(drained);
+        ControlEventRing.coalesce(drained, coalesced);
+        assertTrue(coalesced.size() == 6, "Expected 6 v7 events");
+        int wireLen = ControlEventRing.serialize(coalesced, txBufRef);
+        int expectedLen = 24 + (16 + vdBytes.length) + 24 + 24 + 24 + 24;
+        assertTrue(wireLen == expectedLen, "v7 opcodes serialized length mismatch: " + wireLen + " != " + expectedLen);
+
+        byte[] b = txBufRef[0];
+        assertTrue(readIntBE(b, 8) == ControlEventRing.CMD_SET_VIDEO_CODEC
+                && readIntBE(b, 12) == ControlClient.VIDEO_CODEC_HEVC
+                && readIntBE(b, 16) == 0x1F, "CMD_SET_VIDEO_CODEC wire mismatch");
+        int off = 24;
+        assertTrue(readIntBE(b, off + 8) == ControlEventRing.CMD_SET_VIRTUAL_DISPLAY
+                && readIntBE(b, off + 12) == vdBytes.length
+                && "1|1080|2160|420|com.android.settings".equals(
+                        new String(b, off + 16, vdBytes.length, StandardCharsets.UTF_8)),
+                "CMD_SET_VIRTUAL_DISPLAY wire mismatch");
+        off += 16 + vdBytes.length;
+        assertTrue(readIntBE(b, off + 8) == ControlEventRing.CMD_SET_CAMERA_STREAM
+                && readIntBE(b, off + 12) == ControlClient.CAMERA_STREAM_REAR
+                && readIntBE(b, off + 20) == 30, "CMD_SET_CAMERA_STREAM wire mismatch");
+        off += 24;
+        assertTrue(readIntBE(b, off + 8) == ControlEventRing.CMD_GAMEPAD_EVENT
+                && readIntBE(b, off + 12) == ControlClient.GAMEPAD_KIND_AXES,
+                "CMD_GAMEPAD_EVENT wire mismatch");
+        off += 24;
+        assertTrue(readIntBE(b, off + 8) == ControlEventRing.CMD_SET_THERMAL_POLICY
+                && readIntBE(b, off + 12) == 400
+                && readIntBE(b, off + 16) == 1, "CMD_SET_THERMAL_POLICY wire mismatch");
+        off += 24;
+        assertTrue(readIntBE(b, off + 8) == ControlEventRing.CMD_SET_RELAY_TARGET
+                && "192.168.42.129".equals(ControlClient.formatIpv4BE(readIntBE(b, off + 12)))
+                && readIntBE(b, off + 16) == 5570, "CMD_SET_RELAY_TARGET wire mismatch");
+
+        // Extended UDPT w1 bit-unpacking verification
+        int w0 = 8400;
+        int w1 = (ControlClient.FEC_HIGH & 0x03)
+                | ((ControlClient.VIDEO_CODEC_HEVC & 0x03) << 2)
+                | 0x10 // rsFecActive
+                | 0x20 // thermalThrottled
+                | 0x40 // vrrIdle
+                | 0x80 // virtualDisplayActive
+                | (19 << 8);
+        int w2 = 1 | (5600 << 8) | (24 << 24);
+        int w3 = ControlClient.DEFAULT_MCAST_GROUP_BE;
+        ControlClient.TransportStats ts = ControlClient.TransportStats.fromWords(w0, w1, w2, w3);
+        assertTrue(ts.appliedBitrateKbps == 8400
+                && ts.fecLevel == ControlClient.FEC_HIGH
+                && ts.activeCodec == ControlClient.VIDEO_CODEC_HEVC
+                && "HEVC".equals(ts.codecLabel())
+                && ts.rsFecActive
+                && ts.thermalThrottled
+                && ts.vrrIdle
+                && ts.virtualDisplayActive
+                && ts.nackRetransmits == 19
+                && ts.multicastActive
+                && ts.multicastVideoPort == 5600
+                && ts.pacingUsPerPkt == 24,
+                "Extended UDPT v7 TransportStats unpack mismatch");
     }
 
     private static void testXorFecAndSequenceGate() throws Exception {
@@ -887,6 +1272,9 @@ public final class ControllerSelfTest {
         AtomicReference<String> gotLaunchPkg = new AtomicReference<>();
         AtomicReference<String> gotDismissNotif = new AtomicReference<>();
         AtomicReference<String> gotCommitText = new AtomicReference<>();
+        AtomicReference<int[]> gotSetVideoCodec = new AtomicReference<>();
+        AtomicReference<String> gotSetVirtualDisplay = new AtomicReference<>();
+        AtomicReference<int[]> gotSetThermalPolicy = new AtomicReference<>();
         CountDownLatch waitingAuthLatch = new CountDownLatch(1);
 
         try (ServerSocket ss = new ServerSocket(0)) {
@@ -895,7 +1283,8 @@ public final class ControllerSelfTest {
                     ss, receivedJar, sawAuthPubKey, sawStopCmd,
                     gotAudioCfg, gotSyncOffset, gotOrient,
                     gotRecvStatus, gotNackIdr, gotSetMcast,
-                    gotInjectLoc, gotLaunchPkg, gotDismissNotif, gotCommitText));
+                    gotInjectLoc, gotLaunchPkg, gotDismissNotif, gotCommitText,
+                    gotSetVideoCodec, gotSetVirtualDisplay, gotSetThermalPolicy));
             serverThread.setDaemon(true);
             serverThread.start();
 
@@ -996,6 +1385,10 @@ public final class ControllerSelfTest {
             cc.sendLaunchPackage("com.zing.zalo", "0|com.zing.zalo|42");
             cc.sendDismissNotif("0|com.zing.zalo|42");
             cc.sendCommitText("Tiếng Việt chuẩn 100%");
+            cc.sendSetVideoCodec(ControlClient.VIDEO_CODEC_HEVC,
+                    ControlClient.buildCodecFeatureMask(true, true, true, true, true));
+            cc.sendSetVirtualDisplay(true, 1080, 2160, 420, "com.android.settings");
+            cc.sendSetThermalPolicy(380, 1);
             assertTrue(pongLatch.await(3, TimeUnit.SECONDS) && gotPong.get() == pSeq, "Ping pong failed over ADB stream");
             assertTrue(clipLatch.await(3, TimeUnit.SECONDS) && "clip_from_mock".equals(gotClip.get()), "Clipboard reply mismatch");
             assertTrue(audioStatusLatch.await(3, TimeUnit.SECONDS) && gotAudioStatus.get() != null, "REPLY_AUDIO_STATUS timeout");
@@ -1073,6 +1466,16 @@ public final class ControllerSelfTest {
                     "CMD_DISMISS_NOTIF mismatch: " + gotDismissNotif.get());
             assertTrue("Tiếng Việt chuẩn 100%".equals(gotCommitText.get()),
                     "CMD_COMMIT_TEXT mismatch: " + gotCommitText.get());
+            assertTrue(gotSetVideoCodec.get() != null
+                    && gotSetVideoCodec.get()[0] == ControlClient.VIDEO_CODEC_HEVC
+                    && gotSetVideoCodec.get()[1] == 0x1F,
+                    "CMD_SET_VIDEO_CODEC mock server mismatch");
+            assertTrue("1|1080|2160|420|com.android.settings".equals(gotSetVirtualDisplay.get()),
+                    "CMD_SET_VIRTUAL_DISPLAY mock server mismatch: " + gotSetVirtualDisplay.get());
+            assertTrue(gotSetThermalPolicy.get() != null
+                    && gotSetThermalPolicy.get()[0] == 380
+                    && gotSetThermalPolicy.get()[1] == 1,
+                    "CMD_SET_THERMAL_POLICY mock server mismatch");
         }
     }
 
@@ -1090,7 +1493,10 @@ public final class ControllerSelfTest {
             AtomicReference<int[]> gotInjectLoc,
             AtomicReference<String> gotLaunchPkg,
             AtomicReference<String> gotDismissNotif,
-            AtomicReference<String> gotCommitText
+            AtomicReference<String> gotCommitText,
+            AtomicReference<int[]> gotSetVideoCodec,
+            AtomicReference<String> gotSetVirtualDisplay,
+            AtomicReference<int[]> gotSetThermalPolicy
     ) {
         try (Socket s = ss.accept()) {
             InputStream in = s.getInputStream();
@@ -1218,7 +1624,8 @@ public final class ControllerSelfTest {
                                 || c == ControlEventRing.CMD_SET_CLIPBOARD
                                 || c == ControlEventRing.CMD_LAUNCH_PACKAGE
                                 || c == ControlEventRing.CMD_DISMISS_NOTIF
-                                || c == ControlEventRing.CMD_COMMIT_TEXT);
+                                || c == ControlEventRing.CMD_COMMIT_TEXT
+                                || c == ControlEventRing.CMD_SET_VIRTUAL_DISPLAY);
                         if (isVarLen) {
                             if (p1 < 0 || p1 > 65536 || off + 16 + p1 > ca.length) break;
                             String txt = new String(ca, off + 16, p1, StandardCharsets.UTF_8);
@@ -1236,6 +1643,8 @@ public final class ControllerSelfTest {
                                 gotDismissNotif.set(txt);
                             } else if (c == ControlEventRing.CMD_COMMIT_TEXT) {
                                 gotCommitText.set(txt);
+                            } else if (c == ControlEventRing.CMD_SET_VIRTUAL_DISPLAY) {
+                                gotSetVirtualDisplay.set(txt);
                             }
                             off += 16 + p1;
                             continue;
@@ -1295,6 +1704,10 @@ public final class ControllerSelfTest {
                             putIntBE(hapRep, 4, ControlClient.HAPTIC_NOTIF);
                             putIntBE(hapRep, 8, (65 & 0xFFFF) | ((210 & 0xFF) << 16));
                             writeAdbPkt(out, AdbTcpClient.A_WRTE, ctrlRemote, ctrlClientId, hapRep);
+                        } else if (c == ControlEventRing.CMD_SET_VIDEO_CODEC) {
+                            gotSetVideoCodec.set(new int[]{p1, p2, p3});
+                        } else if (c == ControlEventRing.CMD_SET_THERMAL_POLICY) {
+                            gotSetThermalPolicy.set(new int[]{p1, p2, p3});
                         } else if (c == ControlEventRing.CMD_STOP) {
                             sawStopCmd.set(true);
                         }

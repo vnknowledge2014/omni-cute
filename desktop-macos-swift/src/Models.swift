@@ -315,6 +315,17 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
     var keepSystemAudioOnSource: Bool
     var autoCopyOtp: Bool
 
+    // v7.0 Codec, RS-FEC, VRR, Thermal, Relay, Fleet & GAP Agent preferences
+    var videoCodecMode: Int
+    var rsFecEnabled: Bool
+    var vrrIdleEnabled: Bool
+    var thermalCapTenthsC: Int
+    var virtualDisplayPkg: String
+    var relayTarget: String
+    var fleetGridCols: Int
+    var gapGatewayUrl: String
+    var gapSafetyProfile: String
+
     static let `default` = MirrorPreferences(
         engine: "udp",
         turnScreenOff: true,
@@ -338,7 +349,16 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         multicastVideoPort: 5600,
         multicastAudioPort: 5601,
         keepSystemAudioOnSource: false,
-        autoCopyOtp: true
+        autoCopyOtp: true,
+        videoCodecMode: VideoCodec.auto.rawValue,
+        rsFecEnabled: true,
+        vrrIdleEnabled: true,
+        thermalCapTenthsC: 400,
+        virtualDisplayPkg: "",
+        relayTarget: "",
+        fleetGridCols: 0,
+        gapGatewayUrl: "http://127.0.0.1:5577",
+        gapSafetyProfile: GapSafetyProfile.standard.rawValue
     )
 
     init(
@@ -364,7 +384,16 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         multicastVideoPort: Int = 5600,
         multicastAudioPort: Int = 5601,
         keepSystemAudioOnSource: Bool = false,
-        autoCopyOtp: Bool = true
+        autoCopyOtp: Bool = true,
+        videoCodecMode: Int = VideoCodec.auto.rawValue,
+        rsFecEnabled: Bool = true,
+        vrrIdleEnabled: Bool = true,
+        thermalCapTenthsC: Int = 400,
+        virtualDisplayPkg: String = "",
+        relayTarget: String = "",
+        fleetGridCols: Int = 0,
+        gapGatewayUrl: String = "http://127.0.0.1:5577",
+        gapSafetyProfile: String = GapSafetyProfile.standard.rawValue
     ) {
         self.engine = engine
         self.turnScreenOff = turnScreenOff
@@ -390,6 +419,16 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.multicastAudioPort = (multicastAudioPort > 0 && multicastAudioPort <= 65535) ? multicastAudioPort : Int(defaultMulticastAudioPort)
         self.keepSystemAudioOnSource = keepSystemAudioOnSource
         self.autoCopyOtp = autoCopyOtp
+        self.videoCodecMode = max(0, min(3, videoCodecMode))
+        self.rsFecEnabled = rsFecEnabled
+        self.vrrIdleEnabled = vrrIdleEnabled
+        self.thermalCapTenthsC = max(0, min(1000, thermalCapTenthsC))
+        self.virtualDisplayPkg = virtualDisplayPkg.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.relayTarget = relayTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.fleetGridCols = max(0, min(4, fleetGridCols))
+        let trimmedGap = gapGatewayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapGatewayUrl = trimmedGap.isEmpty ? "http://127.0.0.1:5577" : trimmedGap
+        self.gapSafetyProfile = (GapSafetyProfile(rawValue: gapSafetyProfile) ?? .standard).rawValue
     }
 
     init(from decoder: Decoder) throws {
@@ -430,6 +469,29 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.multicastAudioPort = (rawAudPort > 0 && rawAudPort <= 65535) ? rawAudPort : Int(defaultMulticastAudioPort)
         self.keepSystemAudioOnSource = try c.decodeIfPresent(Bool.self, forKey: .keepSystemAudioOnSource) ?? false
         self.autoCopyOtp = try c.decodeIfPresent(Bool.self, forKey: .autoCopyOtp) ?? true
+
+        let rawCodec = try c.decodeIfPresent(Int.self, forKey: .videoCodecMode) ?? VideoCodec.auto.rawValue
+        self.videoCodecMode = max(0, min(3, rawCodec))
+        self.rsFecEnabled = try c.decodeIfPresent(Bool.self, forKey: .rsFecEnabled) ?? true
+        self.vrrIdleEnabled = try c.decodeIfPresent(Bool.self, forKey: .vrrIdleEnabled) ?? true
+        let rawThermal = try c.decodeIfPresent(Int.self, forKey: .thermalCapTenthsC) ?? 400
+        self.thermalCapTenthsC = max(0, min(1000, rawThermal))
+        self.virtualDisplayPkg = (try c.decodeIfPresent(String.self, forKey: .virtualDisplayPkg) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.relayTarget = (try c.decodeIfPresent(String.self, forKey: .relayTarget) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawCols = try c.decodeIfPresent(Int.self, forKey: .fleetGridCols) ?? 0
+        self.fleetGridCols = max(0, min(4, rawCols))
+        let rawGapUrl = (try c.decodeIfPresent(String.self, forKey: .gapGatewayUrl) ?? "http://127.0.0.1:5577").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapGatewayUrl = rawGapUrl.isEmpty ? "http://127.0.0.1:5577" : rawGapUrl
+        let rawProfile = try c.decodeIfPresent(String.self, forKey: .gapSafetyProfile) ?? GapSafetyProfile.standard.rawValue
+        self.gapSafetyProfile = (GapSafetyProfile(rawValue: rawProfile) ?? .standard).rawValue
+    }
+
+    var resolvedVideoCodec: VideoCodec {
+        VideoCodec(rawValue: videoCodecMode) ?? .auto
+    }
+
+    var resolvedGapSafetyProfile: GapSafetyProfile {
+        GapSafetyProfile(rawValue: gapSafetyProfile) ?? .standard
     }
 
     var resolvedMode: ConnectionMode {
@@ -1520,5 +1582,194 @@ final class DeviceScanner: @unchecked Sendable {
         }
 
         return result
+    }
+}
+
+// MARK: - GraphProtocol AI Agent (GAP) Models & HTTP Client
+
+enum GapSafetyProfile: String, Codable, CaseIterable, Sendable {
+    case strict = "Strict"
+    case standard = "Standard"
+    case allowSecure = "AllowSecure"
+
+    var shortLabel: String { rawValue }
+
+    var summaryText: String {
+        switch self {
+        case .strict:
+            return "Cedar Strict: Chặn FLAG_SECURE + thanh toán/xóa/gỡ cài đặt."
+        case .standard:
+            return "Cedar Standard: Bảo vệ thao tác tài chính & xóa dữ liệu; đọc UI thường."
+        case .allowSecure:
+            return "Cedar AllowSecure: Tự động hóa đầy đủ kèm chữ ký audit BLAKE3."
+        }
+    }
+}
+
+struct GapResponseSnapshot: Sendable {
+    let endpoint: String
+    let httpStatus: Int
+    let safetyProfile: GapSafetyProfile
+    let bodyPrettyJson: String
+    let summary: String
+}
+
+enum GapGatewayClient {
+    static let defaultBaseURL = "http://127.0.0.1:5577"
+
+    static func normalizedBaseURL(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        if trimmed.isEmpty { return defaultBaseURL }
+        if !trimmed.hasPrefix("http://") && !trimmed.hasPrefix("https://") {
+            return "http://\(trimmed)"
+        }
+        return trimmed
+    }
+
+    static func prettyJSONString(from data: Data) -> String {
+        if let obj = try? JSONSerialization.jsonObject(with: data, options: []),
+           let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+           let str = String(data: pretty, encoding: .utf8) {
+            return str
+        }
+        return String(data: data, encoding: .utf8) ?? "<binary \(data.count) bytes>"
+    }
+
+    static func buildA2aSendMessagePayload(prompt: String, safetyProfile: GapSafetyProfile, messageId: String = UUID().uuidString) -> Data? {
+        let payload: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": Int.random(in: 1...999999),
+            "method": "SendMessage",
+            "params": [
+                "message": [
+                    "messageId": "m-swift-\(messageId)",
+                    "role": "ROLE_USER",
+                    "parts": [
+                        ["text": prompt]
+                    ],
+                    "metadata": [
+                        "safetyProfile": safetyProfile.rawValue,
+                        "client": "omni-cute-macos-swift-v7"
+                    ]
+                ],
+                "configuration": [
+                    "returnImmediately": false
+                ]
+            ]
+        ]
+        return try? JSONSerialization.data(withJSONObject: payload, options: [])
+    }
+
+    static func fetchAgentCard(
+        baseURL: String,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        let base = normalizedBaseURL(baseURL)
+        guard let url = URL(string: "\(base)/.well-known/agent-card.json") else {
+            completion(.failure(NSError(domain: "GapGateway", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid GAP base URL"])))
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 4.5)
+        req.httpMethod = "GET"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("1.0", forHTTPHeaderField: "a2a-version")
+        performRequest(req, endpoint: "/.well-known/agent-card.json", safetyProfile: .standard, completion: completion)
+    }
+
+    static func sendA2aPrompt(
+        baseURL: String,
+        prompt: String,
+        safetyProfile: GapSafetyProfile,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        let base = normalizedBaseURL(baseURL)
+        guard let url = URL(string: "\(base)/a2a"),
+              let body = buildA2aSendMessagePayload(prompt: prompt, safetyProfile: safetyProfile) else {
+            completion(.failure(NSError(domain: "GapGateway", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid A2A request"])))
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 8.0)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("1.0", forHTTPHeaderField: "a2a-version")
+        performRequest(req, endpoint: "/a2a", safetyProfile: safetyProfile, completion: completion)
+    }
+
+    static func executeGraphQL(
+        baseURL: String,
+        query: String,
+        safetyProfile: GapSafetyProfile,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        let base = normalizedBaseURL(baseURL)
+        guard let url = URL(string: "\(base)/graphql"),
+              let body = try? JSONSerialization.data(withJSONObject: ["query": query], options: []) else {
+            completion(.failure(NSError(domain: "GapGateway", code: 3, userInfo: [NSLocalizedDescriptionKey: "Invalid GraphQL request"])))
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 8.0)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/graphql-response+json, application/json", forHTTPHeaderField: "Accept")
+        performRequest(req, endpoint: "/graphql", safetyProfile: safetyProfile, completion: completion)
+    }
+
+    private static func performRequest(
+        _ req: URLRequest,
+        endpoint: String,
+        safetyProfile: GapSafetyProfile,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            if let err {
+                DispatchQueue.main.async {
+                    completion(.failure(err))
+                }
+                return
+            }
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let rawData = data ?? Data()
+            let pretty = prettyJSONString(from: rawData)
+            let summary = extractSummary(from: rawData, status: status, endpoint: endpoint)
+            let snap = GapResponseSnapshot(
+                endpoint: endpoint,
+                httpStatus: status,
+                safetyProfile: safetyProfile,
+                bodyPrettyJson: pretty,
+                summary: summary
+            )
+            DispatchQueue.main.async {
+                completion(.success(snap))
+            }
+        }.resume()
+    }
+
+    private static func extractSummary(from data: Data, status: Int, endpoint: String) -> String {
+        guard let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return "\(endpoint) -> HTTP \(status)"
+        }
+        if let errObj = obj["error"] as? [String: Any], let msg = errObj["message"] as? String {
+            return "\(endpoint) [HTTP \(status)] ERROR: \(msg)"
+        }
+        if let result = obj["result"] as? [String: Any],
+           let task = (result["task"] as? [String: Any]) ?? result as [String: Any]?,
+           let st = task["status"] as? [String: Any],
+           let state = st["state"] as? String {
+            var textNote = ""
+            if let msg = st["message"] as? [String: Any],
+               let parts = msg["parts"] as? [[String: Any]],
+               let firstText = parts.first?["text"] as? String {
+                textNote = " — \(firstText)"
+            }
+            return "\(endpoint) -> \(state)\(textNote)"
+        }
+        if let name = obj["name"] as? String {
+            return "AgentCard: \(name) (HTTP \(status))"
+        }
+        return "\(endpoint) -> HTTP \(status)"
     }
 }

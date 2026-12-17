@@ -1,0 +1,1740 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use gap_core::clock::{Clock, SystemClock};
+use gap_core::context::RequestContext;
+use gap_core::error::{ErrorCode, GapError, GapResult};
+use gap_core::traits::BoxFuture;
+use gap_sec::json::JsonValue;
+use gap_server::{
+    A2aArtifact, A2aMessage, A2aPart, A2aRole, A2aTask, A2aTaskState, A2aTaskStatus,
+    A2aTextAgentHandler, InboundSendRequest,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::bridge::{OrientationMode, SharedDeviceBridge};
+use crate::policy::{GapSafetyProfile, SensitiveActionGuard};
+
+/// Structured step outcome produced by [`OmniCuteA2aAgent`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2aStepReport {
+    pub step_index: usize,
+    pub action: String,
+    pub target: String,
+    pub ok: bool,
+    pub blocked: bool,
+    pub message: String,
+    pub audit_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+/// Structured summary returned by [`OmniCuteA2aAgent::execute_prompt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2aPromptResult {
+    pub task_id: String,
+    pub state: String,
+    pub allowed: bool,
+    pub device_id: String,
+    pub safety_profile: GapSafetyProfile,
+    pub language: String,
+    pub summary: String,
+    pub steps: Vec<A2aStepReport>,
+}
+
+/// Deterministic Vietnamese and English natural-language Android automation agent
+/// implementing [`gap_server::A2aTextAgentHandler`].
+#[derive(Clone, Debug)]
+pub struct OmniCuteA2aAgent {
+    bridge: SharedDeviceBridge,
+    guard: SensitiveActionGuard,
+    seq: Arc<AtomicU64>,
+}
+
+impl OmniCuteA2aAgent {
+    /// Creates a new [`OmniCuteA2aAgent`] wired to `bridge` and `guard`.
+    #[must_use]
+    pub fn new(bridge: SharedDeviceBridge, guard: SensitiveActionGuard) -> Self {
+        Self {
+            bridge,
+            guard,
+            seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// Borrows the underlying [`SharedDeviceBridge`].
+    #[must_use]
+    pub const fn bridge(&self) -> &SharedDeviceBridge {
+        &self.bridge
+    }
+
+    /// Borrows the underlying [`SensitiveActionGuard`].
+    #[must_use]
+    pub const fn guard(&self) -> &SensitiveActionGuard {
+        &self.guard
+    }
+
+    /// Executes a natural-language Vietnamese or English prompt directly and returns a structured
+    /// [`A2aPromptResult`] (or `Ok(None)` if the text does not describe a device command).
+    pub fn execute_prompt(
+        &self,
+        intent: &str,
+        explicit_device_id: Option<&str>,
+        approved: bool,
+    ) -> GapResult<Option<A2aPromptResult>> {
+        let trimmed = intent.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let raw_steps = split_multi_step_intent(trimmed);
+        let mut parsed_steps = Vec::with_capacity(raw_steps.len());
+        for s in &raw_steps {
+            match parse_intent_step(s) {
+                Some(step) => parsed_steps.push(step),
+                None => return Ok(None),
+            }
+        }
+        if parsed_steps.is_empty() {
+            return Ok(None);
+        }
+
+        let is_vi = looks_vietnamese(trimmed);
+        let lang = if is_vi { "vi" } else { "en" };
+        let device_id = self
+            .bridge
+            .resolve_device_id(explicit_device_id)
+            .map_err(|e| GapError::new(ErrorCode::BranchUnavailable, e.to_string()))?;
+
+        let n = self.seq.fetch_add(1, Ordering::AcqRel);
+        let task_id = format!("omni-cute-a2a-{n}");
+        let profile = self.guard.profile();
+
+        // Pre-check static labels / Strict / FLAG_SECURE before running any step in multi-step chains.
+        if let Some(denial) = self.precheck_steps(&device_id, &parsed_steps, approved) {
+            let msg = if is_vi {
+                format!(
+                    "Bị chặn bởi chính sách an toàn ({}): {}",
+                    profile, denial.reason
+                )
+            } else {
+                format!("Blocked by safety policy ({}): {}", profile, denial.reason)
+            };
+            let report = A2aStepReport {
+                step_index: denial.step_index,
+                action: denial.action,
+                target: denial.target,
+                ok: false,
+                blocked: true,
+                message: msg.clone(),
+                audit_hash: denial.audit_hash,
+                data: None,
+            };
+            return Ok(Some(A2aPromptResult {
+                task_id,
+                state: A2aTaskState::Rejected.as_wire_str().to_owned(),
+                allowed: false,
+                device_id,
+                safety_profile: profile,
+                language: lang.to_owned(),
+                summary: msg,
+                steps: vec![report],
+            }));
+        }
+
+        let mut step_reports = Vec::with_capacity(parsed_steps.len());
+        let mut all_ok = true;
+        let mut any_blocked = false;
+
+        for (idx, step) in parsed_steps.iter().enumerate() {
+            let rep = self.run_single_step(idx, &device_id, step, approved, is_vi);
+            if rep.blocked {
+                any_blocked = true;
+                all_ok = false;
+                step_reports.push(rep);
+                break;
+            }
+            if !rep.ok {
+                all_ok = false;
+                step_reports.push(rep);
+                break;
+            }
+            step_reports.push(rep);
+        }
+
+        let summary = step_reports
+            .iter()
+            .map(|s| s.message.as_str())
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        let state = if any_blocked {
+            A2aTaskState::Rejected
+        } else if all_ok {
+            A2aTaskState::Completed
+        } else {
+            A2aTaskState::Failed
+        };
+
+        Ok(Some(A2aPromptResult {
+            task_id,
+            state: state.as_wire_str().to_owned(),
+            allowed: !any_blocked,
+            device_id,
+            safety_profile: profile,
+            language: lang.to_owned(),
+            summary,
+            steps: step_reports,
+        }))
+    }
+
+    fn precheck_steps(
+        &self,
+        device_id: &str,
+        steps: &[DeviceIntent],
+        approved: bool,
+    ) -> Option<PrecheckDenial> {
+        let device_secure = self
+            .bridge
+            .device_health(device_id)
+            .map(|d| d.secure_screen)
+            .unwrap_or(false);
+        let tree = self.bridge.screen_tree(device_id).ok();
+        let tree_secure = tree.as_ref().is_some_and(|t| t.secure_screen);
+        let screen_secure = device_secure || tree_secure;
+
+        for (idx, step) in steps.iter().enumerate() {
+            match step {
+                DeviceIntent::ReadScreenTree => {
+                    if let Err(d) = self.guard.check_read(
+                        "a2a:precheck:screenTree",
+                        device_id,
+                        "screenTree",
+                        screen_secure,
+                        approved,
+                    ) {
+                        return Some(PrecheckDenial {
+                            step_index: idx,
+                            action: "screenTree".to_owned(),
+                            target: device_id.to_owned(),
+                            reason: d.reason,
+                            audit_hash: d.audit_hash,
+                        });
+                    }
+                }
+                DeviceIntent::Screenshot => {
+                    if let Err(d) = self.guard.check_read(
+                        "a2a:precheck:screenshot",
+                        device_id,
+                        "screenshot",
+                        screen_secure,
+                        approved,
+                    ) {
+                        return Some(PrecheckDenial {
+                            step_index: idx,
+                            action: "screenshot".to_owned(),
+                            target: device_id.to_owned(),
+                            reason: d.reason,
+                            audit_hash: d.audit_hash,
+                        });
+                    }
+                }
+                DeviceIntent::ReadClipboard => {
+                    if let Err(d) = self.guard.check_read(
+                        "a2a:precheck:clipboard",
+                        device_id,
+                        "clipboard",
+                        device_secure,
+                        approved,
+                    ) {
+                        return Some(PrecheckDenial {
+                            step_index: idx,
+                            action: "clipboard".to_owned(),
+                            target: device_id.to_owned(),
+                            reason: d.reason,
+                            audit_hash: d.audit_hash,
+                        });
+                    }
+                }
+                DeviceIntent::TapLabel(label) => {
+                    let mut extra = Vec::new();
+                    if let Some(node) = tree.as_ref().and_then(|t| t.find_node_by_label(label)) {
+                        extra = node.labels().into_iter().map(str::to_owned).collect();
+                    }
+                    let refs: Vec<&str> = extra.iter().map(String::as_str).collect();
+                    if let Err(d) = self.guard.check_action(
+                        "a2a:precheck:tapLabel",
+                        device_id,
+                        label,
+                        refs,
+                        screen_secure,
+                        approved,
+                    ) {
+                        return Some(PrecheckDenial {
+                            step_index: idx,
+                            action: "tapNode".to_owned(),
+                            target: label.clone(),
+                            reason: d.reason,
+                            audit_hash: d.audit_hash,
+                        });
+                    }
+                }
+                DeviceIntent::TapCoords(x, y) => {
+                    if let Err(d) = self.guard.check_action(
+                        "a2a:precheck:tap",
+                        device_id,
+                        &format!("({x},{y})"),
+                        std::iter::empty::<&str>(),
+                        screen_secure,
+                        approved,
+                    ) {
+                        return Some(PrecheckDenial {
+                            step_index: idx,
+                            action: "tap".to_owned(),
+                            target: format!("({x},{y})"),
+                            reason: d.reason,
+                            audit_hash: d.audit_hash,
+                        });
+                    }
+                }
+                DeviceIntent::LaunchApp(pkg) => {
+                    if let Err(d) = self.guard.check_action(
+                        "a2a:precheck:launchApp",
+                        device_id,
+                        pkg,
+                        std::iter::empty::<&str>(),
+                        false,
+                        approved,
+                    ) {
+                        return Some(PrecheckDenial {
+                            step_index: idx,
+                            action: "launchApp".to_owned(),
+                            target: pkg.clone(),
+                            reason: d.reason,
+                            audit_hash: d.audit_hash,
+                        });
+                    }
+                }
+                DeviceIntent::TypeText(text) => {
+                    if let Err(d) = self.guard.check_action(
+                        "a2a:precheck:typeText",
+                        device_id,
+                        text,
+                        std::iter::empty::<&str>(),
+                        screen_secure,
+                        approved,
+                    ) {
+                        return Some(PrecheckDenial {
+                            step_index: idx,
+                            action: "typeText".to_owned(),
+                            target: text.clone(),
+                            reason: d.reason,
+                            audit_hash: d.audit_hash,
+                        });
+                    }
+                }
+                DeviceIntent::SetOrientation(mode) => {
+                    if let Err(d) = self.guard.check_action(
+                        "a2a:precheck:setOrientation",
+                        device_id,
+                        mode.as_str(),
+                        std::iter::empty::<&str>(),
+                        false,
+                        approved,
+                    ) {
+                        return Some(PrecheckDenial {
+                            step_index: idx,
+                            action: "setOrientation".to_owned(),
+                            target: mode.as_str().to_owned(),
+                            reason: d.reason,
+                            audit_hash: d.audit_hash,
+                        });
+                    }
+                }
+                DeviceIntent::SetClipboard(text) => {
+                    if let Err(d) = self.guard.check_action(
+                        "a2a:precheck:setClipboard",
+                        device_id,
+                        text,
+                        std::iter::empty::<&str>(),
+                        device_secure,
+                        approved,
+                    ) {
+                        return Some(PrecheckDenial {
+                            step_index: idx,
+                            action: "setClipboard".to_owned(),
+                            target: text.clone(),
+                            reason: d.reason,
+                            audit_hash: d.audit_hash,
+                        });
+                    }
+                }
+                DeviceIntent::PressKey(kc) => {
+                    if let Err(d) = self.guard.check_action(
+                        "a2a:precheck:pressKey",
+                        device_id,
+                        &kc.to_string(),
+                        std::iter::empty::<&str>(),
+                        false,
+                        approved,
+                    ) {
+                        return Some(PrecheckDenial {
+                            step_index: idx,
+                            action: "pressKey".to_owned(),
+                            target: kc.to_string(),
+                            reason: d.reason,
+                            audit_hash: d.audit_hash,
+                        });
+                    }
+                }
+                DeviceIntent::SwipeDirection(dir) => {
+                    if let Err(d) = self.guard.check_action(
+                        "a2a:precheck:swipe",
+                        device_id,
+                        dir.as_str(),
+                        std::iter::empty::<&str>(),
+                        screen_secure,
+                        approved,
+                    ) {
+                        return Some(PrecheckDenial {
+                            step_index: idx,
+                            action: "swipe".to_owned(),
+                            target: dir.as_str().to_owned(),
+                            reason: d.reason,
+                            audit_hash: d.audit_hash,
+                        });
+                    }
+                }
+                DeviceIntent::DismissNotification(key) => {
+                    if let Err(d) = self.guard.check_action(
+                        "a2a:precheck:dismissNotification",
+                        device_id,
+                        key,
+                        std::iter::empty::<&str>(),
+                        false,
+                        approved,
+                    ) {
+                        return Some(PrecheckDenial {
+                            step_index: idx,
+                            action: "dismissNotification".to_owned(),
+                            target: key.clone(),
+                            reason: d.reason,
+                            audit_hash: d.audit_hash,
+                        });
+                    }
+                }
+                DeviceIntent::CheckHealth
+                | DeviceIntent::ListDevices
+                | DeviceIntent::ReadNotifications
+                | DeviceIntent::InstalledApps => {}
+            }
+        }
+        None
+    }
+
+    fn run_single_step(
+        &self,
+        step_index: usize,
+        device_id: &str,
+        intent: &DeviceIntent,
+        approved: bool,
+        is_vi: bool,
+    ) -> A2aStepReport {
+        match intent {
+            DeviceIntent::ListDevices => match self.bridge.list_devices() {
+                Ok(devs) => {
+                    let hash = self
+                        .guard
+                        .check_read("a2a:devices", device_id, "devices", false, approved)
+                        .unwrap_or_default();
+                    let names: Vec<String> = devs
+                        .iter()
+                        .map(|d| format!("{} ({}, {}%)", d.name, d.serial, d.battery_pct))
+                        .collect();
+                    let msg = if is_vi {
+                        format!("Tìm thấy {} thiết bị: {}", devs.len(), names.join(", "))
+                    } else {
+                        format!("Found {} device(s): {}", devs.len(), names.join(", "))
+                    };
+                    A2aStepReport {
+                        step_index,
+                        action: "devices".to_owned(),
+                        target: device_id.to_owned(),
+                        ok: true,
+                        blocked: false,
+                        message: msg,
+                        audit_hash: hash,
+                        data: Some(json!(devs)),
+                    }
+                }
+                Err(e) => err_step(step_index, "devices", device_id, e.to_string()),
+            },
+            DeviceIntent::CheckHealth => match self.bridge.device_health(device_id) {
+                Ok(dev) => {
+                    let hash = self
+                        .guard
+                        .check_read("a2a:deviceHealth", device_id, "health", false, approved)
+                        .unwrap_or_default();
+                    let temp_c = f32::from(dev.temp_tenths_c) / 10.0;
+                    let msg = if is_vi {
+                        format!(
+                            "Thiết bị {} ({}): Pin {}%, Nhiệt độ {:.1}°C, RAM trống {} MB, Wi-Fi {} dBm, FLAG_SECURE={}",
+                            dev.name,
+                            dev.serial,
+                            dev.battery_pct,
+                            temp_c,
+                            dev.free_ram_mb,
+                            dev.wifi_rssi,
+                            dev.secure_screen
+                        )
+                    } else {
+                        format!(
+                            "Device {} ({}): Battery {}%, Temp {:.1}°C, Free RAM {} MB, Wi-Fi {} dBm, FLAG_SECURE={}",
+                            dev.name,
+                            dev.serial,
+                            dev.battery_pct,
+                            temp_c,
+                            dev.free_ram_mb,
+                            dev.wifi_rssi,
+                            dev.secure_screen
+                        )
+                    };
+                    A2aStepReport {
+                        step_index,
+                        action: "deviceHealth".to_owned(),
+                        target: device_id.to_owned(),
+                        ok: true,
+                        blocked: false,
+                        message: msg,
+                        audit_hash: hash,
+                        data: Some(Value::Object(dev.to_graphql_map())),
+                    }
+                }
+                Err(e) => err_step(step_index, "deviceHealth", device_id, e.to_string()),
+            },
+            DeviceIntent::ReadNotifications => match self.bridge.notifications_tainted(device_id) {
+                Ok(notifs) => {
+                    let hash = self
+                        .guard
+                        .check_read(
+                            "a2a:notifications",
+                            device_id,
+                            "notifications",
+                            false,
+                            approved,
+                        )
+                        .unwrap_or_default();
+                    let formatted: Vec<String> = notifs
+                        .iter()
+                        .map(|n| format!("[{}] {}", n.pkg, n.tainted_payload))
+                        .collect();
+                    let msg = if notifs.is_empty() {
+                        if is_vi {
+                            format!("Không có thông báo mới trên `{device_id}`.")
+                        } else {
+                            format!("No notifications on `{device_id}`.")
+                        }
+                    } else if is_vi {
+                        format!("{} thông báo (đã bọc Rule-of-Two): {}", notifs.len(), formatted.join("; "))
+                    } else {
+                        format!(
+                            "{} notification(s) (Rule-of-Two tainted): {}",
+                            notifs.len(),
+                            formatted.join("; ")
+                        )
+                    };
+                    A2aStepReport {
+                        step_index,
+                        action: "notifications".to_owned(),
+                        target: device_id.to_owned(),
+                        ok: true,
+                        blocked: false,
+                        message: msg,
+                        audit_hash: hash,
+                        data: Some(json!(notifs)),
+                    }
+                }
+                Err(e) => err_step(step_index, "notifications", device_id, e.to_string()),
+            },
+            DeviceIntent::ReadScreenTree => match self.bridge.screen_tree(device_id) {
+                Ok(tree) => {
+                    let secure = tree.secure_screen
+                        || self
+                            .bridge
+                            .device_health(device_id)
+                            .map(|d| d.secure_screen)
+                            .unwrap_or(false);
+                    match self.guard.check_read(
+                        "a2a:screenTree",
+                        device_id,
+                        &tree.package_name,
+                        secure,
+                        approved,
+                    ) {
+                        Ok(hash) => {
+                            let labels: Vec<String> = tree
+                                .nodes
+                                .iter()
+                                .filter_map(|n| n.labels().into_iter().next().map(str::to_owned))
+                                .collect();
+                            let msg = if is_vi {
+                                format!(
+                                    "Màn hình `{}` ({} nút UI): {}",
+                                    tree.package_name,
+                                    tree.nodes.len(),
+                                    labels.join(", ")
+                                )
+                            } else {
+                                format!(
+                                    "Screen `{}` ({} UI nodes): {}",
+                                    tree.package_name,
+                                    tree.nodes.len(),
+                                    labels.join(", ")
+                                )
+                            };
+                            A2aStepReport {
+                                step_index,
+                                action: "screenTree".to_owned(),
+                                target: tree.package_name.clone(),
+                                ok: true,
+                                blocked: false,
+                                message: msg,
+                                audit_hash: hash,
+                                data: Some(Value::Object(tree.to_graphql_map())),
+                            }
+                        }
+                        Err(d) => blocked_step(step_index, "screenTree", device_id, d.reason, d.audit_hash),
+                    }
+                }
+                Err(e) => err_step(step_index, "screenTree", device_id, e.to_string()),
+            },
+            DeviceIntent::Screenshot => match self.bridge.screenshot(device_id) {
+                Ok(shot) => {
+                    let secure = shot.secure_screen
+                        || self
+                            .bridge
+                            .device_health(device_id)
+                            .map(|d| d.secure_screen)
+                            .unwrap_or(false);
+                    match self.guard.check_read(
+                        "a2a:screenshot",
+                        device_id,
+                        "screenshot",
+                        secure,
+                        approved,
+                    ) {
+                        Ok(hash) => {
+                            let msg = if is_vi {
+                                format!(
+                                    "Đã chụp màn hình {} ({}x{}, {} bytes)",
+                                    device_id,
+                                    shot.width,
+                                    shot.height,
+                                    shot.bytes.len()
+                                )
+                            } else {
+                                format!(
+                                    "Captured screenshot on {} ({}x{}, {} bytes)",
+                                    device_id,
+                                    shot.width,
+                                    shot.height,
+                                    shot.bytes.len()
+                                )
+                            };
+                            A2aStepReport {
+                                step_index,
+                                action: "screenshot".to_owned(),
+                                target: device_id.to_owned(),
+                                ok: true,
+                                blocked: false,
+                                message: msg,
+                                audit_hash: hash,
+                                data: Some(Value::Object(shot.to_graphql_map())),
+                            }
+                        }
+                        Err(d) => blocked_step(step_index, "screenshot", device_id, d.reason, d.audit_hash),
+                    }
+                }
+                Err(e) => err_step(step_index, "screenshot", device_id, e.to_string()),
+            },
+            DeviceIntent::ReadClipboard => {
+                let secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map(|d| d.secure_screen)
+                    .unwrap_or(false);
+                match self.guard.check_read(
+                    "a2a:clipboard",
+                    device_id,
+                    "clipboard",
+                    secure,
+                    approved,
+                ) {
+                    Ok(hash) => match self.bridge.clipboard(device_id) {
+                        Ok(clip) => {
+                            let msg = if is_vi {
+                                format!("Clipboard trên `{device_id}`: \"{clip}\"")
+                            } else {
+                                format!("Clipboard on `{device_id}`: \"{clip}\"")
+                            };
+                            A2aStepReport {
+                                step_index,
+                                action: "clipboard".to_owned(),
+                                target: device_id.to_owned(),
+                                ok: true,
+                                blocked: false,
+                                message: msg,
+                                audit_hash: hash,
+                                data: Some(json!({ "clipboard": clip })),
+                            }
+                        }
+                        Err(e) => err_step(step_index, "clipboard", device_id, e.to_string()),
+                    },
+                    Err(d) => blocked_step(step_index, "clipboard", device_id, d.reason, d.audit_hash),
+                }
+            }
+            DeviceIntent::InstalledApps => match self.bridge.installed_apps(device_id) {
+                Ok(apps) => {
+                    let hash = self
+                        .guard
+                        .check_read(
+                            "a2a:installedApps",
+                            device_id,
+                            "installedApps",
+                            false,
+                            approved,
+                        )
+                        .unwrap_or_default();
+                    let msg = if is_vi {
+                        format!("{} ứng dụng đã cài: {}", apps.len(), apps.join(", "))
+                    } else {
+                        format!("{} installed app(s): {}", apps.len(), apps.join(", "))
+                    };
+                    A2aStepReport {
+                        step_index,
+                        action: "installedApps".to_owned(),
+                        target: device_id.to_owned(),
+                        ok: true,
+                        blocked: false,
+                        message: msg,
+                        audit_hash: hash,
+                        data: Some(json!({ "apps": apps })),
+                    }
+                }
+                Err(e) => err_step(step_index, "installedApps", device_id, e.to_string()),
+            },
+            DeviceIntent::LaunchApp(pkg) => {
+                match self.guard.check_action(
+                    "a2a:launchApp",
+                    device_id,
+                    pkg,
+                    std::iter::empty::<&str>(),
+                    false,
+                    approved,
+                ) {
+                    Ok(hash) => match self.bridge.launch_app(device_id, pkg) {
+                        Ok(out) => {
+                            let msg = if is_vi {
+                                format!("Đã mở ứng dụng `{pkg}` trên `{device_id}`")
+                            } else {
+                                out.message
+                            };
+                            A2aStepReport {
+                                step_index,
+                                action: "launchApp".to_owned(),
+                                target: pkg.clone(),
+                                ok: true,
+                                blocked: false,
+                                message: msg,
+                                audit_hash: hash,
+                                data: Some(json!({ "pkg": pkg })),
+                            }
+                        }
+                        Err(e) => err_step(step_index, "launchApp", pkg, e.to_string()),
+                    },
+                    Err(d) => blocked_step(step_index, "launchApp", pkg, d.reason, d.audit_hash),
+                }
+            }
+            DeviceIntent::TapLabel(label) => {
+                let device_secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map(|d| d.secure_screen)
+                    .unwrap_or(false);
+                let tree = match self.bridge.screen_tree(device_id) {
+                    Ok(t) => t,
+                    Err(e) => return err_step(step_index, "tapNode", label, e.to_string()),
+                };
+                let secure = device_secure || tree.secure_screen;
+                let maybe_node = tree.find_node_by_label(label);
+                let mut check_labels = vec![label.as_str()];
+                if let Some(node) = maybe_node {
+                    check_labels.extend(node.labels());
+                }
+                match self.guard.check_action(
+                    "a2a:tapNode",
+                    device_id,
+                    label,
+                    check_labels,
+                    secure,
+                    approved,
+                ) {
+                    Ok(hash) => {
+                        let Some(node) = maybe_node else {
+                            let msg = if is_vi {
+                                format!("Không tìm thấy nút `{label}` trên màn hình `{device_id}`")
+                            } else {
+                                format!("UI node matching `{label}` not found on `{device_id}`")
+                            };
+                            return err_step(step_index, "tapNode", label, msg);
+                        };
+                        match self.bridge.tap_node(device_id, node.id) {
+                            Ok(out) => {
+                                let msg = if is_vi {
+                                    format!(
+                                        "Đã chạm vào `{label}` (node #{}) trên `{device_id}`",
+                                        node.id
+                                    )
+                                } else {
+                                    out.message
+                                };
+                                A2aStepReport {
+                                    step_index,
+                                    action: "tapNode".to_owned(),
+                                    target: label.clone(),
+                                    ok: true,
+                                    blocked: false,
+                                    message: msg,
+                                    audit_hash: hash,
+                                    data: Some(json!({ "nodeId": node.id, "label": label })),
+                                }
+                            }
+                            Err(e) => err_step(step_index, "tapNode", label, e.to_string()),
+                        }
+                    }
+                    Err(d) => blocked_step(step_index, "tapNode", label, d.reason, d.audit_hash),
+                }
+            }
+            DeviceIntent::TapCoords(x, y) => {
+                let target = format!("({x},{y})");
+                let device_secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map(|d| d.secure_screen)
+                    .unwrap_or(false);
+                let tree = self.bridge.screen_tree(device_id).ok();
+                let secure = device_secure || tree.as_ref().is_some_and(|t| t.secure_screen);
+                let mut hit_labels = Vec::new();
+                if let Some(ref t) = tree {
+                    for node in &t.nodes {
+                        let [l, top, r, b] = node.bounds;
+                        if *x >= l && *x <= r && *y >= top && *y <= b {
+                            hit_labels.extend(node.labels().into_iter().map(str::to_owned));
+                        }
+                    }
+                }
+                let refs: Vec<&str> = hit_labels.iter().map(String::as_str).collect();
+                match self
+                    .guard
+                    .check_action("a2a:tap", device_id, &target, refs, secure, approved)
+                {
+                    Ok(hash) => match self.bridge.tap(device_id, *x, *y) {
+                        Ok(out) => {
+                            let msg = if is_vi {
+                                format!("Đã chạm tọa độ ({x}, {y}) trên `{device_id}`")
+                            } else {
+                                out.message
+                            };
+                            A2aStepReport {
+                                step_index,
+                                action: "tap".to_owned(),
+                                target,
+                                ok: true,
+                                blocked: false,
+                                message: msg,
+                                audit_hash: hash,
+                                data: Some(json!({ "x": x, "y": y })),
+                            }
+                        }
+                        Err(e) => err_step(step_index, "tap", &target, e.to_string()),
+                    },
+                    Err(d) => blocked_step(step_index, "tap", &target, d.reason, d.audit_hash),
+                }
+            }
+            DeviceIntent::TypeText(text) => {
+                let device_secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map(|d| d.secure_screen)
+                    .unwrap_or(false);
+                let tree_secure = self
+                    .bridge
+                    .screen_tree(device_id)
+                    .map(|t| t.secure_screen)
+                    .unwrap_or(false);
+                match self.guard.check_action(
+                    "a2a:typeText",
+                    device_id,
+                    text,
+                    std::iter::empty::<&str>(),
+                    device_secure || tree_secure,
+                    approved,
+                ) {
+                    Ok(hash) => match self.bridge.type_text(device_id, text) {
+                        Ok(out) => {
+                            let msg = if is_vi {
+                                format!("Đã nhập \"{text}\" trên `{device_id}`")
+                            } else {
+                                out.message
+                            };
+                            A2aStepReport {
+                                step_index,
+                                action: "typeText".to_owned(),
+                                target: text.clone(),
+                                ok: true,
+                                blocked: false,
+                                message: msg,
+                                audit_hash: hash,
+                                data: Some(json!({ "text": text })),
+                            }
+                        }
+                        Err(e) => err_step(step_index, "typeText", text, e.to_string()),
+                    },
+                    Err(d) => blocked_step(step_index, "typeText", text, d.reason, d.audit_hash),
+                }
+            }
+            DeviceIntent::SetOrientation(mode) => {
+                match self.guard.check_action(
+                    "a2a:setOrientation",
+                    device_id,
+                    mode.as_str(),
+                    std::iter::empty::<&str>(),
+                    false,
+                    approved,
+                ) {
+                    Ok(hash) => match self.bridge.set_orientation(device_id, *mode) {
+                        Ok(out) => {
+                            let msg = if is_vi {
+                                format!("Đã xoay màn hình `{}` trên `{device_id}`", mode.as_str())
+                            } else {
+                                out.message
+                            };
+                            A2aStepReport {
+                                step_index,
+                                action: "setOrientation".to_owned(),
+                                target: mode.as_str().to_owned(),
+                                ok: true,
+                                blocked: false,
+                                message: msg,
+                                audit_hash: hash,
+                                data: Some(json!({ "mode": mode.as_str() })),
+                            }
+                        }
+                        Err(e) => {
+                            err_step(step_index, "setOrientation", mode.as_str(), e.to_string())
+                        }
+                    },
+                    Err(d) => blocked_step(
+                        step_index,
+                        "setOrientation",
+                        mode.as_str(),
+                        d.reason,
+                        d.audit_hash,
+                    ),
+                }
+            }
+            DeviceIntent::SetClipboard(text) => {
+                let secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map(|d| d.secure_screen)
+                    .unwrap_or(false);
+                match self.guard.check_action(
+                    "a2a:setClipboard",
+                    device_id,
+                    text,
+                    std::iter::empty::<&str>(),
+                    secure,
+                    approved,
+                ) {
+                    Ok(hash) => match self.bridge.set_clipboard(device_id, text) {
+                        Ok(out) => {
+                            let msg = if is_vi {
+                                format!("Đã ghi clipboard trên `{device_id}`")
+                            } else {
+                                out.message
+                            };
+                            A2aStepReport {
+                                step_index,
+                                action: "setClipboard".to_owned(),
+                                target: text.clone(),
+                                ok: true,
+                                blocked: false,
+                                message: msg,
+                                audit_hash: hash,
+                                data: Some(json!({ "clipboard": text })),
+                            }
+                        }
+                        Err(e) => err_step(step_index, "setClipboard", text, e.to_string()),
+                    },
+                    Err(d) => blocked_step(step_index, "setClipboard", text, d.reason, d.audit_hash),
+                }
+            }
+            DeviceIntent::PressKey(kc) => {
+                match self.guard.check_action(
+                    "a2a:pressKey",
+                    device_id,
+                    &kc.to_string(),
+                    std::iter::empty::<&str>(),
+                    false,
+                    approved,
+                ) {
+                    Ok(hash) => match self.bridge.press_key(device_id, *kc) {
+                        Ok(out) => {
+                            let msg = if is_vi {
+                                format!("Đã nhấn phím mã {kc} trên `{device_id}`")
+                            } else {
+                                out.message
+                            };
+                            A2aStepReport {
+                                step_index,
+                                action: "pressKey".to_owned(),
+                                target: kc.to_string(),
+                                ok: true,
+                                blocked: false,
+                                message: msg,
+                                audit_hash: hash,
+                                data: Some(json!({ "keycode": kc })),
+                            }
+                        }
+                        Err(e) => err_step(step_index, "pressKey", &kc.to_string(), e.to_string()),
+                    },
+                    Err(d) => {
+                        blocked_step(step_index, "pressKey", &kc.to_string(), d.reason, d.audit_hash)
+                    }
+                }
+            }
+            DeviceIntent::SwipeDirection(dir) => {
+                let dev = match self.bridge.device_health(device_id) {
+                    Ok(d) => d,
+                    Err(e) => return err_step(step_index, "swipe", dir.as_str(), e.to_string()),
+                };
+                let (w, h) = (dev.width.max(100), dev.height.max(100));
+                let (x1, y1, x2, y2) = match dir {
+                    SwipeDir::Up => (w / 2, (h * 3) / 4, w / 2, h / 4),
+                    SwipeDir::Down => (w / 2, h / 4, w / 2, (h * 3) / 4),
+                    SwipeDir::Left => ((w * 4) / 5, h / 2, w / 5, h / 2),
+                    SwipeDir::Right => (w / 5, h / 2, (w * 4) / 5, h / 2),
+                };
+                match self.guard.check_action(
+                    "a2a:swipe",
+                    device_id,
+                    dir.as_str(),
+                    std::iter::empty::<&str>(),
+                    dev.secure_screen,
+                    approved,
+                ) {
+                    Ok(hash) => match self.bridge.swipe(device_id, x1, y1, x2, y2, 280) {
+                        Ok(out) => {
+                            let msg = if is_vi {
+                                format!("Đã vuốt `{}` trên `{device_id}`", dir.as_str())
+                            } else {
+                                out.message
+                            };
+                            A2aStepReport {
+                                step_index,
+                                action: "swipe".to_owned(),
+                                target: dir.as_str().to_owned(),
+                                ok: true,
+                                blocked: false,
+                                message: msg,
+                                audit_hash: hash,
+                                data: Some(json!({ "direction": dir.as_str() })),
+                            }
+                        }
+                        Err(e) => err_step(step_index, "swipe", dir.as_str(), e.to_string()),
+                    },
+                    Err(d) => blocked_step(step_index, "swipe", dir.as_str(), d.reason, d.audit_hash),
+                }
+            }
+            DeviceIntent::DismissNotification(key) => {
+                match self.guard.check_action(
+                    "a2a:dismissNotification",
+                    device_id,
+                    key,
+                    std::iter::empty::<&str>(),
+                    false,
+                    approved,
+                ) {
+                    Ok(hash) => match self.bridge.dismiss_notification(device_id, key) {
+                        Ok(out) => {
+                            let msg = if is_vi {
+                                format!("Đã đóng thông báo `{key}` trên `{device_id}`")
+                            } else {
+                                out.message
+                            };
+                            A2aStepReport {
+                                step_index,
+                                action: "dismissNotification".to_owned(),
+                                target: key.clone(),
+                                ok: true,
+                                blocked: false,
+                                message: msg,
+                                audit_hash: hash,
+                                data: Some(json!({ "notifKey": key })),
+                            }
+                        }
+                        Err(e) => err_step(step_index, "dismissNotification", key, e.to_string()),
+                    },
+                    Err(d) => blocked_step(
+                        step_index,
+                        "dismissNotification",
+                        key,
+                        d.reason,
+                        d.audit_hash,
+                    ),
+                }
+            }
+        }
+    }
+}
+
+impl A2aTextAgentHandler for OmniCuteA2aAgent {
+    fn handle_text_message<'a>(
+        &'a self,
+        _ctx: &'a RequestContext,
+        intent: &'a str,
+        req: &'a InboundSendRequest,
+    ) -> BoxFuture<'a, GapResult<Option<A2aTask>>> {
+        Box::pin(async move {
+            let explicit_device = req
+                .message
+                .metadata
+                .get("deviceId")
+                .or_else(|| req.message.metadata.get("device_id"))
+                .and_then(JsonValue::as_str);
+            let approved = req
+                .message
+                .metadata
+                .get("approved")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+
+            let Some(result) = self.execute_prompt(intent, explicit_device, approved)? else {
+                return Ok(None);
+            };
+
+            let state = A2aTaskState::from_wire_str(&result.state)
+                .unwrap_or(A2aTaskState::Completed);
+            let task_id = result.task_id.clone();
+            let context_id = req
+                .message
+                .context_id
+                .clone()
+                .unwrap_or_else(|| format!("ctx-{task_id}"));
+
+            let data_str = serde_json::to_string(&result)
+                .map_err(|e| GapError::new(ErrorCode::Internal, e.to_string()))?;
+            let data_json = JsonValue::parse(&data_str)?;
+
+            let ts = SystemClock.now_timestamp();
+            Ok(Some(A2aTask {
+                id: task_id.clone(),
+                context_id: context_id.clone(),
+                status: A2aTaskStatus {
+                    state,
+                    message: Some(A2aMessage {
+                        message_id: format!("msg-out-{task_id}"),
+                        context_id: Some(context_id),
+                        task_id: Some(task_id.clone()),
+                        role: A2aRole::Agent,
+                        parts: vec![A2aPart::Text {
+                            text: result.summary.clone(),
+                            metadata: BTreeMap::new(),
+                        }],
+                        metadata: BTreeMap::new(),
+                        extensions: Vec::new(),
+                        reference_task_ids: Vec::new(),
+                    }),
+                    timestamp: Some(ts),
+                },
+                artifacts: vec![A2aArtifact {
+                    artifact_id: format!("art-{task_id}"),
+                    name: Some("omni-cute-device-result".to_owned()),
+                    description: Some("Omni-Cute GAP Android automation result".to_owned()),
+                    parts: vec![
+                        A2aPart::Text {
+                            text: result.summary,
+                            metadata: BTreeMap::new(),
+                        },
+                        A2aPart::Data {
+                            data: data_json,
+                            media_type: "application/json".to_owned(),
+                            metadata: BTreeMap::new(),
+                        },
+                    ],
+                    metadata: BTreeMap::new(),
+                    extensions: Vec::new(),
+                }],
+                history: vec![req.message.clone()],
+                metadata: BTreeMap::new(),
+            }))
+        })
+    }
+}
+
+struct PrecheckDenial {
+    step_index: usize,
+    action: String,
+    target: String,
+    reason: String,
+    audit_hash: String,
+}
+
+fn err_step(step_index: usize, action: &str, target: &str, msg: String) -> A2aStepReport {
+    A2aStepReport {
+        step_index,
+        action: action.to_owned(),
+        target: target.to_owned(),
+        ok: false,
+        blocked: false,
+        message: msg,
+        audit_hash: String::new(),
+        data: None,
+    }
+}
+
+fn blocked_step(
+    step_index: usize,
+    action: &str,
+    target: &str,
+    reason: String,
+    audit_hash: String,
+) -> A2aStepReport {
+    A2aStepReport {
+        step_index,
+        action: action.to_owned(),
+        target: target.to_owned(),
+        ok: false,
+        blocked: true,
+        message: reason,
+        audit_hash,
+        data: None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwipeDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl SwipeDir {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeviceIntent {
+    ListDevices,
+    CheckHealth,
+    ReadNotifications,
+    ReadScreenTree,
+    Screenshot,
+    ReadClipboard,
+    InstalledApps,
+    LaunchApp(String),
+    TapLabel(String),
+    TapCoords(i32, i32),
+    TypeText(String),
+    SetOrientation(OrientationMode),
+    SetClipboard(String),
+    PressKey(i32),
+    SwipeDirection(SwipeDir),
+    DismissNotification(String),
+}
+
+fn looks_vietnamese(text: &str) -> bool {
+    const VI_MARKERS: &[&str] = &[
+        "kiểm tra",
+        "kiem tra",
+        "pin",
+        "mở ",
+        "mo ",
+        "đọc ",
+        "doc ",
+        "thông báo",
+        "thong bao",
+        "chạm",
+        "cham",
+        "bấm",
+        "bam",
+        "nhập",
+        "nhap",
+        "gõ ",
+        "xoay",
+        "chụp",
+        "chup",
+        "rồi",
+        "roi",
+        "vuốt",
+        "vuot",
+        "ứng dụng",
+        "thiết bị",
+        "màn hình",
+    ];
+    let lower = text.to_lowercase();
+    VI_MARKERS.iter().any(|m| lower.contains(m))
+        || text.chars().any(|c| {
+            matches!(
+                c,
+                'ă' | 'â' | 'đ' | 'ê' | 'ô' | 'ơ' | 'ư' | 'á' | 'à' | 'ả' | 'ã' | 'ạ'
+            )
+        })
+}
+
+fn split_multi_step_intent(raw: &str) -> Vec<String> {
+    const DELIMS: &[&str] = &[
+        " sau đó ",
+        " sau do ",
+        " and then ",
+        " rồi ",
+        " roi ",
+        " then ",
+        " -> ",
+        ";",
+    ];
+    let mut parts = Vec::new();
+    let mut start = 0_usize;
+    let mut i = 0_usize;
+    let mut quote: Option<char> = None;
+
+    while i < raw.len() {
+        let ch = match raw[i..].chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let rest_lower = raw[i..].to_lowercase();
+        if let Some(delim) = DELIMS.iter().find(|d| rest_lower.starts_with(*d)) {
+            let segment = raw[start..i].trim();
+            if !segment.is_empty() {
+                parts.push(segment.to_owned());
+            }
+            // Advance past the matched delimiter in `raw` by counting chars, since
+            // lowercase char byte lengths could differ on special chars (none here, safe anyway).
+            let advance = delim.chars().count();
+            let mut consumed = 0_usize;
+            for c in raw[i..].chars().take(advance) {
+                consumed += c.len_utf8();
+            }
+            i += consumed;
+            start = i;
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+
+    let tail = raw[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail.to_owned());
+    }
+    parts
+}
+
+fn parse_intent_step(raw: &str) -> Option<DeviceIntent> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_lowercase();
+
+    // 1. Exact / keyword-based queries
+    if matches_any(
+        &lower,
+        &["danh sách thiết bị", "danh sach thiet bi", "list devices"],
+    ) {
+        return Some(DeviceIntent::ListDevices);
+    }
+
+    if matches_any(
+        &lower,
+        &[
+            "kiểm tra pin",
+            "kiem tra pin",
+            "xem pin",
+            "check battery",
+            "battery",
+            "device health",
+            "device status",
+            "trạng thái thiết bị",
+            "trang thai thiet bi",
+            "nhiệt độ",
+            "nhiet do",
+        ],
+    ) || lower == "pin"
+        || lower == "health"
+    {
+        return Some(DeviceIntent::CheckHealth);
+    }
+
+    if let Some(key) = strip_prefix_ci(
+        trimmed,
+        &[
+            "xóa thông báo ",
+            "xoa thong bao ",
+            "đóng thông báo ",
+            "dong thong bao ",
+            "dismiss notification ",
+        ],
+    ) {
+        return Some(DeviceIntent::DismissNotification(unquote(key)));
+    }
+
+    if matches_any(
+        &lower,
+        &[
+            "đọc thông báo",
+            "doc thong bao",
+            "xem thông báo",
+            "xem thong bao",
+            "kiểm tra thông báo",
+            "kiem tra thong bao",
+            "thông báo",
+            "thong bao",
+            "read notifications",
+            "get notifications",
+            "check notifications",
+            "notifications",
+        ],
+    ) {
+        return Some(DeviceIntent::ReadNotifications);
+    }
+
+    if matches_any(
+        &lower,
+        &[
+            "chụp màn hình",
+            "chup man hinh",
+            "chụp ảnh màn hình",
+            "take screenshot",
+            "capture screen",
+            "screenshot",
+        ],
+    ) {
+        return Some(DeviceIntent::Screenshot);
+    }
+
+    if matches_any(
+        &lower,
+        &[
+            "đọc màn hình",
+            "doc man hinh",
+            "xem màn hình",
+            "xem man hinh",
+            "cây giao diện",
+            "cay giao dien",
+            "read screen",
+            "screen tree",
+            "ui tree",
+            "inspect screen",
+            "inspect ui",
+        ],
+    ) {
+        return Some(DeviceIntent::ReadScreenTree);
+    }
+
+    if matches_any(
+        &lower,
+        &[
+            "danh sách ứng dụng",
+            "danh sach ung dung",
+            "ứng dụng đã cài",
+            "ung dung da cai",
+            "installed apps",
+            "list apps",
+        ],
+    ) {
+        return Some(DeviceIntent::InstalledApps);
+    }
+
+    if let Some(clip) = strip_prefix_ci(
+        trimmed,
+        &[
+            "đặt clipboard ",
+            "dat clipboard ",
+            "set clipboard ",
+            "copy to clipboard ",
+        ],
+    ) {
+        return Some(DeviceIntent::SetClipboard(unquote(clip)));
+    }
+
+    if matches_any(
+        &lower,
+        &[
+            "đọc clipboard",
+            "doc clipboard",
+            "xem clipboard",
+            "read clipboard",
+            "get clipboard",
+            "clipboard",
+        ],
+    ) {
+        return Some(DeviceIntent::ReadClipboard);
+    }
+
+    // 2. Orientation
+    if matches_any(
+        &lower,
+        &[
+            "xoay ngang",
+            "màn hình ngang",
+            "man hinh ngang",
+            "rotate landscape",
+            "set orientation landscape",
+            "landscape",
+        ],
+    ) {
+        return Some(DeviceIntent::SetOrientation(OrientationMode::Landscape));
+    }
+    if matches_any(
+        &lower,
+        &[
+            "xoay dọc",
+            "xoay doc",
+            "màn hình dọc",
+            "man hinh doc",
+            "rotate portrait",
+            "set orientation portrait",
+            "portrait",
+        ],
+    ) {
+        return Some(DeviceIntent::SetOrientation(OrientationMode::Portrait));
+    }
+    if matches_any(
+        &lower,
+        &[
+            "xoay tự động",
+            "xoay tu dong",
+            "tự động xoay",
+            "auto rotate",
+            "orientation auto",
+        ],
+    ) {
+        return Some(DeviceIntent::SetOrientation(OrientationMode::Auto));
+    }
+
+    // 3. Swipe
+    if matches_any(&lower, &["vuốt lên", "vuot len", "swipe up"]) {
+        return Some(DeviceIntent::SwipeDirection(SwipeDir::Up));
+    }
+    if matches_any(&lower, &["vuốt xuống", "vuot xuong", "swipe down"]) {
+        return Some(DeviceIntent::SwipeDirection(SwipeDir::Down));
+    }
+    if matches_any(&lower, &["vuốt trái", "vuot trai", "swipe left"]) {
+        return Some(DeviceIntent::SwipeDirection(SwipeDir::Left));
+    }
+    if matches_any(&lower, &["vuốt phải", "vuot phai", "swipe right"]) {
+        return Some(DeviceIntent::SwipeDirection(SwipeDir::Right));
+    }
+
+    // 4. Navigation / Keys
+    if matches_any(&lower, &["quay lại", "quay lai", "press back", "back"]) {
+        return Some(DeviceIntent::PressKey(4));
+    }
+    if matches_any(
+        &lower,
+        &[
+            "về màn hình chính",
+            "ve man hinh chinh",
+            "màn hình chính",
+            "press home",
+            "home",
+        ],
+    ) {
+        return Some(DeviceIntent::PressKey(3));
+    }
+    if matches_any(&lower, &["nhấn enter", "bấm enter", "press enter"]) {
+        return Some(DeviceIntent::PressKey(66));
+    }
+    if let Some(k) = strip_prefix_ci(
+        trimmed,
+        &["nhấn phím ", "bấm phím ", "press key ", "key "],
+    ) {
+        let kc = match k.trim().to_ascii_lowercase().as_str() {
+            "home" => 3,
+            "back" => 4,
+            "enter" => 66,
+            "power" => 26,
+            "vol_up" | "volume_up" => 24,
+            "vol_down" | "volume_down" => 25,
+            other => other.parse::<i32>().ok()?,
+        };
+        return Some(DeviceIntent::PressKey(kc));
+    }
+
+    // 5. Launch app
+    if let Some(app) = strip_prefix_ci(
+        trimmed,
+        &[
+            "mở ứng dụng ",
+            "mo ung dung ",
+            "mở app ",
+            "mo app ",
+            "khởi chạy ",
+            "khoi chay ",
+            "mở ",
+            "mo ",
+            "open app ",
+            "launch app ",
+            "open ",
+            "launch ",
+        ],
+    ) {
+        let pkg = resolve_package_alias(&unquote(app));
+        if !pkg.is_empty() {
+            return Some(DeviceIntent::LaunchApp(pkg));
+        }
+    }
+
+    // 6. Tap / Click
+    if let Some(target) = strip_prefix_ci(
+        trimmed,
+        &[
+            "chạm vào nút ",
+            "chạm vào ",
+            "cham vao ",
+            "bấm vào nút ",
+            "bấm vào ",
+            "bam vao ",
+            "nhấn vào nút ",
+            "nhấn vào ",
+            "nhan vao ",
+            "chạm ",
+            "cham ",
+            "bấm ",
+            "bam ",
+            "nhấn nút ",
+            "nhấn ",
+            "nhan ",
+            "tap on ",
+            "click on ",
+            "press button ",
+            "tap ",
+            "click ",
+        ],
+    ) {
+        let clean = unquote(target);
+        if let Some((x, y)) = parse_coords(&clean) {
+            return Some(DeviceIntent::TapCoords(x, y));
+        }
+        if !clean.is_empty() {
+            return Some(DeviceIntent::TapLabel(clean));
+        }
+    }
+
+    // 7. Type text
+    if let Some(text) = strip_prefix_ci(
+        trimmed,
+        &[
+            "nhập văn bản ",
+            "nhập chữ ",
+            "nhập ",
+            "nhap ",
+            "gõ ",
+            "go ",
+            "type text ",
+            "input text ",
+            "enter text ",
+            "type ",
+            "input ",
+        ],
+    ) {
+        let clean = unquote(text);
+        if !clean.is_empty() {
+            return Some(DeviceIntent::TypeText(clean));
+        }
+    }
+
+    None
+}
+
+fn matches_any(lower: &str, patterns: &[&str]) -> bool {
+    patterns.iter().any(|p| lower == *p || lower.contains(p))
+}
+
+fn strip_prefix_ci<'a>(text: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    let lower = text.to_lowercase();
+    for &prefix in prefixes {
+        if lower.starts_with(prefix) {
+            let char_count = prefix.chars().count();
+            let mut byte_idx = 0_usize;
+            for ch in text.chars().take(char_count) {
+                byte_idx += ch.len_utf8();
+            }
+            let rest = text[byte_idx..].trim();
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
+fn unquote(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        return s[1..s.len() - 1].to_owned();
+    }
+    s.to_owned()
+}
+
+fn parse_coords(raw: &str) -> Option<(i32, i32)> {
+    let cleaned = raw.trim().trim_start_matches('(').trim_end_matches(')');
+    let parts: Vec<&str> = cleaned
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() == 2
+        && let (Ok(x), Ok(y)) = (parts[0].parse::<i32>(), parts[1].parse::<i32>())
+    {
+        return Some((x, y));
+    }
+    None
+}
+
+fn resolve_package_alias(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('.') {
+        return trimmed.to_owned();
+    }
+    match trimmed.to_lowercase().as_str() {
+        "settings" | "cài đặt" | "cai dat" => "com.android.settings".to_owned(),
+        "chrome" => "com.android.chrome".to_owned(),
+        "youtube" => "com.google.android.youtube".to_owned(),
+        "messages" | "tin nhắn" | "tin nhan" => "com.google.android.apps.messaging".to_owned(),
+        "camera" | "máy ảnh" | "may anh" => "com.android.camera2".to_owned(),
+        other => other.to_owned(),
+    }
+}

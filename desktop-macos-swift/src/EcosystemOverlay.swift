@@ -319,8 +319,8 @@ final class EcosystemOverlayManager {
         let timeout: TimeInterval = (!notif.otp.isEmpty || notif.canReply) ? 12.0 : 8.5
         let item = ActiveBannerItem(id: "notif-\(UUID().uuidString)", notifKey: notif.notifKey, timeout: timeout)
 
-        // App icon (48x48 PNG or SF Symbol fallback)
-        let iconView = makeIconImageView(pngData: notif.iconPng, sfSymbol: "bell.badge.fill", tint: .controlAccentColor, size: 38, cornerRadius: 9)
+        // App icon (48x48 PNG or vector SVG fallback)
+        let iconView = makeIconImageView(pngData: notif.iconPng, svgIcon: "bell", tint: .controlAccentColor, size: 38, cornerRadius: 9)
 
         // Header: [Device] AppName + Close button
         let devLabel = notif.fromName.isEmpty ? "Android" : notif.fromName
@@ -467,7 +467,7 @@ final class EcosystemOverlayManager {
         let previewImg = NSImage(contentsOf: fileURL)
         let iconView = makePreviewImageView(
             image: previewImg,
-            sfSymbol: "arrow.down.doc.fill",
+            svgIcon: "download",
             tint: .systemGreen,
             size: 50,
             cornerRadius: 10
@@ -562,7 +562,7 @@ final class EcosystemOverlayManager {
         let img = NSImage(data: pngData)
         let iconView = makePreviewImageView(
             image: img,
-            sfSymbol: "photo.on.rectangle.angled",
+            svgIcon: "image",
             tint: .systemBlue,
             size: 46,
             cornerRadius: 10
@@ -641,7 +641,7 @@ final class EcosystemOverlayManager {
         let item = ActiveBannerItem(id: "url-\(UUID().uuidString)", notifKey: nil, timeout: 10.0)
         let iconView = makePreviewImageView(
             image: nil,
-            sfSymbol: "safari.fill",
+            svgIcon: "compass",
             tint: .systemBlue,
             size: 40,
             cornerRadius: 10
@@ -795,12 +795,12 @@ final class EcosystemOverlayManager {
 
     // MARK: - View Helpers
 
-    private func makeIconImageView(pngData: Data?, sfSymbol: String, tint: NSColor, size: CGFloat, cornerRadius: CGFloat) -> NSView {
+    private func makeIconImageView(pngData: Data?, svgIcon: String, tint: NSColor, size: CGFloat, cornerRadius: CGFloat) -> NSView {
         let img: NSImage? = pngData.flatMap { NSImage(data: $0) }
-        return makePreviewImageView(image: img, sfSymbol: sfSymbol, tint: tint, size: size, cornerRadius: cornerRadius)
+        return makePreviewImageView(image: img, svgIcon: svgIcon, tint: tint, size: size, cornerRadius: cornerRadius)
     }
 
-    private func makePreviewImageView(image: NSImage?, sfSymbol: String, tint: NSColor, size: CGFloat, cornerRadius: CGFloat) -> NSView {
+    private func makePreviewImageView(image: NSImage?, svgIcon: String, tint: NSColor, size: CGFloat, cornerRadius: CGFloat) -> NSView {
         let box = NSView()
         box.wantsLayer = true
         box.layer?.cornerRadius = cornerRadius
@@ -818,9 +818,7 @@ final class EcosystemOverlayManager {
             iv.imageScaling = .scaleProportionallyUpOrDown
             box.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.3).cgColor
         } else {
-            iv.image = NSImage(systemSymbolName: sfSymbol, accessibilityDescription: nil)
-            iv.contentTintColor = tint
-            iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: size * 0.48, weight: .medium)
+            iv.image = SvgIcons.image(svgIcon, size: size * 0.52, tint: tint)
             box.layer?.backgroundColor = tint.withAlphaComponent(0.14).cgColor
         }
 
@@ -838,9 +836,7 @@ final class EcosystemOverlayManager {
         let btn = NSButton()
         btn.bezelStyle = .recessed
         btn.isBordered = false
-        btn.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Đóng")
-        btn.contentTintColor = .tertiaryLabelColor
-        btn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
+        btn.image = SvgIcons.image("x", size: 13.5, tint: .tertiaryLabelColor)
         btn.target = target
         btn.action = action
         btn.toolTip = "Đóng (Đồng bộ 2 chiều)"

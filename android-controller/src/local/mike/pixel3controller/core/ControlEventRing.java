@@ -43,6 +43,13 @@ public final class ControlEventRing {
     public static final int CMD_COMMIT_TEXT = 30;
     public static final int CMD_WAKE_UNLOCK = 31;
     public static final int CMD_TYPE_SECRET = 32;
+    public static final int CMD_SET_BITRATE = 33;
+    public static final int CMD_SET_VIDEO_CODEC = 34;
+    public static final int CMD_SET_VIRTUAL_DISPLAY = 35;
+    public static final int CMD_SET_CAMERA_STREAM = 36;
+    public static final int CMD_GAMEPAD_EVENT = 37;
+    public static final int CMD_SET_THERMAL_POLICY = 38;
+    public static final int CMD_SET_RELAY_TARGET = 39;
 
     public static final class Event {
         public int seq;
@@ -182,7 +189,8 @@ public final class ControlEventRing {
                 || cmd == CMD_LAUNCH_PACKAGE
                 || cmd == CMD_DISMISS_NOTIF
                 || cmd == CMD_COMMIT_TEXT
-                || cmd == CMD_TYPE_SECRET;
+                || cmd == CMD_TYPE_SECRET
+                || cmd == CMD_SET_VIRTUAL_DISPLAY;
     }
 
     public static int serialize(List<Event> events, byte[][] txBufRef) {

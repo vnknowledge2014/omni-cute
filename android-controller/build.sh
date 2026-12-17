@@ -14,7 +14,9 @@ rm -rf build
 mkdir -p build/test build/classes build/dex build/gen assets
 
 if [ -f "$REPO_ROOT/android-server/build/udp-mirror-server.jar" ]; then
-  cp "$REPO_ROOT/android-server/build/udp-mirror-server.jar" assets/udp-mirror-server.jar
+  if [ ! -f assets/udp-mirror-server.jar ] || ! cmp -s "$REPO_ROOT/android-server/build/udp-mirror-server.jar" assets/udp-mirror-server.jar; then
+    cp "$REPO_ROOT/android-server/build/udp-mirror-server.jar" assets/udp-mirror-server.jar
+  fi
 elif [ ! -f "$SERVER_JAR" ] && [ -f "$REPO_ROOT/desktop-rust/assets/udp-mirror-server.jar" ]; then
   cp "$REPO_ROOT/desktop-rust/assets/udp-mirror-server.jar" assets/udp-mirror-server.jar
 fi

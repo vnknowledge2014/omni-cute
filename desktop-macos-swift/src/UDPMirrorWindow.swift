@@ -3,6 +3,7 @@ import AVFoundation
 import CoreMedia
 import Darwin
 import Foundation
+import GameController
 import QuartzCore
 
 // MARK: - Protocol Constants
@@ -60,6 +61,7 @@ private func isVarLenTextCommand(_ cmd: UInt32) -> Bool {
         || cmd == cmdDismissNotif
         || cmd == cmdCommitText
         || cmd == cmdTypeSecret
+        || cmd == cmdSetVirtualDisplay
 }
 
 // MARK: - Video-Rect Coordinate Mapping + Rotation + Check
@@ -232,7 +234,7 @@ final class VideoReassemblySlot {
     var chunkLens: [UInt16] = [UInt16](repeating: 0, count: initialMaxChunks)
     var chunkPresent: [UInt8] = [UInt8](repeating: 0, count: initialMaxChunks)
 
-    var fecBuf: [UInt8] = [UInt8](repeating: 0, count: 4 * maxChunkSize)
+    var fecBuf: [UInt8] = [UInt8](repeating: 0, count: 4 * maxRsFecPayloadSize)
     var fecRawLens: [UInt16] = [UInt16](repeating: 0, count: 4)
     var fecLenXors: [UInt16] = [UInt16](repeating: 0, count: 4)
     var fecPresentMask: UInt8 = 0
@@ -345,6 +347,15 @@ final class VideoReassemblySlot {
         }
     }
 
+    func canFinishViaFec() -> Bool {
+        let missingTotal = dataCount - dataReceivedCount
+        if missingTotal <= 0 { return true }
+        if (flags & flagRsFec) != 0 && dataCount <= ReedSolomonGF256.maxDataShards {
+            return missingTotal <= fecCount
+        }
+        return canFinishViaXorFec()
+    }
+
     func canFinishViaXorFec() -> Bool {
         let missingTotal = dataCount - dataReceivedCount
         if missingTotal <= 0 { return true }
@@ -387,9 +398,9 @@ final class VideoReassemblySlot {
     }
 
     func storeFecChunk(groupIdx: Int, lenXor: Int, from packetBuf: [UInt8], offset: Int, length: Int) {
-        guard groupIdx >= 0, groupIdx < fecCount, length > 0, length <= maxChunkSize else { return }
+        guard groupIdx >= 0, groupIdx < fecCount, length > 0, length <= maxRsFecPayloadSize else { return }
         guard offset >= 0, offset + length <= packetBuf.count else { return }
-        let dstOff = groupIdx * maxChunkSize
+        let dstOff = groupIdx * maxRsFecPayloadSize
         fecBuf.withUnsafeMutableBufferPointer { dstRaw in
             packetBuf.withUnsafeBufferPointer { srcRaw in
                 guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
@@ -405,6 +416,25 @@ final class VideoReassemblySlot {
         guard dataCount > 0 else { return (false, false) }
         if dataReceivedCount == dataCount {
             return (true, false)
+        }
+
+        if (flags & flagRsFec) != 0 && dataCount <= ReedSolomonGF256.maxDataShards {
+            if let recovered = ReedSolomonGF256.decodeSlotInPlace(
+                dataCount: dataCount,
+                fecCount: fecCount,
+                maxChunkSize: maxChunkSize,
+                maxFecPayload: maxRsFecPayloadSize,
+                dataBuf: &dataBuf,
+                chunkLens: &chunkLens,
+                chunkPresent: &chunkPresent,
+                fecBuf: fecBuf,
+                fecRawLens: fecRawLens,
+                fecPresentMask: fecPresentMask
+            ) {
+                dataReceivedCount += recovered
+                return (true, recovered > 0)
+            }
+            return (false, false)
         }
 
         let groups = max(1, min(4, fecCount))
@@ -467,7 +497,7 @@ final class VideoReassemblySlot {
             if missingIdx < 0 { continue }
 
             let dstOff = missingIdx * maxChunkSize
-            let fecOff = g * maxChunkSize
+            let fecOff = g * maxRsFecPayloadSize
             let fecCopyCap = min(recoveredLen, Int(fecRawLens[g]))
 
             dataBuf.withUnsafeMutableBufferPointer { dstRaw in
@@ -765,7 +795,7 @@ private func copyByteRange(_ buf: [UInt8], start: Int, len: Int, into dst: inout
     }
 }
 
-// MARK: - Video Receivers (Shared H.264 Annex-B -> AVCC + UDP/Stream)
+// MARK: - Video Receivers (Shared H.264/HEVC Annex-B -> AVCC/HVCC + UDP/Stream)
 
 struct UDPTelemetry: Sendable {
     let fps: Int
@@ -778,6 +808,36 @@ struct UDPTelemetry: Sendable {
     let videoWidth: Int
     let videoHeight: Int
     let jitterMs: Int
+    let activeCodec: VideoCodec
+    let isCameraStream: Bool
+
+    init(
+        fps: Int,
+        mbps: Double,
+        fecRecovered: UInt64,
+        nackRecovered: UInt64,
+        droppedFrames: UInt64,
+        corruptGaps: UInt64,
+        deliveredFrames: UInt64,
+        videoWidth: Int,
+        videoHeight: Int,
+        jitterMs: Int,
+        activeCodec: VideoCodec = .h264,
+        isCameraStream: Bool = false
+    ) {
+        self.fps = fps
+        self.mbps = mbps
+        self.fecRecovered = fecRecovered
+        self.nackRecovered = nackRecovered
+        self.droppedFrames = droppedFrames
+        self.corruptGaps = corruptGaps
+        self.deliveredFrames = deliveredFrames
+        self.videoWidth = videoWidth
+        self.videoHeight = videoHeight
+        self.jitterMs = jitterMs
+        self.activeCodec = activeCodec
+        self.isCameraStream = isCameraStream
+    }
 }
 
 protocol VideoReceiverProtocol: AnyObject {
@@ -790,9 +850,11 @@ protocol VideoReceiverProtocol: AnyObject {
 }
 
 final class H264SampleAssembler {
+    private var cachedVPS: [UInt8] = []
     private var cachedSPS: [UInt8] = []
     private var cachedPPS: [UInt8] = []
     private var formatDesc: CMVideoFormatDescription?
+    private(set) var activeCodec: VideoCodec = .h264
     var hasSyncedFirstIDR = false
     private var lastPTS: CMTime = .invalid
     private var lastPLIRequestNs: UInt64 = 0
@@ -811,6 +873,7 @@ final class H264SampleAssembler {
 
     var onSampleBuffer: ((CMSampleBuffer, Int, Int) -> Void)?
     var onRequestIDR: (() -> Void)?
+    var onCodecChanged: ((VideoCodec) -> Void)?
 
     func invalidateSync() {
         hasSyncedFirstIDR = false
@@ -823,8 +886,35 @@ final class H264SampleAssembler {
         }
     }
 
+    private func resetDecoderStateForCodec(_ newCodec: VideoCodec) {
+        activeCodec = newCodec
+        cachedVPS.removeAll(keepingCapacity: true)
+        cachedSPS.removeAll(keepingCapacity: true)
+        cachedPPS.removeAll(keepingCapacity: true)
+        formatDesc = nil
+        hasSyncedFirstIDR = false
+        onCodecChanged?(newCodec)
+    }
+
     @discardableResult
-    func processAnnexBFrame(_ frameBuf: [UInt8], length: Int, vidW: Int, vidH: Int, isKeyHint: Bool) -> Bool {
+    func processAnnexBFrame(
+        _ frameBuf: [UInt8],
+        length: Int,
+        vidW: Int,
+        vidH: Int,
+        isKeyHint: Bool,
+        codec: VideoCodec = .h264
+    ) -> Bool {
+        let effectiveCodec: VideoCodec = (codec == .auto) ? .h264 : codec
+        if effectiveCodec != activeCodec {
+            resetDecoderStateForCodec(effectiveCodec)
+        }
+
+        if effectiveCodec == .av1 {
+            requestIDRLimited(nowNs: DispatchTime.now().uptimeNanoseconds)
+            return false
+        }
+
         parseAnnexBNALURanges(frameBuf, count: length, into: &naluRanges)
         guard !naluRanges.isEmpty else { return false }
 
@@ -832,49 +922,109 @@ final class H264SampleAssembler {
         sliceNaluRanges.removeAll(keepingCapacity: true)
         var containsIDR = isKeyHint
 
-        for range in naluRanges where range.length > 0 {
-            let naluType = frameBuf[range.start] & 0x1F
-            if naluType == 7 { // SPS
-                if !byteRangeEqualsArray(frameBuf, start: range.start, len: range.length, to: cachedSPS) {
-                    copyByteRange(frameBuf, start: range.start, len: range.length, into: &cachedSPS)
-                    newParamSets = true
-                }
-            } else if naluType == 8 { // PPS
-                if !byteRangeEqualsArray(frameBuf, start: range.start, len: range.length, to: cachedPPS) {
-                    copyByteRange(frameBuf, start: range.start, len: range.length, into: &cachedPPS)
-                    newParamSets = true
-                }
-            } else {
-                if naluType == 5 { containsIDR = true }
-                sliceNaluRanges.append(range)
-            }
-        }
-
-        if (newParamSets || formatDesc == nil), !cachedSPS.isEmpty, !cachedPPS.isEmpty {
-            var newDesc: CMVideoFormatDescription?
-            let spsCount = cachedSPS.count
-            let ppsCount = cachedPPS.count
-            let st = cachedSPS.withUnsafeBufferPointer { spsRaw in
-                cachedPPS.withUnsafeBufferPointer { ppsRaw -> OSStatus in
-                    guard let spsPtr = spsRaw.baseAddress, let ppsPtr = ppsRaw.baseAddress else {
-                        return kCMFormatDescriptionError_InvalidParameter
+        if effectiveCodec == .hevc {
+            for range in naluRanges where range.length > 0 {
+                let naluType = (frameBuf[range.start] >> 1) & 0x3F
+                if naluType == 32 { // VPS
+                    if !byteRangeEqualsArray(frameBuf, start: range.start, len: range.length, to: cachedVPS) {
+                        copyByteRange(frameBuf, start: range.start, len: range.length, into: &cachedVPS)
+                        newParamSets = true
                     }
-                    var ptrs: [UnsafePointer<UInt8>] = [spsPtr, ppsPtr]
-                    var sizes: [Int] = [spsCount, ppsCount]
-                    return CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                        allocator: kCFAllocatorDefault,
-                        parameterSetCount: 2,
-                        parameterSetPointers: &ptrs,
-                        parameterSetSizes: &sizes,
-                        nalUnitHeaderLength: 4,
-                        formatDescriptionOut: &newDesc
-                    )
+                } else if naluType == 33 { // SPS
+                    if !byteRangeEqualsArray(frameBuf, start: range.start, len: range.length, to: cachedSPS) {
+                        copyByteRange(frameBuf, start: range.start, len: range.length, into: &cachedSPS)
+                        newParamSets = true
+                    }
+                } else if naluType == 34 { // PPS
+                    if !byteRangeEqualsArray(frameBuf, start: range.start, len: range.length, to: cachedPPS) {
+                        copyByteRange(frameBuf, start: range.start, len: range.length, into: &cachedPPS)
+                        newParamSets = true
+                    }
+                } else {
+                    if naluType >= 16 && naluType <= 21 { containsIDR = true }
+                    sliceNaluRanges.append(range)
                 }
             }
-            if st == noErr, let desc = newDesc {
-                formatDesc = desc
-                if newParamSets {
-                    hasSyncedFirstIDR = false
+
+            if (newParamSets || formatDesc == nil), !cachedVPS.isEmpty, !cachedSPS.isEmpty, !cachedPPS.isEmpty {
+                var newDesc: CMVideoFormatDescription?
+                let vpsCount = cachedVPS.count
+                let spsCount = cachedSPS.count
+                let ppsCount = cachedPPS.count
+                let st = cachedVPS.withUnsafeBufferPointer { vpsRaw in
+                    cachedSPS.withUnsafeBufferPointer { spsRaw in
+                        cachedPPS.withUnsafeBufferPointer { ppsRaw -> OSStatus in
+                            guard let vpsPtr = vpsRaw.baseAddress,
+                                  let spsPtr = spsRaw.baseAddress,
+                                  let ppsPtr = ppsRaw.baseAddress else {
+                                return kCMFormatDescriptionError_InvalidParameter
+                            }
+                            var ptrs: [UnsafePointer<UInt8>] = [vpsPtr, spsPtr, ppsPtr]
+                            var sizes: [Int] = [vpsCount, spsCount, ppsCount]
+                            return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                                allocator: kCFAllocatorDefault,
+                                parameterSetCount: 3,
+                                parameterSetPointers: &ptrs,
+                                parameterSetSizes: &sizes,
+                                nalUnitHeaderLength: 4,
+                                extensions: nil,
+                                formatDescriptionOut: &newDesc
+                            )
+                        }
+                    }
+                }
+                if st == noErr, let desc = newDesc {
+                    formatDesc = desc
+                    if newParamSets {
+                        hasSyncedFirstIDR = false
+                    }
+                }
+            }
+        } else {
+            for range in naluRanges where range.length > 0 {
+                let naluType = frameBuf[range.start] & 0x1F
+                if naluType == 7 { // SPS
+                    if !byteRangeEqualsArray(frameBuf, start: range.start, len: range.length, to: cachedSPS) {
+                        copyByteRange(frameBuf, start: range.start, len: range.length, into: &cachedSPS)
+                        newParamSets = true
+                    }
+                } else if naluType == 8 { // PPS
+                    if !byteRangeEqualsArray(frameBuf, start: range.start, len: range.length, to: cachedPPS) {
+                        copyByteRange(frameBuf, start: range.start, len: range.length, into: &cachedPPS)
+                        newParamSets = true
+                    }
+                } else {
+                    if naluType == 5 { containsIDR = true }
+                    sliceNaluRanges.append(range)
+                }
+            }
+
+            if (newParamSets || formatDesc == nil), !cachedSPS.isEmpty, !cachedPPS.isEmpty {
+                var newDesc: CMVideoFormatDescription?
+                let spsCount = cachedSPS.count
+                let ppsCount = cachedPPS.count
+                let st = cachedSPS.withUnsafeBufferPointer { spsRaw in
+                    cachedPPS.withUnsafeBufferPointer { ppsRaw -> OSStatus in
+                        guard let spsPtr = spsRaw.baseAddress, let ppsPtr = ppsRaw.baseAddress else {
+                            return kCMFormatDescriptionError_InvalidParameter
+                        }
+                        var ptrs: [UnsafePointer<UInt8>] = [spsPtr, ppsPtr]
+                        var sizes: [Int] = [spsCount, ppsCount]
+                        return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                            allocator: kCFAllocatorDefault,
+                            parameterSetCount: 2,
+                            parameterSetPointers: &ptrs,
+                            parameterSetSizes: &sizes,
+                            nalUnitHeaderLength: 4,
+                            formatDescriptionOut: &newDesc
+                        )
+                    }
+                }
+                if st == noErr, let desc = newDesc {
+                    formatDesc = desc
+                    if newParamSets {
+                        hasSyncedFirstIDR = false
+                    }
                 }
             }
         }
@@ -1026,6 +1176,11 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
     private var lastFrameIntervalNs: UInt64 = 0
     private var ewmaJitterNs: Double = 0.0
     private var lastSourceRot: Int = -1
+    private var currentCodec: VideoCodec = .h264
+    private var currentCameraStream: Bool = false
+
+    var fecRecoveredTotal: UInt64 { fecTotal }
+    var deliveredTotalCount: UInt64 { deliveredTotal }
 
     var onSampleBuffer: ((CMSampleBuffer, Int, Int) -> Void)? {
         didSet { assembler.onSampleBuffer = onSampleBuffer }
@@ -1037,6 +1192,10 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
     var onNackIDR: ((_ frameSeq: UInt32, _ baseFragIdx: UInt32, _ missingMask32: UInt32) -> Void)?
     var onStatusReport: ((_ lossPermille: Int, _ fecPermille: Int, _ jitterMs: Int, _ nackDelta: Int) -> Void)?
     var onRotationChanged: ((Int) -> Void)?
+    var onCodecChanged: ((VideoCodec) -> Void)? {
+        didSet { assembler.onCodecChanged = onCodecChanged }
+    }
+    var onCameraStreamChanged: ((Bool) -> Void)?
 
     init?(bindSocket: Bool = true, port: UInt16 = 0) {
         if !bindSocket {
@@ -1048,6 +1207,7 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
 
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
+        DscpSocketHelper.applyVideoQoS(fd: fd)
 
         var yes: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
@@ -1277,12 +1437,14 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
 
         recordFrameArrivalJitter(frameSeq: frameSeq, nowNs: nowNs)
 
+        let preservedMask: UInt8 = flagConfig | flagKeyFrame | flagCodecHevc | flagCodecAv1 | flagRsFec | flagCameraStream
+
         if slot.state == .empty {
             slot.begin(
                 frameSeq: frameSeq,
                 dataCount: dataCount,
                 fecCount: fecCount,
-                flags: flags & (flagConfig | flagKeyFrame),
+                flags: flags & preservedMask,
                 videoWidth: vidW,
                 videoHeight: vidH,
                 createdAt: nowNs
@@ -1298,7 +1460,7 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
                     frameSeq: frameSeq,
                     dataCount: dataCount,
                     fecCount: fecCount,
-                    flags: flags & (flagConfig | flagKeyFrame),
+                    flags: flags & preservedMask,
                     videoWidth: vidW,
                     videoHeight: vidH,
                     createdAt: nowNs
@@ -1308,7 +1470,7 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
                 return
             }
         } else {
-            slot.flags |= (flags & (flagConfig | flagKeyFrame))
+            slot.flags |= (flags & preservedMask)
             if vidW > 0 && vidH > 0 {
                 slot.videoWidth = vidW
                 slot.videoHeight = vidH
@@ -1320,13 +1482,16 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
         let isRetransmit = (flags & flagRetransmit) != 0
         if isFecPacket {
             let groupIdx = fragIdx - dataCount
-            if groupIdx >= 0 && groupIdx < slot.fecCount && bodyAvailable > 0 {
+            let isRs = (flags & flagRsFec) != 0
+            let maxAllowed = isRs ? maxRsFecPayloadSize : maxChunkSize
+            let fecLen = (isRs && payloadLen > 0) ? min(payloadLen, min(bodyAvailable, maxAllowed)) : min(bodyAvailable, maxAllowed)
+            if groupIdx >= 0 && groupIdx < slot.fecCount && fecLen > 0 {
                 slot.storeFecChunk(
                     groupIdx: groupIdx,
                     lenXor: payloadLen,
                     from: packetBuf,
                     offset: headerSize,
-                    length: min(bodyAvailable, maxChunkSize)
+                    length: fecLen
                 )
             }
         } else if fragIdx >= 0 && fragIdx < dataCount {
@@ -1352,7 +1517,8 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
                 nackRecoveredTotal += 1
             }
 
-            let isKey = (slot.flags & flagKeyFrame) != 0
+            let frameFlags = slot.flags
+            let isKey = (frameFlags & flagKeyFrame) != 0
             let isStrictlyNext = (lastDeliveredSeq == 0) || (frameSeq == lastDeliveredSeq &+ 1)
 
             if isKey || isStrictlyNext {
@@ -1373,7 +1539,7 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
                     }
                 }
 
-                deliverAssembledFrame(totalLen: totalLen, vidW: frameW, vidH: frameH, isKeyHint: isKey)
+                deliverAssembledFrame(totalLen: totalLen, vidW: frameW, vidH: frameH, flags: frameFlags)
                 lastDeliveredSeq = frameSeq
                 drainConsecutiveReadyFrames()
             } else {
@@ -1390,9 +1556,9 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
             let triggerOnFecOrLast: Bool
             if isFecPacket {
                 let isLastFec = (fragIdx == dataCount + slot.fecCount - 1)
-                triggerOnFecOrLast = isLastFec || !slot.canFinishViaXorFec()
+                triggerOnFecOrLast = isLastFec || !slot.canFinishViaFec()
             } else if fragIdx == dataCount - 1 {
-                triggerOnFecOrLast = !slot.canFinishViaXorFec()
+                triggerOnFecOrLast = !slot.canFinishViaFec()
             } else {
                 triggerOnFecOrLast = false
             }
@@ -1416,13 +1582,23 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
         onNackIDR?(slot.frameSeq, info.baseFragIdx, info.mask)
     }
 
-    private func deliverAssembledFrame(totalLen: Int, vidW: Int, vidH: Int, isKeyHint: Bool) {
+    private func deliverAssembledFrame(totalLen: Int, vidW: Int, vidH: Int, flags: UInt8) {
         guard totalLen > 0 else { return }
         if vidW > 0 && vidH > 0 {
             lastVidW = vidW
             lastVidH = vidH
         }
-        if assembler.processAnnexBFrame(frameScratch, length: totalLen, vidW: vidW, vidH: vidH, isKeyHint: isKeyHint) {
+        let isKeyHint = (flags & flagKeyFrame) != 0
+        let codec = VideoCodec.fromPacketFlags(flags)
+        let isCamera = (flags & flagCameraStream) != 0
+        if codec != currentCodec {
+            currentCodec = codec
+        }
+        if isCamera != currentCameraStream {
+            currentCameraStream = isCamera
+            onCameraStreamChanged?(isCamera)
+        }
+        if assembler.processAnnexBFrame(frameScratch, length: totalLen, vidW: vidW, vidH: vidH, isKeyHint: isKeyHint, codec: codec) {
             framesInWindow += 1
             deliveredTotal += 1
             deliveredInStatusWin += 1
@@ -1437,11 +1613,11 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
                 break
             }
             let totalLen = nextSlot.copyAssembledBytes(into: &frameScratch)
-            let isKey = (nextSlot.flags & flagKeyFrame) != 0
+            let frameFlags = nextSlot.flags
             let frameW = nextSlot.videoWidth
             let frameH = nextSlot.videoHeight
             nextSlot.reset()
-            deliverAssembledFrame(totalLen: totalLen, vidW: frameW, vidH: frameH, isKeyHint: isKey)
+            deliverAssembledFrame(totalLen: totalLen, vidW: frameW, vidH: frameH, flags: frameFlags)
             lastDeliveredSeq = nextSeq
         }
     }
@@ -1534,7 +1710,9 @@ final class UDPVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
             deliveredFrames: deliveredTotal,
             videoWidth: lastVidW,
             videoHeight: lastVidH,
-            jitterMs: jitterMs
+            jitterMs: jitterMs,
+            activeCodec: currentCodec,
+            isCameraStream: currentCameraStream
         )
         onTelemetry?(telem)
     }
@@ -1603,6 +1781,8 @@ final class StreamVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
     private var lastVidW = 0
     private var lastVidH = 0
     private var lastSrcRot = -1
+    private var currentCodec: VideoCodec = .h264
+    private var currentCameraStream: Bool = false
 
     var onSampleBuffer: ((CMSampleBuffer, Int, Int) -> Void)? {
         didSet { assembler.onSampleBuffer = onSampleBuffer }
@@ -1612,6 +1792,10 @@ final class StreamVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
     }
     var onTelemetry: ((UDPTelemetry) -> Void)?
     var onRotationChanged: ((Int) -> Void)?
+    var onCodecChanged: ((VideoCodec) -> Void)? {
+        didSet { assembler.onCodecChanged = onCodecChanged }
+    }
+    var onCameraStreamChanged: ((Bool) -> Void)?
 
     init(port: UInt16) {
         self.port = port
@@ -1756,7 +1940,16 @@ final class StreamVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
                 }
 
                 let isKey = (vHdr.flags & flagKeyFrame) != 0
-                if assembler.processAnnexBFrame(frameScratch, length: payloadLen, vidW: vHdr.vidW, vidH: vHdr.vidH, isKeyHint: isKey) {
+                let codec = VideoCodec.fromPacketFlags(vHdr.flags)
+                let isCam = (vHdr.flags & flagCameraStream) != 0
+                if codec != currentCodec {
+                    currentCodec = codec
+                }
+                if isCam != currentCameraStream {
+                    currentCameraStream = isCam
+                    onCameraStreamChanged?(isCam)
+                }
+                if assembler.processAnnexBFrame(frameScratch, length: payloadLen, vidW: vHdr.vidW, vidH: vHdr.vidH, isKeyHint: isKey, codec: codec) {
                     framesInWindow += 1
                     deliveredTotal += 1
                 }
@@ -1780,7 +1973,9 @@ final class StreamVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
                         deliveredFrames: deliveredTotal,
                         videoWidth: lastVidW,
                         videoHeight: lastVidH,
-                        jitterMs: 0
+                        jitterMs: 0,
+                        activeCodec: currentCodec,
+                        isCameraStream: currentCameraStream
                     ))
                 }
             }
@@ -2249,6 +2444,69 @@ func runProtocolV6Check() -> Bool {
     return true
 }
 
+func runProtocolV7Check() -> Bool {
+    // 1. HEVC (H.265) Annex-B -> HVCC CMSampleBuffer & dynamic codec switch H.264 <-> HEVC
+    let vps: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96, 0x15, 0xC0, 0x90]
+    let hevcSps: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96, 0xA0, 0x02, 0x80, 0x80, 0x2D, 0x16, 0x20, 0x57, 0xB9, 0x16, 0x54, 0x40]
+    let hevcPps: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC0, 0x2C, 0xBC, 0x14, 0xC9]
+    let hevcIdr: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x08, 0x11, 0x22, 0x33]
+    let hevcTrailP: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xD0, 0x11, 0x22]
+
+    let h264Sps: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x80, 0x0A, 0xDA, 0x03, 0xA0, 0x3C, 0x68, 0x06, 0xD0, 0xA1, 0x35]
+    let h264Pps: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x06, 0xE2]
+    let h264Idr: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xA0]
+
+    let assembler = H264SampleAssembler()
+    var subTypes: [CMVideoCodecType] = []
+    var codecSwitches: [VideoCodec] = []
+    assembler.onSampleBuffer = { sb, _, _ in
+        if let desc = CMSampleBufferGetFormatDescription(sb) {
+            subTypes.append(CMFormatDescriptionGetMediaSubType(desc))
+        }
+    }
+    assembler.onCodecChanged = { c in
+        codecSwitches.append(c)
+    }
+
+    let h264Frame = h264Sps + h264Pps + h264Idr
+    guard assembler.processAnnexBFrame(h264Frame, length: h264Frame.count, vidW: 1280, vidH: 720, isKeyHint: true, codec: .h264),
+          subTypes.last == kCMVideoCodecType_H264 else {
+        fputs("ProtocolV7Check: initial H.264 decode failed\n", stderr)
+        return false
+    }
+
+    // Switching to HEVC P-frame without IDR must request IDR & reject until IRAP arrives
+    guard !assembler.processAnnexBFrame(vps + hevcSps + hevcPps + hevcTrailP, length: vps.count + hevcSps.count + hevcPps.count + hevcTrailP.count, vidW: 1280, vidH: 720, isKeyHint: false, codec: .hevc) else {
+        fputs("ProtocolV7Check: HEVC P-frame before IDR should be gated\n", stderr)
+        return false
+    }
+
+    let hevcFrame = vps + hevcSps + hevcPps + hevcIdr
+    guard assembler.processAnnexBFrame(hevcFrame, length: hevcFrame.count, vidW: 1280, vidH: 720, isKeyHint: true, codec: .hevc),
+          subTypes.last == kCMVideoCodecType_HEVC,
+          assembler.processAnnexBFrame(hevcTrailP, length: hevcTrailP.count, vidW: 1280, vidH: 720, isKeyHint: false, codec: .hevc),
+          subTypes.count == 3,
+          codecSwitches == [.hevc] else {
+        fputs("ProtocolV7Check: HEVC decode/switch failed subTypes=\(subTypes) switches=\(codecSwitches)\n", stderr)
+        return false
+    }
+
+    // 2. Backward-compatible MirrorPreferences decode for v7 fields
+    let v6Json = #"{"engine":"udp","turnScreenOff":true,"smoothMode":false,"alwaysOnTop":true,"enableAudio":true,"keepSystemAudioOnSource":false,"autoCopyOtp":true}"#
+    guard let v6Data = v6Json.data(using: .utf8),
+          let v7Dec = try? JSONDecoder().decode(MirrorPreferences.self, from: v6Data),
+          v7Dec.videoCodecMode == VideoCodec.auto.rawValue,
+          v7Dec.rsFecEnabled == true,
+          v7Dec.vrrIdleEnabled == true,
+          v7Dec.thermalCapTenthsC == 400,
+          v7Dec.gapSafetyProfile == GapSafetyProfile.standard.rawValue else {
+        fputs("ProtocolV7Check: v7 MirrorPreferences backward decode failed\n", stderr)
+        return false
+    }
+
+    return true
+}
+
 final class ADBControlClient: @unchecked Sendable {
     private let sockFD: Int32
     private let ringLock: UnsafeMutablePointer<os_unfair_lock>
@@ -2678,6 +2936,75 @@ final class ADBControlClient: @unchecked Sendable {
         let ap = UInt32(max(0, min(65535, audioPort)))
         let p3: UInt32 = vp | (ap << 16)
         sendPacket(cmd: cmdSetMulticast, p1: p1, p2: p2, p3: p3)
+    }
+
+    func sendSetVideoCodec(
+        codec: VideoCodec,
+        intraRefresh: Bool = true,
+        lowLatency: Bool = true,
+        idleZeroVrr: Bool,
+        thermalAbr: Bool,
+        rsFec: Bool
+    ) {
+        var mask: UInt32 = 0
+        if intraRefresh { mask |= codecFeatureIntraRefresh }
+        if lowLatency { mask |= codecFeatureLowLatency }
+        if idleZeroVrr { mask |= codecFeatureIdleZeroVrr }
+        if thermalAbr { mask |= codecFeatureThermalAbr }
+        if rsFec { mask |= codecFeatureRsFec }
+        sendPacket(cmd: cmdSetVideoCodec, p1: UInt32(codec.rawValue), p2: mask, p3: 0)
+    }
+
+    func sendSetVirtualDisplay(
+        active: Bool,
+        width: Int = 1080,
+        height: Int = 2160,
+        dpi: Int = 420,
+        packageName: String = ""
+    ) {
+        let pkgClean = packageName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload = active
+            ? "1|\(max(320, width))|\(max(320, height))|\(max(120, dpi))|\(pkgClean)"
+            : "0|0|0|0|"
+        sendTextPacket(cmd: cmdSetVirtualDisplay, text: payload)
+    }
+
+    func sendSetCameraStream(mode: VirtualCameraMode, width: Int = 1280, height: Int = 720, fps: Int = 30) {
+        let w = UInt32(max(0, min(65535, width)))
+        let h = UInt32(max(0, min(65535, height)))
+        let p2 = (w & 0xFFFF) | ((h & 0xFFFF) << 16)
+        sendPacket(cmd: cmdSetCameraStream, p1: UInt32(mode.rawValue), p2: p2, p3: UInt32(max(1, min(120, fps))))
+    }
+
+    func sendGamepadButton(down: Bool, androidKeyCode: Int32, flags: UInt32 = 0) {
+        sendPacket(
+            cmd: cmdGamepadEvent,
+            p1: down ? gamepadKindBtnDown : gamepadKindBtnUp,
+            p2: UInt32(bitPattern: androidKeyCode),
+            p3: flags
+        )
+    }
+
+    func sendGamepadAxes(lx: Int16, ly: Int16, rx: Int16, ry: Int16) {
+        let p2 = UInt32(bitPattern: (Int32(lx) << 16) | (Int32(ly) & 0xFFFF))
+        let p3 = UInt32(bitPattern: (Int32(rx) << 16) | (Int32(ry) & 0xFFFF))
+        sendPacket(cmd: cmdGamepadEvent, p1: gamepadKindAxes, p2: p2, p3: p3)
+    }
+
+    func sendGamepadTriggers(lt: UInt16, rt: UInt16, hatX: Int8, hatY: Int8) {
+        let p2 = (UInt32(lt) << 16) | UInt32(rt)
+        let p3 = UInt32(UInt8(bitPattern: hatX)) | (UInt32(UInt8(bitPattern: hatY)) << 8)
+        sendPacket(cmd: cmdGamepadEvent, p1: gamepadKindTriggers, p2: p2, p3: p3)
+    }
+
+    func sendSetThermalPolicy(maxTempTenthsC: Int, vrrIdleEnabled: Bool) {
+        let temp = UInt32(max(0, min(1000, maxTempTenthsC)))
+        let vrr: UInt32 = vrrIdleEnabled ? 1 : 0
+        sendPacket(cmd: cmdSetThermalPolicy, p1: temp, p2: vrr, p3: 0)
+    }
+
+    func sendSetRelayTarget(ipv4BE: UInt32, port: UInt16) {
+        sendPacket(cmd: cmdSetRelayTarget, p1: ipv4BE, p2: UInt32(port), p3: 0)
     }
 
     private func sendTextPacket(cmd: UInt32, text: String) {
@@ -3739,6 +4066,202 @@ private final class ChassisTrackingView: NSView {
     }
 }
 
+// MARK: - Gamepad Passthrough (Apple GameController -> CMD_GAMEPAD_EVENT 37)
+
+private final class GamepadBridge: @unchecked Sendable {
+    private struct Snapshot {
+        var buttons: [Int32: Bool] = [:]
+        var lx: Int16 = 0
+        var ly: Int16 = 0
+        var rx: Int16 = 0
+        var ry: Int16 = 0
+        var lt: UInt16 = 0
+        var rt: UInt16 = 0
+        var hatX: Int8 = 0
+        var hatY: Int8 = 0
+    }
+
+    private let lock = NSLock()
+    private var snapshots: [ObjectIdentifier: Snapshot] = [:]
+    private var observers: [NSObjectProtocol] = []
+    private var started = false
+
+    var isForwardingActive: (() -> Bool)?
+    var onButton: ((Bool, Int32) -> Void)?
+    var onAxes: ((Int16, Int16, Int16, Int16) -> Void)?
+    var onTriggers: ((UInt16, UInt16, Int8, Int8) -> Void)?
+    var onConnectedCountChanged: ((Int) -> Void)?
+
+    var connectedCount: Int {
+        GCController.controllers().count
+    }
+
+    func start() {
+        lock.lock()
+        if started {
+            lock.unlock()
+            return
+        }
+        started = true
+        lock.unlock()
+
+        let nc = NotificationCenter.default
+        let obs1 = nc.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] note in
+            if let ctrl = note.object as? GCController {
+                self?.attach(ctrl)
+            }
+            self?.notifyCount()
+        }
+        let obs2 = nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] note in
+            if let ctrl = note.object as? GCController {
+                self?.detach(ctrl)
+            }
+            self?.notifyCount()
+        }
+        lock.lock()
+        observers = [obs1, obs2]
+        lock.unlock()
+
+        for ctrl in GCController.controllers() {
+            attach(ctrl)
+        }
+        notifyCount()
+    }
+
+    func stop() {
+        lock.lock()
+        started = false
+        let obs = observers
+        observers.removeAll()
+        snapshots.removeAll()
+        lock.unlock()
+
+        for o in obs {
+            NotificationCenter.default.removeObserver(o)
+        }
+        for ctrl in GCController.controllers() {
+            ctrl.extendedGamepad?.valueChangedHandler = nil
+        }
+    }
+
+    private func notifyCount() {
+        onConnectedCountChanged?(GCController.controllers().count)
+    }
+
+    private func attach(_ ctrl: GCController) {
+        let key = ObjectIdentifier(ctrl)
+        lock.lock()
+        if snapshots[key] == nil {
+            snapshots[key] = Snapshot()
+        }
+        lock.unlock()
+
+        ctrl.extendedGamepad?.valueChangedHandler = { [weak self] pad, _ in
+            self?.handleExtendedGamepad(key: key, pad: pad)
+        }
+    }
+
+    private func detach(_ ctrl: GCController) {
+        ctrl.extendedGamepad?.valueChangedHandler = nil
+        lock.lock()
+        snapshots.removeValue(forKey: ObjectIdentifier(ctrl))
+        lock.unlock()
+    }
+
+    private func quantizeAxis(_ v: Float) -> Int16 {
+        if abs(v) < 0.06 { return 0 }
+        let clamped = max(-1.0, min(1.0, v))
+        return Int16((clamped * 32767.0).rounded())
+    }
+
+    private func quantizeTrigger(_ v: Float) -> UInt16 {
+        if v < 0.02 { return 0 }
+        let clamped = max(0.0, min(1.0, v))
+        return UInt16((clamped * 65535.0).rounded())
+    }
+
+    private func handleExtendedGamepad(key: ObjectIdentifier, pad: GCExtendedGamepad) {
+        guard isForwardingActive?() ?? false else { return }
+
+        let buttonMap: [(GCControllerButtonInput?, Int32)] = [
+            (pad.buttonA, 96),               // KEYCODE_BUTTON_A
+            (pad.buttonB, 97),               // KEYCODE_BUTTON_B
+            (pad.buttonX, 99),               // KEYCODE_BUTTON_X
+            (pad.buttonY, 100),              // KEYCODE_BUTTON_Y
+            (pad.leftShoulder, 102),         // KEYCODE_BUTTON_L1
+            (pad.rightShoulder, 103),        // KEYCODE_BUTTON_R1
+            (pad.leftThumbstickButton, 106), // KEYCODE_BUTTON_THUMBL
+            (pad.rightThumbstickButton, 107),// KEYCODE_BUTTON_THUMBR
+            (pad.buttonMenu, 108),           // KEYCODE_BUTTON_START
+            (pad.buttonOptions, 109),        // KEYCODE_BUTTON_SELECT
+            (pad.buttonHome, 110),           // KEYCODE_BUTTON_MODE
+        ]
+
+        var btnEvents: [(Bool, Int32)] = []
+        let lx = quantizeAxis(pad.leftThumbstick.xAxis.value)
+        let ly = quantizeAxis(-pad.leftThumbstick.yAxis.value)
+        let rx = quantizeAxis(pad.rightThumbstick.xAxis.value)
+        let ry = quantizeAxis(-pad.rightThumbstick.yAxis.value)
+        let lt = quantizeTrigger(pad.leftTrigger.value)
+        let rt = quantizeTrigger(pad.rightTrigger.value)
+        let hatX: Int8 = pad.dpad.xAxis.value < -0.5 ? -1 : (pad.dpad.xAxis.value > 0.5 ? 1 : 0)
+        let hatY: Int8 = pad.dpad.yAxis.value > 0.5 ? -1 : (pad.dpad.yAxis.value < -0.5 ? 1 : 0)
+
+        var axesChanged = false
+        var triggersChanged = false
+
+        lock.lock()
+        var snap = snapshots[key] ?? Snapshot()
+        for (btnOpt, code) in buttonMap {
+            guard let btn = btnOpt else { continue }
+            let pressed = btn.isPressed
+            let prev = snap.buttons[code] ?? false
+            if pressed != prev {
+                snap.buttons[code] = pressed
+                btnEvents.append((pressed, code))
+            }
+        }
+        if abs(Int(lx) - Int(snap.lx)) >= 192
+            || abs(Int(ly) - Int(snap.ly)) >= 192
+            || abs(Int(rx) - Int(snap.rx)) >= 192
+            || abs(Int(ry) - Int(snap.ry)) >= 192
+            || ((lx == 0 && snap.lx != 0) || (ly == 0 && snap.ly != 0) || (rx == 0 && snap.rx != 0) || (ry == 0 && snap.ry != 0)) {
+            snap.lx = lx
+            snap.ly = ly
+            snap.rx = rx
+            snap.ry = ry
+            axesChanged = true
+        }
+        if abs(Int(lt) - Int(snap.lt)) >= 256
+            || abs(Int(rt) - Int(snap.rt)) >= 256
+            || ((lt == 0 && snap.lt != 0) || (rt == 0 && snap.rt != 0))
+            || hatX != snap.hatX
+            || hatY != snap.hatY {
+            snap.lt = lt
+            snap.rt = rt
+            snap.hatX = hatX
+            snap.hatY = hatY
+            triggersChanged = true
+        }
+        snapshots[key] = snap
+        lock.unlock()
+
+        for (down, code) in btnEvents {
+            onButton?(down, code)
+        }
+        if axesChanged {
+            onAxes?(lx, ly, rx, ry)
+        }
+        if triggersChanged {
+            onTriggers?(lt, rt, hatX, hatY)
+        }
+    }
+}
+
+private final class FlippedPopoverDocView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 private final class MirrorSettingsPopoverController: NSViewController {
     private var prefs: MirrorPreferences
     private var stats: AeronTransportStats
@@ -3751,6 +4274,10 @@ private final class MirrorSettingsPopoverController: NSViewController {
     private var fecRecovered: UInt64
     private var multicastActive: Bool
     private var isScreenOn: Bool
+    private var virtualDisplayActive: Bool
+    private var virtualDisplayPkg: String
+    private var virtualCameraMode: VirtualCameraMode
+    private var gamepadCount: Int
     private let watchOnly: Bool
     private let isUdpMode: Bool
 
@@ -3762,6 +4289,12 @@ private final class MirrorSettingsPopoverController: NSViewController {
     var onKeepSourceSysChanged: ((Bool) -> Void)?
     var onOpenAudioMixer: (() -> Void)?
     var onOrientationModeSelected: ((Int) -> Void)?
+    var onCodecModeSelected: ((VideoCodec) -> Void)?
+    var onRsFecToggled: ((Bool) -> Void)?
+    var onVrrIdleToggled: ((Bool) -> Void)?
+    var onThermalCapSelected: ((Int) -> Void)?
+    var onVirtualDisplayChanged: ((Bool, String) -> Void)?
+    var onVirtualCameraSelected: ((VirtualCameraMode) -> Void)?
     var onAbrToggled: ((Bool) -> Void)?
     var onMulticastApply: ((Bool, String, Int, Int) -> Void)?
 
@@ -3769,6 +4302,14 @@ private final class MirrorSettingsPopoverController: NSViewController {
     private var pasteBtn: NSButton!
     private var filesBtn: NSButton!
     private var shotBtn: NSButton!
+    private var codecSegment: NSSegmentedControl!
+    private var rsFecCheck: NSButton!
+    private var vrrCheck: NSButton!
+    private var thermalSegment: NSSegmentedControl!
+    private var virtualDisplayCheck: NSButton!
+    private var vdPkgField: NSTextField!
+    private var vdLaunchBtn: NSButton!
+    private var cameraSegment: NSSegmentedControl!
     private var mediaSegment: NSSegmentedControl!
     private var keepSourceSysCheck: NSButton!
     private var orientSegment: NSSegmentedControl!
@@ -3793,6 +4334,10 @@ private final class MirrorSettingsPopoverController: NSViewController {
         fecRecovered: UInt64,
         multicastActive: Bool,
         isScreenOn: Bool,
+        virtualDisplayActive: Bool,
+        virtualDisplayPkg: String,
+        virtualCameraMode: VirtualCameraMode,
+        gamepadCount: Int,
         watchOnly: Bool,
         isUdpMode: Bool
     ) {
@@ -3807,6 +4352,10 @@ private final class MirrorSettingsPopoverController: NSViewController {
         self.fecRecovered = fecRecovered
         self.multicastActive = multicastActive
         self.isScreenOn = isScreenOn
+        self.virtualDisplayActive = virtualDisplayActive
+        self.virtualDisplayPkg = virtualDisplayPkg
+        self.virtualCameraMode = virtualCameraMode
+        self.gamepadCount = gamepadCount
         self.watchOnly = watchOnly
         self.isUdpMode = isUdpMode
         super.init(nibName: nil, bundle: nil)
@@ -3817,12 +4366,27 @@ private final class MirrorSettingsPopoverController: NSViewController {
     }
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 356, height: 390))
+        let popSize = NSSize(width: 378, height: 530)
+        self.preferredContentSize = popSize
+        let root = NSView(frame: NSRect(origin: .zero, size: popSize))
         self.view = root
+
+        let scroll = NSScrollView(frame: root.bounds)
+        scroll.hasVerticalScroller = true
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let doc = FlippedPopoverDocView(frame: NSRect(x: 0, y: 0, width: popSize.width, height: 640))
+        doc.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = doc
+        root.addSubview(scroll)
 
         let titleLbl = NSTextField(labelWithAttributedString: SvgIcons.attributed(
             icon: "settings",
-            text: "Cài đặt & Thao tác Omni-Cute",
+            text: "Cài đặt & Thao tác Omni-Cute v7",
             size: 14,
             font: NSFont.systemFont(ofSize: 13.5, weight: .bold),
             textColor: .labelColor
@@ -3844,6 +4408,96 @@ private final class MirrorSettingsPopoverController: NSViewController {
         toolsRow.orientation = .horizontal
         toolsRow.distribution = .fillEqually
         toolsRow.spacing = 5
+
+        let videoHdr = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "film",
+            text: "Video Codec, RS-FEC, VRR & Nhiệt độ",
+            size: 12,
+            font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            textColor: .secondaryLabelColor
+        ))
+
+        codecSegment = NSSegmentedControl(
+            labels: ["Auto", "H.264", "HEVC"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(onCodecChanged)
+        )
+        codecSegment.controlSize = .small
+        codecSegment.segmentStyle = .rounded
+
+        rsFecCheck = NSButton(checkboxWithTitle: "Cauchy RS-FEC (Chống mất gói burst)", target: self, action: #selector(onRsFecClicked))
+        rsFecCheck.controlSize = .small
+        SvgIcons.setCheckbox(rsFecCheck, icon: "shield", title: "Cauchy RS-FEC (Chống mất gói burst)", size: 12)
+
+        vrrCheck = NSButton(checkboxWithTitle: "Idle-Zero VRR (Tiết kiệm pin khi tĩnh)", target: self, action: #selector(onVrrClicked))
+        vrrCheck.controlSize = .small
+        SvgIcons.setCheckbox(vrrCheck, icon: "zap", title: "Idle-Zero VRR (Tiết kiệm pin khi tĩnh)", size: 12)
+
+        let thermalLbl = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "activity",
+            text: "Thermal Cap:",
+            size: 11.5,
+            font: NSFont.systemFont(ofSize: 11, weight: .medium),
+            textColor: .secondaryLabelColor
+        ))
+        thermalSegment = NSSegmentedControl(
+            labels: ["Off", "38°C", "40°C", "42°C"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(onThermalChanged)
+        )
+        thermalSegment.controlSize = .small
+        thermalSegment.segmentStyle = .rounded
+        let thermalRow = NSStackView(views: [thermalLbl, thermalSegment])
+        thermalRow.orientation = .horizontal
+        thermalRow.alignment = .centerY
+        thermalRow.spacing = 6
+
+        let vdHdr = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "monitor",
+            text: "Virtual Secondary Display & Virtual Webcam",
+            size: 12,
+            font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            textColor: .secondaryLabelColor
+        ))
+
+        virtualDisplayCheck = NSButton(checkboxWithTitle: "Virtual Secondary Display (App Streaming)", target: self, action: #selector(onVirtualDisplayToggled))
+        virtualDisplayCheck.controlSize = .small
+        SvgIcons.setCheckbox(virtualDisplayCheck, icon: "monitor", title: "Virtual Secondary Display (App Streaming)", size: 12)
+
+        vdPkgField = NSTextField(string: virtualDisplayPkg)
+        vdPkgField.placeholderString = "Package (vd: com.android.chrome)"
+        vdPkgField.controlSize = .small
+        vdPkgField.font = NSFont.systemFont(ofSize: 11)
+        vdLaunchBtn = NSButton(title: "Mở App", target: self, action: #selector(onLaunchVirtualDisplayApp))
+        vdLaunchBtn.bezelStyle = .rounded
+        vdLaunchBtn.controlSize = .small
+        SvgIcons.configureButton(vdLaunchBtn, icon: "rocket", title: "Mở App", size: 11.5)
+        let vdRow = NSStackView(views: [vdPkgField, vdLaunchBtn])
+        vdRow.orientation = .horizontal
+        vdRow.alignment = .centerY
+        vdRow.spacing = 5
+
+        let camLbl = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "video",
+            text: "Webcam:",
+            size: 11.5,
+            font: NSFont.systemFont(ofSize: 11, weight: .medium),
+            textColor: .secondaryLabelColor
+        ))
+        cameraSegment = NSSegmentedControl(
+            labels: ["Screen", "Rear", "Front"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(onCameraModeChanged)
+        )
+        cameraSegment.controlSize = .small
+        cameraSegment.segmentStyle = .rounded
+        let camRow = NSStackView(views: [camLbl, cameraSegment])
+        camRow.orientation = .horizontal
+        camRow.alignment = .centerY
+        camRow.spacing = 6
 
         let audioHdr = NSTextField(labelWithAttributedString: SvgIcons.attributed(
             icon: "volume-2",
@@ -3953,27 +4607,42 @@ private final class MirrorSettingsPopoverController: NSViewController {
         let sep2 = NSBox(); sep2.boxType = .separator
         let sep3 = NSBox(); sep3.boxType = .separator
         let sep4 = NSBox(); sep4.boxType = .separator
+        let sep5 = NSBox(); sep5.boxType = .separator
+        let sep6 = NSBox(); sep6.boxType = .separator
 
         let stack = NSStackView(views: [
             titleLbl, toolsRow, sep1,
-            audioHdr, mediaSegment, keepSourceSysCheck, mixerBtn, sep2,
-            orientHdr, orientSegment, sep3,
-            transHdr, abrCheck, multicastCheck, mcastRow, sep4,
+            videoHdr, codecSegment, rsFecCheck, vrrCheck, thermalRow, sep2,
+            vdHdr, virtualDisplayCheck, vdRow, camRow, sep3,
+            audioHdr, mediaSegment, keepSourceSysCheck, mixerBtn, sep4,
+            orientHdr, orientSegment, sep5,
+            transHdr, abrCheck, multicastCheck, mcastRow, sep6,
             statsLabel, healthLabel
         ])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 7
+        stack.spacing = 6.5
         stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
+        doc.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
-            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-            stack.widthAnchor.constraint(equalToConstant: 332),
+            scroll.topAnchor.constraint(equalTo: root.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+
+            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+
+            stack.topAnchor.constraint(equalTo: doc.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: doc.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -14),
+
             toolsRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            codecSegment.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            thermalRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            vdRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            camRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             mediaSegment.widthAnchor.constraint(equalTo: stack.widthAnchor),
             orientSegment.widthAnchor.constraint(equalTo: stack.widthAnchor),
             mcastRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
@@ -3983,6 +4652,8 @@ private final class MirrorSettingsPopoverController: NSViewController {
             sep2.widthAnchor.constraint(equalTo: stack.widthAnchor),
             sep3.widthAnchor.constraint(equalTo: stack.widthAnchor),
             sep4.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep5.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep6.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
 
         syncUI()
@@ -3999,7 +4670,11 @@ private final class MirrorSettingsPopoverController: NSViewController {
         nackRecovered: UInt64,
         fecRecovered: UInt64,
         multicastActive: Bool,
-        isScreenOn: Bool
+        isScreenOn: Bool,
+        virtualDisplayActive: Bool,
+        virtualDisplayPkg: String,
+        virtualCameraMode: VirtualCameraMode,
+        gamepadCount: Int
     ) {
         self.prefs = prefs
         self.stats = stats
@@ -4012,6 +4687,10 @@ private final class MirrorSettingsPopoverController: NSViewController {
         self.fecRecovered = fecRecovered
         self.multicastActive = multicastActive
         self.isScreenOn = isScreenOn
+        self.virtualDisplayActive = virtualDisplayActive
+        self.virtualDisplayPkg = virtualDisplayPkg
+        self.virtualCameraMode = virtualCameraMode
+        self.gamepadCount = gamepadCount
         if isViewLoaded {
             syncUI()
         }
@@ -4022,6 +4701,42 @@ private final class MirrorSettingsPopoverController: NSViewController {
         for b in [screenBtn!, pasteBtn!, filesBtn!, shotBtn!] {
             b.isEnabled = !watchOnly
         }
+
+        let codecSeg: Int
+        switch prefs.resolvedVideoCodec {
+        case .h264: codecSeg = 1
+        case .hevc: codecSeg = 2
+        default: codecSeg = 0
+        }
+        codecSegment.selectedSegment = codecSeg
+        codecSegment.isEnabled = !watchOnly
+
+        rsFecCheck.state = prefs.rsFecEnabled ? .on : .off
+        rsFecCheck.isEnabled = !watchOnly && isUdpMode
+        vrrCheck.state = prefs.vrrIdleEnabled ? .on : .off
+        vrrCheck.isEnabled = !watchOnly
+
+        let tSeg: Int
+        switch prefs.thermalCapTenthsC {
+        case 0: tSeg = 0
+        case ...385: tSeg = 1
+        case ...405: tSeg = 2
+        default: tSeg = 3
+        }
+        thermalSegment.selectedSegment = tSeg
+        thermalSegment.isEnabled = !watchOnly
+
+        virtualDisplayCheck.state = (virtualDisplayActive || stats.virtualDisplayActive) ? .on : .off
+        virtualDisplayCheck.isEnabled = !watchOnly
+        if !vdPkgField.hasFocusOrEditing && vdPkgField.stringValue.isEmpty && !virtualDisplayPkg.isEmpty {
+            vdPkgField.stringValue = virtualDisplayPkg
+        }
+        vdPkgField.isEnabled = !watchOnly
+        vdLaunchBtn.isEnabled = !watchOnly
+
+        cameraSegment.selectedSegment = max(0, min(2, virtualCameraMode.rawValue))
+        cameraSegment.isEnabled = !watchOnly
+
         mediaSegment.selectedSegment = prefs.enableAudio ? max(0, min(2, prefs.mediaAudioMode)) : 0
         mediaSegment.isEnabled = !watchOnly
         keepSourceSysCheck.state = prefs.keepSystemAudioOnSource ? .on : .off
@@ -4044,7 +4759,14 @@ private final class MirrorSettingsPopoverController: NSViewController {
         let fps = lastTelemetry?.fps ?? 0
         let rxMbps = lastTelemetry?.mbps ?? stats.mbps
         let abrText = stats.appliedBitrateKbps > 0 ? String(format: "%.2f Mbps", stats.mbps) : String(format: "%.2f Mbps", rxMbps)
-        statsLabel.stringValue = "Stats: \(fps) fps • Bitrate \(abrText) • FEC \(stats.fecLabel)(+\(fecRecovered)) • NAK \(nackRecovered) • Jitter \(jitterMs)ms • RTT \(rttMs)ms"
+        let codecTag = lastTelemetry?.activeCodec.shortLabel ?? stats.codecLabel
+        let fecKind = stats.rsFecActive ? "RS-FEC" : "FEC \(stats.fecLabel)"
+        var v7Flags: [String] = [codecTag, fecKind]
+        if stats.vrrIdle { v7Flags.append("VRR-Idle") }
+        if stats.thermalThrottled { v7Flags.append("Thermal-Cap") }
+        if virtualDisplayActive || stats.virtualDisplayActive { v7Flags.append("VD") }
+        if gamepadCount > 0 { v7Flags.append("Gamepad:\(gamepadCount)") }
+        statsLabel.stringValue = "Stats: \(fps) fps • \(abrText) • \(v7Flags.joined(separator: " • ")) • +\(fecRecovered) • NAK \(nackRecovered) • Jitter \(jitterMs)ms • RTT \(rttMs)ms"
 
         if let h = health {
             let ramText = h.freeRamMb >= 1024 ? String(format: "%.1f GB", Double(h.freeRamMb) / 1024.0) : "\(h.freeRamMb) MB"
@@ -4060,6 +4782,35 @@ private final class MirrorSettingsPopoverController: NSViewController {
     @objc private func onPasteClicked() { onPasteClipboard?() }
     @objc private func onFilesClicked() { onOpenFiles?() }
     @objc private func onShotClicked() { onScreenshot?() }
+    @objc private func onCodecChanged() {
+        let selected: VideoCodec
+        switch codecSegment.selectedSegment {
+        case 1: selected = .h264
+        case 2: selected = .hevc
+        default: selected = .auto
+        }
+        onCodecModeSelected?(selected)
+    }
+    @objc private func onRsFecClicked() { onRsFecToggled?(rsFecCheck.state == .on) }
+    @objc private func onVrrClicked() { onVrrIdleToggled?(vrrCheck.state == .on) }
+    @objc private func onThermalChanged() {
+        let temps = [0, 380, 400, 420]
+        let idx = max(0, min(temps.count - 1, thermalSegment.selectedSegment))
+        onThermalCapSelected?(temps[idx])
+    }
+    @objc private func onVirtualDisplayToggled() {
+        let pkg = vdPkgField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        onVirtualDisplayChanged?(virtualDisplayCheck.state == .on, pkg)
+    }
+    @objc private func onLaunchVirtualDisplayApp() {
+        virtualDisplayCheck.state = .on
+        let pkg = vdPkgField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        onVirtualDisplayChanged?(true, pkg)
+    }
+    @objc private func onCameraModeChanged() {
+        let mode = VirtualCameraMode(rawValue: max(0, min(2, cameraSegment.selectedSegment))) ?? .screen
+        onVirtualCameraSelected?(mode)
+    }
     @objc private func onMediaChanged() { onMediaModeChanged?(max(0, min(2, mediaSegment.selectedSegment))) }
     @objc private func onKeepSysToggled() { onKeepSourceSysChanged?(keepSourceSysCheck.state == .on) }
     @objc private func onMixerClicked() { onOpenAudioMixer?() }
@@ -4076,6 +4827,12 @@ private final class MirrorSettingsPopoverController: NSViewController {
         let vp = Int(vidPortField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? prefs.multicastVideoPort
         let ap = Int(audPortField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? prefs.multicastAudioPort
         onMulticastApply?(enable, g.isEmpty ? defaultMulticastGroup : g, vp, ap)
+    }
+}
+
+private extension NSTextField {
+    var hasFocusOrEditing: Bool {
+        currentEditor() != nil
     }
 }
 
@@ -4510,6 +5267,15 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     private var secureUiDismissed = false
     private var errReadingHandle: FileHandle?
 
+    private let gamepadBridge = GamepadBridge()
+    private var isVirtualDisplayActive = false
+    private var virtualDisplayPkg: String = ""
+    private var virtualCameraMode: VirtualCameraMode = .screen
+    private var isReceivingCameraStream = false
+    private var activeVideoCodec: VideoCodec = .h264
+    private var connectedGamepadCount = 0
+    private var lastEnqueuedSubType: CMVideoCodecType = 0
+
     private(set) var lastMeasuredFPS = 0
     private(set) var peakMeasuredFPS = 0
     private(set) var currentFECRecovered: UInt64 = 0
@@ -4650,6 +5416,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         self.activeMulticastAudioPort = UInt16(max(1, min(65535, prefs.multicastAudioPort)))
         self.isScreenOn = !prefs.turnScreenOff
         self.isFloating = prefs.alwaysOnTop
+        self.virtualDisplayPkg = prefs.virtualDisplayPkg
         self.currentVideoAspect = displayedVideoAspect(rawAspect: rawVideoAspect, rotQuarter: prefs.effectiveLocalRot)
         super.init()
     }
@@ -4782,6 +5549,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             startMicUplinkIfAuthorized()
         }
 
+        setupGamepadBridge()
         launchDeviceServer(udpVideoPort: udpVidPort, udpAudioPort: udpAudPort)
         keepaliveTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.ctrlClient?.sendKeepalive()
@@ -4841,6 +5609,21 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
                     }
                 }
             }
+            tcpRx.onCodecChanged = { [weak self] codec in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.activeVideoCodec = codec
+                    self.refreshTelemetryLabel()
+                    self.refreshSettingsPopover()
+                }
+            }
+            tcpRx.onCameraStreamChanged = { [weak self] isCam in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.isReceivingCameraStream = isCam
+                    self.refreshTelemetryLabel()
+                }
+            }
         }
         if let udpRx = rx as? UDPVideoReceiver {
             udpRx.onRotationChanged = { [weak self] rot in
@@ -4850,6 +5633,21 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
                         self.remoteAudioStatus.sourceRotation = rot
                         self.orientPopoverVC?.updateState(prefs: self.prefs, sourceRotation: rot)
                     }
+                }
+            }
+            udpRx.onCodecChanged = { [weak self] codec in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.activeVideoCodec = codec
+                    self.refreshTelemetryLabel()
+                    self.refreshSettingsPopover()
+                }
+            }
+            udpRx.onCameraStreamChanged = { [weak self] isCam in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.isReceivingCameraStream = isCam
+                    self.refreshTelemetryLabel()
                 }
             }
             udpRx.onNackIDR = { [weak self] frameSeq, baseFragIdx, missingMask32 in
@@ -4885,6 +5683,12 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     func bringToFront() {
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func setWindowFrame(_ frame: NSRect) {
+        guard let win = window, !isFullScreen, !win.styleMask.contains(.fullScreen) else { return }
+        win.setFrame(frame, display: true, animate: true)
+        canvas?.applyRotationLayout()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -4946,7 +5750,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
-        fullScreenBtn?.image = NSImage(systemSymbolName: "arrow.down.right.and.arrow.up.left", accessibilityDescription: nil)
+        fullScreenBtn?.image = SvgIcons.image("minimize-2", size: 12.5, tint: nil)
         window?.makeFirstResponder(canvas)
         showToast("Toàn màn hình • Nhấn ⌘F để thoát", duration: 2.2)
     }
@@ -4963,8 +5767,9 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         canvas?.setFullScreenStyle(false)
         isFloating = restoreFloatingAfterFullScreen
         applyWindowLevel()
-        floatBtn?.image = NSImage(systemSymbolName: isFloating ? "pin.fill" : "pin", accessibilityDescription: nil)
-        fullScreenBtn?.image = NSImage(systemSymbolName: "arrow.up.left.and.arrow.down.right", accessibilityDescription: nil)
+        floatBtn?.image = SvgIcons.image("pin", size: 12.5, tint: nil)
+        floatBtn?.contentTintColor = isFloating ? .systemCyan : NSColor.white.withAlphaComponent(0.85)
+        fullScreenBtn?.image = SvgIcons.image("maximize-2", size: 12.5, tint: nil)
         window?.makeFirstResponder(canvas)
     }
 
@@ -5115,19 +5920,19 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
 
         lockBtn = makeHUDSvgButton("lock", tooltip: "Đánh thức & Mở khóa (⌘U)", action: #selector(onWakeUnlockClicked))
         secureUiBtn = makeHUDSvgButton("shield", tooltip: "Màn hình bảo mật (FLAG_SECURE Accessibility)", action: #selector(onToggleSecureUiClicked))
-        backBtn = makeHUDIconButton("chevron.left", tooltip: "Back (Chuột phải / ⌘B)", action: #selector(onBackClicked))
-        homeBtn = makeHUDIconButton("circle", tooltip: "Home (⌘H)", action: #selector(onHomeClicked))
-        recentBtn = makeHUDIconButton("square.on.square", tooltip: "Đa nhiệm (⌘S)", action: #selector(onRecentsClicked))
-        audioBtn = makeHUDIconButton("speaker.wave.2", tooltip: watchOnlyMulticast ? "Bật/tắt tiếng Multicast" : "Âm thanh 3 chế độ & Mic Uplink", action: #selector(onAudioPopoverClicked))
-        rotateBtn = makeHUDIconButton("rotate.right", tooltip: "Chế độ xoay & Xoay độc lập (⌘R xoay nhanh)", action: #selector(onRotatePopoverClicked))
-        settingsBtn = makeHUDIconButton("gearshape", tooltip: "Cài đặt, Bitrate, Tệp & Sức khỏe thiết bị", action: #selector(onSettingsPopoverClicked))
+        backBtn = makeHUDIconButton("chevron-left", tooltip: "Back (Chuột phải / ⌘B)", action: #selector(onBackClicked))
+        homeBtn = makeHUDIconButton("circle-dot", tooltip: "Home (⌘H)", action: #selector(onHomeClicked))
+        recentBtn = makeHUDIconButton("layers", tooltip: "Đa nhiệm (⌘S)", action: #selector(onRecentsClicked))
+        audioBtn = makeHUDIconButton("volume-2", tooltip: watchOnlyMulticast ? "Bật/tắt tiếng Multicast" : "Âm thanh 3 chế độ & Mic Uplink", action: #selector(onAudioPopoverClicked))
+        rotateBtn = makeHUDIconButton("rotate-cw", tooltip: "Chế độ xoay & Xoay độc lập (⌘R xoay nhanh)", action: #selector(onRotatePopoverClicked))
+        settingsBtn = makeHUDIconButton("settings", tooltip: "Cài đặt, Bitrate, Tệp & Sức khỏe thiết bị", action: #selector(onSettingsPopoverClicked))
         floatBtn = makeHUDIconButton(
-            isFloating ? "pin.fill" : "pin",
+            "pin",
             tooltip: "Ghim nổi cửa sổ",
             action: #selector(onToggleFloatClicked)
         )
         fullScreenBtn = makeHUDIconButton(
-            "arrow.up.left.and.arrow.down.right",
+            "maximize-2",
             tooltip: "Toàn màn hình (⌘F)",
             action: #selector(onToggleFullScreenClicked)
         )
@@ -5337,13 +6142,12 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         }
     }
 
-    private func makeHUDIconButton(_ symbolName: String, tooltip: String, action: Selector) -> NSButton {
+    private func makeHUDIconButton(_ iconName: String, tooltip: String, action: Selector) -> NSButton {
         let btn = NSButton()
         btn.bezelStyle = .recessed
         btn.isBordered = false
-        btn.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip)
+        btn.image = SvgIcons.image(iconName, size: 12.5, tint: nil)
         btn.contentTintColor = NSColor.white.withAlphaComponent(0.85)
-        btn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
         btn.toolTip = tooltip
         btn.target = self
         btn.action = action
@@ -5366,12 +6170,15 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     }
 
     private func refreshToolbarIcons() {
+        floatBtn?.image = SvgIcons.image("pin", size: 12.5, tint: nil)
+        floatBtn?.contentTintColor = isFloating ? .systemCyan : NSColor.white.withAlphaComponent(0.85)
+
         if watchOnlyMulticast {
             if localAudioMuted {
-                audioBtn?.image = NSImage(systemSymbolName: "speaker.slash", accessibilityDescription: "Đã tắt tiếng")
+                audioBtn?.image = SvgIcons.image("volume-x", size: 12.5, tint: nil)
                 audioBtn?.contentTintColor = NSColor.white.withAlphaComponent(0.70)
             } else {
-                audioBtn?.image = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: "Đang phát âm thanh Multicast")
+                audioBtn?.image = SvgIcons.image("volume-2", size: 12.5, tint: nil)
                 audioBtn?.contentTintColor = .systemGreen
             }
             if (prefs.remoteLocalRot & 3) != 0 {
@@ -5386,13 +6193,13 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         let effMedia = prefs.enableAudio ? prefs.mediaAudioMode : 0
         let effCall = prefs.enableAudio ? prefs.callAudioMode : 0
         if remoteAudioStatus.feedbackTripped {
-            audioBtn?.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Cảnh báo hú âm")
+            audioBtn?.image = SvgIcons.image("alert-triangle", size: 12.5, tint: nil)
             audioBtn?.contentTintColor = .systemOrange
         } else if effMedia == 0 && (!remoteAudioStatus.inCallDetected || effCall == 0) {
-            audioBtn?.image = NSImage(systemSymbolName: "speaker.slash", accessibilityDescription: "Âm thanh tắt")
+            audioBtn?.image = SvgIcons.image("volume-x", size: 12.5, tint: nil)
             audioBtn?.contentTintColor = NSColor.white.withAlphaComponent(0.70)
         } else {
-            audioBtn?.image = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: "Âm thanh đang bật")
+            audioBtn?.image = SvgIcons.image("volume-2", size: 12.5, tint: nil)
             audioBtn?.contentTintColor = (effMedia == AudioRoutingMode.syncBoth.rawValue) ? .systemCyan : .systemGreen
         }
 
@@ -5761,6 +6568,10 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             fecRecovered: currentFECRecovered,
             multicastActive: isMulticastActiveLocal,
             isScreenOn: isScreenOn,
+            virtualDisplayActive: isVirtualDisplayActive,
+            virtualDisplayPkg: virtualDisplayPkg,
+            virtualCameraMode: virtualCameraMode,
+            gamepadCount: connectedGamepadCount,
             watchOnly: watchOnlyMulticast,
             isUdpMode: transportMode == .udpWifi
         )
@@ -5777,6 +6588,24 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         vc.onScreenshot = { [weak self] in
             self?.settingsPopover?.performClose(nil)
             self?.onScreenshotClicked()
+        }
+        vc.onCodecModeSelected = { [weak self] codec in
+            self?.applyVideoCodec(codec)
+        }
+        vc.onRsFecToggled = { [weak self] enabled in
+            self?.applyRsFec(enabled)
+        }
+        vc.onVrrIdleToggled = { [weak self] enabled in
+            self?.applyVrrIdle(enabled)
+        }
+        vc.onThermalCapSelected = { [weak self] tenthsC in
+            self?.applyThermalCap(tenthsC)
+        }
+        vc.onVirtualDisplayChanged = { [weak self] active, pkg in
+            self?.applyVirtualDisplay(active: active, pkg: pkg)
+        }
+        vc.onVirtualCameraSelected = { [weak self] mode in
+            self?.applyVirtualCamera(mode)
         }
         vc.onMediaModeChanged = { [weak self] media in
             guard let self else { return }
@@ -5825,6 +6654,142 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         pop.show(relativeTo: settingsBtn.bounds, of: settingsBtn, preferredEdge: .minY)
         self.settingsPopoverVC = vc
         self.settingsPopover = pop
+    }
+
+    private func setupGamepadBridge() {
+        guard !watchOnlyMulticast else { return }
+        gamepadBridge.isForwardingActive = { [weak self] in
+            guard let self, !self.watchOnlyMulticast, !self.didNotifyClose else { return false }
+            return self.ctrlClient != nil && (self.window?.isKeyWindow ?? true)
+        }
+        gamepadBridge.onButton = { [weak self] down, keyCode in
+            self?.ctrlClient?.sendGamepadButton(down: down, androidKeyCode: keyCode)
+        }
+        gamepadBridge.onAxes = { [weak self] lx, ly, rx, ry in
+            self?.ctrlClient?.sendGamepadAxes(lx: lx, ly: ly, rx: rx, ry: ry)
+        }
+        gamepadBridge.onTriggers = { [weak self] lt, rt, hatX, hatY in
+            self?.ctrlClient?.sendGamepadTriggers(lt: lt, rt: rt, hatX: hatX, hatY: hatY)
+        }
+        gamepadBridge.onConnectedCountChanged = { [weak self] count in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let prev = self.connectedGamepadCount
+                self.connectedGamepadCount = count
+                if count != prev {
+                    self.refreshTelemetryLabel()
+                    self.refreshSettingsPopover()
+                    if count > prev {
+                        self.showToast("Đã kết nối Tay cầm (\(count)) -> Gamepad Passthrough", duration: 2.0)
+                    }
+                }
+            }
+        }
+        gamepadBridge.start()
+    }
+
+    private func sendCurrentCodecPolicy() {
+        guard !watchOnlyMulticast else { return }
+        ctrlClient?.sendSetVideoCodec(
+            codec: prefs.resolvedVideoCodec,
+            intraRefresh: true,
+            lowLatency: true,
+            idleZeroVrr: prefs.vrrIdleEnabled,
+            thermalAbr: prefs.thermalCapTenthsC > 0,
+            rsFec: prefs.rsFecEnabled
+        )
+    }
+
+    private func applyVideoCodec(_ codec: VideoCodec) {
+        guard !watchOnlyMulticast else { return }
+        prefs.videoCodecMode = codec.rawValue
+        persistPrefs()
+        sendCurrentCodecPolicy()
+        ctrlClient?.sendRequestIDR()
+        refreshSettingsPopover()
+        refreshTelemetryLabel()
+        showToast("Video Codec: \(codec.shortLabel)", duration: 1.5)
+    }
+
+    private func applyRsFec(_ enabled: Bool) {
+        guard !watchOnlyMulticast, transportMode == .udpWifi else { return }
+        prefs.rsFecEnabled = enabled
+        persistPrefs()
+        sendCurrentCodecPolicy()
+        refreshSettingsPopover()
+        refreshTelemetryLabel()
+        showToast(enabled ? "Đã bật Cauchy RS-FEC (Chống mất burst)" : "Đã chuyển về XOR FEC", duration: 1.6)
+    }
+
+    private func applyVrrIdle(_ enabled: Bool) {
+        guard !watchOnlyMulticast else { return }
+        prefs.vrrIdleEnabled = enabled
+        persistPrefs()
+        sendCurrentCodecPolicy()
+        ctrlClient?.sendSetThermalPolicy(maxTempTenthsC: prefs.thermalCapTenthsC, vrrIdleEnabled: enabled)
+        refreshSettingsPopover()
+        refreshTelemetryLabel()
+        showToast(enabled ? "Đã bật Idle-Zero VRR" : "Đã tắt Idle-Zero VRR", duration: 1.5)
+    }
+
+    private func applyThermalCap(_ tenthsC: Int) {
+        guard !watchOnlyMulticast else { return }
+        prefs.thermalCapTenthsC = max(0, min(1000, tenthsC))
+        persistPrefs()
+        sendCurrentCodecPolicy()
+        ctrlClient?.sendSetThermalPolicy(maxTempTenthsC: prefs.thermalCapTenthsC, vrrIdleEnabled: prefs.vrrIdleEnabled)
+        refreshSettingsPopover()
+        let label = tenthsC == 0 ? "Tắt" : String(format: "%.0f°C", Double(tenthsC) / 10.0)
+        showToast("Thermal Cap: \(label)", duration: 1.5)
+    }
+
+    private func applyVirtualDisplay(active: Bool, pkg: String) {
+        guard !watchOnlyMulticast else { return }
+        let trimmedPkg = pkg.trimmingCharacters(in: .whitespacesAndNewlines)
+        isVirtualDisplayActive = active
+        if !trimmedPkg.isEmpty {
+            virtualDisplayPkg = trimmedPkg
+            prefs.virtualDisplayPkg = trimmedPkg
+            persistPrefs()
+        }
+        ctrlClient?.sendSetVirtualDisplay(
+            active: active,
+            width: 1080,
+            height: 2160,
+            dpi: 420,
+            packageName: trimmedPkg
+        )
+        ctrlClient?.sendRequestIDR()
+        refreshSettingsPopover()
+        refreshTelemetryLabel()
+        if active {
+            let suffix = trimmedPkg.isEmpty ? "" : " (\(trimmedPkg))"
+            showToast("Virtual Secondary Display Bật\(suffix)", duration: 2.0)
+        } else {
+            showToast("Đã quay về Màn hình chính (Display 0)", duration: 1.6)
+        }
+    }
+
+    private func applyVirtualCamera(_ mode: VirtualCameraMode) {
+        guard !watchOnlyMulticast else { return }
+        virtualCameraMode = mode
+        let w = (mode == .screen) ? 0 : 1280
+        let h = (mode == .screen) ? 0 : 720
+        ctrlClient?.sendSetCameraStream(mode: mode, width: w, height: h, fps: 30)
+        ctrlClient?.sendRequestIDR()
+        refreshSettingsPopover()
+        refreshTelemetryLabel()
+        showToast("Nguồn Video: \(mode.shortLabel)", duration: 1.6)
+    }
+
+    func pushRelayTarget(_ rawRelay: String) {
+        guard !watchOnlyMulticast, transportMode == .udpWifi else { return }
+        guard let ep = RelayEndpoint.parse(rawRelay) else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if let ipBE = ep.resolvedIPv4BE() {
+                self?.ctrlClient?.sendSetRelayTarget(ipv4BE: ipBE, port: ep.port)
+            }
+        }
     }
 
     private func applyAbrEnabled(_ enabled: Bool) {
@@ -5970,12 +6935,19 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             nackRecovered: currentNackRecovered,
             fecRecovered: currentFECRecovered,
             multicastActive: isMulticastActiveLocal,
-            isScreenOn: isScreenOn
+            isScreenOn: isScreenOn,
+            virtualDisplayActive: isVirtualDisplayActive,
+            virtualDisplayPkg: virtualDisplayPkg,
+            virtualCameraMode: virtualCameraMode,
+            gamepadCount: connectedGamepadCount
         )
     }
 
     private func handleTransportStats(_ stats: AeronTransportStats) {
         latestTransportStats = stats
+        if stats.virtualDisplayActive != isVirtualDisplayActive && stats.virtualDisplayActive {
+            isVirtualDisplayActive = true
+        }
         refreshSettingsPopover()
         refreshToolbarIcons()
         refreshTelemetryLabel()
@@ -6246,6 +7218,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
                 p.multicastGroup = snapshot.multicastGroup
                 p.multicastVideoPort = snapshot.multicastVideoPort
                 p.multicastAudioPort = snapshot.multicastAudioPort
+                p.videoCodecMode = snapshot.videoCodecMode
+                p.rsFecEnabled = snapshot.rsFecEnabled
+                p.vrrIdleEnabled = snapshot.vrrIdleEnabled
+                p.thermalCapTenthsC = snapshot.thermalCapTenthsC
+                p.virtualDisplayPkg = snapshot.virtualDisplayPkg
             }
         }
         onPreferencesUpdated?(snapshot)
@@ -6328,7 +7305,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         }
         isFloating.toggle()
         applyWindowLevel()
-        floatBtn?.image = NSImage(systemSymbolName: isFloating ? "pin.fill" : "pin", accessibilityDescription: nil)
+        floatBtn?.image = SvgIcons.image("pin", size: 12.5, tint: nil)
+        floatBtn?.contentTintColor = isFloating ? .systemCyan : NSColor.white.withAlphaComponent(0.85)
         if !watchOnlyMulticast {
             let pinnedNow = isFloating
             if let store {
@@ -6478,6 +7456,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     private func enqueueSample(_ sampleBuffer: CMSampleBuffer, width: Int, height: Int) {
         guard canvas != nil else { return }
         let dimChanged = width > 0 && height > 0 && lastEnqueuedW > 0 && (width != lastEnqueuedW || height != lastEnqueuedH)
+        let subType = CMSampleBufferGetFormatDescription(sampleBuffer).map { CMFormatDescriptionGetMediaSubType($0) } ?? 0
+        let codecChanged = lastEnqueuedSubType != 0 && subType != 0 && subType != lastEnqueuedSubType
 
         var isSync = true
         if let atts = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false),
@@ -6496,12 +7476,12 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
 
         if #available(macOS 14.0, *) {
             let renderer = canvas.displayLayer.sampleBufferRenderer
-            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding || dimChanged {
+            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding || dimChanged || codecChanged {
                 renderer.flush(removingDisplayedImage: true, completionHandler: nil)
-                if renderer.status == .failed || renderer.requiresFlushToResumeDecoding || (dimChanged && !isSync) {
+                if renderer.status == .failed || renderer.requiresFlushToResumeDecoding || ((dimChanged || codecChanged) && !isSync) {
                     receiver?.invalidateSync()
                     ctrlClient?.sendRequestIDR()
-                    if dimChanged && !isSync {
+                    if (dimChanged || codecChanged) && !isSync {
                         return
                     }
                 }
@@ -6513,12 +7493,12 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             }
             renderer.enqueue(sampleBuffer)
         } else {
-            if canvas.displayLayer.status == .failed || dimChanged {
+            if canvas.displayLayer.status == .failed || dimChanged || codecChanged {
                 canvas.displayLayer.flushAndRemoveImage()
-                if canvas.displayLayer.status == .failed || (dimChanged && !isSync) {
+                if canvas.displayLayer.status == .failed || ((dimChanged || codecChanged) && !isSync) {
                     receiver?.invalidateSync()
                     ctrlClient?.sendRequestIDR()
-                    if dimChanged && !isSync {
+                    if (dimChanged || codecChanged) && !isSync {
                         return
                     }
                 }
@@ -6533,6 +7513,9 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         if width > 0 && height > 0 {
             lastEnqueuedW = width
             lastEnqueuedH = height
+        }
+        if subType != 0 {
+            lastEnqueuedSubType = subType
         }
     }
 
@@ -6598,20 +7581,38 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         statsLock.unlock()
 
         let telemFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
-        let telemColor = NSColor.white.withAlphaComponent(0.78)
+        let telemColor = latestTransportStats.thermalThrottled
+            ? NSColor.systemOrange.withAlphaComponent(0.92)
+            : NSColor.white.withAlphaComponent(0.78)
+
+        var badges: [String] = []
+        let effCodec = lastTelemetry?.activeCodec ?? activeVideoCodec
+        if effCodec == .hevc || latestTransportStats.activeCodec == 1 {
+            badges.append("HEVC")
+        } else if effCodec == .av1 || latestTransportStats.activeCodec == 2 {
+            badges.append("AV1")
+        } else {
+            badges.append("H264")
+        }
+        if latestTransportStats.rsFecActive { badges.append("RS") }
+        if latestTransportStats.vrrIdle { badges.append("VRR") }
+        if isVirtualDisplayActive || latestTransportStats.virtualDisplayActive { badges.append("VD") }
+        if isReceivingCameraStream { badges.append("CAM") }
+        if connectedGamepadCount > 0 { badges.append("GP") }
+        let badgeTag = badges.isEmpty ? "" : " [\(badges.joined(separator: "·"))]"
 
         if watchOnlyMulticast {
             if let telem = lastTelemetry {
                 let mbpsStr = String(format: "%.1fM", telem.mbps)
                 telemetryLabel?.attributedStringValue = SvgIcons.attributed(
                     icon: "radio",
-                    text: "MCAST \(telem.fps)fps • \(mbpsStr)",
+                    text: "MCAST \(telem.fps)fps • \(mbpsStr)\(badgeTag)",
                     size: 11.5,
                     font: telemFont,
                     tint: telemColor,
                     textColor: telemColor
                 )
-                telemetryLabel?.toolTip = "Watch-Only Multicast \(activeMulticastGroup):\(activeMulticastVideoPort)/\(activeMulticastAudioPort)\nFPS: \(telem.fps) | Rx: \(mbpsStr) | FEC: +\(telem.fecRecovered) | NAK: \(telem.nackRecovered) | Jitter: \(jit)ms"
+                telemetryLabel?.toolTip = "Watch-Only Multicast \(activeMulticastGroup):\(activeMulticastVideoPort)/\(activeMulticastAudioPort)\nCodec: \(effCodec.shortLabel) | FPS: \(telem.fps) | Rx: \(mbpsStr) | FEC: +\(telem.fecRecovered) | NAK: \(telem.nackRecovered) | Jitter: \(jit)ms"
             } else {
                 telemetryLabel?.attributedStringValue = SvgIcons.attributed(
                     icon: "radio",
@@ -6628,7 +7629,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
 
         if transportMode == .udpWifi {
             let mActive = isMulticastActiveLocal || latestTransportStats.multicastActive
-            let iconName = mActive ? "radio" : "zap"
+            let iconName = isReceivingCameraStream ? "video" : (mActive ? "radio" : "zap")
             let prefixText = mActive ? "MCAST " : ""
             let abrMbps = latestTransportStats.appliedBitrateKbps > 0
                 ? latestTransportStats.mbps
@@ -6636,21 +7637,23 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             let abrStr = String(format: "%.1fM", abrMbps)
             telemetryLabel?.attributedStringValue = SvgIcons.attributed(
                 icon: iconName,
-                text: "\(prefixText)\(lastMeasuredFPS)fps • \(abrStr)",
+                text: "\(prefixText)\(lastMeasuredFPS)fps • \(abrStr)\(badgeTag)",
                 size: 11.5,
                 font: telemFont,
                 tint: telemColor,
                 textColor: telemColor
             )
-            telemetryLabel?.toolTip = "ABR: \(abrStr) | FEC: \(latestTransportStats.fecLabel) (+\(currentFECRecovered)) | Pacing: \(latestTransportStats.pacingUsPerPkt) µs\nNAK retx/rec: \(latestTransportStats.nackRetransmits)/\(currentNackRecovered) | Jitter: \(jit)ms | RTT: \(rtt)ms | MCAST: \(mActive ? "\(activeMulticastGroup):\(activeMulticastVideoPort)" : "Tắt")"
+            let throtNote = latestTransportStats.thermalThrottled ? " | THERMAL THROTTLED" : ""
+            let vrrNote = latestTransportStats.vrrIdle ? " | VRR IDLE" : ""
+            telemetryLabel?.toolTip = "Codec: \(effCodec.shortLabel) | ABR: \(abrStr) | FEC: \(latestTransportStats.rsFecActive ? "RS-FEC" : latestTransportStats.fecLabel) (+\(currentFECRecovered)) | Pacing: \(latestTransportStats.pacingUsPerPkt) µs\nNAK retx/rec: \(latestTransportStats.nackRetransmits)/\(currentNackRecovered) | Jitter: \(jit)ms | RTT: \(rtt)ms | MCAST: \(mActive ? "\(activeMulticastGroup):\(activeMulticastVideoPort)" : "Tắt")\(throtNote)\(vrrNote)"
             return
         }
 
         let suffixText = currentFECRecovered > 0
-            ? "\(transportMode.shortBadge) \(lastMeasuredFPS) fps • FEC +\(currentFECRecovered)"
-            : "\(transportMode.shortBadge) \(lastMeasuredFPS) fps"
+            ? "\(transportMode.shortBadge) \(lastMeasuredFPS) fps • FEC +\(currentFECRecovered)\(badgeTag)"
+            : "\(transportMode.shortBadge) \(lastMeasuredFPS) fps\(badgeTag)"
         telemetryLabel?.attributedStringValue = SvgIcons.attributed(
-            icon: transportMode.iconName,
+            icon: isReceivingCameraStream ? "video" : transportMode.iconName,
             text: suffixText,
             size: 11.5,
             font: telemFont,
@@ -6700,7 +7703,13 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         let audioModeArg = "audio_mode=\(initMedia),\(initCall),\(prefs.audioSyncDelayMs),\(audioFlags)"
         let orientArg = "orient=\(prefs.orientationMode),\(prefs.forceIgnoreAppOrient ? 1 : 0)"
 
-        var extraArgs: [String] = []
+        var extraArgs: [String] = [
+            "codec=\(prefs.resolvedVideoCodec.cliArgValue)",
+            "fec_mode=\(prefs.rsFecEnabled ? "rs" : "xor")",
+            "vrr=\(prefs.vrrIdleEnabled ? 1 : 0)",
+            "intra_refresh=1",
+            "thermal_cap=\(prefs.thermalCapTenthsC)"
+        ]
         if mode == .udpWifi {
             extraArgs.append("abr=\(prefs.adaptiveBitrate ? 1 : 0)")
             if isMulticastActiveLocal {
@@ -6894,6 +7903,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
                 if !self.isScreenOn {
                     client.sendScreenPower(on: false)
                 }
+                self.sendCurrentCodecPolicy()
+                client.sendSetThermalPolicy(maxTempTenthsC: self.prefs.thermalCapTenthsC, vrrIdleEnabled: self.prefs.vrrIdleEnabled)
+                if !self.prefs.relayTarget.isEmpty {
+                    self.pushRelayTarget(self.prefs.relayTarget)
+                }
                 if mode == .udpWifi {
                     self.sendRttPing()
                 }
@@ -6926,6 +7940,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
 
         micRecorder?.stop()
         micRecorder = nil
+        gamepadBridge.stop()
         audioReceiver?.stop()
         audioReceiver = nil
 

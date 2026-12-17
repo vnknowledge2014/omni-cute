@@ -1,4 +1,4 @@
-name: Release Build (Windows & Linux)
+name: Release Build (Multi-Arch Matrix)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and attach artifacts to (e.g. v5.0.0)'
+        description: 'Release tag to build and attach artifacts to (e.g. v7.0.0)'
         required: true
         type: string
 
@@ -15,7 +15,81 @@ permissions:
   contents: write
 
 jobs:
-  build-windows:
+  build-macos-universal2:
+    name: macOS Universal2 (Swift + Rust .app/.zip)
+    runs-on: macos-14
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REF: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh auth setup-git
+          git clone --depth=1 --branch "$TARGET_REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git rev-parse --show-object-format HEAD
+
+      - name: Install NASM (for OpenH264 x86_64 assembly)
+        run: brew install nasm
+
+      - name: Install Rust stable (Universal2 targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - name: Ensure Universal2 Rust targets
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            desktop-rust/target/
+          key: ${{ runner.os }}-universal2-cargo-${{ hashFiles('desktop-rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-universal2-cargo-
+
+      - name: Run Rust unit tests
+        working-directory: desktop-rust
+        run: cargo test --locked
+
+      - name: Build Swift Universal2 (.app + .zip)
+        run: |
+          mkdir -p dist
+          SKIP_LEGACY_SYNC=1 ARCH_MODE=universal2 APP_DIR="$PWD/dist/Omni-Cute.app" bash desktop-macos-swift/build.sh
+          lipo -info "$PWD/dist/Omni-Cute.app/Contents/MacOS/mirror-hub"
+          ditto -c -k --sequesterRsrc --keepParent "$PWD/dist/Omni-Cute.app" "dist/Omni-Cute-macOS-universal2.zip"
+          cp "$PWD/dist/Omni-Cute.app/Contents/MacOS/mirror-hub" "dist/mirror-hub-macos-universal2"
+
+      - name: Build Rust Universal2 (.app + .zip)
+        run: |
+          mkdir -p dist
+          ARCH_MODE=universal2 APP_DIR="$PWD/dist/Omni-Cute Rust.app" bash desktop-rust/scripts/build-macos-universal.sh
+          lipo -info "$PWD/dist/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror"
+          ditto -c -k --sequesterRsrc --keepParent "$PWD/dist/Omni-Cute Rust.app" "dist/Omni-Cute-Rust-macOS-universal2.zip"
+          cp "$PWD/dist/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror" "dist/pixel-mirror-macos-universal2"
+          ls -lh dist/
+
+      - name: Upload macOS Universal2 artifacts to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes || true
+          gh release upload "$TARGET_TAG" \
+            --repo "${{ github.repository }}" \
+            "dist/Omni-Cute-macOS-universal2.zip" \
+            "dist/Omni-Cute-Rust-macOS-universal2.zip" \
+            "dist/mirror-hub-macos-universal2" \
+            "dist/pixel-mirror-macos-universal2" \
+            --clobber
+
+  build-windows-x86_64:
     name: Windows x86_64 (.exe + .zip)
     runs-on: windows-latest
     steps:
@@ -34,6 +108,8 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo registry & target
         uses: actions/cache@v4
@@ -44,9 +120,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             desktop-rust/target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('desktop-rust/Cargo.lock') }}
+          key: ${{ runner.os }}-x86_64-cargo-${{ hashFiles('desktop-rust/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-x86_64-cargo-
 
       - name: Run Rust unit tests
         working-directory: desktop-rust
@@ -60,32 +136,100 @@ jobs:
         working-directory: desktop-rust
         run: .\target\release\pixel-mirror.exe --check
 
-      - name: Package Windows release artifacts
+      - name: Package Windows x86_64 release artifacts
         shell: pwsh
         run: |
-          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "desktop-rust\target\release\pixel-mirror.exe" "dist\pixel-mirror-windows-x86_64.exe"
           $bundleDir = "dist\pixel-mirror-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
           Copy-Item "desktop-rust\target\release\pixel-mirror.exe" "$bundleDir\pixel-mirror.exe"
           Copy-Item "README.md" "$bundleDir\README.md"
+          Copy-Item "LICENSE" "$bundleDir\LICENSE"
           Compress-Archive -Path "$bundleDir\*" -DestinationPath "dist\pixel-mirror-windows-x86_64.zip" -Force
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Upload Windows artifacts to GitHub Release
+      - name: Upload Windows x86_64 artifacts to GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
+          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release upload "$env:RELEASE_TAG" `
-            --repo "${{ github.repository }}" `
-            "dist\pixel-mirror-windows-x86_64.exe" `
-            "dist\pixel-mirror-windows-x86_64.zip" `
+          gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes || true
+          gh release upload "$TARGET_TAG" \
+            --repo "${{ github.repository }}" \
+            "dist/pixel-mirror-windows-x86_64.exe" \
+            "dist/pixel-mirror-windows-x86_64.zip" \
             --clobber
 
-  build-linux-deb:
-    name: Linux x86_64 (.deb)
+  build-windows-arm64:
+    name: Windows ARM64 (.exe + .zip)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REF: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh auth setup-git
+          git clone --depth=1 --branch "$TARGET_REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git rev-parse --show-object-format HEAD
+
+      - name: Install Rust stable (ARM64 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: Ensure Windows ARM64 target
+        run: rustup target add aarch64-pc-windows-msvc
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            desktop-rust/target/
+          key: ${{ runner.os }}-arm64-cargo-${{ hashFiles('desktop-rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-arm64-cargo-
+
+      - name: Build Windows ARM64 release binary
+        working-directory: desktop-rust
+        run: cargo build --release --locked --target aarch64-pc-windows-msvc -p pixel-mirror
+
+      - name: Package Windows ARM64 release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $binPath = "desktop-rust\target\aarch64-pc-windows-msvc\release\pixel-mirror.exe"
+          Copy-Item $binPath "dist\pixel-mirror-windows-arm64.exe"
+          $bundleDir = "dist\pixel-mirror-windows-arm64"
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+          Copy-Item $binPath "$bundleDir\pixel-mirror.exe"
+          Copy-Item "README.md" "$bundleDir\README.md"
+          Copy-Item "LICENSE" "$bundleDir\LICENSE"
+          Compress-Archive -Path "$bundleDir\*" -DestinationPath "dist\pixel-mirror-windows-arm64.zip" -Force
+
+      - name: Upload Windows ARM64 artifacts to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes || true
+          gh release upload "$TARGET_TAG" \
+            --repo "${{ github.repository }}" \
+            "dist/pixel-mirror-windows-arm64.exe" \
+            "dist/pixel-mirror-windows-arm64.zip" \
+            --clobber
+
+  build-linux-x86_64:
+    name: Linux x86_64 (.deb + .tar.gz)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout SHA-256 repository
@@ -98,12 +242,12 @@ jobs:
           git clone --depth=1 --branch "$TARGET_REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
           git rev-parse --show-object-format HEAD
 
-      - name: Install Linux build dependencies
+      - name: Install Linux x86_64 build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config nasm \
-            libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
+            libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev libdbus-1-dev
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -117,28 +261,167 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             desktop-rust/target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('desktop-rust/Cargo.lock') }}
+          key: ${{ runner.os }}-x86_64-cargo-${{ hashFiles('desktop-rust/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-x86_64-cargo-
 
       - name: Run Rust unit tests
         working-directory: desktop-rust
         run: cargo test --locked
 
-      - name: Build Linux release binary & .deb package
+      - name: Build Linux x86_64 release binary, .deb & .tar.gz
         working-directory: desktop-rust
         run: |
           cargo build --release --locked -p pixel-mirror
-          bash packaging/debian/build-deb.sh target/release/pixel-mirror
-          ls -lh dist/
+          DEB_ARCH=amd64 bash packaging/debian/build-deb.sh target/release/pixel-mirror
+          STAGE_DIR="../dist/pixel-mirror-linux-x86_64"
+          mkdir -p "$STAGE_DIR"
+          cp target/release/pixel-mirror "$STAGE_DIR/pixel-mirror"
+          cp packaging/linux/install.sh "$STAGE_DIR/install.sh"
+          cp packaging/linux/pixel-mirror.desktop "$STAGE_DIR/pixel-mirror.desktop"
+          cp assets/omni-cute.svg "$STAGE_DIR/omni-cute.svg"
+          cp assets/omni-cute-icon-256.png "$STAGE_DIR/omni-cute-icon-256.png"
+          cp assets/omni-cute-icon-512.png "$STAGE_DIR/omni-cute-icon-512.png"
+          cp ../README.md "$STAGE_DIR/README.md"
+          cp ../LICENSE "$STAGE_DIR/LICENSE"
+          tar -czf ../dist/pixel-mirror-linux-x86_64.tar.gz -C ../dist pixel-mirror-linux-x86_64
+          ls -lh dist/ ../dist/
 
-      - name: Upload Linux .deb to GitHub Release
+      - name: Upload Linux x86_64 artifacts to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag }}"
-          if [ -z "$TAG" ]; then TAG="${GITHUB_REF_NAME}"; fi
-          gh release upload "$TAG" \
+          gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes || true
+          gh release upload "$TARGET_TAG" \
             --repo "${{ github.repository }}" \
-            desktop-rust/dist/pixel-mirror_0.4.0_amd64.deb \
+            desktop-rust/dist/pixel-mirror_0.7.0_amd64.deb \
+            dist/pixel-mirror-linux-x86_64.tar.gz \
+            --clobber
+
+  build-linux-arm64:
+    name: Linux ARM64 (.deb + .tar.gz)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REF: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh auth setup-git
+          git clone --depth=1 --branch "$TARGET_REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git rev-parse --show-object-format HEAD
+
+      - name: Install Linux ARM64 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev libdbus-1-dev
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            desktop-rust/target/
+          key: ${{ runner.os }}-arm64-cargo-${{ hashFiles('desktop-rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-arm64-cargo-
+
+      - name: Build Linux ARM64 release binary, .deb & .tar.gz
+        working-directory: desktop-rust
+        run: |
+          cargo build --release --locked -p pixel-mirror
+          DEB_ARCH=arm64 bash packaging/debian/build-deb.sh target/release/pixel-mirror
+          STAGE_DIR="../dist/pixel-mirror-linux-arm64"
+          mkdir -p "$STAGE_DIR"
+          cp target/release/pixel-mirror "$STAGE_DIR/pixel-mirror"
+          cp packaging/linux/install.sh "$STAGE_DIR/install.sh"
+          cp packaging/linux/pixel-mirror.desktop "$STAGE_DIR/pixel-mirror.desktop"
+          cp assets/omni-cute.svg "$STAGE_DIR/omni-cute.svg"
+          cp assets/omni-cute-icon-256.png "$STAGE_DIR/omni-cute-icon-256.png"
+          cp assets/omni-cute-icon-512.png "$STAGE_DIR/omni-cute-icon-512.png"
+          cp ../README.md "$STAGE_DIR/README.md"
+          cp ../LICENSE "$STAGE_DIR/LICENSE"
+          tar -czf ../dist/pixel-mirror-linux-arm64.tar.gz -C ../dist pixel-mirror-linux-arm64
+          ls -lh dist/ ../dist/
+
+      - name: Upload Linux ARM64 artifacts to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes || true
+          gh release upload "$TARGET_TAG" \
+            --repo "${{ github.repository }}" \
+            desktop-rust/dist/pixel-mirror_0.7.0_arm64.deb \
+            dist/pixel-mirror-linux-arm64.tar.gz \
+            --clobber
+
+  build-android:
+    name: Android Server & Controller APKs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REF: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh auth setup-git
+          git clone --depth=1 --branch "$TARGET_REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git rev-parse --show-object-format HEAD
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Build-Tools 35 & Platform 34
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;35.0.0"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS=$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-34/android.jar" >> "$GITHUB_ENV"
+
+      - name: Build Android Server, Controller & Auto-Wireless-ADB
+        run: |
+          SKIP_ASSET_SYNC=1 bash android-server/build.sh
+          bash android-controller/build.sh
+          bash android-auto-wireless-adb/build.sh
+          mkdir -p dist
+          cp android-server/build/udp-mirror-server.jar dist/udp-mirror-server.jar
+          cp android-controller/build/Pixel3XL-Controller.apk dist/Pixel3XL-Controller.apk
+          cp android-controller/build/Pixel3XL-Controller.apk dist/Omni-Cute-Controller.apk
+          cp android-auto-wireless-adb/build/auto-wireless-adb.apk dist/AutoWirelessADB.apk
+          ls -lh dist/
+
+      - name: Upload Android artifacts to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes || true
+          gh release upload "$TARGET_TAG" \
+            --repo "${{ github.repository }}" \
+            dist/udp-mirror-server.jar \
+            dist/Pixel3XL-Controller.apk \
+            dist/Omni-Cute-Controller.apk \
+            dist/AutoWirelessADB.apk \
             --clobber

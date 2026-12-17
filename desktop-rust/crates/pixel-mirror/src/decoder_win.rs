@@ -1,4 +1,5 @@
-use crate::decoder::{copy_plane_tight, DecodedFrame, GpuPreference, PixelFormat};
+use crate::decoder::{copy_plane_tight, video_codec_label, DecodedFrame, GpuPreference, PixelFormat};
+use pixel_core::VideoCodec;
 use std::mem::ManuallyDrop;
 use windows::core::Interface;
 use windows::Win32::Foundation::BOOL;
@@ -17,20 +18,26 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ADAPTER_FLAG_SOFTWARE,
 };
 use windows::Win32::Media::MediaFoundation::{
-    CMSH264DecoderMFT, IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFSample, IMFTransform,
-    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFStartup,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFT_MESSAGE_COMMAND_FLUSH,
+    CMSH264DecoderMFT, IMF2DBuffer, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFSample,
+    IMFTransform, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFStartup, MFTEnumEx, MFVideoFormat_AV1,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES, MFVideoFormat_NV12,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION, MFMediaType_Video, MFSTARTUP_NOSOCKET,
+    MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_LOW_LATENCY, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION, MFSTARTUP_NOSOCKET,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 
 const MF_MT_FRAME_SIZE_GUID: windows::core::GUID =
     windows::core::GUID::from_u128(0x1652c33d_d6b2_4012_b834_72030849a37d);
+
+const CLSID_MS_HEVC_DECODER_MFT: windows::core::GUID =
+    windows::core::GUID::from_u128(0x420a51a3_d605_430c_b4fc_45274fa6c562);
 
 fn select_dxgi_adapter(pref: GpuPreference) -> Option<(IDXGIAdapter1, String)> {
     unsafe {
@@ -73,7 +80,9 @@ fn select_dxgi_adapter(pref: GpuPreference) -> Option<(IDXGIAdapter1, String)> {
 pub struct WinMfHwDecoder {
     d3d_device: ID3D11Device,
     d3d_ctx: ID3D11DeviceContext,
-    _dxgi_mgr: IMFDXGIDeviceManager,
+    dxgi_mgr: IMFDXGIDeviceManager,
+    adapter_name: String,
+    active_codec: VideoCodec,
     mft: IMFTransform,
     staging_tex: Option<(ID3D11Texture2D, u32, u32)>,
     width: usize,
@@ -125,39 +134,136 @@ impl WinMfHwDecoder {
                 .ResetDevice(&d3d_device, reset_token)
                 .map_err(|e| format!("ResetDevice failed: {e}"))?;
 
-            let mft: IMFTransform = CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("Create CMSH264DecoderMFT failed: {e}"))?;
-
-            if let Ok(attrs) = mft.GetAttributes() {
-                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
-            }
-            let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dxgi_mgr.as_raw() as usize);
-
-            let in_type = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType failed: {e}"))?;
-            in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
-            in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).map_err(|e| e.to_string())?;
-            mft.SetInputType(0, &in_type, 0).map_err(|e| format!("SetInputType failed: {e}"))?;
-
-            Self::negotiate_nv12_output(&mft)?;
-            let stream_info = mft.GetOutputStreamInfo(0).map_err(|e| e.to_string())?;
-            let provides_samples = (stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
-
-            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            let (mft, provides_samples, label) =
+                Self::create_mft_for_codec(&dxgi_mgr, &adapter_name, VideoCodec::H264)?;
 
             Ok(Self {
                 d3d_device,
                 d3d_ctx,
-                _dxgi_mgr: dxgi_mgr,
+                dxgi_mgr,
+                adapter_name,
+                active_codec: VideoCodec::H264,
                 mft,
                 staging_tex: None,
                 width: 0,
                 height: 0,
                 pts_100ns: 0,
-                label: format!("MediaFoundation D3D11 HW ({adapter_name} • NV12)"),
+                label,
                 provides_samples,
             })
         }
+    }
+
+    unsafe fn enum_decoder_mft(subtype: windows::core::GUID) -> Option<IMFTransform> {
+        let in_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: subtype,
+        };
+        let out_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_NV12,
+        };
+        let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+        let flags = MFT_ENUM_FLAG_HARDWARE
+            | MFT_ENUM_FLAG_ASYNCMFT
+            | MFT_ENUM_FLAG_SYNCMFT
+            | MFT_ENUM_FLAG_SORTANDFILTER;
+        if MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            flags,
+            Some(&in_info),
+            Some(&out_info),
+            &mut activates,
+            &mut count,
+        )
+        .is_err()
+            || activates.is_null()
+        {
+            return None;
+        }
+
+        let mut activated: Option<IMFTransform> = None;
+        for idx in 0..count as usize {
+            let item = activates.add(idx).read();
+            if activated.is_none() {
+                if let Some(act) = &item {
+                    if let Ok(mft) = act.ActivateObject::<IMFTransform>() {
+                        activated = Some(mft);
+                    }
+                }
+            }
+            drop(item);
+        }
+        CoTaskMemFree(Some(activates.cast()));
+        activated
+    }
+
+    unsafe fn create_mft_for_codec(
+        dxgi_mgr: &IMFDXGIDeviceManager,
+        adapter_name: &str,
+        codec: VideoCodec,
+    ) -> Result<(IMFTransform, bool, String), String> {
+        let (mft, input_subtypes): (IMFTransform, &[windows::core::GUID]) = match codec {
+            VideoCodec::H264 => (
+                CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("Create CMSH264DecoderMFT failed: {e}"))?,
+                &[MFVideoFormat_H264],
+            ),
+            VideoCodec::Hevc => {
+                let found = Self::enum_decoder_mft(MFVideoFormat_HEVC_ES)
+                    .or_else(|| Self::enum_decoder_mft(MFVideoFormat_HEVC))
+                    .or_else(|| CoCreateInstance(&CLSID_MS_HEVC_DECODER_MFT, None, CLSCTX_INPROC_SERVER).ok());
+                let mft = found.ok_or_else(|| {
+                    "No HEVC Video Extension / MFT decoder installed on Windows".to_string()
+                })?;
+                (mft, &[MFVideoFormat_HEVC_ES, MFVideoFormat_HEVC])
+            }
+            VideoCodec::Av1 => {
+                let mft = Self::enum_decoder_mft(MFVideoFormat_AV1).ok_or_else(|| {
+                    "No AV1 Video Extension / MFT decoder installed on Windows".to_string()
+                })?;
+                (mft, &[MFVideoFormat_AV1])
+            }
+        };
+
+        if let Ok(attrs) = mft.GetAttributes() {
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+        }
+        let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dxgi_mgr.as_raw() as usize);
+
+        let mut set_ok = false;
+        let mut last_err = String::new();
+        for subtype in input_subtypes {
+            let in_type = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType failed: {e}"))?;
+            in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
+            in_type.SetGUID(&MF_MT_SUBTYPE, subtype).map_err(|e| e.to_string())?;
+            match mft.SetInputType(0, &in_type, 0) {
+                Ok(()) => {
+                    set_ok = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+        }
+        if !set_ok {
+            return Err(format!("SetInputType({}) failed: {last_err}", video_codec_label(codec)));
+        }
+
+        Self::negotiate_nv12_output(&mft)?;
+        let stream_info = mft.GetOutputStreamInfo(0).map_err(|e| e.to_string())?;
+        let provides_samples = (stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+
+        let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+        let label = format!(
+            "MediaFoundation D3D11 HW ({} • {adapter_name} • NV12)",
+            video_codec_label(codec)
+        );
+        Ok((mft, provides_samples, label))
     }
 
     unsafe fn negotiate_nv12_output(mft: &IMFTransform) -> Result<(), String> {
@@ -192,24 +298,48 @@ impl WinMfHwDecoder {
         self.label.clone()
     }
 
+    #[allow(dead_code)]
     pub fn decode_annexb(&mut self, annexb: &[u8], out: &mut DecodedFrame) -> Result<bool, String> {
-        if annexb.is_empty() {
+        self.decode_frame(annexb, VideoCodec::H264, out)
+    }
+
+    pub fn decode_frame(
+        &mut self,
+        payload: &[u8],
+        codec: VideoCodec,
+        out: &mut DecodedFrame,
+    ) -> Result<bool, String> {
+        if payload.is_empty() {
             return Ok(false);
         }
         unsafe {
-            let buf = MFCreateMemoryBuffer(annexb.len() as u32).map_err(|e| e.to_string())?;
+            if codec != self.active_codec {
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                let (mft, provides_samples, label) =
+                    Self::create_mft_for_codec(&self.dxgi_mgr, &self.adapter_name, codec)?;
+                self.mft = mft;
+                self.provides_samples = provides_samples;
+                self.label = label;
+                self.active_codec = codec;
+                self.width = 0;
+                self.height = 0;
+            }
+
+            let buf = MFCreateMemoryBuffer(payload.len() as u32).map_err(|e| e.to_string())?;
             let mut ptr_data = std::ptr::null_mut();
             buf.Lock(&mut ptr_data, None, None).map_err(|e| e.to_string())?;
-            std::ptr::copy_nonoverlapping(annexb.as_ptr(), ptr_data, annexb.len());
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr_data, payload.len());
             let _ = buf.Unlock();
-            buf.SetCurrentLength(annexb.len() as u32).map_err(|e| e.to_string())?;
+            buf.SetCurrentLength(payload.len() as u32).map_err(|e| e.to_string())?;
 
             let sample = MFCreateSample().map_err(|e| e.to_string())?;
             sample.AddBuffer(&buf).map_err(|e| e.to_string())?;
             let _ = sample.SetSampleTime(self.pts_100ns);
             self.pts_100ns += 166_667;
 
-            self.mft.ProcessInput(0, &sample, 0).map_err(|e| format!("MFT ProcessInput failed: {e}"))?;
+            self.mft
+                .ProcessInput(0, &sample, 0)
+                .map_err(|e| format!("MFT ProcessInput failed: {e}"))?;
 
             let mut out_sample: Option<IMFSample> = None;
             for attempt in 0..2 {
@@ -302,15 +432,28 @@ impl WinMfHwDecoder {
                         self.d3d_ctx.CopySubresourceRegion(st, 0, 0, 0, 0, &gpu_tex, sub_idx, None);
                         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                         if self.d3d_ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).is_ok() {
-                            let w = if self.width > 0 { self.width.min(desc.Width as usize) } else { desc.Width as usize };
-                            let h = if self.height > 0 { self.height.min(desc.Height as usize) } else { desc.Height as usize };
+                            let w = if self.width > 0 {
+                                self.width.min(desc.Width as usize)
+                            } else {
+                                desc.Width as usize
+                            };
+                            let h = if self.height > 0 {
+                                self.height.min(desc.Height as usize)
+                            } else {
+                                desc.Height as usize
+                            };
                             let pitch = mapped.RowPitch as usize;
                             let src_h = desc.Height as usize;
                             let uv_off = pitch * src_h;
                             let cw = (w + 1) / 2;
                             let ch = (h + 1) / 2;
                             let total_needed = uv_off + pitch * ch;
-                            if !mapped.pData.is_null() && src_h >= h && pitch >= w && pitch >= cw * 2 && total_needed > 0 {
+                            if !mapped.pData.is_null()
+                                && src_h >= h
+                                && pitch >= w
+                                && pitch >= cw * 2
+                                && total_needed > 0
+                            {
                                 let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, total_needed);
                                 out.width = w;
                                 out.height = h;
@@ -331,7 +474,11 @@ impl WinMfHwDecoder {
                 if let Ok(b2d) = mbuf.cast::<IMF2DBuffer>() {
                     let mut pscan = std::ptr::null_mut();
                     let mut pitch = 0i32;
-                    if b2d.Lock2D(&mut pscan, &mut pitch).is_ok() && !pscan.is_null() && self.width > 0 && self.height > 0 {
+                    if b2d.Lock2D(&mut pscan, &mut pitch).is_ok()
+                        && !pscan.is_null()
+                        && self.width > 0
+                        && self.height > 0
+                    {
                         let p = pitch.unsigned_abs() as usize;
                         let w = self.width;
                         let h = self.height;

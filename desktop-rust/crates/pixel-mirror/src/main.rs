@@ -15,13 +15,17 @@ mod decoder_vt;
 #[cfg(target_os = "windows")]
 mod decoder_win;
 mod fonts;
+mod gamepad;
+mod gap_host;
 mod gpu_video;
 mod icons;
 mod macos_native;
 mod notifications;
+mod tray;
 mod ui_dashboard;
 mod ui_mirror;
 mod ui_modals;
+mod v7_prefs;
 
 use eframe::egui;
 use pixel_core::discovery::DeviceStore;

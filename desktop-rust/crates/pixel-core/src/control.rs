@@ -1,5 +1,5 @@
 use crate::adb_usb::AdbByteStream;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -43,6 +43,35 @@ pub const CMD_COMMIT_TEXT: i32 = 30;
 pub const CMD_WAKE_UNLOCK: i32 = 31;
 pub const CMD_TYPE_SECRET: i32 = 32;
 pub const CMD_SET_BITRATE: i32 = 33;
+pub const CMD_SET_VIDEO_CODEC: i32 = 34;
+pub const CMD_SET_VIRTUAL_DISPLAY: i32 = 35;
+pub const CMD_SET_CAMERA_STREAM: i32 = 36;
+pub const CMD_GAMEPAD_EVENT: i32 = 37;
+pub const CMD_SET_THERMAL_POLICY: i32 = 38;
+pub const CMD_SET_RELAY_TARGET: i32 = 39;
+
+pub const VIDEO_CODEC_H264: i32 = 0;
+pub const VIDEO_CODEC_HEVC: i32 = 1;
+pub const VIDEO_CODEC_AV1: i32 = 2;
+pub const VIDEO_CODEC_AUTO: i32 = 3;
+
+pub const CODEC_FEATURE_INTRA_REFRESH: u32 = 0x01;
+pub const CODEC_FEATURE_LOW_LATENCY: u32 = 0x02;
+pub const CODEC_FEATURE_IDLE_ZERO_VRR: u32 = 0x04;
+pub const CODEC_FEATURE_THERMAL_ABR: u32 = 0x08;
+pub const CODEC_FEATURE_RS_FEC: u32 = 0x10;
+
+pub const CAMERA_STREAM_SCREEN: i32 = 0;
+pub const CAMERA_STREAM_REAR: i32 = 1;
+pub const CAMERA_STREAM_FRONT: i32 = 2;
+
+pub const GAMEPAD_KIND_BTN_DOWN: i32 = 0;
+pub const GAMEPAD_KIND_BTN_UP: i32 = 1;
+pub const GAMEPAD_KIND_AXES: i32 = 2;
+pub const GAMEPAD_KIND_TRIGGERS: i32 = 3;
+
+pub const DSCP_EF_TOS: u32 = 0xB8;
+pub const DSCP_CS4_TOS: u32 = 0x80;
 
 pub const AUDIO_FLAG_MIC_UPLINK: u32 = 0x01;
 pub const AUDIO_FLAG_PREFER_PCM: u32 = 0x02;
@@ -125,6 +154,11 @@ impl AudioStatus {
 pub struct TransportStats {
     pub applied_bitrate_kbps: u32,
     pub fec_level: u8,
+    pub active_codec: u8,
+    pub rs_fec_active: bool,
+    pub thermal_throttled: bool,
+    pub vrr_idle: bool,
+    pub virtual_display_active: bool,
     pub nack_retransmits_total: u32,
     pub multicast_active: bool,
     pub multicast_video_port: u16,
@@ -136,7 +170,12 @@ impl TransportStats {
     pub fn from_words(w0: u32, w1: u32, w2: u32, w3: u32) -> Self {
         Self {
             applied_bitrate_kbps: w0,
-            fec_level: (w1 & 0xFF) as u8,
+            fec_level: (w1 & 0x03) as u8,
+            active_codec: ((w1 >> 2) & 0x03) as u8,
+            rs_fec_active: (w1 & 0x10) != 0,
+            thermal_throttled: (w1 & 0x20) != 0,
+            vrr_idle: (w1 & 0x40) != 0,
+            virtual_display_active: (w1 & 0x80) != 0,
             nack_retransmits_total: (w1 >> 8) & 0x00FF_FFFF,
             multicast_active: (w2 & 0x01) != 0,
             multicast_video_port: ((w2 >> 8) & 0xFFFF) as u16,
@@ -153,6 +192,15 @@ impl TransportStats {
         }
     }
 
+    pub fn codec_label(&self) -> &'static str {
+        match self.active_codec {
+            1 => "HEVC",
+            2 => "AV1",
+            3 => "Auto",
+            _ => "H.264",
+        }
+    }
+
     pub fn multicast_group_str(&self) -> String {
         if self.multicast_group_ipv4_be == 0 {
             String::new()
@@ -160,6 +208,51 @@ impl TransportStats {
             Ipv4Addr::from(self.multicast_group_ipv4_be).to_string()
         }
     }
+}
+
+/// Applies DSCP QoS (`0xB8` EF, fallback `0x80` CS4) on a UDP control socket.
+pub fn set_control_udp_dscp_tos(sock: &UdpSocket) -> u32 {
+    let sock_ref = socket2::SockRef::from(sock);
+    if sock_ref.set_tos(DSCP_EF_TOS).is_ok() {
+        DSCP_EF_TOS
+    } else if sock_ref.set_tos(DSCP_CS4_TOS).is_ok() {
+        DSCP_CS4_TOS
+    } else {
+        0
+    }
+}
+
+/// Binds an IPv4 UDP control socket with DSCP QoS (`0xB8` fallback `0x80`) configured.
+pub fn bind_control_udp_socket(port: u16) -> std::io::Result<UdpSocket> {
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    let _ = sock.set_reuse_address(true);
+    let _ = sock.set_send_buffer_size(256 * 1024);
+    let _ = sock.set_recv_buffer_size(256 * 1024);
+    if sock.set_tos(DSCP_EF_TOS).is_err() {
+        let _ = sock.set_tos(DSCP_CS4_TOS);
+    }
+    sock.bind(&socket2::SockAddr::from(SocketAddrV4::new(
+        Ipv4Addr::UNSPECIFIED,
+        port,
+    )))?;
+    Ok(sock.into())
+}
+
+pub fn send_control_events_udp(
+    sock: &UdpSocket,
+    target: SocketAddr,
+    events: &[ControlEvent],
+) -> std::io::Result<usize> {
+    let mut wire = Vec::with_capacity(events.len() * 24);
+    ControlEventRing::serialize(events, &mut wire);
+    if wire.is_empty() {
+        return Ok(0);
+    }
+    sock.send_to(&wire, target)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -238,6 +331,27 @@ pub fn parse_ipv4_be(ip: &str) -> u32 {
 
 const RING_SIZE: usize = 256;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GamepadEvent {
+    Button {
+        down: bool,
+        keycode: i32,
+        flags: i32,
+    },
+    Axes {
+        lx: i16,
+        ly: i16,
+        rx: i16,
+        ry: i16,
+    },
+    Triggers {
+        lt: u16,
+        rt: u16,
+        hat_x: i8,
+        hat_y: i8,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct ControlEvent {
     pub seq: i32,
@@ -310,6 +424,13 @@ impl ControlEventRing {
                         continue;
                     }
                 }
+            } else if ev.cmd == CMD_GAMEPAD_EVENT && ev.p1 == GAMEPAD_KIND_AXES {
+                if let Some(last) = out.last_mut() {
+                    if last.cmd == CMD_GAMEPAD_EVENT && last.p1 == GAMEPAD_KIND_AXES {
+                        *last = ev.clone();
+                        continue;
+                    }
+                }
             }
             out.push(ev.clone());
         }
@@ -329,6 +450,7 @@ impl ControlEventRing {
                     | CMD_DISMISS_NOTIF
                     | CMD_COMMIT_TEXT
                     | CMD_TYPE_SECRET
+                    | CMD_SET_VIRTUAL_DISPLAY
             ) {
                 let bytes = ev.text.as_deref().unwrap_or(&[]);
                 buf.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
@@ -767,6 +889,98 @@ impl ControlClient {
         self.enqueue(CMD_SET_BITRATE, clamped, 0, 0, None);
     }
 
+    pub fn send_set_video_codec(&self, codec_id: u8, feature_mask: u32) {
+        self.enqueue(
+            CMD_SET_VIDEO_CODEC,
+            (codec_id.min(3)) as i32,
+            feature_mask as i32,
+            0,
+            None,
+        );
+    }
+
+    pub fn send_set_virtual_display(
+        &self,
+        active: bool,
+        width: u16,
+        height: u16,
+        dpi: u16,
+        package_name: Option<&str>,
+    ) {
+        let payload = if active {
+            let pkg = package_name.map(str::trim).unwrap_or("");
+            format!("1|{width}|{height}|{dpi}|{pkg}")
+        } else {
+            "0|0|0|0|".to_string()
+        };
+        self.send_text_cmd(CMD_SET_VIRTUAL_DISPLAY, &payload);
+    }
+
+    pub fn send_set_camera_stream(&self, mode: u8, width: u16, height: u16, fps: u16) {
+        let p1 = (mode.min(2)) as i32;
+        let p2 = (((width as u32) & 0xFFFF) | (((height as u32) & 0xFFFF) << 16)) as i32;
+        let p3 = fps as i32;
+        self.enqueue(CMD_SET_CAMERA_STREAM, p1, p2, p3, None);
+    }
+
+    pub fn send_gamepad_button(&self, down: bool, android_keycode: i32, flags: i32) {
+        let kind = if down {
+            GAMEPAD_KIND_BTN_DOWN
+        } else {
+            GAMEPAD_KIND_BTN_UP
+        };
+        self.enqueue(CMD_GAMEPAD_EVENT, kind, android_keycode, flags, None);
+    }
+
+    pub fn send_gamepad_axes(&self, lx: i16, ly: i16, rx: i16, ry: i16) {
+        let p2 = (((lx as u16 as u32) << 16) | (ly as u16 as u32)) as i32;
+        let p3 = (((rx as u16 as u32) << 16) | (ry as u16 as u32)) as i32;
+        self.enqueue(CMD_GAMEPAD_EVENT, GAMEPAD_KIND_AXES, p2, p3, None);
+    }
+
+    pub fn send_gamepad_triggers(&self, lt: u16, rt: u16, hat_x: i8, hat_y: i8) {
+        let p2 = (((lt as u32) << 16) | (rt as u32)) as i32;
+        let p3 = (((hat_x as u8 as u32) & 0xFF) | (((hat_y as u8 as u32) & 0xFF) << 8)) as i32;
+        self.enqueue(CMD_GAMEPAD_EVENT, GAMEPAD_KIND_TRIGGERS, p2, p3, None);
+    }
+
+    pub fn send_gamepad_event(&self, event: GamepadEvent) {
+        match event {
+            GamepadEvent::Button {
+                down,
+                keycode,
+                flags,
+            } => self.send_gamepad_button(down, keycode, flags),
+            GamepadEvent::Axes { lx, ly, rx, ry } => self.send_gamepad_axes(lx, ly, rx, ry),
+            GamepadEvent::Triggers {
+                lt,
+                rt,
+                hat_x,
+                hat_y,
+            } => self.send_gamepad_triggers(lt, rt, hat_x, hat_y),
+        }
+    }
+
+    pub fn send_set_thermal_policy(&self, max_temp_tenths_c: u16, vrr_mode: u8) {
+        self.enqueue(
+            CMD_SET_THERMAL_POLICY,
+            max_temp_tenths_c as i32,
+            vrr_mode as i32,
+            0,
+            None,
+        );
+    }
+
+    pub fn send_set_relay_target(&self, ipv4_be: u32, port: u16) {
+        self.enqueue(
+            CMD_SET_RELAY_TARGET,
+            ipv4_be as i32,
+            port as i32,
+            0,
+            None,
+        );
+    }
+
     fn send_text_cmd(&self, cmd: i32, text: &str) {
         if text.is_empty() {
             return;
@@ -1128,5 +1342,158 @@ mod tests {
         let br_off = 24 + 16 + secret_bytes.len();
         assert_eq!(i32::from_be_bytes(sec_wire[br_off + 8..br_off + 12].try_into().unwrap()), CMD_SET_BITRATE);
         assert_eq!(i32::from_be_bytes(sec_wire[br_off + 12..br_off + 16].try_into().unwrap()), 12_000_000);
+    }
+
+    #[test]
+    fn v7_opcodes_transport_stats_unpack_and_control_udp_dscp() {
+        // 1. TransportStats bit unpacking across all v7 flags
+        let w0 = 14_500u32;
+        let w1 = (FEC_LEVEL_NORMAL as u32)
+            | (1u32 << 2) // active_codec = HEVC
+            | 0x10        // rs_fec_active
+            | 0x20        // thermal_throttled
+            | 0x40        // vrr_idle
+            | 0x80        // virtual_display_active
+            | ((0x0012_3456u32) << 8);
+        let w2 = (80u32 << 24) | (5600u32 << 8) | 1u32;
+        let w3 = parse_ipv4_be("239.255.42.1");
+        let ts = TransportStats::from_words(w0, w1, w2, w3);
+        assert_eq!(ts.applied_bitrate_kbps, 14_500);
+        assert_eq!(ts.fec_level, FEC_LEVEL_NORMAL);
+        assert_eq!(ts.fec_label(), "Norm");
+        assert_eq!(ts.active_codec, 1);
+        assert_eq!(ts.codec_label(), "HEVC");
+        assert!(ts.rs_fec_active);
+        assert!(ts.thermal_throttled);
+        assert!(ts.vrr_idle);
+        assert!(ts.virtual_display_active);
+        assert_eq!(ts.nack_retransmits_total, 0x0012_3456);
+        assert!(ts.multicast_active);
+        assert_eq!(ts.multicast_video_port, 5600);
+        assert_eq!(ts.pacing_us_per_pkt, 80);
+
+        let ts_av1 = TransportStats::from_words(4000, (FEC_LEVEL_HIGH as u32) | (2u32 << 2) | (9u32 << 8), 0, 0);
+        assert_eq!(ts_av1.fec_level, FEC_LEVEL_HIGH);
+        assert_eq!(ts_av1.active_codec, 2);
+        assert_eq!(ts_av1.codec_label(), "AV1");
+        assert!(!ts_av1.rs_fec_active);
+        assert!(!ts_av1.thermal_throttled);
+        assert!(!ts_av1.vrr_idle);
+        assert!(!ts_av1.virtual_display_active);
+        assert_eq!(ts_av1.nack_retransmits_total, 9);
+
+        // 2. ControlClient typed methods -> exact wire bytes over loopback TCP
+        let (c_sock, mut s_sock) = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = l.local_addr().unwrap();
+            let c = std::net::TcpStream::connect(a).unwrap();
+            let (s, _) = l.accept().unwrap();
+            (c, s)
+        };
+        s_sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let stream = crate::adb_usb::HostAdbStream::from_tcp(c_sock).unwrap();
+        let client = ControlClient::start(AdbByteStream::Host(stream), None);
+
+        let feature_mask = CODEC_FEATURE_INTRA_REFRESH
+            | CODEC_FEATURE_LOW_LATENCY
+            | CODEC_FEATURE_IDLE_ZERO_VRR
+            | CODEC_FEATURE_THERMAL_ABR
+            | CODEC_FEATURE_RS_FEC;
+        client.send_set_video_codec(VIDEO_CODEC_HEVC as u8, feature_mask);
+        client.send_set_virtual_display(true, 1080, 2160, 420, Some("com.android.settings"));
+        client.send_set_virtual_display(false, 0, 0, 0, None);
+        client.send_set_camera_stream(CAMERA_STREAM_REAR as u8, 1280, 720, 30);
+        client.send_gamepad_event(GamepadEvent::Button {
+            down: true,
+            keycode: 96,
+            flags: 0,
+        });
+        client.send_gamepad_event(GamepadEvent::Axes {
+            lx: -16384,
+            ly: 16384,
+            rx: 512,
+            ry: -512,
+        });
+        client.send_gamepad_event(GamepadEvent::Triggers {
+            lt: 65535,
+            rt: 12345,
+            hat_x: -1,
+            hat_y: 1,
+        });
+        client.send_set_thermal_policy(400, 1);
+        let relay_ip = parse_ipv4_be("203.0.113.10");
+        client.send_set_relay_target(relay_ip, 5570);
+        std::thread::sleep(Duration::from_millis(60));
+        client.send_stop_and_close();
+
+        use std::io::Read;
+        let mut wire = Vec::new();
+        let _ = s_sock.read_to_end(&mut wire);
+
+        let mut cmds: Vec<(i32, i32, i32, i32, Option<String>)> = Vec::new();
+        let mut off = 0usize;
+        while off + 16 <= wire.len() {
+            let magic = u32::from_be_bytes(wire[off..off + 4].try_into().unwrap());
+            assert_eq!(magic, CTRL_MAGIC);
+            let cmd = i32::from_be_bytes(wire[off + 8..off + 12].try_into().unwrap());
+            let p1 = i32::from_be_bytes(wire[off + 12..off + 16].try_into().unwrap());
+            if cmd == CMD_SET_VIRTUAL_DISPLAY {
+                let slen = p1 as usize;
+                let s = std::str::from_utf8(&wire[off + 16..off + 16 + slen])
+                    .unwrap()
+                    .to_string();
+                cmds.push((cmd, p1, 0, 0, Some(s)));
+                off += 16 + slen;
+            } else {
+                let p2 = i32::from_be_bytes(wire[off + 16..off + 20].try_into().unwrap());
+                let p3 = i32::from_be_bytes(wire[off + 20..off + 24].try_into().unwrap());
+                cmds.push((cmd, p1, p2, p3, None));
+                off += 24;
+            }
+        }
+        assert_eq!(off, wire.len());
+        assert_eq!(cmds[0], (CMD_SET_VIDEO_CODEC, 1, feature_mask as i32, 0, None));
+        assert_eq!(
+            cmds[1],
+            (
+                CMD_SET_VIRTUAL_DISPLAY,
+                36,
+                0,
+                0,
+                Some("1|1080|2160|420|com.android.settings".to_string())
+            )
+        );
+        assert_eq!(
+            cmds[2],
+            (CMD_SET_VIRTUAL_DISPLAY, 8, 0, 0, Some("0|0|0|0|".to_string()))
+        );
+        assert_eq!(
+            cmds[3],
+            (
+                CMD_SET_CAMERA_STREAM,
+                1,
+                (1280u32 | (720u32 << 16)) as i32,
+                30,
+                None
+            )
+        );
+        assert_eq!(cmds[4], (CMD_GAMEPAD_EVENT, GAMEPAD_KIND_BTN_DOWN, 96, 0, None));
+        let axes_p2 = ((((-16384i16) as u16 as u32) << 16) | ((16384i16) as u16 as u32)) as i32;
+        let axes_p3 = (((512i16 as u16 as u32) << 16) | ((-512i16) as u16 as u32)) as i32;
+        assert_eq!(cmds[5], (CMD_GAMEPAD_EVENT, GAMEPAD_KIND_AXES, axes_p2, axes_p3, None));
+        let trig_p2 = ((65535u32 << 16) | 12345u32) as i32;
+        let trig_p3 = ((((-1i8) as u8 as u32) & 0xFF) | (((1i8 as u8 as u32) & 0xFF) << 8)) as i32;
+        assert_eq!(cmds[6], (CMD_GAMEPAD_EVENT, GAMEPAD_KIND_TRIGGERS, trig_p2, trig_p3, None));
+        assert_eq!(cmds[7], (CMD_SET_THERMAL_POLICY, 400, 1, 0, None));
+        assert_eq!(cmds[8], (CMD_SET_RELAY_TARGET, relay_ip as i32, 5570, 0, None));
+        assert_eq!(cmds[9].0, CMD_STOP);
+
+        // 3. Control UDP socket DSCP QoS (0xB8 or fallback 0x80)
+        let ctrl_udp = bind_control_udp_socket(0).unwrap();
+        let tos = socket2::SockRef::from(&ctrl_udp).tos().unwrap();
+        assert!(
+            tos == DSCP_EF_TOS || tos == DSCP_CS4_TOS,
+            "unexpected UDP control IP_TOS: 0x{tos:02x}"
+        );
     }
 }

@@ -1,7 +1,8 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/pixel-core",
+    "crates/pixel-gap",
     "crates/pixel-mirror",
 ]
 

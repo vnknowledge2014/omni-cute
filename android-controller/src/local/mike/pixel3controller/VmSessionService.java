@@ -446,6 +446,7 @@ public final class VmSessionService extends Service {
     private volatile ControlClient.DeviceHealth lastDeviceHealth;
     private volatile ContinuityPeer.SecureUiSnapshot lastSecureUi;
     private volatile boolean lastHealthSensitive = false;
+    private volatile boolean virtualDisplayActive = false;
     private volatile int lastPingSeq = -1;
     private volatile long lastPingSentNs = 0L;
     private volatile int lastRttMs = 0;
@@ -634,6 +635,7 @@ public final class VmSessionService extends Service {
     public UdpVideoReceiver.Telemetry getLastTelemetry() { return lastTelemetry; }
     public ControlClient.TransportStats getLastTransportStats() { return lastTransportStats; }
     public ControlClient.DeviceHealth getLastDeviceHealth() { return lastDeviceHealth; }
+    public boolean isVirtualDisplayActive() { return virtualDisplayActive; }
     public int getLastRttMs() { return lastRttMs; }
     public boolean isAutoClipboardEnabled() { return store == null || loadActivePrefs().autoSyncClipboard; }
     public ControlClient getControlClient() { return controlClient; }
@@ -962,6 +964,79 @@ public final class VmSessionService extends Service {
         if (cc != null) {
             cc.sendOrientation(mode, forceIgnoreApp);
         }
+    }
+
+    public void updateVideoV7Policy(int codecMode, boolean rsFec, boolean vrrIdle, int thermalCapTenthsC) {
+        if (watchOnlyMulticast) return;
+        DeviceStore.Prefs p = loadActivePrefs();
+        p.videoCodecMode = clampInt(codecMode, 0, 3);
+        p.rsFecEnabled = rsFec;
+        p.vrrIdleEnabled = vrrIdle;
+        p.thermalCapTenthsC = clampInt(thermalCapTenthsC, 0, 600);
+        saveActivePrefs(p);
+
+        ControlClient cc = controlClient;
+        if (cc != null) {
+            int effectiveCodec = resolveEffectiveCodecMode(p.videoCodecMode);
+            int mask = ControlClient.buildCodecFeatureMask(
+                    p.intraRefreshEnabled,
+                    true,
+                    p.vrrIdleEnabled,
+                    p.thermalCapTenthsC > 0,
+                    p.rsFecEnabled
+            );
+            cc.sendSetVideoCodec(effectiveCodec, mask);
+            cc.sendSetThermalPolicy(p.thermalCapTenthsC, p.vrrIdleEnabled ? 1 : 0);
+        }
+    }
+
+    public void setVirtualDisplayApp(boolean active, int width, int height, int dpi, String pkg) {
+        if (watchOnlyMulticast) return;
+        String cleanPkg = (pkg != null) ? pkg.trim() : "";
+        if (!cleanPkg.isEmpty()) {
+            DeviceStore.Prefs p = loadActivePrefs();
+            p.virtualDisplayPkg = cleanPkg;
+            saveActivePrefs(p);
+        }
+        this.virtualDisplayActive = active;
+        ControlClient cc = controlClient;
+        if (cc != null) {
+            cc.sendSetVirtualDisplay(active, width, height, dpi, cleanPkg);
+        }
+    }
+
+    private static int resolveEffectiveCodecMode(int requestedMode) {
+        if (requestedMode == ControlClient.VIDEO_CODEC_AUTO) {
+            return H264SurfaceDecoder.isHardwareHevcSupported()
+                    ? ControlClient.VIDEO_CODEC_AUTO
+                    : ControlClient.VIDEO_CODEC_H264;
+        }
+        if (requestedMode == ControlClient.VIDEO_CODEC_AV1 && !H264SurfaceDecoder.isHardwareAv1Supported()) {
+            return H264SurfaceDecoder.isHardwareHevcSupported()
+                    ? ControlClient.VIDEO_CODEC_HEVC
+                    : ControlClient.VIDEO_CODEC_H264;
+        }
+        return requestedMode;
+    }
+
+    private static String codecArgForMode(int mode) {
+        switch (mode) {
+            case ControlClient.VIDEO_CODEC_HEVC:
+                return "hevc";
+            case ControlClient.VIDEO_CODEC_AV1:
+                return "av1";
+            case ControlClient.VIDEO_CODEC_AUTO:
+                return "auto";
+            case ControlClient.VIDEO_CODEC_H264:
+            default:
+                return "h264";
+        }
+    }
+
+    private static String codecNameForId(int codecId) {
+        if (codecId == UdpVideoReceiver.CODEC_HEVC) return "HEVC";
+        if (codecId == UdpVideoReceiver.CODEC_AV1) return "AV1";
+        return "H.264";
     }
 
     public void setGpsForwardEnabled(boolean enabled) {
@@ -1336,6 +1411,26 @@ public final class VmSessionService extends Service {
                 if (gen != connectGen) return;
                 notifyUser(message);
             }
+
+            @Override
+            public void onCodecUnsupportedFallback(int failedCodecId) {
+                if (gen != connectGen || watchOnlyMulticast) return;
+                DeviceStore.Prefs p = loadActivePrefs();
+                p.videoCodecMode = ControlClient.VIDEO_CODEC_H264;
+                saveActivePrefs(p);
+                ControlClient cc = controlClient;
+                if (cc != null) {
+                    int mask = ControlClient.buildCodecFeatureMask(
+                            p.intraRefreshEnabled,
+                            true,
+                            p.vrrIdleEnabled,
+                            p.thermalCapTenthsC > 0,
+                            p.rsFecEnabled
+                    );
+                    cc.sendSetVideoCodec(ControlClient.VIDEO_CODEC_H264, mask);
+                }
+                notifyUser("Không hỗ trợ decode " + codecNameForId(failedCodecId) + ", tự chuyển về H.264");
+            }
         });
         this.decoder = dec;
         if (pendingSurface != null) {
@@ -1348,6 +1443,20 @@ public final class VmSessionService extends Service {
         return new UdpVideoReceiver.Listener() {
             @Override
             public void onAnnexBFrame(byte[] data, int length, int vidW, int vidH, boolean isConfig, boolean isKey) {
+                onVideoFrame(data, length, vidW, vidH, isConfig, isKey, UdpVideoReceiver.CODEC_H264, false);
+            }
+
+            @Override
+            public void onVideoFrame(
+                    byte[] data,
+                    int length,
+                    int vidW,
+                    int vidH,
+                    boolean isConfig,
+                    boolean isKey,
+                    int codecId,
+                    boolean isCameraStream
+            ) {
                 if (gen != connectGen || !sessionDesired.get()) return;
                 if (!isConfig && firstFrameDelivered.compareAndSet(false, true)) {
                     String msg = watchOnlyMulticast
@@ -1370,7 +1479,7 @@ public final class VmSessionService extends Service {
                 }
                 H264SurfaceDecoder activeDec = decoder;
                 if (activeDec != null) {
-                    activeDec.feedAnnexBFrame(data, length, vidW, vidH, isConfig, isKey);
+                    activeDec.feedVideoFrame(data, length, vidW, vidH, isConfig, isKey, codecId);
                 }
             }
 
@@ -1560,7 +1669,7 @@ public final class VmSessionService extends Service {
                 this.adbClient = client;
                 bgPool.execute(() -> queryDeviceMetadata(client));
 
-                updateState(currentState, "Đang nạp engine Omni-Cute v6.0...", false);
+                updateState(currentState, "Đang nạp engine Omni-Cute v7.0...", false);
                 try {
                     client.execShellCommand("pkill -f '[u]dp-mirror-server-android\\.jar' || true", 2000L);
                 } catch (Throwable ignored) {}
@@ -1573,6 +1682,8 @@ public final class VmSessionService extends Service {
                 String sockName = "udpmirror_" + (100000 + new Random().nextInt(899999));
                 int audioFlags = ControlClient.buildAudioFlags(
                         prefs.micUplinkEnabled, true, prefs.preferBtHfp, prefs.keepSystemAudioOnSource);
+                int effectiveCodecMode = resolveEffectiveCodecMode(prefs.videoCodecMode);
+                String codecArg = codecArgForMode(effectiveCodecMode);
 
                 StringBuilder cmd = new StringBuilder();
                 cmd.append("CLASSPATH=").append(REMOTE_JAR_PATH)
@@ -1593,7 +1704,12 @@ public final class VmSessionService extends Service {
                         .append(",").append(audioFlags)
                         .append(" orient=").append(prefs.orientationMode)
                         .append(",").append(prefs.forceIgnoreAppOrient ? "1" : "0")
-                        .append(" abr=").append(prefs.adaptiveBitrate ? "1" : "0");
+                        .append(" abr=").append(prefs.adaptiveBitrate ? "1" : "0")
+                        .append(" codec=").append(codecArg)
+                        .append(" fec_mode=").append(prefs.rsFecEnabled ? "rs" : "xor")
+                        .append(" vrr=").append(prefs.vrrIdleEnabled ? "1" : "0")
+                        .append(" intra_refresh=").append(prefs.intraRefreshEnabled ? "1" : "0")
+                        .append(" thermal_cap=").append(Math.max(0, prefs.thermalCapTenthsC));
                 if (launchMulticast) {
                     cmd.append(" mcast=").append(mcastGroup)
                             .append(":").append(mcastVideoPort)
@@ -1662,6 +1778,7 @@ public final class VmSessionService extends Service {
                     public void onTransportStatsReceived(ControlClient.TransportStats stats) {
                         if (gen != connectGen || stats == null) return;
                         lastTransportStats = stats;
+                        virtualDisplayActive = stats.virtualDisplayActive;
                         UiCallback cb = uiCallback;
                         if (cb != null) {
                             mainHandler.post(() -> cb.onTransportStatsUpdated(stats));
@@ -1700,6 +1817,15 @@ public final class VmSessionService extends Service {
                 if (!pixelScreenOn) {
                     cc.sendScreenPower(false);
                 }
+                int initFeatureMask = ControlClient.buildCodecFeatureMask(
+                        prefs.intraRefreshEnabled,
+                        true,
+                        prefs.vrrIdleEnabled,
+                        prefs.thermalCapTenthsC > 0,
+                        prefs.rsFecEnabled
+                );
+                cc.sendSetVideoCodec(effectiveCodecMode, initFeatureMask);
+                cc.sendSetThermalPolicy(Math.max(0, prefs.thermalCapTenthsC), prefs.vrrIdleEnabled ? 1 : 0);
                 reconnectAttempt = 0;
 
                 rx.start();
@@ -1801,6 +1927,7 @@ public final class VmSessionService extends Service {
         lastDeviceHealth = null;
         lastSecureUi = null;
         lastHealthSensitive = false;
+        virtualDisplayActive = false;
         lastPingSeq = -1;
         lastPingSentNs = 0L;
         lastRttMs = 0;

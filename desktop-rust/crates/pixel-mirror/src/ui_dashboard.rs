@@ -1,6 +1,6 @@
 use crate::app::{
     display_omnidrop_dir, draw_dashboard_pill, format_relative_time_vi, save_clip_image_if_needed,
-    ConnectionMode, LaunchTarget, OmniDropKind, PixelMirrorApp, UiEvent,
+    ConnectionMode, LaunchTarget, OmniDropKind, PixelMirrorApp, UiEvent, UnifiedDevice,
 };
 use crate::fonts::font_semibold;
 use crate::icons::{
@@ -590,7 +590,7 @@ impl PixelMirrorApp {
                 icons::split_row(
                     ui,
                     36.0,
-                    336.0,
+                    410.0,
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         if let Some(tid) = icon_id {
@@ -625,6 +625,33 @@ impl PixelMirrorApp {
                     },
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
+                        if icons::icon_only_button(
+                            ui,
+                            Icon::LayoutGrid,
+                            if self.fleet_grid_mode { ACCENT_BLUE } else { TEXT_PRIMARY },
+                            26.0,
+                            self.fleet_grid_mode,
+                            if self.fleet_grid_mode {
+                                "Fleet Grid (đang bật — bấm để về danh sách)"
+                            } else {
+                                "Fleet Grid (chế độ lưới đa thiết bị)"
+                            },
+                        )
+                        .clicked()
+                        {
+                            self.fleet_grid_mode = !self.fleet_grid_mode;
+                        }
+                        #[cfg(feature = "gap-agent")]
+                        {
+                            let gap_on = self.gap_host.is_running();
+                            let gap_col = if gap_on { ACCENT_GREEN } else { TEXT_PRIMARY };
+                            if icons::icon_button(ui, Icon::Cpu, gap_col, "AI Agent")
+                                .on_hover_text("GraphProtocol AI Agent (GAP-QL / A2A / MCP / Cedar)")
+                                .clicked()
+                            {
+                                self.show_gap_modal = !self.show_gap_modal;
+                            }
+                        }
                         let bell_resp = icons::icon_only_button(
                             ui,
                             Icon::Bell,
@@ -708,6 +735,31 @@ impl PixelMirrorApp {
                                 .size(11.0)
                                 .color(TEXT_SECONDARY),
                         );
+                        if !self.usb_direct_ips.is_empty() || !self.v7_prefs.relay_target.trim().is_empty() {
+                            ui.add_space(5.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                if !self.usb_direct_ips.is_empty() {
+                                    draw_dashboard_pill(
+                                        ui,
+                                        Some(ACCENT_GREEN),
+                                        &format!("USB Direct (RNDIS/NCM): {}", self.usb_direct_ips.join(", ")),
+                                        ACCENT_GREEN,
+                                        egui::Color32::from_rgba_unmultiplied(48, 209, 88, 28),
+                                    );
+                                }
+                                let rt = self.v7_prefs.relay_target.trim();
+                                if !rt.is_empty() {
+                                    draw_dashboard_pill(
+                                        ui,
+                                        Some(ACCENT_BLUE),
+                                        &format!("P2P Relay: {rt}"),
+                                        ACCENT_BLUE,
+                                        egui::Color32::from_rgba_unmultiplied(10, 132, 255, 28),
+                                    );
+                                }
+                            });
+                        }
                     });
 
                 // Scrollable Unified Devices List
@@ -747,6 +799,31 @@ impl PixelMirrorApp {
                                         }
                                     });
                                 });
+                        } else if self.fleet_grid_mode {
+                            let cols = if ui.available_width() >= 900.0 { 3usize } else { 2usize };
+                            let gap = 10.0_f32;
+                            let avail = ui.available_width();
+                            let card_outer_w = ((avail - gap * (cols as f32 - 1.0) - 2.0) / cols as f32)
+                                .floor()
+                                .max(180.0);
+                            for row_devs in unified.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for dev in row_devs {
+                                        render_fleet_grid_tile(
+                                            ui,
+                                            dev,
+                                            current_mode,
+                                            card_outer_w,
+                                            self.prefs.use_scrcpy_fallback && self.scrcpy_path.is_some(),
+                                            &mut launch_req,
+                                            &mut launch_scrcpy_req,
+                                            &mut wifi_enable_req,
+                                            &mut delete_id_req,
+                                        );
+                                    }
+                                });
+                            }
                         } else {
                             for dev in &unified {
                                 let usb_ready = dev.usb.as_ref().map(|u| u.is_ready()).unwrap_or(false);
@@ -1169,6 +1246,151 @@ struct UnifiedDeviceActionTarget {
     usb_serial: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_fleet_grid_tile(
+    ui: &mut egui::Ui,
+    dev: &UnifiedDevice,
+    current_mode: ConnectionMode,
+    card_outer_w: f32,
+    use_scrcpy: bool,
+    launch_req: &mut Option<LaunchTarget>,
+    launch_scrcpy_req: &mut Option<(String, String, bool)>,
+    wifi_enable_req: &mut Option<pixel_core::adb_usb::UsbAdbDevice>,
+    delete_id_req: &mut Option<String>,
+) -> egui::Response {
+    let usb_ready = dev.usb.as_ref().map(|u| u.is_ready()).unwrap_or(false);
+    let usb_unauth = dev.usb.as_ref().map(|u| u.state == "unauthorized").unwrap_or(false);
+    let usb_missing = current_mode == ConnectionMode::Usb && !usb_ready;
+    let any_ready = if current_mode == ConnectionMode::Usb {
+        usb_ready
+    } else {
+        dev.wifi_online || usb_ready
+    };
+    let has_wifi = !dev.ip.is_empty() && dev.port > 0;
+    let can_connect = match current_mode {
+        ConnectionMode::Usb => usb_ready,
+        ConnectionMode::WifiSmooth | ConnectionMode::WifiFull => has_wifi,
+    };
+    let border_col = if any_ready {
+        BORDER_ONLINE
+    } else if usb_missing || usb_unauth {
+        BORDER_WARN
+    } else {
+        BORDER_SUBTLE
+    };
+    let inner_w = (card_outer_w - 20.0).max(160.0);
+
+    ui.allocate_ui_with_layout(
+        egui::vec2(card_outer_w, 106.0),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            egui::Frame::none()
+                .fill(BG_CARD)
+                .stroke(egui::Stroke::new(1.0_f32, border_col))
+                .rounding(10.0)
+                .inner_margin(egui::Margin::symmetric(10.0, 9.0))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.horizontal(|ui| {
+                        let dot_col = if any_ready {
+                            ACCENT_GREEN
+                        } else if usb_missing || usb_unauth {
+                            ACCENT_ORANGE
+                        } else {
+                            TEXT_TERTIARY
+                        };
+                        let (dr, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dr.center(), 3.5, dot_col);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&dev.name)
+                                    .font(font_semibold(12.5))
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        );
+                    });
+                    ui.add_space(2.0);
+                    let meta = if !dev.ip.is_empty() && dev.port > 0 {
+                        format_host_port(&dev.ip, dev.port)
+                    } else if !dev.serial.is_empty() {
+                        dev.serial.clone()
+                    } else {
+                        "USB Device".to_string()
+                    };
+                    let ver = if !dev.android_version.is_empty() {
+                        format!("{meta} • {}", dev.android_version)
+                    } else {
+                        meta
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(ver)
+                                .size(10.5)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let primary_hl = match current_mode {
+                            ConnectionMode::Usb => usb_ready,
+                            ConnectionMode::WifiSmooth | ConnectionMode::WifiFull => dev.wifi_online,
+                        };
+                        ui.add_enabled_ui(can_connect, |ui| {
+                            if icons::macos_text_button(ui, "Mirror", 24.0, 11.5, primary_hl, 70.0).clicked() {
+                                match current_mode {
+                                    ConnectionMode::Usb if usb_ready => {
+                                        if let Some(usb) = &dev.usb {
+                                            if use_scrcpy {
+                                                *launch_scrcpy_req = Some((usb.serial.clone(), dev.name.clone(), true));
+                                            } else {
+                                                *launch_req = Some(LaunchTarget::Usb(usb.clone()));
+                                            }
+                                        }
+                                    }
+                                    ConnectionMode::WifiSmooth => {
+                                        *launch_req = Some(LaunchTarget::Wifi {
+                                            device: dev.as_saved(),
+                                            reliable_tcp: false,
+                                        });
+                                    }
+                                    ConnectionMode::WifiFull => {
+                                        let hp = format_host_port(&dev.ip, dev.port);
+                                        if use_scrcpy {
+                                            *launch_scrcpy_req = Some((hp, dev.name.clone(), false));
+                                        } else {
+                                            *launch_req = Some(LaunchTarget::Wifi {
+                                                device: dev.as_saved(),
+                                                reliable_tcp: true,
+                                            });
+                                        }
+                                    }
+                                    ConnectionMode::Usb => {}
+                                }
+                            }
+                        });
+                        if let Some(usb) = &dev.usb {
+                            if usb_ready && !dev.wifi_online
+                                && icons::macos_text_button(ui, "Wi-Fi", 24.0, 11.0, false, 52.0).clicked()
+                            {
+                                *wifi_enable_req = Some(usb.clone());
+                            }
+                        }
+                        if dev.is_saved
+                            && icons::icon_only_button(ui, Icon::Trash2, TEXT_SECONDARY, 24.0, false, "Xóa")
+                                .clicked()
+                        {
+                            *delete_id_req = Some(dev.id.clone());
+                        }
+                    });
+                });
+        },
+    )
+    .response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1317,5 +1539,107 @@ mod tests {
         assert_eq!(st.ctrl_clicks, 1);
         assert_eq!(st.trash_clicks, 1);
         assert_eq!(st.card_clicks, 1, "Left card area should still trigger card click");
+    }
+
+    #[test]
+    fn fleet_grid_cards_fit_inside_709x635_without_horizontal_overflow() {
+        let ctx = egui::Context::default();
+        crate::fonts::configure_vietnamese_fonts(&ctx);
+        let devs = vec![
+            UnifiedDevice {
+                id: "d1".into(),
+                serial: "ABC123".into(),
+                name: "Google Pixel 8 Pro Ultra Long Name".into(),
+                ip: "192.168.1.101".into(),
+                port: 5555,
+                android_version: "Android 15".into(),
+                last_seen_ms: 0,
+                wifi_online: true,
+                is_saved: true,
+                usb: None,
+            },
+            UnifiedDevice {
+                id: "d2".into(),
+                serial: "DEF456".into(),
+                name: "Xiaomi 14 Ultra".into(),
+                ip: "192.168.1.102".into(),
+                port: 5555,
+                android_version: "Android 15".into(),
+                last_seen_ms: 0,
+                wifi_online: false,
+                is_saved: true,
+                usb: None,
+            },
+        ];
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(709.0, 635.0));
+        let mut container_right = 0.0_f32;
+        let mut tile_rects = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(egui::Margin {
+                        left: 18.0,
+                        right: 18.0,
+                        top: 6.0,
+                        bottom: 6.0,
+                    }))
+                    .show(ctx, |ui| {
+                        container_right = ui.max_rect().right();
+                        egui::ScrollArea::vertical()
+                            .id_salt("test_fleet_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let cols = if ui.available_width() >= 900.0 { 3usize } else { 2usize };
+                                let gap = 10.0_f32;
+                                let avail = ui.available_width();
+                                let card_outer_w = ((avail - gap * (cols as f32 - 1.0) - 2.0) / cols as f32)
+                                    .floor()
+                                    .max(180.0);
+                                let mut launch_req = None;
+                                let mut launch_scrcpy_req = None;
+                                let mut wifi_enable_req = None;
+                                let mut delete_id_req = None;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for dev in &devs {
+                                        let resp = render_fleet_grid_tile(
+                                            ui,
+                                            dev,
+                                            ConnectionMode::WifiSmooth,
+                                            card_outer_w,
+                                            false,
+                                            &mut launch_req,
+                                            &mut launch_scrcpy_req,
+                                            &mut wifi_enable_req,
+                                            &mut delete_id_req,
+                                        );
+                                        tile_rects.push(resp.rect);
+                                    }
+                                });
+                            });
+                    });
+            },
+        );
+
+        assert_eq!(tile_rects.len(), 2);
+        for (idx, r) in tile_rects.iter().enumerate() {
+            assert!(
+                r.left() >= 18.0 && r.right() <= container_right + 0.5,
+                "Fleet card #{idx} overflowed horizontally: rect={r:?}, container_right={container_right}"
+            );
+        }
+        assert!(
+            (tile_rects[0].width() - tile_rects[1].width()).abs() <= 1.0,
+            "Fleet columns should have equal width: {:?}",
+            tile_rects
+        );
+        assert!(ConnectionMode::WifiSmooth.desc_vi().contains(
+            "Omni-Cute v7.0 (HEVC + Cauchy RS-FEC + VRR + Thermal ABR + Gamepad + Multicast 1→N)"
+        ));
     }
 }

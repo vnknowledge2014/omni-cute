@@ -126,6 +126,9 @@ public final class MainActivity extends Activity {
     private CheckBox autoFitCheck;
     private CheckBox screenOffCheck;
     private CheckBox autoClipCheck;
+    private CheckBox rsFecCheck;
+    private CheckBox vrrCheck;
+    private Button codecPrefBtn;
     private Button qualityBtn;
     private TextView mcastSummaryLabel;
     private TextView footerStatusLabel;
@@ -333,9 +336,9 @@ public final class MainActivity extends Activity {
         headerRow.addView(refreshBtn, new LinearLayout.LayoutParams(dp(42), dp(38)));
         root.addView(headerRow);
 
-        // Omni-Cute v6.0 feature strip
+        // Omni-Cute v7.0 feature strip
         TextView modeStrip = new TextView(this);
-        modeStrip.setText("Omni-Cute v6.0 • Aeron LMAX + Haptics + GPS + Thông báo + OmniDrop");
+        modeStrip.setText("Omni-Cute v7.0 • HEVC + Cauchy RS-FEC + Idle VRR + Thermal ABR + Virtual Display");
         modeStrip.setTextColor(0xFFBFDBFE);
         modeStrip.setTextSize(12);
         modeStrip.setGravity(Gravity.CENTER_VERTICAL);
@@ -559,6 +562,50 @@ public final class MainActivity extends Activity {
         });
         prefCard.addView(autoClipCheck);
 
+        rsFecCheck = new CheckBox(this);
+        rsFecCheck.setText("Cauchy GF(2^8) RS-FEC (Chống mất gói burst UDP)");
+        rsFecCheck.setTextColor(TEXT_PRIMARY);
+        rsFecCheck.setTextSize(13.5f);
+        rsFecCheck.setChecked(prefs.rsFecEnabled);
+        rsFecCheck.setPadding(0, 0, 0, dp(4));
+        rsFecCheck.setOnCheckedChangeListener((b, checked) -> {
+            DeviceStore.Prefs p = store.loadPrefs();
+            p.rsFecEnabled = checked;
+            store.savePrefs(p);
+        });
+        prefCard.addView(rsFecCheck);
+
+        vrrCheck = new CheckBox(this);
+        vrrCheck.setText("Idle-Zero VRR & Thermal Cap 40°C (Tiết kiệm pin khi tĩnh)");
+        vrrCheck.setTextColor(TEXT_PRIMARY);
+        vrrCheck.setTextSize(13.5f);
+        vrrCheck.setChecked(prefs.vrrIdleEnabled);
+        vrrCheck.setPadding(0, 0, 0, dp(8));
+        vrrCheck.setOnCheckedChangeListener((b, checked) -> {
+            DeviceStore.Prefs p = store.loadPrefs();
+            p.vrrIdleEnabled = checked;
+            store.savePrefs(p);
+        });
+        prefCard.addView(vrrCheck);
+
+        codecPrefBtn = makePillButton(formatCodecPrefLabel(prefs), R.drawable.ic_ui_film, ACCENT_SLATE, TEXT_PRIMARY);
+        LinearLayout.LayoutParams lpCodec = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(38));
+        lpCodec.bottomMargin = dp(8);
+        codecPrefBtn.setOnClickListener(v -> {
+            DeviceStore.Prefs p = store.loadPrefs();
+            if (p.videoCodecMode == ControlClient.VIDEO_CODEC_AUTO) {
+                p.videoCodecMode = ControlClient.VIDEO_CODEC_HEVC;
+            } else if (p.videoCodecMode == ControlClient.VIDEO_CODEC_HEVC) {
+                p.videoCodecMode = ControlClient.VIDEO_CODEC_H264;
+            } else {
+                p.videoCodecMode = ControlClient.VIDEO_CODEC_AUTO;
+            }
+            store.savePrefs(p);
+            codecPrefBtn.setText(formatCodecPrefLabel(p));
+        });
+        prefCard.addView(codecPrefBtn, lpCodec);
+
         qualityBtn = makePillButton(formatQualityLabel(prefs), ACCENT_SLATE, TEXT_PRIMARY);
         LinearLayout.LayoutParams lpQual = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(38));
@@ -613,6 +660,18 @@ public final class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     private static int getInsetsCompatBottom(WindowInsets insets) {
         return insets.getSystemWindowInsetBottom();
+    }
+
+    private String formatCodecPrefLabel(DeviceStore.Prefs p) {
+        String name;
+        if (p.videoCodecMode == ControlClient.VIDEO_CODEC_HEVC) {
+            name = "HEVC (H.265)";
+        } else if (p.videoCodecMode == ControlClient.VIDEO_CODEC_H264) {
+            name = "H.264 (AVC)";
+        } else {
+            name = "Auto (Ưu tiên HEVC HW)";
+        }
+        return "Codec mặc định: " + name + " (Chạm để đổi)";
     }
 
     private String formatQualityLabel(DeviceStore.Prefs p) {

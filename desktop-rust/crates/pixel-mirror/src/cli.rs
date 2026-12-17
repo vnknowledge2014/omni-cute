@@ -1,5 +1,9 @@
 use crate::decoder::{GpuPreference, H264Decoder};
-use crate::gpu_video::enumerate_gpu_adapters;
+use crate::gamepad::self_check_gamepad;
+use crate::gap_host::self_check_gap_embedded;
+use crate::gpu_video::{enumerate_gpu_adapters, probe_zero_copy_metal_descriptor};
+use crate::tray::tray_self_check;
+use crate::v7_prefs::{default_gap_ipc_path, resolve_effective_gap_ipc_path, V7Prefs};
 use crate::EMBEDDED_SERVER_JAR;
 use pixel_core::adb_crypto::AdbCrypto;
 use pixel_core::adb_usb::{
@@ -28,10 +32,11 @@ use pixel_core::discovery::{
     scan_local_subnet_5555, split_host_port, start_mdns_discovery, DeviceStore,
 };
 use pixel_core::qr::{build_adb_qr_payload, generate_qr_matrix};
+use pixel_core::reed_solomon::encode_shards;
 use pixel_core::video::{
-    StreamVideoReceiver, UdpVideoReceiver, VideoListener, VideoTelemetry,
-    DEFAULT_MULTICAST_GROUP, FLAG_CONFIG, FLAG_KEYFRAME, FLAG_RETRANSMIT, HEADER_SIZE,
-    MAGIC_VIDEO,
+    StreamVideoReceiver, UdpVideoReceiver, VideoCodec, VideoListener, VideoTelemetry,
+    DEFAULT_MULTICAST_GROUP, FLAG_CODEC_HEVC, FLAG_CONFIG, FLAG_FEC, FLAG_KEYFRAME,
+    FLAG_RETRANSMIT, FLAG_RS_FEC, HEADER_SIZE, MAGIC_VIDEO,
 };
 use std::fs::File;
 use std::path::Path;
@@ -56,6 +61,7 @@ pub fn try_run_cli(args: &[String]) -> Option<i32> {
         "drop" => Some(cmd_drop(&args[2..])),
         "clip" => Some(cmd_clip(&args[2..])),
         "live-probe" => Some(cmd_live_probe(&args[2..])),
+        "agent" => Some(cmd_agent(&args[2..])),
         "--help" | "-h" | "help" => {
             print_help();
             Some(0)
@@ -66,10 +72,10 @@ pub fn try_run_cli(args: &[String]) -> Option<i32> {
 
 fn print_help() {
     println!(
-        "Omni-Cute v6.0 (pixel-mirror v0.4.0 • Rust Multi-GPU HW + Pure-Rust USB/Wi-Fi ADB + Aeron + PXDR v2)\n\
+        "Omni-Cute v7.0 (pixel-mirror v0.4.0 • Zero-Copy Metal/HEVC/AV1 + RS-FEC + GraphProtocol GAP + Tray)\n\
          Usage:\n\
          \tpixel-mirror                             Launch GUI dashboard & mirror (wgpu)\n\
-         \tpixel-mirror --check                     Verify HW/SW decoder, crypto, Aeron, PXDR v2, DeviceHealth/Haptic, ADPCM, QR & coord\n\
+         \tpixel-mirror --check                     Verify decoder, RS-FEC, Zero-Copy Metal, Tray, Gamepad, GAP & continuity\n\
          \tpixel-mirror gpu-info                    List onboard iGPU, discrete dGPU & video decoder\n\
          \tpixel-mirror scan                        Scan USB ADB + LAN :5555 + mDNS for Android devices\n\
          \tpixel-mirror ls <ip[:port]> [dir]        List files over ADB sync LIST\n\
@@ -79,6 +85,7 @@ fn print_help() {
          \tpixel-mirror shell <ip[:port]> <cmd...>  Run remote ADB shell command\n\
          \tpixel-mirror drop <peer-ip[:port]> <file> Send file via Continuity (OmniDrop)\n\
          \tpixel-mirror clip <peer-ip[:port]> <text> Send clipboard via Continuity\n\
+         \tpixel-mirror agent <serve|prompt|status|audit|help> [opts] Drive GraphProtocol GAP AI Agent\n\
          \tpixel-mirror live-probe <ip[:port]|--usb [serial]> [--gpu auto|discrete|integrated|cpu] [--audio-mode 0|1|2]"
     );
 }
@@ -204,6 +211,18 @@ fn cmd_check() -> i32 {
     }
     impl VideoListener for CheckVidListener {
         fn on_annexb_frame(&self, _d: &[u8], _w: i32, _h: i32, _c: bool, _k: bool) {
+            self.emitted.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_video_frame(
+            &self,
+            _d: &[u8],
+            _w: i32,
+            _h: i32,
+            _c: bool,
+            _k: bool,
+            _codec: VideoCodec,
+            _is_cam: bool,
+        ) {
             self.emitted.fetch_add(1, Ordering::Relaxed);
         }
         fn on_request_idr(&self) {}
@@ -510,8 +529,98 @@ fn cmd_check() -> i32 {
 
     let store = DeviceStore::open_default();
     let saved = store.load_devices();
+
+    // Omni-Cute v7.0 checks: Cauchy RS-FEC recovery, Zero-Copy Metal probe, Tray check, Gamepad, GAP
+    let rs_chunks: Vec<Vec<u8>> = (0..6)
+        .map(|i| (0..64).map(|b| ((i * 31 + b * 7 + 3) & 0xFF) as u8).collect())
+        .collect();
+    let rs_refs: Vec<&[u8]> = rs_chunks.iter().map(Vec::as_slice).collect();
+    let rs_parities = match encode_shards(&rs_refs, 2) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("FAIL RS-FEC encode_shards: {e}");
+            return 1;
+        }
+    };
+    if rs_parities.is_empty() || rs_parities[0].len() > 1342 {
+        eprintln!("FAIL RS-FEC invalid parity shard output");
+        return 1;
+    }
+    let mut rs_rx = UdpVideoReceiver::new_for_test(Arc::new(CheckVidListener {
+        nack_hits: AtomicU64::new(0),
+        status_hits: AtomicU64::new(0),
+        emitted: AtomicU64::new(0),
+    }));
+    let make_rs_pkt = |frag: u16, flags: u8, fc: u8, body: &[u8]| -> Vec<u8> {
+        let mut p = Vec::with_capacity(HEADER_SIZE + body.len());
+        p.extend_from_slice(&MAGIC_VIDEO.to_be_bytes());
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&frag.to_be_bytes());
+        p.extend_from_slice(&(rs_chunks.len() as u16).to_be_bytes());
+        p.push(flags);
+        p.push((fc & 0x0F) << 4);
+        p.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        p.extend_from_slice(&928u16.to_be_bytes());
+        p.extend_from_slice(&1920u16.to_be_bytes());
+        p.extend_from_slice(body);
+        p
+    };
+    let rs_flags = FLAG_CONFIG | FLAG_KEYFRAME | FLAG_CODEC_HEVC;
+    for (idx, chunk) in rs_chunks.iter().enumerate() {
+        if idx != 1 && idx != 4 {
+            rs_rx.feed_raw_for_test(&make_rs_pkt(idx as u16, rs_flags, 2, chunk), 1_000_000_000);
+        }
+    }
+    for (pidx, par) in rs_parities.iter().enumerate() {
+        rs_rx.feed_raw_for_test(
+            &make_rs_pkt(
+                (rs_chunks.len() + pidx) as u16,
+                rs_flags | FLAG_FEC | FLAG_RS_FEC,
+                2,
+                par,
+            ),
+            1_000_000_000,
+        );
+    }
+    if rs_rx.rs_fec_recovered_total() != 1 {
+        eprintln!(
+            "FAIL RS-FEC 2-chunk burst recovery check (recovered={})",
+            rs_rx.rs_fec_recovered_total()
+        );
+        return 1;
+    }
+
+    let zc_msg = match probe_zero_copy_metal_descriptor() {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("FAIL Zero-Copy Metal descriptor probe: {e}");
+            return 1;
+        }
+    };
+    let tray_msg = match tray_self_check() {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("FAIL System Tray self-check: {e}");
+            return 1;
+        }
+    };
+    let gp_msg = match self_check_gamepad() {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("FAIL Gamepad mapping self-check: {e}");
+            return 1;
+        }
+    };
+    let gap_msg = match self_check_gap_embedded() {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("FAIL GraphProtocol GAP embedded gateway check: {e}");
+            return 1;
+        }
+    };
+
     println!(
-        "OK: Omni-Cute v6.0 (pixel-mirror v0.4.0) verified (Decoder={}, hw={}, wgpuGPUs={}, ADB key={}, server.jar={} B, Aeron v5.0 + PXDR v2 + DeviceHealth/Haptic v6.0 OK, {} saved device(s))",
+        "OK: Omni-Cute v7.0 (pixel-mirror v0.4.0) verified (Decoder={}, hw={}, wgpuGPUs={}, ADB key={}, server.jar={} B, Aeron v5.0 + PXDR v2 + DeviceHealth/Haptic v6.0 + RS-FEC HEVC OK | {zc_msg} | {tray_msg} | Gamepad={gp_msg} | {gap_msg}, {} saved device(s))",
         dec.backend_label(),
         dec.is_hardware_accelerated(),
         gpus.len(),
@@ -1020,13 +1129,25 @@ fn cmd_live_probe(args: &[String]) -> i32 {
         ctrl_ref: Mutex<Option<Arc<ControlClient>>>,
     }
     impl VideoListener for VL {
-        fn on_annexb_frame(&self, data: &[u8], _vid_w: i32, _vid_h: i32, is_config: bool, _is_key: bool) {
+        fn on_annexb_frame(&self, data: &[u8], vid_w: i32, vid_h: i32, is_config: bool, is_key: bool) {
+            self.on_video_frame(data, vid_w, vid_h, is_config, is_key, VideoCodec::H264, false);
+        }
+        fn on_video_frame(
+            &self,
+            data: &[u8],
+            _vid_w: i32,
+            _vid_h: i32,
+            is_config: bool,
+            _is_key: bool,
+            codec: VideoCodec,
+            _is_camera: bool,
+        ) {
             if is_config {
                 self.config_frames.fetch_add(1, Ordering::Relaxed);
             } else {
                 self.raw_frames.fetch_add(1, Ordering::Relaxed);
             }
-            match self.dec.decode_annexb(data) {
+            match self.dec.decode_frame(data, codec) {
                 Ok(true) => {
                     self.decoded_frames.fetch_add(1, Ordering::Relaxed);
                     if let Some(frame) = self.dec.take_latest_if_newer(0) {
@@ -1388,4 +1509,277 @@ fn cmd_live_probe(args: &[String]) -> i32 {
         avg_us
     );
     0
+}
+
+fn cmd_agent(args: &[String]) -> i32 {
+    #[cfg(not(feature = "gap-agent"))]
+    {
+        let _ = args;
+        eprintln!("FAIL: pixel-mirror was built without the `gap-agent` feature.");
+        return 1;
+    }
+
+    #[cfg(feature = "gap-agent")]
+    {
+        use pixel_gap::{
+            DeviceSnapshot, GapAgentConfig, GapAgentRuntime, GapSafetyProfile, MockDeviceBridge,
+            SharedDeviceBridge,
+        };
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpStream};
+        use std::path::PathBuf;
+
+        let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+        let mut prefs = V7Prefs::load_default();
+        let mut http_spec = prefs.gap_http_addr.clone();
+        let mut sock_override: Option<String> = None;
+        let mut profile_str = prefs.gap_safety_profile.clone();
+        let mut pqc_lan = prefs.gap_lan_pqc;
+        let mut prompt_text = String::new();
+
+        let mut i = 1usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--http" if i + 1 < args.len() => {
+                    http_spec = args[i + 1].clone();
+                    i += 2;
+                }
+                "--socket" if i + 1 < args.len() => {
+                    sock_override = Some(args[i + 1].clone());
+                    i += 2;
+                }
+                "--profile" if i + 1 < args.len() => {
+                    profile_str = args[i + 1].clone();
+                    i += 2;
+                }
+                "--pqc-lan" => {
+                    pqc_lan = true;
+                    i += 1;
+                }
+                other => {
+                    if sub == "prompt" && prompt_text.is_empty() && !other.starts_with("--") {
+                        prompt_text = other.to_string();
+                    }
+                    i += 1;
+                }
+            }
+        }
+
+        let safety_profile = match GapSafetyProfile::parse(&profile_str) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Invalid profile `{profile_str}`: {e}");
+                return 1;
+            }
+        };
+
+        let make_bridge = || {
+            let mock = MockDeviceBridge::new();
+            let saved = DeviceStore::open_default().load_devices();
+            for dev in &saved {
+                mock.upsert_device(DeviceSnapshot::from_saved_device(dev));
+            }
+            SharedDeviceBridge::new(mock)
+        };
+
+        let http_request = |host_port: &str, method: &str, path: &str, body: Option<&str>| -> Result<(u16, String), String> {
+            let addr: SocketAddr = host_port
+                .trim()
+                .parse()
+                .map_err(|e| format!("Invalid address `{host_port}`: {e}"))?;
+            let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+                .map_err(|e| format!("Connect failed: {e}"))?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let payload = body.unwrap_or("");
+            let req = if body.is_some() {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\na2a-version: 1.0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            } else {
+                format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")
+            };
+            stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+            let (head, body_part) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+            let code = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(500);
+            Ok((code, body_part.to_string()))
+        };
+
+        match sub {
+            "help" | "--help" | "-h" => {
+                println!(
+                    "Usage: pixel-mirror agent <serve|prompt|status|audit> [options]\n\
+                     \tserve  [--http 127.0.0.1:5577] [--socket {}] [--profile strict|standard|allow-secure] [--pqc-lan]\n\
+                     \tprompt \"<text>\" [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
+                     \tstatus [--http 127.0.0.1:5577]\n\
+                     \taudit  [--profile strict|standard|allow-secure]",
+                    default_gap_ipc_path()
+                );
+                0
+            }
+            "serve" => {
+                prefs.gap_http_addr = http_spec.clone();
+                prefs.gap_safety_profile = profile_str;
+                prefs.gap_lan_pqc = pqc_lan;
+                let http_addr: SocketAddr = match http_spec.parse() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("Invalid --http `{http_spec}`: {e}");
+                        return 1;
+                    }
+                };
+                let ipc_path = match sock_override.as_deref() {
+                    Some(s) if s.trim().is_empty() => None,
+                    Some(s) => Some(PathBuf::from(s.trim())),
+                    None => Some(PathBuf::from(resolve_effective_gap_ipc_path(&prefs.gap_ipc_path))),
+                };
+                let cfg = GapAgentConfig {
+                    http_addr,
+                    ipc_path,
+                    enable_lan_pqc: pqc_lan,
+                    safety_profile,
+                    ..GapAgentConfig::default()
+                };
+                let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("FAIL starting GAP runtime: {e}");
+                        return 1;
+                    }
+                };
+                let st = rt.status();
+                println!("Omni-Cute GAP AI Agent listening:");
+                if let Some(ep) = &st.http_endpoint {
+                    println!("  HTTP     : {ep} (/graphql, /a2a, /mcp, /.well-known/agent-card.json)");
+                }
+                if let Some(ep) = &st.ipc_endpoint {
+                    println!("  IPC      : {ep}");
+                }
+                if let Some(ep) = &st.lan_pqc_endpoint {
+                    println!("  LAN+PQC  : {ep}");
+                }
+                println!("  Profile  : {}", st.safety_profile);
+                println!("Press Ctrl+C to stop.");
+                while rt.status().running {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                0
+            }
+            "prompt" => {
+                if prompt_text.is_empty() {
+                    eprintln!("Usage: pixel-mirror agent prompt \"<text>\" [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]");
+                    return 1;
+                }
+                let rpc = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "SendMessage",
+                    "params": {
+                        "message": {
+                            "messageId": "cli-1",
+                            "role": "ROLE_USER",
+                            "parts": [{ "text": prompt_text }]
+                        }
+                    }
+                });
+                if let Ok((200, body)) =
+                    http_request(&http_spec, "POST", "/a2a", Some(&rpc.to_string()))
+                {
+                    println!("{body}");
+                    return 0;
+                }
+                // Standalone fallback if daemon is not already running
+                let cfg = GapAgentConfig {
+                    http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    safety_profile,
+                    ..GapAgentConfig::default()
+                };
+                let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("FAIL starting standalone GAP agent: {e}");
+                        return 1;
+                    }
+                };
+                let code = match rt.send_prompt(&prompt_text) {
+                    Ok(res) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&res).unwrap_or(res.summary)
+                        );
+                        if res.allowed { 0 } else { 2 }
+                    }
+                    Err(e) => {
+                        eprintln!("Agent prompt error: {e}");
+                        1
+                    }
+                };
+                rt.shutdown();
+                code
+            }
+            "status" => {
+                if let Ok((200, card)) =
+                    http_request(&http_spec, "GET", "/.well-known/agent-card.json", None)
+                {
+                    let gql_body = serde_json::json!({
+                        "query": "{ devices { serial name online codec fps } }"
+                    })
+                    .to_string();
+                    let gql = http_request(&http_spec, "POST", "/graphql", Some(&gql_body))
+                        .map(|(_, b)| b)
+                        .unwrap_or_default();
+                    println!("GAP Gateway ONLINE at http://{http_spec}\nAgent Card: {card}\nDevices: {gql}");
+                    return 0;
+                }
+                let saved = DeviceStore::open_default().load_devices();
+                println!(
+                    "GAP Gateway OFFLINE (target http://{http_spec}, configured profile={}, saved devices={})",
+                    safety_profile,
+                    saved.len()
+                );
+                0
+            }
+            "audit" => {
+                let cfg = GapAgentConfig {
+                    http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    safety_profile,
+                    ..GapAgentConfig::default()
+                };
+                let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("FAIL checking audit log: {e}");
+                        return 1;
+                    }
+                };
+                let chain_ok = rt.guard().verify_chain();
+                let logs = rt.audit_log();
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "chainValid": chain_ok.is_ok(),
+                        "chainError": chain_ok.err(),
+                        "entries": logs.len(),
+                        "records": logs,
+                    })
+                );
+                rt.shutdown();
+                0
+            }
+            other => {
+                eprintln!(
+                    "Unknown agent subcommand `{other}`. Expected: serve | prompt | status | audit | help (default --socket {})",
+                    default_gap_ipc_path()
+                );
+                1
+            }
+        }
+    }
 }

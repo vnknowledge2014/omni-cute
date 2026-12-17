@@ -483,6 +483,7 @@ public final class AudioStreamClient {
                 sock.setReceiveBufferSize(512 * 1024);
                 sock.setSendBufferSize(128 * 1024);
                 sock.setSoTimeout(50);
+                UdpVideoReceiver.applyDscpTrafficClass(sock);
             } catch (IOException | RuntimeException e) {
                 sock.close();
                 throw e;
@@ -523,6 +524,7 @@ public final class AudioStreamClient {
             }
             ms.setReceiveBufferSize(512 * 1024);
             ms.setSoTimeout(50);
+            UdpVideoReceiver.applyDscpTrafficClass(ms);
             NetworkInterface ni = UdpVideoReceiver.findMulticastInterface();
             if (ni != null) {
                 try {

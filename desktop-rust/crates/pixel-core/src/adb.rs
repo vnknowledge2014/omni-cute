@@ -276,7 +276,7 @@ impl AdbTcpClient {
             .ok_or_else(|| format!("Invalid ADB address {addr_str}"))?;
         let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
             .map_err(|e| format!("TCP connect {addr_str} failed: {e}"))?;
-        let _ = sock.set_nodelay(true);
+        crate::adb_usb::tune_adb_tcp_socket(&sock);
         let _ = sock.set_read_timeout(Some(auth_timeout));
         let _ = sock.set_write_timeout(Some(Duration::from_secs(10)));
 

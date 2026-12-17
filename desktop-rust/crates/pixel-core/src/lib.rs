@@ -7,11 +7,16 @@ pub mod control;
 pub mod coord;
 pub mod discovery;
 pub mod qr;
+pub mod reed_solomon;
+pub mod tunnel;
 pub mod video;
 
 pub use adb::{AdbStream, AdbTcpClient, RemoteFile};
 pub use adb_crypto::AdbCrypto;
-pub use adb_usb::{list_usb_devices, AdbByteStream, AdbHostClient, AdbSession, HostAdbStream, UsbAdbDevice};
+pub use adb_usb::{
+    detect_usb_direct_iface_ips, list_usb_devices, select_usb_direct_iface_ips_from,
+    AdbByteStream, AdbHostClient, AdbSession, HostAdbStream, UsbAdbDevice, ADB_TCP_BUF_SIZE,
+};
 pub use audio_proto::{
     AudioHeader, AudioJitterRing, AudioListener, ImaAdpcm, StreamAudioReceiver, UdpAudioReceiver,
     CODEC_IMA_ADPCM, CODEC_PCM16, MAGIC_AUDS, MAGIC_AUDU, STREAM_CALL, STREAM_MEDIA,
@@ -23,14 +28,21 @@ pub use continuity::{
     KIND_SECURE_UI, KIND_SECURE_UI_ACTION, KIND_URL_HANDOFF, SecureUiNode, SecureUiSnapshot,
 };
 pub use control::{
-    parse_ipv4_be, AudioStatus, ControlClient, ControlEvent, ControlEventRing, ControlListener,
-    DeviceHealth, HapticEvent, TransportStats, AUDIO_FLAG_KEEP_SYSTEM_ON_SOURCE, CMD_COMMIT_TEXT,
-    CMD_DISMISS_NOTIF, CMD_INJECT_LOCATION, CMD_LAUNCH_PACKAGE, CMD_NACK_IDR, CMD_RECEIVER_STATUS,
-    CMD_SET_AUDIO_CONFIG, CMD_SET_AUDIO_SYNC_OFFSET, CMD_SET_BITRATE, CMD_SET_MULTICAST,
-    CMD_SET_ORIENTATION, CMD_TYPE_SECRET, CMD_WAKE_UNLOCK, FEC_LEVEL_HIGH, FEC_LEVEL_LEAN, FEC_LEVEL_NORMAL,
-    HAPTIC_CLICK, HAPTIC_HEAVY_CLICK, HAPTIC_NOTIF, HAPTIC_OFF, HAPTIC_RING, HAPTIC_TICK,
-    HAPTIC_VIBRATE_ON, REPLY_AUDIO_STATUS, REPLY_DEVICE_HEALTH, REPLY_HAPTIC,
-    REPLY_TRANSPORT_STATS,
+    bind_control_udp_socket, parse_ipv4_be, send_control_events_udp, set_control_udp_dscp_tos,
+    AudioStatus, ControlClient, ControlEvent, ControlEventRing, ControlListener, DeviceHealth,
+    GamepadEvent, HapticEvent, TransportStats, AUDIO_FLAG_KEEP_SYSTEM_ON_SOURCE,
+    CAMERA_STREAM_FRONT, CAMERA_STREAM_REAR, CAMERA_STREAM_SCREEN, CMD_COMMIT_TEXT,
+    CMD_DISMISS_NOTIF, CMD_GAMEPAD_EVENT, CMD_INJECT_LOCATION, CMD_LAUNCH_PACKAGE, CMD_NACK_IDR,
+    CMD_RECEIVER_STATUS, CMD_SET_AUDIO_CONFIG, CMD_SET_AUDIO_SYNC_OFFSET, CMD_SET_BITRATE,
+    CMD_SET_CAMERA_STREAM, CMD_SET_MULTICAST, CMD_SET_ORIENTATION, CMD_SET_RELAY_TARGET,
+    CMD_SET_THERMAL_POLICY, CMD_SET_VIDEO_CODEC, CMD_SET_VIRTUAL_DISPLAY, CMD_TYPE_SECRET,
+    CMD_WAKE_UNLOCK, CODEC_FEATURE_IDLE_ZERO_VRR, CODEC_FEATURE_INTRA_REFRESH,
+    CODEC_FEATURE_LOW_LATENCY, CODEC_FEATURE_RS_FEC, CODEC_FEATURE_THERMAL_ABR, DSCP_CS4_TOS,
+    DSCP_EF_TOS, FEC_LEVEL_HIGH, FEC_LEVEL_LEAN, FEC_LEVEL_NORMAL, GAMEPAD_KIND_AXES,
+    GAMEPAD_KIND_BTN_DOWN, GAMEPAD_KIND_BTN_UP, GAMEPAD_KIND_TRIGGERS, HAPTIC_CLICK,
+    HAPTIC_HEAVY_CLICK, HAPTIC_NOTIF, HAPTIC_OFF, HAPTIC_RING, HAPTIC_TICK, HAPTIC_VIBRATE_ON,
+    REPLY_AUDIO_STATUS, REPLY_DEVICE_HEALTH, REPLY_HAPTIC, REPLY_TRANSPORT_STATS, VIDEO_CODEC_AUTO,
+    VIDEO_CODEC_AV1, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC,
 };
 pub use coord::{
     compute_video_rect, compute_video_rect_rotated, map_touch_rotated, map_touch_to_normalized,
@@ -41,9 +53,20 @@ pub use discovery::{
     DeviceStore, MdnsHandle, SavedDevice, StreamPrefs,
 };
 pub use qr::{build_adb_qr_payload, generate_qr_matrix};
+pub use reed_solomon::{
+    cauchy_coeff, decode_missing_shards, decode_missing_shards_in_place, encode_parity_shard_into,
+    encode_shards, gf_div, gf_inv, gf_mul, validate_params as validate_rs_params, GF256_GEN,
+    GF256_POLY, RS_MAX_DATA_SHARDS, RS_MAX_FEC_SHARDS,
+};
+pub use tunnel::{
+    decode_relay_packet, encode_keepalive_packet, encode_relay_packet, P2pRelaySocket,
+    RelayEndpoint, RelayHeader, RelayPacket, RELAY_HEADER_SIZE, RELAY_MAGIC, RELAY_PKT_DATA,
+    RELAY_PKT_KEEPALIVE, RELAY_PKT_KEEPALIVE_ACK, RELAY_VERSION,
+};
 pub use video::{
-    bind_multicast_udp_socket, StreamVideoReceiver, UdpVideoReceiver, VideoListener,
+    bind_multicast_udp_socket, StreamVideoReceiver, UdpVideoReceiver, VideoCodec, VideoListener,
     VideoReassemblySlot, VideoTelemetry, DEFAULT_MULTICAST_AUDIO_PORT, DEFAULT_MULTICAST_GROUP,
-    DEFAULT_MULTICAST_VIDEO_PORT, FLAG_CONFIG, FLAG_FEC, FLAG_KEYFRAME, FLAG_RETRANSMIT,
-    MAGIC_VIDEO, MAGIC_VIDEO_STREAM,
+    DEFAULT_MULTICAST_VIDEO_PORT, FLAG_CAMERA_STREAM, FLAG_CODEC_AV1, FLAG_CODEC_HEVC, FLAG_CONFIG,
+    FLAG_FEC, FLAG_KEYFRAME, FLAG_RETRANSMIT, FLAG_RS_FEC, MAGIC_VIDEO, MAGIC_VIDEO_STREAM,
+    MAX_RS_FEC_PAYLOAD,
 };

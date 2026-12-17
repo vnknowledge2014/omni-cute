@@ -27,6 +27,26 @@ public final class ControlClient {
     public static final int FEC_NORMAL = 1;
     public static final int FEC_HIGH = 2;
 
+    public static final int VIDEO_CODEC_H264 = UdpVideoReceiver.CODEC_H264;
+    public static final int VIDEO_CODEC_HEVC = UdpVideoReceiver.CODEC_HEVC;
+    public static final int VIDEO_CODEC_AV1 = UdpVideoReceiver.CODEC_AV1;
+    public static final int VIDEO_CODEC_AUTO = UdpVideoReceiver.CODEC_AUTO;
+
+    public static final int CODEC_FEATURE_INTRA_REFRESH = 0x01;
+    public static final int CODEC_FEATURE_LOW_LATENCY = 0x02;
+    public static final int CODEC_FEATURE_IDLE_ZERO_VRR = 0x04;
+    public static final int CODEC_FEATURE_THERMAL_ABR = 0x08;
+    public static final int CODEC_FEATURE_RS_FEC = 0x10;
+
+    public static final int CAMERA_STREAM_SCREEN = 0;
+    public static final int CAMERA_STREAM_REAR = 1;
+    public static final int CAMERA_STREAM_FRONT = 2;
+
+    public static final int GAMEPAD_KIND_BTN_DOWN = 0;
+    public static final int GAMEPAD_KIND_BTN_UP = 1;
+    public static final int GAMEPAD_KIND_AXES = 2;
+    public static final int GAMEPAD_KIND_TRIGGERS = 3;
+
     public static final int DEFAULT_MCAST_GROUP_BE = 0xEFFF2A01; // 239.255.42.1
     public static final String DEFAULT_MCAST_GROUP = "239.255.42.1";
     public static final int DEFAULT_MCAST_VIDEO_PORT = 5600;
@@ -100,6 +120,11 @@ public final class ControlClient {
     public static final class TransportStats {
         public final int appliedBitrateKbps;
         public final int fecLevel;
+        public final int activeCodec;
+        public final boolean rsFecActive;
+        public final boolean thermalThrottled;
+        public final boolean vrrIdle;
+        public final boolean virtualDisplayActive;
         public final int nackRetransmits;
         public final boolean multicastActive;
         public final int multicastVideoPort;
@@ -115,8 +140,31 @@ public final class ControlClient {
                 int pacingUsPerPkt,
                 int multicastGroupIpv4BE
         ) {
+            this(appliedBitrateKbps, fecLevel, VIDEO_CODEC_H264, false, false, false, false,
+                    nackRetransmits, multicastActive, multicastVideoPort, pacingUsPerPkt, multicastGroupIpv4BE);
+        }
+
+        public TransportStats(
+                int appliedBitrateKbps,
+                int fecLevel,
+                int activeCodec,
+                boolean rsFecActive,
+                boolean thermalThrottled,
+                boolean vrrIdle,
+                boolean virtualDisplayActive,
+                int nackRetransmits,
+                boolean multicastActive,
+                int multicastVideoPort,
+                int pacingUsPerPkt,
+                int multicastGroupIpv4BE
+        ) {
             this.appliedBitrateKbps = appliedBitrateKbps;
             this.fecLevel = fecLevel;
+            this.activeCodec = activeCodec;
+            this.rsFecActive = rsFecActive;
+            this.thermalThrottled = thermalThrottled;
+            this.vrrIdle = vrrIdle;
+            this.virtualDisplayActive = virtualDisplayActive;
             this.nackRetransmits = nackRetransmits;
             this.multicastActive = multicastActive;
             this.multicastVideoPort = multicastVideoPort;
@@ -126,12 +174,34 @@ public final class ControlClient {
 
         public static TransportStats fromWords(int w0, int w1, int w2, int w3) {
             int kbps = w0;
-            int fec = w1 & 0xFF;
+            int fec = w1 & 0x03;
+            int activeCodec = (w1 >>> 2) & 0x03;
+            boolean rsFecActive = (w1 & 0x10) != 0;
+            boolean thermalThrottled = (w1 & 0x20) != 0;
+            boolean vrrIdle = (w1 & 0x40) != 0;
+            boolean virtualDisplayActive = (w1 & 0x80) != 0;
             int nackRetx = (w1 >>> 8) & 0xFFFFFF;
             boolean mcastActive = (w2 & 0x01) != 0;
             int mcastPort = (w2 >>> 8) & 0xFFFF;
             int pacingUs = (w2 >>> 24) & 0xFF;
-            return new TransportStats(kbps, fec, nackRetx, mcastActive, mcastPort, pacingUs, w3);
+            return new TransportStats(
+                    kbps, fec, activeCodec, rsFecActive, thermalThrottled, vrrIdle, virtualDisplayActive,
+                    nackRetx, mcastActive, mcastPort, pacingUs, w3
+            );
+        }
+
+        public String codecLabel() {
+            switch (activeCodec) {
+                case VIDEO_CODEC_HEVC:
+                    return "HEVC";
+                case VIDEO_CODEC_AV1:
+                    return "AV1";
+                case VIDEO_CODEC_AUTO:
+                    return "Auto";
+                case VIDEO_CODEC_H264:
+                default:
+                    return "H.264";
+            }
         }
 
         public String multicastGroupString() {
@@ -442,6 +512,76 @@ public final class ControlClient {
         int vp = (videoPort > 0 && videoPort <= 65535) ? videoPort : (enable ? DEFAULT_MCAST_VIDEO_PORT : 0);
         int ap = (audioPort > 0 && audioPort <= 65535) ? audioPort : (enable ? DEFAULT_MCAST_AUDIO_PORT : 0);
         sendSetMulticast(enable, g, vp, ap);
+    }
+
+    public static int buildCodecFeatureMask(
+            boolean intraRefresh,
+            boolean lowLatency,
+            boolean idleZeroVrr,
+            boolean thermalAbr,
+            boolean rsFec
+    ) {
+        return (intraRefresh ? CODEC_FEATURE_INTRA_REFRESH : 0)
+                | (lowLatency ? CODEC_FEATURE_LOW_LATENCY : 0)
+                | (idleZeroVrr ? CODEC_FEATURE_IDLE_ZERO_VRR : 0)
+                | (thermalAbr ? CODEC_FEATURE_THERMAL_ABR : 0)
+                | (rsFec ? CODEC_FEATURE_RS_FEC : 0);
+    }
+
+    public void sendSetBitrate(int bitrateBps) {
+        int clamped = clampRange(bitrateBps, 500_000, 50_000_000);
+        enqueue(ControlEventRing.CMD_SET_BITRATE, clamped, 0, 0, null);
+    }
+
+    public void sendSetVideoCodec(int codecId, int featureMask) {
+        enqueue(ControlEventRing.CMD_SET_VIDEO_CODEC, clampRange(codecId, 0, 3), featureMask, 0, null);
+    }
+
+    public void sendSetVirtualDisplay(boolean active, int width, int height, int dpi, String packageName) {
+        String payload;
+        if (active) {
+            String pkg = (packageName != null) ? packageName.trim() : "";
+            int w = clampRange(width, 0, 65535);
+            int h = clampRange(height, 0, 65535);
+            int d = clampRange(dpi, 0, 65535);
+            payload = "1|" + w + "|" + h + "|" + d + "|" + pkg;
+        } else {
+            payload = "0|0|0|0|";
+        }
+        sendTextCommand(ControlEventRing.CMD_SET_VIRTUAL_DISPLAY, payload);
+    }
+
+    public void sendSetCameraStream(int mode, int width, int height, int fps) {
+        int m = clampRange(mode, 0, 2);
+        int p2 = (clampRange(width, 0, 65535) & 0xFFFF) | ((clampRange(height, 0, 65535) & 0xFFFF) << 16);
+        enqueue(ControlEventRing.CMD_SET_CAMERA_STREAM, m, p2, clampRange(fps, 1, 120), null);
+    }
+
+    public void sendGamepadButton(boolean down, int androidKeyCode, int flags) {
+        int kind = down ? GAMEPAD_KIND_BTN_DOWN : GAMEPAD_KIND_BTN_UP;
+        enqueue(ControlEventRing.CMD_GAMEPAD_EVENT, kind, androidKeyCode, flags, null);
+    }
+
+    public void sendGamepadAxes(short lx, short ly, short rx, short ry) {
+        int p2 = ((lx & 0xFFFF) << 16) | (ly & 0xFFFF);
+        int p3 = ((rx & 0xFFFF) << 16) | (ry & 0xFFFF);
+        enqueue(ControlEventRing.CMD_GAMEPAD_EVENT, GAMEPAD_KIND_AXES, p2, p3, null);
+    }
+
+    public void sendGamepadTriggers(int ltU16, int rtU16, byte hatX, byte hatY) {
+        int lt = clampRange(ltU16, 0, 65535);
+        int rt = clampRange(rtU16, 0, 65535);
+        int p2 = ((lt & 0xFFFF) << 16) | (rt & 0xFFFF);
+        int p3 = (hatX & 0xFF) | ((hatY & 0xFF) << 8);
+        enqueue(ControlEventRing.CMD_GAMEPAD_EVENT, GAMEPAD_KIND_TRIGGERS, p2, p3, null);
+    }
+
+    public void sendSetThermalPolicy(int maxTempTenthsC, int vrrMode) {
+        enqueue(ControlEventRing.CMD_SET_THERMAL_POLICY, Math.max(0, maxTempTenthsC), vrrMode != 0 ? 1 : 0, 0, null);
+    }
+
+    public void sendSetRelayTarget(int ipv4BE, int port) {
+        enqueue(ControlEventRing.CMD_SET_RELAY_TARGET, ipv4BE, clampRange(port, 0, 65535), 0, null);
     }
 
     public static int parseIpv4BE(String ipv4) {

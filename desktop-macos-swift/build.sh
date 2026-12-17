@@ -6,6 +6,8 @@ REPO_ROOT="$(cd "$PROJECT_DIR/.." && pwd)"
 APP_DIR="${APP_DIR:-$HOME/Applications/Omni-Cute.app}"
 LEGACY_APP_DIR="${LEGACY_APP_DIR:-$HOME/Applications/Pixel 3 XL.app}"
 SERVER_JAR="${SERVER_JAR:-$REPO_ROOT/desktop-rust/assets/udp-mirror-server.jar}"
+ARCH_MODE="${ARCH_MODE:-universal2}"
+SKIP_LEGACY_SYNC="${SKIP_LEGACY_SYNC:-0}"
 
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/src" "$APP_DIR/Contents/Resources/icons/ui"
 cp "$PROJECT_DIR/Info.plist" "$APP_DIR/Contents/Info.plist"
@@ -23,26 +25,66 @@ if [ -f "$SERVER_JAR" ]; then
   cp "$SERVER_JAR" "$APP_DIR/Contents/Resources/udp-mirror-server.jar"
 fi
 
-swiftc -O -parse-as-library \
-  "$PROJECT_DIR/src/SvgIcons.swift" \
-  "$PROJECT_DIR/src/Models.swift" \
-  "$PROJECT_DIR/src/AeronTransport.swift" \
-  "$PROJECT_DIR/src/AudioEngine.swift" \
-  "$PROJECT_DIR/src/QRPairing.swift" \
-  "$PROJECT_DIR/src/ContinuityPeer.swift" \
-  "$PROJECT_DIR/src/EcosystemOverlay.swift" \
-  "$PROJECT_DIR/src/VMFileExplorer.swift" \
-  "$PROJECT_DIR/src/UDPMirrorWindow.swift" \
-  "$PROJECT_DIR/src/HubApp.swift" \
-  -o "$APP_DIR/Contents/MacOS/mirror-hub"
+SRC_FILES=(
+  "$PROJECT_DIR/src/SvgIcons.swift"
+  "$PROJECT_DIR/src/Models.swift"
+  "$PROJECT_DIR/src/AeronTransport.swift"
+  "$PROJECT_DIR/src/AudioEngine.swift"
+  "$PROJECT_DIR/src/QRPairing.swift"
+  "$PROJECT_DIR/src/ContinuityPeer.swift"
+  "$PROJECT_DIR/src/EcosystemOverlay.swift"
+  "$PROJECT_DIR/src/VMFileExplorer.swift"
+  "$PROJECT_DIR/src/UDPMirrorWindow.swift"
+  "$PROJECT_DIR/src/HubApp.swift"
+)
+
+FRAMEWORKS=(
+  -framework GameController
+)
+
+OUT_BIN="$APP_DIR/Contents/MacOS/mirror-hub"
+
+case "$ARCH_MODE" in
+  universal2)
+    rm -f "$OUT_BIN" "$OUT_BIN.x86_64" "$OUT_BIN.arm64"
+    echo "Compiling x86_64-apple-macos13.0 slice..."
+    swiftc -O -parse-as-library -target x86_64-apple-macos13.0 "${FRAMEWORKS[@]}" "${SRC_FILES[@]}" -o "$OUT_BIN.x86_64"
+    echo "Compiling arm64-apple-macos13.0 slice..."
+    swiftc -O -parse-as-library -target arm64-apple-macos13.0 "${FRAMEWORKS[@]}" "${SRC_FILES[@]}" -o "$OUT_BIN.arm64"
+    lipo -create "$OUT_BIN.x86_64" "$OUT_BIN.arm64" -output "$OUT_BIN"
+    rm -f "$OUT_BIN.x86_64" "$OUT_BIN.arm64"
+    LIPO_INFO="$(lipo -info "$OUT_BIN")"
+    echo "$LIPO_INFO"
+    if [[ "$LIPO_INFO" != *"x86_64"* ]] || [[ "$LIPO_INFO" != *"arm64"* ]]; then
+      echo "ERROR: universal2 lipo verification failed: $LIPO_INFO" >&2
+      exit 1
+    fi
+    ;;
+  x86_64)
+    swiftc -O -parse-as-library -target x86_64-apple-macos13.0 "${FRAMEWORKS[@]}" "${SRC_FILES[@]}" -o "$OUT_BIN"
+    lipo -info "$OUT_BIN"
+    ;;
+  arm64)
+    swiftc -O -parse-as-library -target arm64-apple-macos13.0 "${FRAMEWORKS[@]}" "${SRC_FILES[@]}" -o "$OUT_BIN"
+    lipo -info "$OUT_BIN"
+    ;;
+  native)
+    swiftc -O -parse-as-library "${FRAMEWORKS[@]}" "${SRC_FILES[@]}" -o "$OUT_BIN"
+    lipo -info "$OUT_BIN"
+    ;;
+  *)
+    echo "ERROR: unsupported ARCH_MODE=$ARCH_MODE (expected universal2|x86_64|arm64|native)" >&2
+    exit 1
+    ;;
+esac
 
 plutil -lint "$APP_DIR/Contents/Info.plist"
 codesign --force --deep --sign - "$APP_DIR"
 codesign --verify --verbose "$APP_DIR"
-"$APP_DIR/Contents/MacOS/mirror-hub" --check
-echo "Built & signed: $APP_DIR"
+"$OUT_BIN" --check
+echo "Built & signed ($ARCH_MODE): $APP_DIR"
 
-if [ -n "$LEGACY_APP_DIR" ] && [ "$LEGACY_APP_DIR" != "$APP_DIR" ]; then
+if [ "$SKIP_LEGACY_SYNC" != "1" ] && [ -n "$LEGACY_APP_DIR" ] && [ "$LEGACY_APP_DIR" != "$APP_DIR" ]; then
   rm -rf "$LEGACY_APP_DIR"
   mkdir -p "$(dirname "$LEGACY_APP_DIR")"
   ditto "$APP_DIR" "$LEGACY_APP_DIR"

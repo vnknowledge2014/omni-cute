@@ -99,6 +99,12 @@ public final class DeviceStore {
         public boolean autoCopyOtp = true;
         public boolean followHandOrient = false;
         public boolean autoOpenHandoffUrl = false;
+        public int videoCodecMode = ControlClient.VIDEO_CODEC_AUTO;
+        public boolean rsFecEnabled = true;
+        public boolean vrrIdleEnabled = true;
+        public boolean intraRefreshEnabled = true;
+        public int thermalCapTenthsC = 400;
+        public String virtualDisplayPkg = "";
     }
 
     private final SharedPreferences prefs;
@@ -335,6 +341,12 @@ public final class DeviceStore {
             p.autoCopyOtp = o.optBoolean("autoCopyOtp", p.autoCopyOtp);
             p.followHandOrient = o.optBoolean("followHandOrient", p.followHandOrient);
             p.autoOpenHandoffUrl = o.optBoolean("autoOpenHandoffUrl", p.autoOpenHandoffUrl);
+            p.videoCodecMode = clampRange(o.optInt("videoCodecMode", p.videoCodecMode), 0, 3);
+            p.rsFecEnabled = o.optBoolean("rsFecEnabled", p.rsFecEnabled);
+            p.vrrIdleEnabled = o.optBoolean("vrrIdleEnabled", p.vrrIdleEnabled);
+            p.intraRefreshEnabled = o.optBoolean("intraRefreshEnabled", p.intraRefreshEnabled);
+            p.thermalCapTenthsC = clampRange(o.optInt("thermalCapTenthsC", p.thermalCapTenthsC), 0, 600);
+            p.virtualDisplayPkg = o.optString("virtualDisplayPkg", p.virtualDisplayPkg);
         } catch (Throwable ignored) {}
         return p;
     }
@@ -375,6 +387,12 @@ public final class DeviceStore {
             o.put("autoCopyOtp", p.autoCopyOtp);
             o.put("followHandOrient", p.followHandOrient);
             o.put("autoOpenHandoffUrl", p.autoOpenHandoffUrl);
+            o.put("videoCodecMode", clampRange(p.videoCodecMode, 0, 3));
+            o.put("rsFecEnabled", p.rsFecEnabled);
+            o.put("vrrIdleEnabled", p.vrrIdleEnabled);
+            o.put("intraRefreshEnabled", p.intraRefreshEnabled);
+            o.put("thermalCapTenthsC", clampRange(p.thermalCapTenthsC, 0, 600));
+            o.put("virtualDisplayPkg", p.virtualDisplayPkg != null ? p.virtualDisplayPkg : "");
         } catch (Throwable ignored) {}
         return o;
     }
@@ -406,6 +424,12 @@ public final class DeviceStore {
         p.autoCopyOtp = src.autoCopyOtp;
         p.followHandOrient = src.followHandOrient;
         p.autoOpenHandoffUrl = src.autoOpenHandoffUrl;
+        p.videoCodecMode = src.videoCodecMode;
+        p.rsFecEnabled = src.rsFecEnabled;
+        p.vrrIdleEnabled = src.vrrIdleEnabled;
+        p.intraRefreshEnabled = src.intraRefreshEnabled;
+        p.thermalCapTenthsC = src.thermalCapTenthsC;
+        p.virtualDisplayPkg = src.virtualDisplayPkg;
         return p;
     }
 

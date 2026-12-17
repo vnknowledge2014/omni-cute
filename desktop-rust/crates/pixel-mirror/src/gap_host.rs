@@ -1,0 +1,300 @@
+#[cfg(feature = "gap-agent")]
+mod imp {
+    use crate::v7_prefs::{resolve_effective_gap_ipc_path, V7Prefs};
+    use pixel_core::{ControlClient, DeviceHealth, NotificationPayload, SavedDevice, SecureUiSnapshot};
+    use pixel_gap::{
+        AuditRecord, DeviceSnapshot, GapAgentConfig, GapAgentRuntime, GapAgentStatus,
+        GapSafetyProfile, MockDeviceBridge, SecureUiTree, SharedDeviceBridge,
+    };
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    pub struct GapHost {
+        mock_bridge: MockDeviceBridge,
+        shared_bridge: SharedDeviceBridge,
+        runtime: Option<GapAgentRuntime>,
+        pub last_error: Option<String>,
+        pub last_prompt_output: String,
+        pub last_prompt_allowed: Option<bool>,
+    }
+
+    impl GapHost {
+        pub fn new() -> Self {
+            let mock_bridge = MockDeviceBridge::new();
+            let shared_bridge = SharedDeviceBridge::new(mock_bridge.clone());
+            Self {
+                mock_bridge,
+                shared_bridge,
+                runtime: None,
+                last_error: None,
+                last_prompt_output: String::new(),
+                last_prompt_allowed: None,
+            }
+        }
+
+        pub fn is_running(&self) -> bool {
+            self.runtime.as_ref().is_some_and(|rt| rt.status().running)
+        }
+
+        pub fn status(&self) -> Option<GapAgentStatus> {
+            self.runtime.as_ref().map(GapAgentRuntime::status)
+        }
+
+        pub fn start(&mut self, prefs: &V7Prefs) -> Result<GapAgentStatus, String> {
+            if let Some(rt) = &self.runtime {
+                let st = rt.status();
+                if st.running {
+                    return Ok(st);
+                }
+            }
+            let cfg = build_config_from_prefs(prefs)?;
+            match GapAgentRuntime::spawn(cfg, self.shared_bridge.clone()) {
+                Ok(rt) => {
+                    let st = rt.status();
+                    self.last_error = None;
+                    self.runtime = Some(rt);
+                    Ok(st)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    self.last_error = Some(msg.clone());
+                    Err(msg)
+                }
+            }
+        }
+
+        pub fn stop(&mut self) {
+            if let Some(rt) = self.runtime.take() {
+                rt.shutdown();
+            }
+        }
+
+        pub fn set_profile(&mut self, profile_str: &str) {
+            if let Ok(profile) = GapSafetyProfile::parse(profile_str) {
+                if let Some(rt) = &self.runtime {
+                    if let Err(e) = rt.set_safety_profile(profile) {
+                        self.last_error = Some(e.to_string());
+                    }
+                }
+            }
+        }
+
+        pub fn send_prompt(&mut self, prompt: &str) -> Result<String, String> {
+            let Some(rt) = &self.runtime else {
+                return Err("GAP AI Agent is not running. Start the runtime first.".to_string());
+            };
+            match rt.send_prompt(prompt) {
+                Ok(res) => {
+                    let mut out = format!("[{}] {}", res.state, res.summary);
+                    if !res.steps.is_empty() {
+                        for st in &res.steps {
+                            out.push_str(&format!(
+                                "\n  #{} {} ({}) -> {} [hash:{}]",
+                                st.step_index + 1,
+                                st.action,
+                                st.target,
+                                if st.blocked {
+                                    "BLOCKED"
+                                } else if st.ok {
+                                    "OK"
+                                } else {
+                                    "ERR"
+                                },
+                                &st.audit_hash[..st.audit_hash.len().min(12)]
+                            ));
+                        }
+                    }
+                    self.last_prompt_allowed = Some(res.allowed);
+                    self.last_prompt_output = out.clone();
+                    self.last_error = None;
+                    Ok(out)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    self.last_prompt_allowed = Some(false);
+                    self.last_prompt_output = msg.clone();
+                    self.last_error = Some(msg.clone());
+                    Err(msg)
+                }
+            }
+        }
+
+        pub fn audit_log(&self) -> Vec<AuditRecord> {
+            self.runtime
+                .as_ref()
+                .map(GapAgentRuntime::audit_log)
+                .unwrap_or_default()
+        }
+
+        pub fn verify_audit_chain(&self) -> Result<(), String> {
+            match &self.runtime {
+                Some(rt) => rt.guard().verify_chain(),
+                None => Ok(()),
+            }
+        }
+
+        pub fn sync_devices(&self, devices: &[SavedDevice]) {
+            for dev in devices {
+                let snap = DeviceSnapshot::from_saved_device(dev);
+                self.mock_bridge.upsert_device(snap);
+            }
+        }
+
+        pub fn attach_control(&self, device_id: &str, client: Arc<ControlClient>) {
+            if !device_id.trim().is_empty() {
+                self.mock_bridge.attach_control_client(device_id, client);
+            }
+        }
+
+        pub fn sync_health(&self, dev: &SavedDevice, health: DeviceHealth, codec: &str, fps: u32, w: i32, h: i32) {
+            let mut snap = DeviceSnapshot::from_saved_device(dev);
+            snap.online = true;
+            snap.apply_health(health);
+            if !codec.is_empty() {
+                snap.codec = codec.to_string();
+            }
+            if fps > 0 {
+                snap.fps = fps;
+            }
+            if w > 0 && h > 0 {
+                snap.width = w;
+                snap.height = h;
+            }
+            self.mock_bridge.upsert_device(snap);
+        }
+
+        pub fn sync_secure_ui(&self, device_id: &str, snap: &SecureUiSnapshot) {
+            if device_id.trim().is_empty() {
+                return;
+            }
+            self.mock_bridge.set_secure_screen(device_id, snap.secure);
+            let tree = SecureUiTree::from_pixel_snapshot(device_id, snap);
+            self.mock_bridge.set_screen_tree(device_id, tree);
+        }
+
+        pub fn push_notification(&self, device_id: &str, payload: NotificationPayload) {
+            if !device_id.trim().is_empty() {
+                self.mock_bridge.push_notification(device_id, payload);
+            }
+        }
+
+        pub fn sync_clipboard(&self, device_id: &str, text: &str) {
+            if !device_id.trim().is_empty() && !text.is_empty() {
+                self.mock_bridge.set_clipboard_text(device_id, text);
+            }
+        }
+
+        pub fn sync_screenshot(&self, device_id: &str, w: i32, h: i32, png_bytes: Vec<u8>) {
+            if !device_id.trim().is_empty() && !png_bytes.is_empty() {
+                self.mock_bridge
+                    .set_screenshot_bytes(device_id, "image/png", w, h, png_bytes);
+            }
+        }
+    }
+
+    pub fn build_config_from_prefs(prefs: &V7Prefs) -> Result<GapAgentConfig, String> {
+        let http_addr: SocketAddr = prefs
+            .gap_http_addr
+            .trim()
+            .parse()
+            .map_err(|e| format!("Invalid GAP HTTP bind address `{}`: {e}", prefs.gap_http_addr))?;
+        let effective_ipc = resolve_effective_gap_ipc_path(&prefs.gap_ipc_path);
+        let ipc_path = if effective_ipc.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(effective_ipc.trim()))
+        };
+        let safety_profile = GapSafetyProfile::parse(&prefs.gap_safety_profile)
+            .unwrap_or(GapSafetyProfile::Standard);
+        Ok(GapAgentConfig {
+            http_addr,
+            ipc_path,
+            enable_lan_pqc: prefs.gap_lan_pqc,
+            safety_profile,
+            ..GapAgentConfig::default()
+        })
+    }
+
+    pub fn self_check_gap_embedded() -> Result<String, String> {
+        let bridge = SharedDeviceBridge::demo();
+        let cfg = GapAgentConfig {
+            http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            safety_profile: GapSafetyProfile::Standard,
+            ..GapAgentConfig::default()
+        };
+        let rt = GapAgentRuntime::spawn(cfg, bridge)
+            .map_err(|e| format!("GapAgentRuntime spawn failed: {e}"))?;
+        let status = rt.status();
+        if !status.running || status.http_endpoint.is_none() {
+            rt.shutdown();
+            return Err("GAP embedded gateway failed to bind HTTP endpoint".to_string());
+        }
+        let gql = rt
+            .execute_graphql("{ devices { serial name online codec fps } }", serde_json::Value::Null)
+            .map_err(|e| format!("GAP GraphQL query failed: {e}"))?;
+        if !gql.errors.is_empty() {
+            rt.shutdown();
+            return Err(format!("GAP GraphQL returned errors: {:?}", gql.errors));
+        }
+        let res = rt
+            .send_prompt("nhấn nút Home")
+            .map_err(|e| format!("GAP A2A prompt failed: {e}"))?;
+        if !res.allowed {
+            rt.shutdown();
+            return Err("GAP A2A Standard profile unexpectedly denied safe Home prompt".to_string());
+        }
+        // Verify Strict blocks mutation under Cedar / SensitiveActionGuard
+        rt.set_safety_profile(GapSafetyProfile::Strict)
+            .map_err(|e| format!("Cedar Strict switch failed: {e}"))?;
+        let strict_res = rt
+            .send_prompt("nhấn nút Home")
+            .map_err(|e| format!("GAP Strict prompt failed: {e}"))?;
+        if strict_res.allowed {
+            rt.shutdown();
+            return Err("GAP Strict policy failed to block mutation".to_string());
+        }
+        rt.guard().verify_chain()?;
+        let ep = status.http_endpoint.unwrap_or_default();
+        rt.shutdown();
+        Ok(format!(
+            "GAP gateway ({ep}) + GraphQL + A2A + Cedar Strict/Standard + BLAKE3 audit OK"
+        ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn build_config_uses_safe_default_gap_ipc_path() {
+            let mut prefs = V7Prefs::default();
+            let cfg = build_config_from_prefs(&prefs).expect("default config");
+            let sock = cfg.ipc_path.expect("default ipc_path must be Some");
+            #[cfg(not(windows))]
+            assert!(
+                !sock.starts_with("/tmp") && !sock.starts_with("/private/tmp"),
+                "ipc_path must not live under /tmp: {}",
+                sock.display()
+            );
+
+            prefs.gap_ipc_path = "/tmp/omni-cute-gap.sock".to_string();
+            let migrated = build_config_from_prefs(&prefs).expect("migrated config");
+            let migrated_sock = migrated.ipc_path.expect("migrated ipc_path must be Some");
+            #[cfg(not(windows))]
+            assert!(
+                !migrated_sock.starts_with("/tmp") && !migrated_sock.starts_with("/private/tmp"),
+                "legacy /tmp socket must migrate: {}",
+                migrated_sock.display()
+            );
+        }
+    }
+}
+
+#[cfg(feature = "gap-agent")]
+pub use imp::*;
+
+#[cfg(not(feature = "gap-agent"))]
+pub fn self_check_gap_embedded() -> Result<String, String> {
+    Ok("GAP agent feature disabled at compile time".to_string())
+}

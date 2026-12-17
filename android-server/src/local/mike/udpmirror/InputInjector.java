@@ -18,12 +18,23 @@ public final class InputInjector {
     private final Method setDisplayIdMethod;
     private final KeyCharacterMap keyCharacterMap = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
 
+    private volatile int targetDisplayId = 0;
     private long downTimeMs = 0L;
     private boolean pointerDown = false;
     private int lastTouchNormX = 32768;
     private int lastTouchNormY = 32768;
     private long pinchDownTimeMs = 0L;
     private boolean pinchActive = false;
+
+    private long gamepadBtnDownTimeMs = 0L;
+    private float gpLx = 0.0f;
+    private float gpLy = 0.0f;
+    private float gpRx = 0.0f;
+    private float gpRy = 0.0f;
+    private float gpLt = 0.0f;
+    private float gpRt = 0.0f;
+    private float gpHatX = 0.0f;
+    private float gpHatY = 0.0f;
 
     private final Object commitLock = new Object();
     private final AtomicLong commitSeq = new AtomicLong(0);
@@ -34,6 +45,8 @@ public final class InputInjector {
     private final MotionEvent.PointerCoords[] fingerCoords1 = new MotionEvent.PointerCoords[1];
     private final MotionEvent.PointerProperties[] mouseProps1 = new MotionEvent.PointerProperties[1];
     private final MotionEvent.PointerCoords[] mouseCoords1 = new MotionEvent.PointerCoords[1];
+    private final MotionEvent.PointerProperties[] gamepadProps1 = new MotionEvent.PointerProperties[1];
+    private final MotionEvent.PointerCoords[] gamepadCoords1 = new MotionEvent.PointerCoords[1];
     private final MotionEvent.PointerProperties[] multiProps2 = new MotionEvent.PointerProperties[2];
     private final MotionEvent.PointerCoords[] multiCoords2 = new MotionEvent.PointerCoords[2];
 
@@ -47,6 +60,11 @@ public final class InputInjector {
         mouseProps1[0].id = 0;
         mouseProps1[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
         mouseCoords1[0] = new MotionEvent.PointerCoords();
+
+        gamepadProps1[0] = new MotionEvent.PointerProperties();
+        gamepadProps1[0].id = 0;
+        gamepadProps1[0].toolType = MotionEvent.TOOL_TYPE_UNKNOWN;
+        gamepadCoords1[0] = new MotionEvent.PointerCoords();
 
         for (int i = 0; i < 2; i++) {
             multiProps2[i] = new MotionEvent.PointerProperties();
@@ -78,11 +96,19 @@ public final class InputInjector {
         }
     }
 
+    public void setTargetDisplayId(int displayId) {
+        this.targetDisplayId = Math.max(0, displayId);
+    }
+
+    public int getTargetDisplayId() {
+        return targetDisplayId;
+    }
+
     private void inject(InputEvent event) {
         try {
             if (setDisplayIdMethod != null) {
                 try {
-                    setDisplayIdMethod.invoke(event, 0);
+                    setDisplayIdMethod.invoke(event, targetDisplayId);
                 } catch (Throwable ignored) {}
             }
             injectInputEventMethod.invoke(inputManager, event, 0);
@@ -547,6 +573,103 @@ public final class InputInjector {
         } finally {
             ev.recycle();
         }
+    }
+
+    public synchronized void injectGamepadEvent(int kind, int keyCodeOrPacked, int p3) {
+        long now = SystemClock.uptimeMillis();
+        switch (kind) {
+            case 0: { // btnDown
+                gamepadBtnDownTimeMs = now;
+                KeyEvent down = new KeyEvent(
+                        now, now, KeyEvent.ACTION_DOWN, keyCodeOrPacked, 0, 0,
+                        KeyCharacterMap.VIRTUAL_KEYBOARD, 0, p3, InputDevice.SOURCE_GAMEPAD
+                );
+                inject(down);
+                break;
+            }
+            case 1: { // btnUp
+                long downTime = (gamepadBtnDownTimeMs > 0L && gamepadBtnDownTimeMs <= now) ? gamepadBtnDownTimeMs : now;
+                KeyEvent up = new KeyEvent(
+                        downTime, now, KeyEvent.ACTION_UP, keyCodeOrPacked, 0, 0,
+                        KeyCharacterMap.VIRTUAL_KEYBOARD, 0, p3, InputDevice.SOURCE_GAMEPAD
+                );
+                inject(up);
+                break;
+            }
+            case 2: { // axes: p2 = (lx_i16 << 16) | (ly_i16 & 0xFFFF), p3 = (rx_i16 << 16) | (ry_i16 & 0xFFFF)
+                int lxRaw = (short) ((keyCodeOrPacked >>> 16) & 0xFFFF);
+                int lyRaw = (short) (keyCodeOrPacked & 0xFFFF);
+                int rxRaw = (short) ((p3 >>> 16) & 0xFFFF);
+                int ryRaw = (short) (p3 & 0xFFFF);
+                gpLx = clampFloat(lxRaw / 32767.0f, -1.0f, 1.0f);
+                gpLy = clampFloat(lyRaw / 32767.0f, -1.0f, 1.0f);
+                gpRx = clampFloat(rxRaw / 32767.0f, -1.0f, 1.0f);
+                gpRy = clampFloat(ryRaw / 32767.0f, -1.0f, 1.0f);
+                emitGamepadJoystickMotion(now);
+                break;
+            }
+            case 3: { // triggers & hat: p2 = (lt_u16 << 16) | rt_u16, p3 = (hat_x_i8 & 0xFF) | ((hat_y_i8 & 0xFF) << 8)
+                int ltRaw = (keyCodeOrPacked >>> 16) & 0xFFFF;
+                int rtRaw = keyCodeOrPacked & 0xFFFF;
+                int hatXRaw = (byte) (p3 & 0xFF);
+                int hatYRaw = (byte) ((p3 >>> 8) & 0xFF);
+                gpLt = clampFloat(ltRaw / 65535.0f, 0.0f, 1.0f);
+                gpRt = clampFloat(rtRaw / 65535.0f, 0.0f, 1.0f);
+                gpHatX = decodeHatAxis(hatXRaw);
+                gpHatY = decodeHatAxis(hatYRaw);
+                emitGamepadJoystickMotion(now);
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    private void emitGamepadJoystickMotion(long now) {
+        MotionEvent.PointerCoords c = gamepadCoords1[0];
+        c.clear();
+        c.setAxisValue(MotionEvent.AXIS_X, gpLx);
+        c.setAxisValue(MotionEvent.AXIS_Y, gpLy);
+        c.setAxisValue(MotionEvent.AXIS_Z, gpRx);
+        c.setAxisValue(MotionEvent.AXIS_RZ, gpRy);
+        c.setAxisValue(MotionEvent.AXIS_LTRIGGER, gpLt);
+        c.setAxisValue(MotionEvent.AXIS_RTRIGGER, gpRt);
+        c.setAxisValue(MotionEvent.AXIS_BRAKE, gpLt);
+        c.setAxisValue(MotionEvent.AXIS_GAS, gpRt);
+        c.setAxisValue(MotionEvent.AXIS_HAT_X, gpHatX);
+        c.setAxisValue(MotionEvent.AXIS_HAT_Y, gpHatY);
+
+        MotionEvent ev = MotionEvent.obtain(
+                now,
+                now,
+                MotionEvent.ACTION_MOVE,
+                1,
+                gamepadProps1,
+                gamepadCoords1,
+                0,
+                0,
+                1.0f,
+                1.0f,
+                0,
+                0,
+                InputDevice.SOURCE_JOYSTICK,
+                0
+        );
+        try {
+            inject(ev);
+        } finally {
+            ev.recycle();
+        }
+    }
+
+    private static float decodeHatAxis(int raw) {
+        if (raw == 0) return 0.0f;
+        if (raw == 1 || raw == -1) return (float) raw;
+        return clampFloat(raw / 127.0f, -1.0f, 1.0f);
+    }
+
+    private static float clampFloat(float v, float min, float max) {
+        return Math.max(min, Math.min(max, v));
     }
 
     private static float normToCoord(int norm, int dim) {

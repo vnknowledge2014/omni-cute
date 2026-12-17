@@ -101,6 +101,16 @@ public final class SurfaceControlCompat {
             this.scToken = scToken;
             this.virtualDisplay = virtualDisplay;
         }
+
+        public int getDisplayId() {
+            if (virtualDisplay != null) {
+                Display d = virtualDisplay.getDisplay();
+                if (d != null) {
+                    return d.getDisplayId();
+                }
+            }
+            return 0;
+        }
     }
 
     private static Class<?> scClass;
@@ -228,9 +238,13 @@ public final class SurfaceControlCompat {
     }
 
     public static DisplayInfoData getDisplayInfo() {
+        return getDisplayInfo(0);
+    }
+
+    public static DisplayInfoData getDisplayInfo(int displayId) {
         try {
             if (displayManagerGlobal != null && getDisplayInfoMethod != null) {
-                Object info = getDisplayInfoMethod.invoke(displayManagerGlobal, 0);
+                Object info = getDisplayInfoMethod.invoke(displayManagerGlobal, displayId);
                 if (info != null) {
                     Class<?> cls = info.getClass();
                     int w = getIntField(cls, info, "logicalWidth", 1440);
@@ -243,7 +257,7 @@ public final class SurfaceControlCompat {
                 }
             }
         } catch (Throwable t) {
-            System.err.println("getDisplayInfo warning: " + t);
+            System.err.println("getDisplayInfo(" + displayId + ") warning: " + t);
         }
         return new DisplayInfoData(1440, 2960, 0, 0, 320, Display.STATE_ON);
     }
@@ -722,6 +736,86 @@ public final class SurfaceControlCompat {
             if (scHandle != null) return scHandle;
         }
         throw new RuntimeException("createVirtualDisplay failed on SDK " + Build.VERSION.SDK_INT);
+    }
+
+    /**
+     * Creates a standalone isolated VirtualDisplay (without mirroring display 0) for App Streaming.
+     * Returns null if creation is rejected by the system.
+     */
+    public static VirtualDisplayHandle createIsolatedVirtualDisplay(
+            String name, Surface surface, int width, int height, int densityDpi) {
+        int w = Math.max(320, Math.min(2560, width & ~1));
+        int h = Math.max(320, Math.min(2560, height & ~1));
+        int dpi = Math.max(120, Math.min(640, densityDpi));
+
+        final int flagSupportsTouch = 1 << 6;
+        final int flagRotatesWithContent = 1 << 7;
+        final int flagDestroyOnRemoval = 1 << 8;
+        final int flagSysDecor = 1 << 9;
+        final int flagTrusted = 1 << 10;
+
+        int[] flagCandidates = new int[]{
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+                        | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                        | flagSupportsTouch | flagRotatesWithContent | flagDestroyOnRemoval | flagSysDecor | flagTrusted,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+                        | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                        | flagSupportsTouch | flagRotatesWithContent | flagDestroyOnRemoval | flagSysDecor,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+                        | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                        | flagSupportsTouch | flagRotatesWithContent | flagDestroyOnRemoval,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+                        | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                        | flagSupportsTouch,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+                        | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                        | DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+                        | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+        };
+
+        FakeContext ctx = FakeContext.get();
+        if (dmgClass != null && displayManagerGlobal != null) {
+            for (int flags : flagCandidates) {
+                try {
+                    VirtualDisplayConfig cfg = new VirtualDisplayConfig.Builder(name, w, h, dpi)
+                            .setFlags(flags)
+                            .setSurface(surface)
+                            .build();
+                    VirtualDisplay vd = invokeDmgCreateVirtualDisplay(ctx, cfg);
+                    if (vd != null) {
+                        Display d = vd.getDisplay();
+                        if (d != null && d.getDisplayId() > 0) {
+                            return new VirtualDisplayHandle(null, vd);
+                        }
+                        try { vd.release(); } catch (Throwable ignored) {}
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        if (ctx != null) {
+            try {
+                DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+                if (dm != null) {
+                    for (int flags : flagCandidates) {
+                        try {
+                            VirtualDisplay vd = dm.createVirtualDisplay(name, w, h, dpi, surface, flags);
+                            if (vd != null) {
+                                Display d = vd.getDisplay();
+                                if (d != null && d.getDisplayId() > 0) {
+                                    return new VirtualDisplayHandle(null, vd);
+                                }
+                                try { vd.release(); } catch (Throwable ignored) {}
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        return null;
     }
 
     public static void updateVirtualDisplay(

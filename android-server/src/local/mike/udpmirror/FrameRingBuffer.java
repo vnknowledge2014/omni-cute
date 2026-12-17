@@ -22,6 +22,8 @@ public final class FrameRingBuffer {
         public int rotation;
         public int vidW;
         public int vidH;
+        public int codecId;
+        public boolean isCameraStream;
 
         void ensureCapacity(int needed) {
             if (needed > data.length) {
@@ -55,6 +57,20 @@ public final class FrameRingBuffer {
             int vidW,
             int vidH
     ) {
+        return tryPublishFromByteBuffer(src, size, isConfig, isKey, rotation, vidW, vidH, UdpPacketizer.CODEC_H264, false);
+    }
+
+    public boolean tryPublishFromByteBuffer(
+            ByteBuffer src,
+            int size,
+            boolean isConfig,
+            boolean isKey,
+            int rotation,
+            int vidW,
+            int vidH,
+            int codecId,
+            boolean isCameraStream
+    ) {
         if (closed || size <= 0) return false;
         final long w = writeSeq.get();
         if (!waitForCapacityIfImportant(w, isConfig || isKey)) {
@@ -70,6 +86,8 @@ public final class FrameRingBuffer {
         slot.rotation = rotation;
         slot.vidW = vidW;
         slot.vidH = vidH;
+        slot.codecId = codecId;
+        slot.isCameraStream = isCameraStream;
 
         writeSeq.set(w + 1);
         final Thread c = consumerThread;
@@ -88,6 +106,20 @@ public final class FrameRingBuffer {
             int vidW,
             int vidH
     ) {
+        return tryPublishBytes(src, len, isConfig, isKey, rotation, vidW, vidH, UdpPacketizer.CODEC_H264, false);
+    }
+
+    public boolean tryPublishBytes(
+            byte[] src,
+            int len,
+            boolean isConfig,
+            boolean isKey,
+            int rotation,
+            int vidW,
+            int vidH,
+            int codecId,
+            boolean isCameraStream
+    ) {
         if (closed || len <= 0) return false;
         final long w = writeSeq.get();
         if (!waitForCapacityIfImportant(w, isConfig || isKey)) {
@@ -103,6 +135,8 @@ public final class FrameRingBuffer {
         slot.rotation = rotation;
         slot.vidW = vidW;
         slot.vidH = vidH;
+        slot.codecId = codecId;
+        slot.isCameraStream = isCameraStream;
 
         writeSeq.set(w + 1);
         final Thread c = consumerThread;

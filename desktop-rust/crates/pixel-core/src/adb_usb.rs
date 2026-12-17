@@ -12,6 +12,88 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const ADB_HOST_DEFAULT_PORT: u16 = 5037;
+pub const ADB_TCP_BUF_SIZE: usize = 2 * 1024 * 1024;
+
+pub(crate) fn tune_adb_tcp_socket(sock: &TcpStream) {
+    let _ = sock.set_nodelay(true);
+    let sock_ref = socket2::SockRef::from(sock);
+    for sz in [ADB_TCP_BUF_SIZE, 1024 * 1024, 512 * 1024] {
+        if sock_ref.set_recv_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+    for sz in [ADB_TCP_BUF_SIZE, 1024 * 1024, 512 * 1024] {
+        if sock_ref.set_send_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+}
+
+/// Filters `(iface_name, ipv4)` candidates for USB RNDIS/NCM/Apple USB Ethernet peers
+/// (`usb0`, `rndis0`, `ncm0`, `enx*`, or `en*` on `172.20.x`, `192.168.42.x`, or USB link-local).
+pub fn select_usb_direct_iface_ips_from(candidates: &[(&str, Ipv4Addr)]) -> Vec<String> {
+    let mut ips = Vec::new();
+    for &(name, ip) in candidates {
+        if ip.is_loopback() || ip.is_unspecified() {
+            continue;
+        }
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.starts_with("tun")
+            || lower.starts_with("utun")
+            || lower.starts_with("ppp")
+            || lower.starts_with("wg")
+            || lower.starts_with("awdl")
+            || lower.starts_with("llw")
+            || lower.starts_with("bridge")
+            || lower.starts_with("docker")
+            || lower.starts_with("veth")
+            || lower == "lo"
+            || lower.starts_with("lo0")
+        {
+            continue;
+        }
+
+        let octets = ip.octets();
+        let is_usb_named = lower.starts_with("usb")
+            || lower.starts_with("rndis")
+            || lower.starts_with("ncm")
+            || lower.starts_with("enx")
+            || lower.contains("rndis")
+            || lower.contains("ncm")
+            || lower.contains("usb");
+        let is_en_usb_subnet = lower.starts_with("en")
+            && ((octets[0] == 172 && octets[1] == 20)
+                || (octets[0] == 192 && octets[1] == 168 && octets[2] == 42)
+                || (lower != "en0" && octets[0] == 169 && octets[1] == 254));
+
+        if is_usb_named || is_en_usb_subnet {
+            let ip_str = ip.to_string();
+            if !ips.contains(&ip_str) {
+                ips.push(ip_str);
+            }
+        }
+    }
+    ips
+}
+
+/// Scans local network interfaces (`if-addrs`) for active USB RNDIS/NCM/Apple USB Ethernet IPs
+/// so callers can optionally bypass `adbd` framing over direct USB Ethernet links.
+pub fn detect_usb_direct_iface_ips() -> Vec<String> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut owned: Vec<(String, Ipv4Addr)> = Vec::new();
+    for iface in ifaces {
+        if iface.is_loopback() {
+            continue;
+        }
+        if let IpAddr::V4(v4) = iface.ip() {
+            owned.push((iface.name, v4));
+        }
+    }
+    let refs: Vec<(&str, Ipv4Addr)> = owned.iter().map(|(n, ip)| (n.as_str(), *ip)).collect();
+    select_usb_direct_iface_ips_from(&refs)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsbAdbDevice {
@@ -49,7 +131,7 @@ pub struct HostAdbStream {
 
 impl HostAdbStream {
     pub(crate) fn from_tcp(sock: TcpStream) -> io::Result<Arc<Self>> {
-        let _ = sock.set_nodelay(true);
+        tune_adb_tcp_socket(&sock);
         let _ = sock.set_read_timeout(None);
         let _ = sock.set_write_timeout(Some(Duration::from_secs(10)));
         let rx_sock = sock.try_clone()?;
@@ -328,7 +410,7 @@ impl AdbHostClient {
             ));
         }
         let mut sock = connect_adb_host(self.addr, timeout.min(Duration::from_secs(5)), self.auto_spawn)?;
-        let _ = sock.set_nodelay(true);
+        tune_adb_tcp_socket(&sock);
         let _ = sock.set_read_timeout(Some(timeout));
         let _ = sock.set_write_timeout(Some(timeout));
 
@@ -967,5 +1049,45 @@ mod tests {
         assert_eq!(wireless.len(), 2);
         assert_eq!(wireless[0].serial, "[2001:db8::1]:40523");
         assert_eq!(wireless[1].serial, "adb-TEST99-xyz._adb-tls-connect._tcp");
+    }
+
+    #[test]
+    fn usb_direct_iface_detection_and_tcp_buffer_tuning() {
+        let candidates = vec![
+            ("lo0", Ipv4Addr::new(127, 0, 0, 1)),
+            ("en0", Ipv4Addr::new(192, 168, 1, 55)),
+            ("en0", Ipv4Addr::new(169, 254, 1, 2)),
+            ("utun4", Ipv4Addr::new(172, 20, 99, 1)),
+            ("usb0", Ipv4Addr::new(192, 168, 42, 129)),
+            ("rndis0", Ipv4Addr::new(192, 168, 42, 130)),
+            ("ncm0", Ipv4Addr::new(169, 254, 10, 2)),
+            ("en5", Ipv4Addr::new(172, 20, 10, 2)),
+            ("en6", Ipv4Addr::new(169, 254, 77, 88)),
+            ("enx021122334455", Ipv4Addr::new(10, 42, 0, 1)),
+            ("usb0", Ipv4Addr::new(192, 168, 42, 129)), // duplicate dedup
+        ];
+        let detected = select_usb_direct_iface_ips_from(&candidates);
+        assert_eq!(
+            detected,
+            vec![
+                "192.168.42.129".to_string(),
+                "192.168.42.130".to_string(),
+                "169.254.10.2".to_string(),
+                "172.20.10.2".to_string(),
+                "169.254.77.88".to_string(),
+                "10.42.0.1".to_string(),
+            ]
+        );
+        let _ = detect_usb_direct_iface_ips();
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        let c = TcpStream::connect(a).unwrap();
+        let (_s, _) = l.accept().unwrap();
+        tune_adb_tcp_socket(&c);
+        assert_eq!(c.nodelay().unwrap(), true);
+        let sref = socket2::SockRef::from(&c);
+        assert!(sref.recv_buffer_size().unwrap() >= 512 * 1024);
+        assert!(sref.send_buffer_size().unwrap() >= 512 * 1024);
     }
 }

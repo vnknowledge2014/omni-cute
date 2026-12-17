@@ -1,6 +1,7 @@
 use crate::app::{ConnectionMode, PixelMirrorApp};
+use crate::decoder::video_codec_label;
 use crate::fonts::{font_mono, font_semibold};
-use crate::gpu_video::make_video_paint_callback;
+use crate::gpu_video::{is_zero_copy_metal_active, make_video_paint_callback};
 use crate::icons::{
     self, Icon, ACCENT_BLUE, ACCENT_GREEN, ACCENT_ORANGE, ACCENT_RED, BG_CARD, BG_CARD_HOVER,
     BG_MIRROR_CHROME, BG_WELL, BORDER_SUBTLE, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY,
@@ -262,12 +263,32 @@ impl PixelMirrorApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
 
+                    let zc_label = if is_zero_copy_metal_active() {
+                        "Zero-Copy IOSurface->Metal"
+                    } else {
+                        "GPU YUV Upload"
+                    };
                     let mut tip = format!(
-                        "{}×{} • {} | {}",
+                        "{}×{} • {} • {} | {} | {} | RS-FEC:{} | VRR:{} | Thermal:{}",
                         m.video_w,
                         m.video_h,
+                        video_codec_label(m.active_video_codec),
+                        zc_label,
                         m.decoder.backend_label(),
-                        self.active_gpu_label
+                        self.active_gpu_label,
+                        if self.v7_prefs.rs_fec_enabled { "On" } else { "Off" },
+                        if m.transport_stats.vrr_idle {
+                            "Idle"
+                        } else if self.v7_prefs.vrr_idle_enabled {
+                            "On"
+                        } else {
+                            "Off"
+                        },
+                        if m.transport_stats.thermal_throttled {
+                            "Throttled"
+                        } else {
+                            "Normal"
+                        },
                     );
                     if let Some(dh) = m.device_health {
                         let wifi_part = if dh.wifi_rssi > -120 {
@@ -297,17 +318,33 @@ impl PixelMirrorApp {
                                 ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                             ui.painter().circle_filled(dot_rect.center(), 3.5, dot_col);
 
+                            let zc_short = if is_zero_copy_metal_active() { "ZC•" } else { "" };
+                            let rs_total = m.telemetry.fec_recovered + m.telemetry.rs_fec_recovered;
                             let tele_str = if !m.connected {
                                 if avail_left_w >= 110.0 {
                                     "Đang kết nối...".to_string()
                                 } else {
                                     "...".to_string()
                                 }
-                            } else if avail_left_w >= 185.0 && m.telemetry.fec_recovered > 0 {
-                                format!(
-                                    "{}fps • {:.1}M • +{}",
-                                    m.telemetry.fps, m.telemetry.mbps, m.telemetry.fec_recovered
-                                )
+                            } else if avail_left_w >= 215.0 {
+                                if rs_total > 0 {
+                                    format!(
+                                        "{}{}fps • {:.1}M • {} • +{}",
+                                        zc_short,
+                                        m.telemetry.fps,
+                                        m.telemetry.mbps,
+                                        video_codec_label(m.active_video_codec),
+                                        rs_total
+                                    )
+                                } else {
+                                    format!(
+                                        "{}{}fps • {:.1}M • {}",
+                                        zc_short,
+                                        m.telemetry.fps,
+                                        m.telemetry.mbps,
+                                        video_codec_label(m.active_video_codec)
+                                    )
+                                }
                             } else if avail_left_w >= 82.0 {
                                 format!("{}fps • {:.1}M", m.telemetry.fps, m.telemetry.mbps)
                             } else {
@@ -899,6 +936,11 @@ impl PixelMirrorApp {
                                 m.pointer_down = false;
                                 cc.send_touch(CMD_UP, m.last_touch_nx, m.last_touch_ny);
                             }
+                            if m.gamepad.active {
+                                for gev in m.gamepad.reset_events() {
+                                    cc.send_gamepad_event(gev);
+                                }
+                            }
                             if m.pinch_active {
                                 if let Some(((x0, y0), (x1, y1))) = m.pinch_dots.take() {
                                     let pt0 = map_touch_rotated(
@@ -1174,9 +1216,15 @@ impl PixelMirrorApp {
                         }
                     }
 
-                    // Keyboard + IME + Mirror Shortcuts (only when no modal text box has focus)
+                    // Gamepad Passthrough OR Keyboard + IME + Mirror Shortcuts
                     if !ctx.wants_keyboard_input() {
-                        if !watch_only && !over_overlay && window_focused {
+                        if m.gamepad.active && !watch_only && !over_overlay && window_focused {
+                            let gp_events = ctx.input(|i| m.gamepad.poll_egui_input(i));
+                            for gev in gp_events {
+                                cc.send_gamepad_event(gev);
+                            }
+                        }
+                        if !watch_only && !over_overlay && window_focused && !m.gamepad.active {
                             ctx.output_mut(|o| {
                                 o.ime = Some(egui::output::IMEOutput {
                                     rect: target_rect,
@@ -1189,23 +1237,23 @@ impl PixelMirrorApp {
                         }
                         for ev in events {
                             match ev {
-                                egui::Event::Paste(text) if !watch_only && !text.is_empty() => {
+                                egui::Event::Paste(text) if !watch_only && !m.gamepad.active && !text.is_empty() => {
                                     self.last_synced_clip = text.clone();
                                     cc.send_paste_text(&text);
                                 }
-                                egui::Event::Copy if !watch_only => {
+                                egui::Event::Copy if !watch_only && !m.gamepad.active => {
                                     cc.send_copy_sync();
                                 }
-                                egui::Event::Cut if !watch_only => {
+                                egui::Event::Cut if !watch_only && !m.gamepad.active => {
                                     cc.send_key_action(52, 2, 0x1000);
                                 }
                                 egui::Event::Ime(egui::ImeEvent::Commit(s))
-                                    if !watch_only && !s.is_empty() =>
+                                    if !watch_only && !m.gamepad.active && !s.is_empty() =>
                                 {
                                     cc.send_commit_text(&s);
                                 }
                                 egui::Event::Text(text)
-                                    if !watch_only && !cmd_or_ctrl && !text.is_empty() =>
+                                    if !watch_only && !m.gamepad.active && !cmd_or_ctrl && !text.is_empty() =>
                                 {
                                     cc.send_commit_text(&text);
                                 }
@@ -1243,7 +1291,7 @@ impl PixelMirrorApp {
                                         }
                                         continue;
                                     }
-                                    if !watch_only {
+                                    if !watch_only && !m.gamepad.active {
                                         let code = match key {
                                             egui::Key::Enter => Some(66),
                                             egui::Key::Backspace => Some(67),

@@ -14,8 +14,9 @@ import java.util.Enumeration;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Zero-alloc 16-slot UDP video receiver & zero-corruption H.264 sequence gate
- * upgraded for Aeron v5.0 (Burst UDP Drain, Selective IDR NAK, 200ms Status Reports, Multicast).
+ * Zero-alloc 16-slot UDP video receiver & zero-corruption sequence gate
+ * upgraded for Omni-Cute v7.0 (Cauchy GF(2^8) RS-FEC, HEVC/AV1/Camera flags,
+ * DSCP QoS 0xB8/0x80, Burst UDP Drain, Selective IDR NAK, 200ms Status Reports, Multicast).
  */
 public final class UdpVideoReceiver {
     public static final int MAGIC_VIDEO = 0x5544504D; // "UDPM"
@@ -24,6 +25,21 @@ public final class UdpVideoReceiver {
     public static final int FLAG_KEYFRAME = 0x02;
     public static final int FLAG_FEC = 0x04;
     public static final int FLAG_RETRANSMIT = 0x08;
+    public static final int FLAG_CODEC_HEVC = 0x10;
+    public static final int FLAG_CODEC_AV1 = 0x20;
+    public static final int FLAG_RS_FEC = 0x40;
+    public static final int FLAG_CAMERA_STREAM = 0x80;
+
+    public static final int CODEC_H264 = 0;
+    public static final int CODEC_HEVC = 1;
+    public static final int CODEC_AV1 = 2;
+    public static final int CODEC_AUTO = 3;
+
+    public static final int DSCP_EF = 0xB8;
+    public static final int DSCP_CS4 = 0x80;
+
+    private static final int FRAME_FLAGS_MASK =
+            FLAG_CONFIG | FLAG_KEYFRAME | FLAG_CODEC_HEVC | FLAG_CODEC_AV1 | FLAG_RS_FEC | FLAG_CAMERA_STREAM;
 
     public static final String DEFAULT_MULTICAST_GROUP = "239.255.42.1";
     public static final int DEFAULT_MULTICAST_VIDEO_PORT = 5600;
@@ -54,6 +70,8 @@ public final class UdpVideoReceiver {
         public final double jitterMs;
         public final int lossPermille;
         public final int fecPermille;
+        public final long rsFecRecovered;
+        public final int activeCodec;
 
         public Telemetry(
                 int fps,
@@ -66,7 +84,7 @@ public final class UdpVideoReceiver {
                 int videoHeight
         ) {
             this(fps, mbps, fecRecovered, droppedFrames, corruptGaps, deliveredFrames, videoWidth, videoHeight,
-                    0L, 0L, 0.0, 0, 0);
+                    0L, 0L, 0.0, 0, 0, 0L, CODEC_H264);
         }
 
         public Telemetry(
@@ -84,6 +102,27 @@ public final class UdpVideoReceiver {
                 int lossPermille,
                 int fecPermille
         ) {
+            this(fps, mbps, fecRecovered, droppedFrames, corruptGaps, deliveredFrames, videoWidth, videoHeight,
+                    nackRecovered, nackSent, jitterMs, lossPermille, fecPermille, 0L, CODEC_H264);
+        }
+
+        public Telemetry(
+                int fps,
+                double mbps,
+                long fecRecovered,
+                long droppedFrames,
+                long corruptGaps,
+                long deliveredFrames,
+                int videoWidth,
+                int videoHeight,
+                long nackRecovered,
+                long nackSent,
+                double jitterMs,
+                int lossPermille,
+                int fecPermille,
+                long rsFecRecovered,
+                int activeCodec
+        ) {
             this.fps = fps;
             this.mbps = mbps;
             this.fecRecovered = fecRecovered;
@@ -97,11 +136,25 @@ public final class UdpVideoReceiver {
             this.jitterMs = jitterMs;
             this.lossPermille = lossPermille;
             this.fecPermille = fecPermille;
+            this.rsFecRecovered = rsFecRecovered;
+            this.activeCodec = activeCodec;
         }
     }
 
     public interface Listener {
         void onAnnexBFrame(byte[] data, int length, int vidW, int vidH, boolean isConfig, boolean isKey);
+        default void onVideoFrame(
+                byte[] data,
+                int length,
+                int vidW,
+                int vidH,
+                boolean isConfig,
+                boolean isKey,
+                int codecId,
+                boolean isCameraStream
+        ) {
+            onAnnexBFrame(data, length, vidW, vidH, isConfig, isKey);
+        }
         void onRequestIDR();
         void onTelemetry(Telemetry telemetry);
         default void onNackIDR(long frameSeq, int baseFragIdx, int missingMask32) {}
@@ -126,10 +179,13 @@ public final class UdpVideoReceiver {
     private long bytesInWindow = 0L;
     private long deliveredTotal = 0L;
     private long fecTotal = 0L;
+    private long rsFecRecoveredTotal = 0L;
     private long droppedTotal = 0L;
     private long corruptGapsPrevented = 0L;
     private long nackRecoveredTotal = 0L;
     private long nackSentTotal = 0L;
+    private int lastCodecId = CODEC_H264;
+    private int appliedDscpTrafficClass = 0;
 
     private long deliveredInStatusWindow = 0L;
     private long droppedInStatusWindow = 0L;
@@ -174,6 +230,7 @@ public final class UdpVideoReceiver {
                 }
                 sock.setReceiveBufferSize(4 * 1024 * 1024);
                 sock.setSoTimeout(RECV_SO_TIMEOUT_MS);
+                this.appliedDscpTrafficClass = applyDscpTrafficClass(sock);
             } catch (IOException | RuntimeException e) {
                 sock.close();
                 throw e;
@@ -186,14 +243,36 @@ public final class UdpVideoReceiver {
         }
     }
 
-    private UdpVideoReceiver(MulticastSocket sock, Listener listener) {
+    private UdpVideoReceiver(MulticastSocket sock, Listener listener, int appliedDscp) {
         this.listener = listener;
         this.isMulticast = true;
+        this.appliedDscpTrafficClass = appliedDscp;
         for (int i = 0; i < RING_SIZE; i++) {
             slots[i] = new VideoReassemblySlot();
         }
         this.socket = sock;
         this.localPort = sock.getLocalPort();
+    }
+
+    public static int codecIdFromFlags(int flags) {
+        if ((flags & FLAG_CODEC_AV1) != 0) return CODEC_AV1;
+        if ((flags & FLAG_CODEC_HEVC) != 0) return CODEC_HEVC;
+        return CODEC_H264;
+    }
+
+    public static int applyDscpTrafficClass(DatagramSocket sock) {
+        if (sock == null) return 0;
+        try {
+            sock.setTrafficClass(DSCP_EF);
+            return DSCP_EF;
+        } catch (Throwable t1) {
+            try {
+                sock.setTrafficClass(DSCP_CS4);
+                return DSCP_CS4;
+            } catch (Throwable ignored) {
+                return 0;
+            }
+        }
     }
 
     public static UdpVideoReceiver forMulticast(
@@ -214,6 +293,7 @@ public final class UdpVideoReceiver {
             }
             ms.setReceiveBufferSize(4 * 1024 * 1024);
             ms.setSoTimeout(RECV_SO_TIMEOUT_MS);
+            int dscp = applyDscpTrafficClass(ms);
             NetworkInterface ni = findMulticastInterface();
             if (ni != null) {
                 try {
@@ -227,7 +307,7 @@ public final class UdpVideoReceiver {
             } else {
                 ms.joinGroup(groupAddr);
             }
-            return new UdpVideoReceiver(ms, listener);
+            return new UdpVideoReceiver(ms, listener, dscp);
         } catch (IOException | RuntimeException e) {
             try {
                 ms.close();
@@ -318,6 +398,18 @@ public final class UdpVideoReceiver {
 
     public long getFecTotal() {
         return fecTotal;
+    }
+
+    public long getRsFecRecoveredTotal() {
+        return rsFecRecoveredTotal;
+    }
+
+    public int getLastCodecId() {
+        return lastCodecId;
+    }
+
+    public int getAppliedDscpTrafficClass() {
+        return appliedDscpTrafficClass;
     }
 
     public long getNackRecoveredTotal() {
@@ -436,7 +528,7 @@ public final class UdpVideoReceiver {
 
         if (slot.state == VideoReassemblySlot.STATE_EMPTY) {
             recordFrameArrivalJitter(nowNs);
-            slot.begin(frameSeq, dataCount, fecCount, flags & (FLAG_CONFIG | FLAG_KEYFRAME), vidW, vidH, nowNs);
+            slot.begin(frameSeq, dataCount, fecCount, flags & FRAME_FLAGS_MASK, vidW, vidH, nowNs);
         } else if (slot.frameSeq != frameSeq) {
             if (frameSeq < slot.frameSeq) {
                 return;
@@ -445,13 +537,13 @@ public final class UdpVideoReceiver {
                 droppedTotal++;
                 droppedInStatusWindow++;
                 recordFrameArrivalJitter(nowNs);
-                slot.begin(frameSeq, dataCount, fecCount, flags & (FLAG_CONFIG | FLAG_KEYFRAME), vidW, vidH, nowNs);
+                slot.begin(frameSeq, dataCount, fecCount, flags & FRAME_FLAGS_MASK, vidW, vidH, nowNs);
             } else {
                 triggerGapRecovery(nowNs, true);
                 return;
             }
         } else {
-            slot.flags |= (flags & (FLAG_CONFIG | FLAG_KEYFRAME));
+            slot.flags |= (flags & FRAME_FLAGS_MASK);
             if (vidW > 0 && vidH > 0) {
                 slot.videoWidth = vidW;
                 slot.videoHeight = vidH;
@@ -461,8 +553,11 @@ public final class UdpVideoReceiver {
         int bodyAvailable = packetLen - HEADER_SIZE;
         if ((flags & FLAG_FEC) != 0) {
             int groupIdx = fragIdx - dataCount;
-            if (groupIdx >= 0 && groupIdx < slot.fecCount && bodyAvailable > 0) {
-                slot.storeFecChunk(groupIdx, payloadLen, packetBuf, HEADER_SIZE, Math.min(bodyAvailable, VideoReassemblySlot.MAX_CHUNK_SIZE));
+            int takeLen = ((flags & FLAG_RS_FEC) != 0 && payloadLen >= 2 && payloadLen <= bodyAvailable)
+                    ? Math.min(payloadLen, VideoReassemblySlot.MAX_RS_FEC_PAYLOAD)
+                    : Math.min(bodyAvailable, VideoReassemblySlot.MAX_RS_FEC_PAYLOAD);
+            if (groupIdx >= 0 && groupIdx < slot.fecCount && takeLen > 0) {
+                slot.storeFecChunk(groupIdx, payloadLen, packetBuf, HEADER_SIZE, takeLen);
             }
         } else if (fragIdx >= 0 && fragIdx < dataCount) {
             int takeLen = Math.min(payloadLen, bodyAvailable);
@@ -478,6 +573,9 @@ public final class UdpVideoReceiver {
             if (slot.wasLastFecRecovered()) {
                 fecTotal++;
                 fecInStatusWindow++;
+                if (slot.wasLastRsFecRecovered()) {
+                    rsFecRecoveredTotal++;
+                }
             }
             if (slot.retransmitRecovered) {
                 nackRecoveredTotal++;
@@ -485,6 +583,8 @@ public final class UdpVideoReceiver {
 
             boolean isConfig = (slot.flags & FLAG_CONFIG) != 0;
             boolean isKey = (slot.flags & FLAG_KEYFRAME) != 0;
+            int codecId = codecIdFromFlags(slot.flags);
+            boolean isCameraStream = (slot.flags & FLAG_CAMERA_STREAM) != 0;
             boolean isStrictlyNext = (lastDeliveredSeq == 0L) || (frameSeq == lastDeliveredSeq + 1L);
 
             if (isKey || isStrictlyNext) {
@@ -507,7 +607,7 @@ public final class UdpVideoReceiver {
                     }
                 }
 
-                deliverAssembledFrame(totalLen, frameW, frameH, isConfig, isKey, nowNs);
+                deliverAssembledFrame(totalLen, frameW, frameH, isConfig, isKey, codecId, isCameraStream, nowNs);
                 lastDeliveredSeq = frameSeq;
                 drainConsecutiveReadyFrames(nowNs);
             } else {
@@ -584,6 +684,8 @@ public final class UdpVideoReceiver {
             int vidH,
             boolean isConfig,
             boolean isKey,
+            int codecId,
+            boolean isCameraStream,
             long nowNs
     ) {
         if (totalLen <= 0) return;
@@ -591,6 +693,7 @@ public final class UdpVideoReceiver {
             lastVidW = vidW;
             lastVidH = vidH;
         }
+        lastCodecId = codecId;
         if (isKey) {
             syncedFirstIDR = true;
         } else if (!isConfig && !syncedFirstIDR) {
@@ -604,7 +707,7 @@ public final class UdpVideoReceiver {
             deliveredInStatusWindow++;
         }
         if (listener != null) {
-            listener.onAnnexBFrame(frameScratchRef[0], totalLen, vidW, vidH, isConfig, isKey);
+            listener.onVideoFrame(frameScratchRef[0], totalLen, vidW, vidH, isConfig, isKey, codecId, isCameraStream);
         }
     }
 
@@ -618,10 +721,12 @@ public final class UdpVideoReceiver {
             int totalLen = nextSlot.copyAssembledBytes(frameScratchRef);
             boolean isConfig = (nextSlot.flags & FLAG_CONFIG) != 0;
             boolean isKey = (nextSlot.flags & FLAG_KEYFRAME) != 0;
+            int codecId = codecIdFromFlags(nextSlot.flags);
+            boolean isCameraStream = (nextSlot.flags & FLAG_CAMERA_STREAM) != 0;
             int frameW = nextSlot.videoWidth;
             int frameH = nextSlot.videoHeight;
             nextSlot.reset();
-            deliverAssembledFrame(totalLen, frameW, frameH, isConfig, isKey, nowNs);
+            deliverAssembledFrame(totalLen, frameW, frameH, isConfig, isKey, codecId, isCameraStream, nowNs);
             lastDeliveredSeq = nextSeq;
         }
     }
@@ -723,7 +828,8 @@ public final class UdpVideoReceiver {
         if (listener != null) {
             listener.onTelemetry(new Telemetry(
                     fps, mbps, fecTotal, droppedTotal, corruptGapsPrevented, deliveredTotal, lastVidW, lastVidH,
-                    nackRecoveredTotal, nackSentTotal, ewmaJitterMs, lastLossPermille, lastFecPermille
+                    nackRecoveredTotal, nackSentTotal, ewmaJitterMs, lastLossPermille, lastFecPermille,
+                    rsFecRecoveredTotal, lastCodecId
             ));
         }
     }

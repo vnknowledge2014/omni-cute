@@ -1,5 +1,5 @@
 {
-  description = "Omni-Cute (pixel-mirror) — Cross-platform Android Mirror, Pure-Rust ADB & Continuity suite";
+  description = "Omni-Cute v7.0 (pixel-mirror) — Zero-Copy Multi-GPU Android Mirror, Pure-Rust ADB, GAP AI Agent & Continuity suite";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -21,10 +21,13 @@
           gst_all_1.gst-plugins-good
           gst_all_1.gst-plugins-bad
           gst_all_1.gst-vaapi
+          gst_all_1.gst-libav
           xorg.libX11
           xorg.libXcursor
           xorg.libXi
           xorg.libXrandr
+          libpulseaudio
+          alsa-lib
           dbus
         ];
         gstPluginPath = pkgs.lib.optionalString pkgs.stdenv.isLinux (
@@ -34,13 +37,14 @@
             gst_all_1.gst-plugins-good
             gst_all_1.gst-plugins-bad
             gst_all_1.gst-vaapi
+            gst_all_1.gst-libav
           ])
         );
       in
       {
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "pixel-mirror";
-          version = "0.4.0";
+          version = "0.7.0";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           buildAndTestSubdir = "crates/pixel-mirror";
@@ -57,9 +61,11 @@
           postInstall = ''
             mkdir -p $out/share/applications \
               $out/share/icons/hicolor/scalable/apps \
+              $out/share/icons/hicolor/256x256/apps \
               $out/share/icons/hicolor/512x512/apps
             cp ${./packaging/linux/pixel-mirror.desktop} $out/share/applications/pixel-mirror.desktop
             cp ${./assets/omni-cute.svg} $out/share/icons/hicolor/scalable/apps/omni-cute.svg
+            cp ${./assets/omni-cute-icon-256.png} $out/share/icons/hicolor/256x256/apps/omni-cute.png
             cp ${./assets/omni-cute-icon-512.png} $out/share/icons/hicolor/512x512/apps/omni-cute.png
           '' + pkgs.lib.optionalString pkgs.stdenv.isLinux ''
             wrapProgram $out/bin/pixel-mirror \
@@ -68,7 +74,7 @@
           '';
 
           meta = with pkgs.lib; {
-            description = "Unified Android VM mirroring, ADB replacement & LAN Continuity suite";
+            description = "Omni-Cute v7.0: Zero-Copy Multi-GPU Android VM mirroring (HEVC/AV1 + RS-FEC), pure-Rust ADB, System Tray, GAP AI Agent & LAN Continuity suite";
             platforms = platforms.unix;
             mainProgram = "pixel-mirror";
           };

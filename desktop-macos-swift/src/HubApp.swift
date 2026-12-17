@@ -161,17 +161,14 @@ private final class DeviceCardView: NSView {
 
         let phoneIcon = NSImageView()
         let ready = isReadyForSelectedMode()
-        let iconName: String
+        let svgIconName: String
         if selectedMode == .usb {
-            iconName = device.usbTarget != nil ? "cable.connector" : (device.wifiTarget != nil ? "wifi" : "iphone.slash")
+            svgIconName = device.usbTarget != nil ? "usb" : (device.wifiTarget != nil ? "wifi" : "smartphone")
         } else {
-            iconName = device.wifiTarget != nil ? "iphone.radiowaves.left.and.right" : (device.usbTarget != nil ? "cable.connector" : "iphone.slash")
+            svgIconName = device.wifiTarget != nil ? "wifi" : (device.usbTarget != nil ? "usb" : "smartphone")
         }
-        if let sym = NSImage(systemSymbolName: iconName, accessibilityDescription: nil) {
-            phoneIcon.image = sym
-            phoneIcon.contentTintColor = ready ? .systemGreen : (device.isOnline ? .systemOrange : .tertiaryLabelColor)
-        }
-        phoneIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 21, weight: .regular)
+        let iconTint: NSColor = ready ? .systemGreen : (device.isOnline ? .systemOrange : .tertiaryLabelColor)
+        phoneIcon.image = SvgIcons.image(svgIconName, size: 22, tint: iconTint)
         phoneIcon.translatesAutoresizingMaskIntoConstraints = false
 
         let titleLabel = NSTextField(labelWithString: device.model)
@@ -283,7 +280,7 @@ private final class DeviceCardView: NSView {
         if device.isSaved {
             let delBtn = NSButton()
             delBtn.bezelStyle = .rounded
-            delBtn.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "Xóa")
+            delBtn.image = SvgIcons.image("trash-2", size: 13)
             delBtn.toolTip = "Xóa khỏi lịch sử"
             delBtn.target = self
             delBtn.action = #selector(onDeleteBtn)
@@ -507,6 +504,478 @@ private final class OEMGuidePopoverController: NSViewController {
     }
 }
 
+// MARK: - GraphProtocol AI Agent (GAP) Dark Graphite Panel
+
+private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
+    var onProfileChanged: ((GapSafetyProfile) -> Void)?
+    var onGatewayUrlChanged: ((String) -> Void)?
+    var onStatusFooter: ((String, Bool) -> Void)?
+
+    private var gatewayField: NSTextField!
+    private var statusBadgeLabel: NSTextField!
+    private var profileSegment: NSSegmentedControl!
+    private var profileDescLabel: NSTextField!
+    private var promptField: NSTextField!
+    private var sendBtn: NSButton!
+    private var outputTextView: NSTextView!
+    private var currentProfile: GapSafetyProfile = .standard
+
+    private let bgOuter = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 1.0)      // #14171C Dark Graphite
+    private let bgCard = NSColor(srgbRed: 0.11, green: 0.125, blue: 0.15, alpha: 1.0)      // #1C2026
+    private let bgConsole = NSColor(srgbRed: 0.055, green: 0.065, blue: 0.08, alpha: 1.0)  // #0E1014
+    private let borderGraphite = NSColor(srgbRed: 0.19, green: 0.22, blue: 0.27, alpha: 1.0)
+    private let accentCyan = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 1.0)
+    private let accentEmerald = NSColor(srgbRed: 0.20, green: 0.83, blue: 0.60, alpha: 1.0)
+    private let accentAmber = NSColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
+
+    init(gatewayUrl: String, safetyProfile: GapSafetyProfile) {
+        self.currentProfile = safetyProfile
+        super.init(frame: .zero)
+        self.appearance = NSAppearance(named: .darkAqua)
+        buildUI(initialUrl: gatewayUrl, initialProfile: safetyProfile)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func makeGraphiteCard() -> NSView {
+        let v = NSView()
+        v.wantsLayer = true
+        v.layer?.backgroundColor = bgCard.cgColor
+        v.layer?.cornerRadius = 10
+        v.layer?.borderWidth = 1
+        v.layer?.borderColor = borderGraphite.cgColor
+        v.translatesAutoresizingMaskIntoConstraints = false
+        return v
+    }
+
+    private func buildUI(initialUrl: String, initialProfile: GapSafetyProfile) {
+        wantsLayer = true
+        layer?.backgroundColor = bgOuter.cgColor
+        layer?.cornerRadius = 12
+        layer?.borderWidth = 1
+        layer?.borderColor = borderGraphite.cgColor
+        translatesAutoresizingMaskIntoConstraints = false
+
+        // 1. Header Card
+        let headerCard = makeGraphiteCard()
+        let cpuIcon = NSImageView(image: SvgIcons.image("cpu", size: 20, tint: accentCyan))
+        cpuIcon.translatesAutoresizingMaskIntoConstraints = false
+        cpuIcon.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        cpuIcon.heightAnchor.constraint(equalToConstant: 22).isActive = true
+
+        let titleLbl = NSTextField(labelWithString: "GraphProtocol AI Agent (GAP)")
+        titleLbl.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+        titleLbl.textColor = .white
+
+        let subLbl = NSTextField(labelWithString: "A2A JSON-RPC • GraphQL • Cedar Policy Guard • /.well-known/agent-card.json")
+        subLbl.font = NSFont.systemFont(ofSize: 10.5)
+        subLbl.textColor = NSColor(srgbRed: 0.62, green: 0.67, blue: 0.74, alpha: 1.0)
+
+        let titleCol = NSStackView(views: [titleLbl, subLbl])
+        titleCol.orientation = .vertical
+        titleCol.alignment = .leading
+        titleCol.spacing = 1
+
+        statusBadgeLabel = NSTextField(labelWithAttributedString: SvgIcons.attributedDot(
+            color: accentAmber,
+            text: "Standby :5577",
+            dotSize: 7.5,
+            font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
+            textColor: accentAmber
+        ))
+
+        let topTitleRow = NSStackView(views: [cpuIcon, titleCol, NSView(), statusBadgeLabel])
+        topTitleRow.orientation = .horizontal
+        topTitleRow.alignment = .centerY
+        topTitleRow.spacing = 8
+
+        let urlLbl = NSTextField(labelWithString: "Gateway:")
+        urlLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        urlLbl.textColor = NSColor(srgbRed: 0.72, green: 0.76, blue: 0.82, alpha: 1.0)
+
+        gatewayField = NSTextField(string: initialUrl)
+        gatewayField.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        gatewayField.controlSize = .small
+        gatewayField.placeholderString = GapGatewayClient.defaultBaseURL
+        gatewayField.target = self
+        gatewayField.action = #selector(onGatewayEdited)
+
+        let pingBtn = NSButton(title: "Agent Card", target: self, action: #selector(onCheckAgentCard))
+        pingBtn.bezelStyle = .rounded
+        pingBtn.controlSize = .small
+        SvgIcons.configureButton(pingBtn, icon: "refresh-cw", title: "Agent Card", size: 11.5, tint: accentCyan)
+
+        let gqlDevicesBtn = NSButton(title: "GQL Devices", target: self, action: #selector(onQueryDevicesGql))
+        gqlDevicesBtn.bezelStyle = .rounded
+        gqlDevicesBtn.controlSize = .small
+        SvgIcons.configureButton(gqlDevicesBtn, icon: "terminal", title: "GQL Devices", size: 11.5, tint: accentEmerald)
+
+        let urlRow = NSStackView(views: [urlLbl, gatewayField, pingBtn, gqlDevicesBtn])
+        urlRow.orientation = .horizontal
+        urlRow.alignment = .centerY
+        urlRow.spacing = 6
+
+        let headerStack = NSStackView(views: [topTitleRow, urlRow])
+        headerStack.orientation = .vertical
+        headerStack.alignment = .leading
+        headerStack.spacing = 8
+        headerStack.translatesAutoresizingMaskIntoConstraints = false
+        headerCard.addSubview(headerStack)
+
+        // 2. Cedar Safety Profile Card
+        let policyCard = makeGraphiteCard()
+        let policyHdr = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "shield",
+            text: "Cedar Safety Profile",
+            size: 12.5,
+            font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            tint: accentCyan,
+            textColor: .white
+        ))
+
+        profileSegment = NSSegmentedControl(
+            labels: ["Strict", "Standard", "AllowSecure"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(onProfileSegmentChanged)
+        )
+        profileSegment.controlSize = .small
+        profileSegment.segmentStyle = .rounded
+        switch initialProfile {
+        case .strict: profileSegment.selectedSegment = 0
+        case .standard: profileSegment.selectedSegment = 1
+        case .allowSecure: profileSegment.selectedSegment = 2
+        }
+
+        profileDescLabel = NSTextField(wrappingLabelWithString: initialProfile.summaryText)
+        profileDescLabel.font = NSFont.systemFont(ofSize: 11)
+        profileDescLabel.textColor = NSColor(srgbRed: 0.72, green: 0.78, blue: 0.85, alpha: 1.0)
+
+        let policyTop = NSStackView(views: [policyHdr, NSView(), profileSegment])
+        policyTop.orientation = .horizontal
+        policyTop.alignment = .centerY
+        policyTop.spacing = 8
+
+        let policyStack = NSStackView(views: [policyTop, profileDescLabel])
+        policyStack.orientation = .vertical
+        policyStack.alignment = .leading
+        policyStack.spacing = 6
+        policyStack.translatesAutoresizingMaskIntoConstraints = false
+        policyCard.addSubview(policyStack)
+
+        // 3. Prompt & Quick Presets Card
+        let promptCard = makeGraphiteCard()
+        promptField = NSTextField(string: "")
+        promptField.placeholderString = "Nhập lệnh tiếng Việt hoặc English (vd: kiểm tra pin, đọc thông báo, mở com.android.settings)..."
+        promptField.font = NSFont.systemFont(ofSize: 12)
+        promptField.delegate = self
+
+        sendBtn = NSButton(title: "Gửi A2A", target: self, action: #selector(onSendPromptClicked))
+        sendBtn.bezelStyle = .rounded
+        sendBtn.bezelColor = .controlAccentColor
+        SvgIcons.configureButton(sendBtn, icon: "send", title: "Gửi A2A", size: 12, tint: .white)
+
+        let promptRow = NSStackView(views: [promptField, sendBtn])
+        promptRow.orientation = .horizontal
+        promptRow.alignment = .centerY
+        promptRow.spacing = 6
+
+        let pBattery = makePresetBtn(icon: "battery", title: "Kiểm tra pin", action: #selector(onPresetBattery))
+        let pNotif = makePresetBtn(icon: "bell", title: "Đọc thông báo", action: #selector(onPresetNotif))
+        let pSettings = makePresetBtn(icon: "settings", title: "Mở Settings", action: #selector(onPresetSettings))
+        let pLock = makePresetBtn(icon: "shield", title: "Kiểm tra Pay (Guard)", action: #selector(onPresetGuardTest))
+        let presetRow = NSStackView(views: [pBattery, pNotif, pSettings, pLock, NSView()])
+        presetRow.orientation = .horizontal
+        presetRow.alignment = .centerY
+        presetRow.spacing = 5
+
+        let promptStack = NSStackView(views: [promptRow, presetRow])
+        promptStack.orientation = .vertical
+        promptStack.alignment = .leading
+        promptStack.spacing = 7
+        promptStack.translatesAutoresizingMaskIntoConstraints = false
+        promptCard.addSubview(promptStack)
+
+        // 4. Live JSON / Audit Console
+        let consoleCard = makeGraphiteCard()
+        consoleCard.layer?.backgroundColor = bgConsole.cgColor
+
+        let consoleHdr = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "terminal",
+            text: "Live JSON & Cedar Audit Responses",
+            size: 12,
+            font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            tint: accentEmerald,
+            textColor: NSColor(srgbRed: 0.85, green: 0.90, blue: 0.95, alpha: 1.0)
+        ))
+        let copyJsonBtn = makePresetBtn(icon: "clipboard", title: "Copy", action: #selector(onCopyOutputClicked))
+        let clearJsonBtn = makePresetBtn(icon: "trash-2", title: "Clear", action: #selector(onClearOutputClicked))
+        let consoleTop = NSStackView(views: [consoleHdr, NSView(), copyJsonBtn, clearJsonBtn])
+        consoleTop.orientation = .horizontal
+        consoleTop.alignment = .centerY
+        consoleTop.spacing = 6
+        consoleTop.translatesAutoresizingMaskIntoConstraints = false
+
+        let textScroll = NSScrollView()
+        textScroll.hasVerticalScroller = true
+        textScroll.scrollerStyle = .overlay
+        textScroll.autohidesScrollers = true
+        textScroll.drawsBackground = false
+        textScroll.borderType = .noBorder
+        textScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        outputTextView = NSTextView()
+        outputTextView.isEditable = false
+        outputTextView.isSelectable = true
+        outputTextView.drawsBackground = true
+        outputTextView.backgroundColor = bgConsole
+        outputTextView.textColor = NSColor(srgbRed: 0.86, green: 0.91, blue: 0.96, alpha: 1.0)
+        outputTextView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        outputTextView.textContainerInset = NSSize(width: 6, height: 6)
+        outputTextView.isVerticallyResizable = true
+        outputTextView.isHorizontallyResizable = false
+        outputTextView.autoresizingMask = [.width]
+        textScroll.documentView = outputTextView
+
+        consoleCard.addSubview(consoleTop)
+        consoleCard.addSubview(textScroll)
+
+        addSubview(headerCard)
+        addSubview(policyCard)
+        addSubview(promptCard)
+        addSubview(consoleCard)
+
+        NSLayoutConstraint.activate([
+            headerCard.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            headerCard.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            headerCard.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+
+            headerStack.topAnchor.constraint(equalTo: headerCard.topAnchor, constant: 10),
+            headerStack.bottomAnchor.constraint(equalTo: headerCard.bottomAnchor, constant: -10),
+            headerStack.leadingAnchor.constraint(equalTo: headerCard.leadingAnchor, constant: 12),
+            headerStack.trailingAnchor.constraint(equalTo: headerCard.trailingAnchor, constant: -12),
+            topTitleRow.widthAnchor.constraint(equalTo: headerStack.widthAnchor),
+            urlRow.widthAnchor.constraint(equalTo: headerStack.widthAnchor),
+
+            policyCard.topAnchor.constraint(equalTo: headerCard.bottomAnchor, constant: 8),
+            policyCard.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            policyCard.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+
+            policyStack.topAnchor.constraint(equalTo: policyCard.topAnchor, constant: 9),
+            policyStack.bottomAnchor.constraint(equalTo: policyCard.bottomAnchor, constant: -9),
+            policyStack.leadingAnchor.constraint(equalTo: policyCard.leadingAnchor, constant: 12),
+            policyStack.trailingAnchor.constraint(equalTo: policyCard.trailingAnchor, constant: -12),
+            policyTop.widthAnchor.constraint(equalTo: policyStack.widthAnchor),
+            profileDescLabel.widthAnchor.constraint(equalTo: policyStack.widthAnchor),
+
+            promptCard.topAnchor.constraint(equalTo: policyCard.bottomAnchor, constant: 8),
+            promptCard.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            promptCard.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+
+            promptStack.topAnchor.constraint(equalTo: promptCard.topAnchor, constant: 9),
+            promptStack.bottomAnchor.constraint(equalTo: promptCard.bottomAnchor, constant: -9),
+            promptStack.leadingAnchor.constraint(equalTo: promptCard.leadingAnchor, constant: 12),
+            promptStack.trailingAnchor.constraint(equalTo: promptCard.trailingAnchor, constant: -12),
+            promptRow.widthAnchor.constraint(equalTo: promptStack.widthAnchor),
+            presetRow.widthAnchor.constraint(equalTo: promptStack.widthAnchor),
+
+            consoleCard.topAnchor.constraint(equalTo: promptCard.bottomAnchor, constant: 8),
+            consoleCard.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            consoleCard.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            consoleCard.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+
+            consoleTop.topAnchor.constraint(equalTo: consoleCard.topAnchor, constant: 8),
+            consoleTop.leadingAnchor.constraint(equalTo: consoleCard.leadingAnchor, constant: 10),
+            consoleTop.trailingAnchor.constraint(equalTo: consoleCard.trailingAnchor, constant: -10),
+
+            textScroll.topAnchor.constraint(equalTo: consoleTop.bottomAnchor, constant: 6),
+            textScroll.leadingAnchor.constraint(equalTo: consoleCard.leadingAnchor, constant: 8),
+            textScroll.trailingAnchor.constraint(equalTo: consoleCard.trailingAnchor, constant: -8),
+            textScroll.bottomAnchor.constraint(equalTo: consoleCard.bottomAnchor, constant: -8),
+        ])
+
+        appendLogEntry(
+            title: "GAP Gateway Ready",
+            body: """
+            {
+              "gateway": "\(GapGatewayClient.normalizedBaseURL(initialUrl))",
+              "endpoints": ["/a2a", "/graphql", "/.well-known/agent-card.json"],
+              "cedarSafetyProfile": "\(initialProfile.rawValue)",
+              "status": "ready"
+            }
+            """
+        )
+        refreshPolicyUI()
+    }
+
+    private func makePresetBtn(icon: String, title: String, action: Selector) -> NSButton {
+        let b = NSButton(title: title, target: self, action: action)
+        b.bezelStyle = .rounded
+        b.controlSize = .small
+        SvgIcons.configureButton(b, icon: icon, title: title, size: 11, tint: accentCyan)
+        return b
+    }
+
+    private func refreshPolicyUI() {
+        profileDescLabel.stringValue = currentProfile.summaryText
+        switch currentProfile {
+        case .strict:
+            profileDescLabel.textColor = accentAmber
+        case .standard:
+            profileDescLabel.textColor = accentCyan
+        case .allowSecure:
+            profileDescLabel.textColor = accentEmerald
+        }
+    }
+
+    private func setGatewayBadge(connected: Bool, label: String) {
+        let col = connected ? accentEmerald : accentAmber
+        statusBadgeLabel.attributedStringValue = SvgIcons.attributedDot(
+            color: col,
+            text: label,
+            dotSize: 7.5,
+            font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
+            textColor: col
+        )
+    }
+
+    private func appendLogEntry(title: String, body: String) {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss"
+        let ts = fmt.string(from: Date())
+        let entry = "[\(ts)] \(title)\n\(body)\n\n"
+        let cur = outputTextView.string
+        let next = cur.isEmpty ? entry : (cur + entry)
+        outputTextView.string = next
+        outputTextView.scrollToEndOfDocument(nil)
+    }
+
+    private var currentBaseUrl: String {
+        let normalized = GapGatewayClient.normalizedBaseURL(gatewayField.stringValue)
+        return normalized
+    }
+
+    func probeGateway() {
+        onCheckAgentCard()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            onSendPromptClicked()
+            return true
+        }
+        return false
+    }
+
+    @objc private func onGatewayEdited() {
+        onGatewayUrlChanged?(currentBaseUrl)
+    }
+
+    @objc private func onProfileSegmentChanged() {
+        let profiles: [GapSafetyProfile] = [.strict, .standard, .allowSecure]
+        let idx = max(0, min(profiles.count - 1, profileSegment.selectedSegment))
+        currentProfile = profiles[idx]
+        refreshPolicyUI()
+        onProfileChanged?(currentProfile)
+        appendLogEntry(
+            title: "Cedar Policy Switched -> \(currentProfile.rawValue)",
+            body: "{\"safetyProfile\":\"\(currentProfile.rawValue)\",\"rule\":\"\(currentProfile.summaryText)\"}"
+        )
+    }
+
+    @objc private func onCheckAgentCard() {
+        let base = currentBaseUrl
+        onGatewayUrlChanged?(base)
+        setGatewayBadge(connected: false, label: "Probing...")
+        GapGatewayClient.fetchAgentCard(baseURL: base) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                let ok = (200...299).contains(snap.httpStatus)
+                self.setGatewayBadge(connected: ok, label: ok ? "Connected :\(URL(string: base)?.port ?? 5577)" : "HTTP \(snap.httpStatus)")
+                self.appendLogEntry(title: snap.summary, body: snap.bodyPrettyJson)
+                self.onStatusFooter?("GAP Agent Card: \(snap.summary)", !ok)
+            case .failure(let err):
+                self.setGatewayBadge(connected: false, label: "Offline")
+                self.appendLogEntry(
+                    title: "GET /.well-known/agent-card.json failed",
+                    body: "{\"error\":\"\(err.localizedDescription)\",\"gateway\":\"\(base)\"}"
+                )
+                self.onStatusFooter?("GAP Gateway chưa phản hồi tại \(base)", true)
+            }
+        }
+    }
+
+    @objc private func onQueryDevicesGql() {
+        let base = currentBaseUrl
+        let query = "{ devices { serial name model ip port online batteryPct tempTenthsC freeRamMb codec fps } }"
+        GapGatewayClient.executeGraphQL(baseURL: base, query: query, safetyProfile: currentProfile) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                let ok = (200...299).contains(snap.httpStatus)
+                self.setGatewayBadge(connected: ok, label: ok ? "Connected" : "HTTP \(snap.httpStatus)")
+                self.appendLogEntry(title: "POST /graphql [\(self.currentProfile.rawValue)]", body: snap.bodyPrettyJson)
+            case .failure(let err):
+                self.setGatewayBadge(connected: false, label: "Offline")
+                self.appendLogEntry(title: "POST /graphql error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+            }
+        }
+    }
+
+    private func sendPrompt(_ prompt: String) {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let base = currentBaseUrl
+        onGatewayUrlChanged?(base)
+        GapGatewayClient.sendA2aPrompt(baseURL: base, prompt: trimmed, safetyProfile: currentProfile) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                let ok = (200...299).contains(snap.httpStatus)
+                self.setGatewayBadge(connected: ok, label: ok ? "Connected" : "HTTP \(snap.httpStatus)")
+                self.appendLogEntry(
+                    title: "POST /a2a [\(self.currentProfile.rawValue)] \"\(trimmed)\" -> \(snap.summary)",
+                    body: snap.bodyPrettyJson
+                )
+                self.onStatusFooter?(snap.summary, !ok)
+            case .failure(let err):
+                self.setGatewayBadge(connected: false, label: "Offline")
+                self.appendLogEntry(
+                    title: "POST /a2a failed [\(self.currentProfile.rawValue)]",
+                    body: "{\"prompt\":\"\(trimmed)\",\"error\":\"\(err.localizedDescription)\"}"
+                )
+                self.onStatusFooter?("GAP A2A lỗi: \(err.localizedDescription)", true)
+            }
+        }
+    }
+
+    @objc private func onSendPromptClicked() {
+        let text = promptField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        sendPrompt(text)
+    }
+
+    @objc private func onPresetBattery() { sendPrompt("kiểm tra pin") }
+    @objc private func onPresetNotif() { sendPrompt("đọc thông báo") }
+    @objc private func onPresetSettings() { sendPrompt("mở com.android.settings") }
+    @objc private func onPresetGuardTest() { sendPrompt("chạm vào Thanh toán") }
+
+    @objc private func onCopyOutputClicked() {
+        let text = outputTextView.string
+        guard !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        onStatusFooter?("Đã sao chép log JSON/Audit vào Clipboard.", false)
+    }
+
+    @objc private func onClearOutputClicked() {
+        outputTextView.string = ""
+    }
+}
+
 // MARK: - Main Hub + Menu Bar Delegate
 
 final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -546,6 +1015,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var awdlButton: NSButton!
     private var oemGuideBtn: NSButton!
     private var oemPopover: NSPopover?
+    private var fleetGridBtn: NSButton!
+    private var agentToggleBtn: NSButton!
+    private var devicesContainer: NSView!
+    private var gapAgentPanel: GapAgentPanelView!
+    private var isAgentPanelShown = false
 
     private var qrController: QRPairingWindowController?
     private var continuity: ContinuityPeer?
@@ -626,7 +1100,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         if qrOnlyMode {
             openQRWindow(exitOnFinish: false)
         } else if let qa = qaPanel {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
                 guard let self else { return }
                 switch qa {
                 case "modes-usb":
@@ -641,6 +1115,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                     self.onOEMGuideClicked()
                 case "multicast":
                     self.onWatchMulticastClicked()
+                case "agent", "gap":
+                    self.setAgentPanelVisible(true, probeGateway: false)
+                case "fleet":
+                    self.onFleetGridClicked()
                 default:
                     break
                 }
@@ -711,6 +1189,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         let fileMenu = NSMenu(title: "Tác vụ")
         fileMenu.addItem(NSMenuItem(title: "Làm mới thiết bị", action: #selector(onRefreshClicked), keyEquivalent: "r"))
         fileMenu.addItem(NSMenuItem(title: "Quét QR thêm máy", action: #selector(onAddQRClicked), keyEquivalent: "n"))
+        fileMenu.addItem(NSMenuItem(title: "Fleet Grid (Xếp lưới thiết bị)", action: #selector(onFleetGridClicked), keyEquivalent: "g"))
+        fileMenu.addItem(NSMenuItem(title: "Mở AI Agent (GAP)", action: #selector(onToggleAgentPanelClicked), keyEquivalent: "k"))
         fileMenu.addItem(NSMenuItem.separator())
         fileMenu.addItem(NSMenuItem(title: "Toàn màn hình", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f"))
         fileMenu.addItem(NSMenuItem(title: "Đóng cửa sổ", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
@@ -728,7 +1208,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private func setupStatusBarItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let btn = item.button {
-            btn.image = NSImage(systemSymbolName: "iphone.radiowaves.left.and.right", accessibilityDescription: "Omni-Cute")
+            btn.image = SvgIcons.image("smartphone", size: 15)
             btn.toolTip = "Omni-Cute"
         }
         statusItem = item
@@ -753,6 +1233,16 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         mcastItem.target = self
         mcastItem.image = SvgIcons.image("radio", size: 14)
         menu.addItem(mcastItem)
+
+        let fleetItem = NSMenuItem(title: "Fleet Grid (Sắp xếp nhiều máy)", action: #selector(onFleetGridClicked), keyEquivalent: "")
+        fleetItem.target = self
+        fleetItem.image = SvgIcons.image("layout-grid", size: 14)
+        menu.addItem(fleetItem)
+
+        let gapItem = NSMenuItem(title: "GraphProtocol AI Agent (GAP)", action: #selector(onOpenGapAgentFromMenu), keyEquivalent: "")
+        gapItem.target = self
+        gapItem.image = SvgIcons.image("cpu", size: 14)
+        menu.addItem(gapItem)
 
         menu.addItem(NSMenuItem.separator())
         let devHdr = NSMenuItem(title: "Thiết bị Android", action: nil, keyEquivalent: "")
@@ -851,7 +1341,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     private func buildMainWindow() {
-        let winSize = NSSize(width: 650, height: 635)
+        let winSize = NSSize(width: 710, height: 660)
         window = NSWindow(
             contentRect: NSRect(origin: .zero, size: winSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -860,7 +1350,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         )
         window.title = "Omni-Cute"
         window.titlebarAppearsTransparent = true
-        window.minSize = NSSize(width: 580, height: 520)
+        window.minSize = NSSize(width: 640, height: 540)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -904,6 +1394,16 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         headerLeft.alignment = .centerY
         headerLeft.spacing = 10
 
+        fleetGridBtn = NSButton(title: "Fleet Grid", target: self, action: #selector(onFleetGridClicked))
+        fleetGridBtn.bezelStyle = .rounded
+        fleetGridBtn.toolTip = "Mở và xếp lưới nhiều thiết bị Android (Multi-Device Fleet Grid)"
+        SvgIcons.configureButton(fleetGridBtn, icon: "layout-grid", title: "Fleet Grid", size: 13)
+
+        agentToggleBtn = NSButton(title: "AI Agent", target: self, action: #selector(onToggleAgentPanelClicked))
+        agentToggleBtn.bezelStyle = .rounded
+        agentToggleBtn.toolTip = "GraphProtocol AI Agent (GAP) — A2A / GraphQL / Cedar Policy"
+        SvgIcons.configureButton(agentToggleBtn, icon: "cpu", title: "AI Agent", size: 13)
+
         let watchMulticastBtn = NSButton(title: "Multicast", target: self, action: #selector(onWatchMulticastClicked))
         watchMulticastBtn.bezelStyle = .rounded
         watchMulticastBtn.toolTip = "Xem & nghe luồng LAN UDP Multicast (239.255.42.1:5600/5601) không cần ADB"
@@ -926,7 +1426,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         refreshBtn.target = self
         refreshBtn.action = #selector(onRefreshClicked)
 
-        let headerRight = NSStackView(views: [watchMulticastBtn, oemGuideBtn, addQRBtn, refreshBtn])
+        let headerRight = NSStackView(views: [fleetGridBtn, agentToggleBtn, watchMulticastBtn, oemGuideBtn, addQRBtn, refreshBtn])
         headerRight.orientation = .horizontal
         headerRight.spacing = 6
 
@@ -935,6 +1435,29 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         headerRow.alignment = .centerY
         headerRow.distribution = .equalSpacing
         headerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        devicesContainer = NSView()
+        devicesContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        let initPrefs = store.load().preferences
+        gapAgentPanel = GapAgentPanelView(
+            gatewayUrl: initPrefs.gapGatewayUrl,
+            safetyProfile: initPrefs.resolvedGapSafetyProfile
+        )
+        gapAgentPanel.isHidden = true
+        gapAgentPanel.onProfileChanged = { [weak self] profile in
+            _ = self?.store.updatePreferences { p in
+                p.gapSafetyProfile = profile.rawValue
+            }
+        }
+        gapAgentPanel.onGatewayUrlChanged = { [weak self] url in
+            _ = self?.store.updatePreferences { p in
+                p.gapGatewayUrl = url
+            }
+        }
+        gapAgentPanel.onStatusFooter = { [weak self] text, isErr in
+            self?.setFooterStatus(text, isError: isErr)
+        }
 
         // 3-Way Mode Selector Card
         let modeCard = NSView()
@@ -1086,20 +1609,33 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         bottomStack.translatesAutoresizingMaskIntoConstraints = false
 
         root.addSubview(headerRow)
-        root.addSubview(modeCard)
-        root.addSubview(scrollView)
-        root.addSubview(contCard)
-        root.addSubview(divider)
-        root.addSubview(bottomStack)
+        root.addSubview(devicesContainer)
+        root.addSubview(gapAgentPanel)
+
+        devicesContainer.addSubview(modeCard)
+        devicesContainer.addSubview(scrollView)
+        devicesContainer.addSubview(contCard)
+        devicesContainer.addSubview(divider)
+        devicesContainer.addSubview(bottomStack)
 
         NSLayoutConstraint.activate([
             headerRow.topAnchor.constraint(equalTo: root.topAnchor, constant: 32),
             headerRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             headerRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
 
-            modeCard.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 12),
-            modeCard.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            modeCard.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            devicesContainer.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 12),
+            devicesContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            devicesContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            devicesContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+
+            gapAgentPanel.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 12),
+            gapAgentPanel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            gapAgentPanel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            gapAgentPanel.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+
+            modeCard.topAnchor.constraint(equalTo: devicesContainer.topAnchor),
+            modeCard.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
+            modeCard.trailingAnchor.constraint(equalTo: devicesContainer.trailingAnchor),
 
             modeSegment.topAnchor.constraint(equalTo: modeCard.topAnchor, constant: 10),
             modeSegment.leadingAnchor.constraint(equalTo: modeCard.leadingAnchor, constant: 12),
@@ -1111,16 +1647,16 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             modeDescLabel.bottomAnchor.constraint(equalTo: modeCard.bottomAnchor, constant: -10),
 
             scrollView.topAnchor.constraint(equalTo: modeCard.bottomAnchor, constant: 12),
-            scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            scrollView.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: devicesContainer.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: contCard.topAnchor, constant: -10),
 
             listStack.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
             listStack.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
             listStack.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
 
-            contCard.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            contCard.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            contCard.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
+            contCard.trailingAnchor.constraint(equalTo: devicesContainer.trailingAnchor),
             contCard.bottomAnchor.constraint(equalTo: divider.topAnchor, constant: -10),
 
             contHeader.topAnchor.constraint(equalTo: contCard.topAnchor, constant: 9),
@@ -1132,13 +1668,13 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             continuityStack.trailingAnchor.constraint(equalTo: contCard.trailingAnchor, constant: -12),
             continuityStack.bottomAnchor.constraint(equalTo: contCard.bottomAnchor, constant: -9),
 
-            divider.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            divider.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            divider.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: devicesContainer.trailingAnchor),
             divider.bottomAnchor.constraint(equalTo: bottomStack.topAnchor, constant: -10),
 
-            bottomStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            bottomStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            bottomStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            bottomStack.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
+            bottomStack.trailingAnchor.constraint(equalTo: devicesContainer.trailingAnchor),
+            bottomStack.bottomAnchor.constraint(equalTo: devicesContainer.bottomAnchor),
 
             awdlRow.widthAnchor.constraint(equalTo: bottomStack.widthAnchor),
             statusLabel.widthAnchor.constraint(equalTo: bottomStack.widthAnchor),
@@ -1182,7 +1718,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             scrcpyFallbackCheck.state = curPrefs.usbUseScrcpyFallback ? .on : .off
             awdlRow.isHidden = true
         case .udp:
-            modeDescLabel.stringValue = "Không dây Omni-Cute v6.0 (Aeron ABR/FEC + Haptics + Device Health + Multicast 1→N) — tự ẩn thanh trên, kéo thả 2 chiều."
+            modeDescLabel.stringValue = "Không dây Omni-Cute v7.0 (HEVC + Cauchy RS-FEC + VRR + Thermal ABR + Gamepad + Multicast 1→N) — kéo thả 2 chiều."
             prefsRow2.isHidden = false
             audioCheck.isHidden = false
             smoothCheck.isHidden = false
@@ -1857,15 +2393,52 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     @objc private func onAddPeerIPClicked() {
+        let prefs = store.load().preferences
         let alert = NSAlert()
-        alert.messageText = "Thêm OmniDrop / Continuity Peer (IP LAN)"
-        alert.informativeText = "Nhập địa chỉ IP máy chạy Omni-Cute / Omni Agent (Android / Linux / Windows / Mac):"
+        alert.messageText = "Thêm OmniDrop / Continuity Peer & P2P Relay"
+        alert.informativeText = "Nhập địa chỉ IP thiết bị LAN và tùy chọn đích P2P Relay (cho kết nối xuyên mạng):"
         alert.addButton(withTitle: "Kết nối")
         alert.addButton(withTitle: "Hủy")
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-        input.placeholderString = "Ví dụ: 192.168.1.100 hoặc 192.168.1.100:5555"
-        alert.accessoryView = input
+
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 64))
+        let ipLabel = NSTextField(labelWithString: "IP LAN:")
+        ipLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        ipLabel.frame = NSRect(x: 0, y: 36, width: 78, height: 20)
+        let input = NSTextField(frame: NSRect(x: 82, y: 34, width: 238, height: 24))
+        input.placeholderString = "192.168.1.100 hoặc 192.168.1.100:5555"
+
+        let relayLabel = NSTextField(labelWithString: "P2P Relay:")
+        relayLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        relayLabel.frame = NSRect(x: 0, y: 4, width: 78, height: 20)
+        let relayInput = NSTextField(frame: NSRect(x: 82, y: 2, width: 238, height: 24))
+        relayInput.stringValue = prefs.relayTarget
+        relayInput.placeholderString = "relay://host:port/token hoặc host:port"
+
+        accessory.addSubview(ipLabel)
+        accessory.addSubview(input)
+        accessory.addSubview(relayLabel)
+        accessory.addSubview(relayInput)
+        alert.accessoryView = accessory
+
         if alert.runModal() == .alertFirstButtonReturn {
+            let rawRelay = relayInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            _ = store.updatePreferences { p in
+                p.relayTarget = rawRelay
+            }
+            if !rawRelay.isEmpty {
+                if RelayEndpoint.parse(rawRelay) != nil {
+                    procLock.lock()
+                    let ctrls = Array(activeUDP.values)
+                    procLock.unlock()
+                    for c in ctrls {
+                        c.pushRelayTarget(rawRelay)
+                    }
+                    setFooterStatus("Đã lưu P2P Relay: \(rawRelay)", isError: false)
+                } else {
+                    setFooterStatus("P2P Relay không đúng định dạng host:port hoặc relay://host:port/token", isError: true)
+                }
+            }
+
             let rawInput = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if !rawInput.isEmpty {
                 let parsed = splitHostPort(rawInput)
@@ -2052,6 +2625,110 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     @objc private func onAddQRClicked() {
         openQRWindow(exitOnFinish: false)
+    }
+
+    @objc private func onToggleAgentPanelClicked() {
+        setAgentPanelVisible(!isAgentPanelShown, probeGateway: !isAgentPanelShown)
+    }
+
+    @objc private func onOpenGapAgentFromMenu() {
+        showDashboard()
+        setAgentPanelVisible(true, probeGateway: true)
+    }
+
+    private func setAgentPanelVisible(_ visible: Bool, probeGateway: Bool) {
+        isAgentPanelShown = visible
+        devicesContainer?.isHidden = visible
+        gapAgentPanel?.isHidden = !visible
+        if let btn = agentToggleBtn {
+            if visible {
+                btn.bezelColor = .controlAccentColor
+                SvgIcons.configureButton(btn, icon: "smartphone", title: "Thiết bị", size: 13)
+                btn.toolTip = "Quay lại danh sách thiết bị"
+            } else {
+                btn.bezelColor = nil
+                SvgIcons.configureButton(btn, icon: "cpu", title: "AI Agent", size: 13)
+                btn.toolTip = "GraphProtocol AI Agent (GAP) — A2A / GraphQL / Cedar Policy"
+            }
+        }
+        if visible && probeGateway {
+            gapAgentPanel?.probeGateway()
+        }
+    }
+
+    @objc private func onFleetGridClicked() {
+        if isAgentPanelShown {
+            setAgentPanelVisible(false, probeGateway: false)
+        }
+        procLock.lock()
+        let openMirrors = activeUDP.sorted(by: { $0.key < $1.key }).map(\.value)
+        procLock.unlock()
+
+        if openMirrors.isEmpty {
+            let onlineDevices = lastRenderedDevices.filter(\.isOnline)
+            if onlineDevices.isEmpty {
+                setFooterStatus("Fleet Grid sẵn sàng: kết nối >=1 thiết bị hoặc mở cửa sổ mirror để tự xếp lưới.", isError: false)
+                return
+            }
+            let targets = Array(onlineDevices.prefix(4))
+            for dev in targets {
+                launchControl(for: dev, modeOverride: nil)
+            }
+            setFooterStatus("Fleet Grid: đang khởi chạy \(targets.count) thiết bị...", isError: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+                self?.arrangeFleetGrid()
+            }
+            return
+        }
+
+        // Launch any additional online devices not yet open (up to 4 total)
+        let activeSerials = Set(openMirrors.map(\.device.serial))
+        let extraOnline = lastRenderedDevices.filter { $0.isOnline && !activeSerials.contains($0.serial) }
+        if !extraOnline.isEmpty && openMirrors.count < 4 {
+            for dev in extraOnline.prefix(4 - openMirrors.count) {
+                launchControl(for: dev, modeOverride: nil)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+                self?.arrangeFleetGrid()
+            }
+        } else {
+            arrangeFleetGrid()
+        }
+    }
+
+    private func arrangeFleetGrid() {
+        procLock.lock()
+        let ctrls = activeUDP.sorted(by: { $0.key < $1.key }).map(\.value)
+        procLock.unlock()
+        guard !ctrls.isEmpty else { return }
+
+        let vis = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let count = ctrls.count
+        let prefCols = store.load().preferences.fleetGridCols
+        let cols: Int
+        if prefCols > 0 {
+            cols = min(count, prefCols)
+        } else if count <= 2 {
+            cols = count
+        } else if count <= 4 {
+            cols = 2
+        } else {
+            cols = Int(ceil(sqrt(Double(count))))
+        }
+        let rows = Int(ceil(Double(count) / Double(max(1, cols))))
+        let pad: CGFloat = 10
+        let cellW = floor((vis.width - pad * CGFloat(cols + 1)) / CGFloat(cols))
+        let cellH = floor((vis.height - pad * CGFloat(rows + 1)) / CGFloat(rows))
+
+        for (idx, ctrl) in ctrls.enumerated() {
+            let r = idx / cols
+            let c = idx % cols
+            let x = vis.minX + pad + CGFloat(c) * (cellW + pad)
+            let y = vis.maxY - pad - CGFloat(r + 1) * cellH - CGFloat(r) * pad
+            ctrl.setWindowFrame(NSRect(x: x, y: y, width: max(380, cellW), height: max(380, cellH)))
+            ctrl.bringToFront()
+        }
+        setFooterStatus("Fleet Grid: đã xếp \(count) cửa sổ (\(cols)x\(rows)).", isError: false)
     }
 
     @objc private func onWatchMulticastClicked() {
@@ -3344,6 +4021,17 @@ struct MirrorHubEntry {
                 fputs("ERROR: v6.0 wire protocol (UDPH/UDPB/Cmds26-30) check failed\n", stderr)
                 exit(1)
             }
+            guard runProtocolV7Check() else {
+                fputs("ERROR: v7.0 wire protocol (HEVC/RS-FEC/Gamepad/Prefs) check failed\n", stderr)
+                exit(1)
+            }
+            guard let a2aTestBody = GapGatewayClient.buildA2aSendMessagePayload(prompt: "kiểm tra pin", safetyProfile: .strict),
+                  let a2aStr = String(data: a2aTestBody, encoding: .utf8),
+                  a2aStr.contains("SendMessage"),
+                  a2aStr.contains("Strict") else {
+                fputs("ERROR: GAP A2A payload check failed\n", stderr)
+                exit(1)
+            }
             guard runContinuityLoopbackCheck() else {
                 fputs("ERROR: Continuity PXDR v2 loopback check failed\n", stderr)
                 exit(1)
@@ -3358,28 +4046,27 @@ struct MirrorHubEntry {
             }
             let store = HistoryStore()
             let history = store.load()
-            print("OK: omni-cute v6.0 verified (QR 280x280, LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0 UDPV/UDPE/UDPC OK, Aeron v5.0 ABR/NAK/Multicast OK, Wire v6.0 UDPH/UDPB/Cmds26-30 OK, Continuity PXDR v2 loopback OK, SvgIcons 68 OK, \(history.devices.count) saved device(s))")
+            print("OK: omni-cute v7.0 verified (QR 280x280, Cauchy RS-FEC + LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0-v6.0 OK, Aeron v5.0/v7.0 HEVC/DSCP/Relay OK, GAP A2A/GQL OK, Continuity PXDR v2 loopback OK, SvgIcons \(SvgIcons.allNames.count) OK, \(history.devices.count) saved device(s))")
             exit(0)
+        }
+
+        func argValue(_ name: String) -> String? {
+            let prefix = "\(name)="
+            if let eqArg = args.first(where: { $0.hasPrefix(prefix) }) {
+                return String(eqArg.dropFirst(prefix.count))
+            }
+            if let idx = args.firstIndex(of: name), idx + 1 < args.count {
+                return args[idx + 1]
+            }
+            return nil
         }
 
         let qrMode = args.contains("--qr")
         let pairOnly = args.contains("--pair-only")
-        var reportPath: String?
-        if let idx = args.firstIndex(of: "--self-test-live"), idx + 1 < args.count {
-            reportPath = args[idx + 1]
-        }
-        var autoConnectTarget: String?
-        if let idx = args.firstIndex(of: "--connect"), idx + 1 < args.count {
-            autoConnectTarget = args[idx + 1]
-        }
-        var cliMode: String?
-        if let idx = args.firstIndex(of: "--mode"), idx + 1 < args.count {
-            cliMode = args[idx + 1]
-        }
-        var qaPanel: String?
-        if let idx = args.firstIndex(of: "--qa-panel"), idx + 1 < args.count {
-            qaPanel = args[idx + 1]
-        }
+        let reportPath = argValue("--self-test-live")
+        let autoConnectTarget = argValue("--connect")
+        let cliMode = argValue("--mode")
+        let qaPanel = argValue("--qa-panel")
         var interopPort: UInt16 = 0
         var interopOutPath: String?
         if let idx = args.firstIndex(of: "--continuity-interop-test"), idx + 2 < args.count {

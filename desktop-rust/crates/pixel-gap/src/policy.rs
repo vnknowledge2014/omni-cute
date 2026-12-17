@@ -1,0 +1,635 @@
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gap_core::error::GapResult;
+use gap_sec::authz::{DEFAULT_CEDAR_SCHEMA, PolicyStore};
+use serde::{Deserialize, Serialize};
+
+/// Safety profile governing both GAP Cedar policies and [`SensitiveActionGuard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum GapSafetyProfile {
+    /// Read-only device telemetry and non-secure UI inspection; mutations and `FLAG_SECURE`
+    /// reads require explicit approval.
+    Strict,
+    /// Normal device automation permitted; `FLAG_SECURE` screens and financial/destructive UI
+    /// labels are blocked unless explicitly approved.
+    #[default]
+    Standard,
+    /// Operator-opted permissive mode allowing `FLAG_SECURE` screen reads and protected actions
+    /// while preserving full BLAKE3-chained audit logging.
+    AllowSecure,
+}
+
+impl GapSafetyProfile {
+    /// Canonical variant label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "Strict",
+            Self::Standard => "Standard",
+            Self::AllowSecure => "AllowSecure",
+        }
+    }
+
+    /// Case-insensitive parser accepting `"strict"`, `"standard"`, `"allow_secure"`, `"allowsecure"`,
+    /// or `"allow-secure"`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" => Ok(Self::Strict),
+            "standard" => Ok(Self::Standard),
+            "allowsecure" | "allow_secure" | "allow-secure" => Ok(Self::AllowSecure),
+            other => Err(format!("unknown safety profile `{other}`")),
+        }
+    }
+
+    /// Builds inline Cedar authorization policy text valid against [`DEFAULT_CEDAR_SCHEMA`]
+    /// for `EmbeddedGatewayBuilder::with_cedar_policy(...)` (`INV-04`, `FED-013`).
+    #[must_use]
+    pub const fn cedar_policy(self) -> &'static str {
+        match self {
+            Self::Strict => STRICT_CEDAR_POLICY,
+            Self::Standard => STANDARD_CEDAR_POLICY,
+            Self::AllowSecure => ALLOW_SECURE_CEDAR_POLICY,
+        }
+    }
+
+    /// Compiles a standalone [`PolicyStore`] for this profile against [`DEFAULT_CEDAR_SCHEMA`].
+    pub fn compile_policy_store(self) -> GapResult<PolicyStore> {
+        let compiled = gap_sec::authz::CompiledPolicySet::compile(
+            DEFAULT_CEDAR_SCHEMA,
+            &[self.cedar_policy()],
+        )?;
+        Ok(PolicyStore::new(compiled))
+    }
+}
+
+impl fmt::Display for GapSafetyProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const STRICT_CEDAR_POLICY: &str = r#"
+@id("omni-strict-forbid-cross-tenant")
+forbid (
+    principal,
+    action,
+    resource
+) when {
+    principal.tenant != resource.tenant
+        && !(principal.scopes.contains("admin:impersonate"))
+};
+
+@id("omni-strict-forbid-t2")
+forbid (
+    principal,
+    action,
+    resource
+) when {
+    resource has trust && resource.trust == "T2"
+};
+
+@id("omni-strict-forbid-unapproved-mutate")
+forbid (
+    principal,
+    action == Action::"Mutate",
+    resource
+) when {
+    !(context.approved && context.approverIsDifferent)
+};
+
+@id("omni-strict-permit-readonly")
+permit (
+    principal,
+    action in [
+        Action::"Discover",
+        Action::"Execute",
+        Action::"Traverse",
+        Action::"SubmitTask",
+        Action::"CancelTask"
+    ],
+    resource
+) when {
+    principal.tenant == resource.tenant
+};
+
+@id("omni-strict-permit-approved-mutate")
+permit (
+    principal,
+    action == Action::"Mutate",
+    resource
+) when {
+    principal.tenant == resource.tenant
+        && context.approved
+        && context.approverIsDifferent
+};
+"#;
+
+const STANDARD_CEDAR_POLICY: &str = r#"
+@id("omni-standard-forbid-cross-tenant")
+forbid (
+    principal,
+    action,
+    resource
+) when {
+    principal.tenant != resource.tenant
+        && !(principal.scopes.contains("admin:impersonate"))
+};
+
+@id("omni-standard-forbid-t2-mutate")
+forbid (
+    principal,
+    action == Action::"Mutate",
+    resource
+) when {
+    resource has trust && resource.trust == "T2"
+};
+
+@id("omni-standard-forbid-irreversible-unapproved")
+forbid (
+    principal,
+    action == Action::"Mutate",
+    resource
+) when {
+    resource has sideEffect
+        && (resource.sideEffect == "IRREVERSIBLE" || resource.sideEffect == "UNKNOWN")
+        && !(context.approved && context.approverIsDifferent)
+};
+
+@id("omni-standard-forbid-tainted-mutate")
+forbid (
+    principal,
+    action == Action::"Mutate",
+    resource
+) when {
+    context.taintedDataflow
+        && !(context.approved && context.approverIsDifferent)
+};
+
+@id("omni-standard-permit-t0-t1")
+permit (
+    principal,
+    action in [
+        Action::"Discover",
+        Action::"Execute",
+        Action::"Traverse",
+        Action::"Mutate",
+        Action::"SubmitTask",
+        Action::"CancelTask"
+    ],
+    resource
+) when {
+    principal.tenant == resource.tenant
+};
+"#;
+
+const ALLOW_SECURE_CEDAR_POLICY: &str = r#"
+@id("omni-allow-secure-forbid-cross-tenant")
+forbid (
+    principal,
+    action,
+    resource
+) when {
+    principal.tenant != resource.tenant
+        && !(principal.scopes.contains("admin:impersonate"))
+};
+
+@id("omni-allow-secure-permit-all")
+permit (
+    principal,
+    action in [
+        Action::"Discover",
+        Action::"Execute",
+        Action::"Traverse",
+        Action::"Mutate",
+        Action::"SubmitTask",
+        Action::"CancelTask",
+        Action::"AdminSchema"
+    ],
+    resource
+) when {
+    principal.tenant == resource.tenant
+};
+"#;
+
+/// Sensitive financial and destructive UI labels blocked unless explicitly approved or
+/// running under [`GapSafetyProfile::AllowSecure`].
+pub const SENSITIVE_UI_KEYWORDS: &[&str] = &[
+    "pay",
+    "thanh toán",
+    "thanh toan",
+    "transfer",
+    "chuyển tiền",
+    "chuyen tien",
+    "send money",
+    "delete",
+    "xóa",
+    "xoa",
+    "uninstall",
+    "factory reset",
+];
+
+/// Guard verdict recorded in the BLAKE3 audit log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum GuardDecision {
+    Allow,
+    Deny,
+}
+
+impl GuardDecision {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "ALLOW",
+            Self::Deny => "DENY",
+        }
+    }
+}
+
+/// Immutable BLAKE3 hash-chained audit record for every allow/deny policy decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditRecord {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub profile: GapSafetyProfile,
+    pub action: String,
+    pub device_id: String,
+    pub target: String,
+    pub decision: GuardDecision,
+    pub reason: String,
+    pub prev_hash: String,
+    pub chain_hash: String,
+}
+
+/// Genesis hash anchoring sequence 1 of the BLAKE3 audit chain.
+pub fn audit_genesis_hash() -> String {
+    blake3::hash(b"pixel-gap-audit-genesis-v1")
+        .to_hex()
+        .to_string()
+}
+
+/// Computes the deterministic BLAKE3 chain hash for a single [`AuditRecord`] payload.
+#[must_use]
+pub fn compute_audit_chain_hash(
+    prev_hash: &str,
+    seq: u64,
+    timestamp_ms: u64,
+    profile: GapSafetyProfile,
+    action: &str,
+    device_id: &str,
+    target: &str,
+    decision: GuardDecision,
+    reason: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    let push_len_prefixed = |h: &mut blake3::Hasher, s: &str| {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    push_len_prefixed(&mut hasher, prev_hash);
+    hasher.update(&seq.to_le_bytes());
+    hasher.update(&timestamp_ms.to_le_bytes());
+    push_len_prefixed(&mut hasher, profile.as_str());
+    push_len_prefixed(&mut hasher, action);
+    push_len_prefixed(&mut hasher, device_id);
+    push_len_prefixed(&mut hasher, target);
+    push_len_prefixed(&mut hasher, decision.as_str());
+    push_len_prefixed(&mut hasher, reason);
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Verifies that an entire slice of [`AuditRecord`] entries forms an unbroken BLAKE3 hash chain.
+pub fn verify_audit_chain(records: &[AuditRecord]) -> Result<(), String> {
+    let mut expected_prev = audit_genesis_hash();
+    for (idx, rec) in records.iter().enumerate() {
+        let expected_seq = (idx as u64) + 1;
+        if rec.seq != expected_seq {
+            return Err(format!(
+                "audit sequence gap at index {idx}: expected {expected_seq}, got {}",
+                rec.seq
+            ));
+        }
+        if rec.prev_hash != expected_prev {
+            return Err(format!(
+                "audit prev_hash mismatch at seq {}: expected {expected_prev}, got {}",
+                rec.seq, rec.prev_hash
+            ));
+        }
+        let expected_hash = compute_audit_chain_hash(
+            &rec.prev_hash,
+            rec.seq,
+            rec.timestamp_ms,
+            rec.profile,
+            &rec.action,
+            &rec.device_id,
+            &rec.target,
+            rec.decision,
+            &rec.reason,
+        );
+        if rec.chain_hash != expected_hash {
+            return Err(format!(
+                "audit chain_hash tamper detected at seq {}: expected {expected_hash}, got {}",
+                rec.seq, rec.chain_hash
+            ));
+        }
+        expected_prev = rec.chain_hash.clone();
+    }
+    Ok(())
+}
+
+/// Checks whether `label` contains any financial or destructive keyword at alphabetic boundaries
+/// (so e.g. `"Xóa"` blocks `"Xóa ngay"` without false-matching `"xoay ngang"`).
+#[must_use]
+pub fn detect_sensitive_ui_label(label: &str) -> Option<&'static str> {
+    let lower = label.trim().to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    for &kw in SENSITIVE_UI_KEYWORDS {
+        if contains_word_bounded(&lower, kw) {
+            return Some(kw);
+        }
+    }
+    None
+}
+
+fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
+    let mut start = 0_usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphabetic());
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphabetic());
+        if left_ok && right_ok {
+            return true;
+        }
+        if let Some(ch) = haystack[idx..].chars().next() {
+            start = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Denial returned when [`SensitiveActionGuard`] blocks an action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardDenial {
+    pub reason: String,
+    pub audit_hash: String,
+    pub profile: GapSafetyProfile,
+}
+
+impl fmt::Display for GuardDenial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (profile={}, audit={})", self.reason, self.profile, self.audit_hash)
+    }
+}
+
+impl std::error::Error for GuardDenial {}
+
+#[derive(Debug)]
+struct GuardState {
+    profile: GapSafetyProfile,
+    policy_store: Option<Arc<PolicyStore>>,
+    records: Vec<AuditRecord>,
+    last_hash: String,
+}
+
+/// Deterministic runtime safety guard blocking `FLAG_SECURE` screen/UI reads and financial or
+/// destructive UI actions unless explicitly approved or permitted by [`GapSafetyProfile`],
+/// maintaining an immutable BLAKE3 hash-chained audit log.
+#[derive(Clone, Debug)]
+pub struct SensitiveActionGuard {
+    state: Arc<Mutex<GuardState>>,
+}
+
+impl Default for SensitiveActionGuard {
+    fn default() -> Self {
+        Self::new(GapSafetyProfile::Standard)
+    }
+}
+
+impl SensitiveActionGuard {
+    /// Creates a new [`SensitiveActionGuard`] configured with `profile`.
+    #[must_use]
+    pub fn new(profile: GapSafetyProfile) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(GuardState {
+                profile,
+                policy_store: None,
+                records: Vec::new(),
+                last_hash: audit_genesis_hash(),
+            })),
+        }
+    }
+
+    /// Attaches a live Cedar [`PolicyStore`] so profile switches atomically reload Cedar rules.
+    pub fn attach_policy_store(&self, store: Arc<PolicyStore>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.policy_store = Some(store);
+    }
+
+    /// Returns the active [`GapSafetyProfile`].
+    #[must_use]
+    pub fn profile(&self) -> GapSafetyProfile {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .profile
+    }
+
+    /// Atomically updates [`GapSafetyProfile`] and reloads any attached Cedar [`PolicyStore`].
+    pub fn set_profile(&self, profile: GapSafetyProfile) -> GapResult<()> {
+        let policy_store = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.profile = profile;
+            guard.policy_store.clone()
+        };
+        if let Some(store) = policy_store {
+            store.reload(DEFAULT_CEDAR_SCHEMA, &[profile.cedar_policy()])?;
+        }
+        Ok(())
+    }
+
+    /// Evaluates a read operation (such as `screenTree`, `screenshot`, or `clipboard`),
+    /// blocking `FLAG_SECURE` reads unless explicitly approved or under `AllowSecure`.
+    /// Returns the recorded BLAKE3 audit hash on allow.
+    pub fn check_read(
+        &self,
+        action: &str,
+        device_id: &str,
+        target: &str,
+        secure_screen: bool,
+        approved: bool,
+    ) -> Result<String, GuardDenial> {
+        let profile = self.profile();
+        if secure_screen && !approved && profile != GapSafetyProfile::AllowSecure {
+            let reason = format!(
+                "blocked `{action}` on `{device_id}`: FLAG_SECURE screen protection active under `{profile}` profile"
+            );
+            let hash = self.record(profile, action, device_id, target, GuardDecision::Deny, &reason);
+            return Err(GuardDenial {
+                reason,
+                audit_hash: hash,
+                profile,
+            });
+        }
+        let reason = if secure_screen {
+            if approved {
+                format!("allowed FLAG_SECURE `{action}` via explicit approval")
+            } else {
+                format!("allowed FLAG_SECURE `{action}` under AllowSecure profile")
+            }
+        } else {
+            format!("allowed read `{action}`")
+        };
+        let hash = self.record(profile, action, device_id, target, GuardDecision::Allow, &reason);
+        Ok(hash)
+    }
+
+    /// Evaluates a UI action (`tap`, `tapNode`, `launchApp`, `typeText`, `swipe`, etc.) against
+    /// `FLAG_SECURE`, financial/destructive UI labels, and `Strict` mutation rules.
+    /// Returns the recorded BLAKE3 audit hash on allow.
+    pub fn check_action<'a, I>(
+        &self,
+        action: &str,
+        device_id: &str,
+        target: &str,
+        ui_labels: I,
+        secure_screen: bool,
+        approved: bool,
+    ) -> Result<String, GuardDenial>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let profile = self.profile();
+        let labels: Vec<&str> = ui_labels.into_iter().collect();
+
+        if secure_screen && !approved && profile != GapSafetyProfile::AllowSecure {
+            let reason = format!(
+                "blocked `{action}` on `{device_id}`: FLAG_SECURE screen active under `{profile}` profile"
+            );
+            let hash = self.record(profile, action, device_id, target, GuardDecision::Deny, &reason);
+            return Err(GuardDenial {
+                reason,
+                audit_hash: hash,
+                profile,
+            });
+        }
+
+        for candidate in std::iter::once(target).chain(labels.iter().copied()) {
+            if let Some(matched) = detect_sensitive_ui_label(candidate)
+                && !approved
+                && profile != GapSafetyProfile::AllowSecure
+            {
+                let reason = format!(
+                    "blocked `{action}` on `{device_id}`: sensitive financial/destructive UI label `{matched}` requires explicit approval"
+                );
+                let hash =
+                    self.record(profile, action, device_id, candidate, GuardDecision::Deny, &reason);
+                return Err(GuardDenial {
+                    reason,
+                    audit_hash: hash,
+                    profile,
+                });
+            }
+        }
+
+        if profile == GapSafetyProfile::Strict && !approved {
+            let reason = format!(
+                "blocked `{action}` on `{device_id}`: Strict safety profile forbids unapproved mutating actions"
+            );
+            let hash = self.record(profile, action, device_id, target, GuardDecision::Deny, &reason);
+            return Err(GuardDenial {
+                reason,
+                audit_hash: hash,
+                profile,
+            });
+        }
+
+        let reason = if approved {
+            format!("allowed `{action}` via explicit approval")
+        } else {
+            format!("allowed `{action}` under `{profile}` profile")
+        };
+        let hash = self.record(profile, action, device_id, target, GuardDecision::Allow, &reason);
+        Ok(hash)
+    }
+
+    /// Returns a point-in-time snapshot of all BLAKE3-chained audit entries.
+    #[must_use]
+    pub fn audit_log(&self) -> Vec<AuditRecord> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .records
+            .clone()
+    }
+
+    /// Verifies the internal BLAKE3 hash chain of all recorded decisions.
+    pub fn verify_chain(&self) -> Result<(), String> {
+        let records = self.audit_log();
+        verify_audit_chain(&records)
+    }
+
+    fn record(
+        &self,
+        profile: GapSafetyProfile,
+        action: &str,
+        device_id: &str,
+        target: &str,
+        decision: GuardDecision,
+        reason: &str,
+    ) -> String {
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seq = (guard.records.len() as u64) + 1;
+        let prev_hash = guard.last_hash.clone();
+        let chain_hash = compute_audit_chain_hash(
+            &prev_hash,
+            seq,
+            timestamp_ms,
+            profile,
+            action,
+            device_id,
+            target,
+            decision,
+            reason,
+        );
+        guard.last_hash.clone_from(&chain_hash);
+        guard.records.push(AuditRecord {
+            seq,
+            timestamp_ms,
+            profile,
+            action: action.to_owned(),
+            device_id: device_id.to_owned(),
+            target: target.to_owned(),
+            decision,
+            reason: reason.to_owned(),
+            prev_hash,
+            chain_hash: chain_hash.clone(),
+        });
+        chain_hash
+    }
+}

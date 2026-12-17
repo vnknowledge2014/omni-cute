@@ -1,18 +1,21 @@
 pkgname=pixel-mirror
-pkgver=0.4.0
+pkgver=0.7.0
 pkgrel=1
-pkgdesc="Unified Multi-GPU Android VM mirroring, pure-Rust ADB & Continuity AirDrop/Clipboard suite"
+pkgdesc="Omni-Cute v7.0: Zero-Copy Multi-GPU Android VM mirroring (HEVC/AV1 + RS-FEC), pure-Rust ADB, System Tray, GAP AI Agent & Continuity suite"
 arch=('x86_64' 'aarch64')
 url="https://local.mike/pixel-mirror"
 license=('MIT')
-depends=('libglvnd' 'vulkan-icd-loader' 'libxkbcommon' 'wayland' 'libx11' 'libxi' 'libxcursor' 'libxrandr')
+depends=('libglvnd' 'vulkan-icd-loader' 'libxkbcommon' 'wayland' 'libx11' 'libxi' 'libxcursor' 'libxrandr' 'dbus')
 optdepends=(
-  'libva: Hardware H.264 decode via VA-API (Intel/AMD)'
-  'gstreamer: Hardware H.264 decode runtime loader'
-  'gst-plugins-bad: Hardware H.264 decode (NVDEC/Vulkan Video)'
+  'libva: Hardware H.264/HEVC/AV1 decode via VA-API (Intel/AMD)'
+  'gstreamer: Hardware video decode runtime loader'
+  'gst-plugins-good: GStreamer core video/audio plugins'
+  'gst-plugins-bad: Hardware video decode (NVDEC/Vulkan Video)'
+  'gst-libav: Software HEVC/AV1 fallback via GStreamer'
   'gstreamer-vaapi: VA-API GStreamer plugin'
 )
-makedepends=('cargo' 'nasm' 'gcc')
+makedepends=('cargo' 'gcc' 'pkgconf')
+makedepends_x86_64=('nasm')
 source=()
 
 build() {
@@ -26,5 +29,6 @@ package() {
   install -Dm755 "target/release/pixel-mirror" "$pkgdir/usr/bin/pixel-mirror"
   install -Dm644 "packaging/linux/pixel-mirror.desktop" "$pkgdir/usr/share/applications/pixel-mirror.desktop"
   install -Dm644 "assets/omni-cute.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/omni-cute.svg"
+  install -Dm644 "assets/omni-cute-icon-256.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/omni-cute.png"
   install -Dm644 "assets/omni-cute-icon-512.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/omni-cute.png"
 }

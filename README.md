@@ -1,38 +1,96 @@
-# omni-cute — Ultra-Low-Latency Android VM Mirroring, Pure-Rust ADB & Continuity Suite
+# omni-cute — Ultra-Low-Latency Android VM Mirroring, Pure-Rust ADB, Continuity & GAP AI Agent (v7.0)
 
-Hệ sinh thái điều khiển & truyền dữ liệu siêu mượt (Wi-Fi / USB) cho thiết bị Android (kể cả máy hỏng màn hình hoặc dùng như Android VM) trên **macOS**, **Linux** (NixOS, Ubuntu/Debian, Arch), **Windows**, và **Android-to-Android** (Pixel Fold / tablet / điện thoại khác).
+Hệ sinh thái điều khiển, trình chiếu phần cứng độ trễ siêu thấp (Wi-Fi / USB / P2P Relay) và tự động hóa thiết bị Android trên **macOS (Universal2 Intel + Apple Silicon)**, **Windows (x86_64 + ARM64)**, **Linux (x86_64 + ARM64 — NixOS, Ubuntu/Debian, Arch)** và **Android-to-Android**.
 
 ---
 
-## Kiến trúc & Điểm nổi bật (v5.0 — LMAX + Aeron-Style)
+## Kiến trúc & Điểm nổi bật (v7.0)
 
-- **LMAX Ring + Aeron-Style Transport Engine** (`android-server/` v5.0):
-  - **🚀 Receiver Status (`SM`) + Adaptive Bitrate & FEC (`ABR/AFEC`)**: Máy nhận gửi báo cáo mất gói/FEC/jitter/RTT mỗi `200ms` (`CMD_RECEIVER_STATUS`), `AeronRateController` tự chỉnh bitrate encoder live (`MediaCodec.PARAMETER_KEY_VIDEO_BITRATE`, `2–14 Mbps`, không restart encoder) và chọn 3 mức XOR FEC (`Lean`/`Normal`/`High`).
-  - **🎯 Selective IDR NAK (`CMD_NACK_IDR`)**: Riêng Keyframe IDR được lưu trong 2-slot `IdrRetransmitBuffer`; máy nhận phát hiện thiếu mảnh IDR và gửi bitmap 32-bit yêu cầu phát lại đúng mảnh thiếu (`FLAG_RETRANSMIT = 0x08`), hồi phục chuyển cảnh trong ~6–10 ms thay vì đóng băng đợi IDR mới.
-  - **⏱ Token-Bucket Pacing + Burst UDP Drain**: Điều tiết gửi gói đều theo bitrate mục tiêu (chống tràn buffer router Wi-Fi) và gom tối đa 32 datagram mỗi lần thức dậy ở máy nhận.
-  - **📡 LAN UDP Multicast `1 → N` (`CMD_SET_MULTICAST`, `239.255.42.1:5600/5601`)**: Encode & phát **1 luồng Video + Audio duy nhất** cho nhiều thiết bị (Mac Rust, Mac Swift, Linux, Windows, Pixel Fold Watch-Only) cùng xem & nghe đồng bộ mà không tốn thêm CPU/pin trên máy gốc.
-  - **🔌 Có dây (USB) & 🎬 Wi-Fi Đầy đủ Native LMAX**: Truyền H.264 không mất gói qua `localabstract:` (lên tới **28 Mbps full 1440×2960 @ 60 fps** trên USB) với đầy đủ Audio 3 chế độ, Xoay 4 chế độ, Duyệt file VM 2 chiều, kéo thả APK, Universal Clipboard & Continuity. Vẫn giữ **scrcpy Pro** làm lựa chọn phụ.
-  - Bộ đệm vòng LMAX hợp nhất sự kiện chạm/cuộn/pinch (256 slot), đồng bộ độ phân giải VM động (`CMD_SET_VM_DISPLAY`), và tự đẩy clipboard mỗi `400ms` chiều VM → Host (`REPLY_CLIPBOARD`) có chống dội vòng (`anti-echo`).
-- **Offload & Đồng bộ Âm thanh 3 Chế độ (`AUDS`/`AUDU`, Media & Đàm thoại)**:
-  - **3 chế độ độc lập cho cả Media và Đàm thoại**: `(0) Chỉ máy gốc phát` • `(1) Đồng bộ cả hai máy` (có thanh bù trễ `0–150 ms` + mạch chống hú Feedback Safety Guard trên Android 12) • `(2) Chỉ thiết bị remote nghe` (offload/tắt loa máy gốc hoàn toàn).
-  - **Độ trễ siêu thấp**: PCM16 lossless qua USB; IMA-ADPCM 4:1 (~507 B/10 ms) qua Wi-Fi UDP.
-  - **Chiều nói ngược (`AUDU` Mic Uplink)**: Hỗ trợ sẵn kênh injector nếu máy root/Android 13+, và hỗ trợ cầu **Bluetooth HFP Bridge** cho máy Android 12 stock non-root.
-  - Backend native không phụ thuộc thư viện C ngoài: `AudioToolbox` (macOS Rust & Swift), `dlopen` PulseAudio/PipeWire → ALSA fallback (Linux), WASAPI (Windows), và `AudioTrack` `PERFORMANCE_MODE_LOW_LATENCY` (Android Controller).
-- **Điều khiển Xoay Độc lập, Theo Máy Gốc & Force Orientation**:
-  - Hỗ trợ 4 chế độ (`CMD_SET_ORIENTATION`): **Theo thiết bị gốc** • **Xoay độc lập 0°/90°/180°/270°** (xoay trực tiếp trên GPU shader `wgpu`/`CALayer`/`TextureView` kèm ma trận nghịch đảo tọa độ chạm/cuộn/pinch chuẩn từng pixel) • **Force Dọc** • **Force Ngang** (+ tùy chọn ép app khóa dọc & tự khôi phục xoay ban đầu khi đóng phiên).
-- **Tăng tốc phần cứng Multi-GPU & GPU YUV Shader (`desktop-rust/` v0.4.0)**:
-  - Render gốc qua **`wgpu`** (**Metal** trên macOS, **Vulkan/GLES** trên Linux, **DX12/Vulkan** trên Windows) kèm shader WGSL **BT.709 NV12/I420 → RGB** + xoay GPU trực tiếp trên card màn hình.
-  - Chọn độc lập **Card rời (dGPU)**, **Card onboard (iGPU)**, `Auto`, hoặc `CPU OpenH264` fallback:
-    - **macOS**: Native `VideoToolbox` HW + `Metal` (`NV12`).
-    - **Linux**: Runtime `dlopen` GStreamer 1.0 (`vah264dec`, `nvh264dec`, `vaapih264dec`, `vulkanh264dec`, `v4l2h264dec` -> `NV12`) + quét `/sys/class/drm/renderD*`.
-    - **Windows**: `DXGI` multi-GPU + `D3D11` + Media Foundation `CMSH264DecoderMFT` (`MF_LOW_LATENCY` -> `NV12`).
-  - **Pure-Rust ADB TCP & USB (`127.0.0.1:5037`)**: Tự nhận máy cắm USB (`adb_usb.rs`, nút bật `:5555` 1 chạm), mDNS + quét `:5555`, ghép nối QR, trình duyệt tệp 2 chiều và quản lý App VM.
-- **Song song 2 bản macOS đồng bộ 100% tính năng**:
-  - **Rust (`desktop-rust/`)**: Đa nền tảng macOS / Linux / Windows, đa GPU.
-  - **Swift Native (`desktop-macos-swift/` v5.0)**: Siêu nhẹ, `AVSampleBufferDisplayLayer` (VideoToolbox HW + CoreAnimation/Metal zero-copy), Native USB LMAX + Wi-Fi TCP + Wi-Fi Mượt + Aeron ABR/NAK/Multicast + `scrcpy Pro`, `AudioToolbox`, Xoay 4 chế độ, Continuity `:5567` & Duyệt tệp VM 2 chiều.
-- **Continuity LAN `"PXDR"` (AirDrop + Universal Clipboard cổng `5567`)**:
-  - Hoạt động xuyên suốt giữa **macOS (Swift & Rust) ↔ Android (`android-controller`) ↔ Linux ↔ Windows**.
-  - Bản Android dùng `NetworkSocketBinder` ép socket đi qua `TRANSPORT_WIFI + NOT_VPN` (vẫn tìm thấy peer dù máy đang bật VPN) và `Foreground Service` giữ phiên VM bền vững khi ra đa nhiệm / gập-mở màn hình.
+### 1. Video Engine, Zero-Copy GPU & Codec Thế hệ mới
+- **Zero-Copy GPU (`IOSurface -> Metal`)**: Trên macOS Rust (`wgpu` Metal backend), khung hình NV12 giải mã từ `VideoToolbox` được ánh xạ trực tiếp từ `CVPixelBufferGetIOSurface` sang `MTLTexture` (`R8Unorm` + `RG8Unorm`) qua `wgpu::hal::api::Metal` — bỏ qua bước copy CPU → GPU trong hot path (giữ fallback `queue.write_texture` cho DX12/Vulkan/GLES và chụp ảnh theo yêu cầu).
+- **HEVC (H.265) / AV1 + Intra-Refresh**:
+  - `android-server/` v7.0 hỗ trợ chọn codec `Auto / H.264 / HEVC / AV1` (`MediaCodec`, ưu tiên `c2.qti.hevc.encoder` / HW encoder, `KEY_LATENCY = 1`, `KEY_OPERATING_RATE`, `KEY_INTRA_REFRESH_PERIOD`).
+  - Client giải mã phần cứng đồng bộ trên **macOS Swift** (`AVSampleBufferDisplayLayer` + `CMVideoFormatDescriptionCreateFromHEVCParameterSets`), **macOS Rust** (`VideoToolbox`), **Linux** (GStreamer `h265parse`/`av1parse` VA-API/NVDEC/Vulkan/dav1d), **Windows** (Media Foundation HEVC MFT), và **Android Controller** (`MediaCodec` HEVC/H.264).
+- **Idle-Zero VRR**: Khi màn hình tĩnh quá `1.5s` không có thao tác hay thay đổi khung hình, encoder tự giảm nhịp lặp về ~`1 fps` để tiết kiệm pin và giảm nhiệt tối đa, đánh thức tức thì khi chạm hoặc có chuyển động.
+- **Thermal-Aware ABR (`AeronRateController`)**: Tích hợp cảm biến nhiệt từ `DeviceHealthMonitor` (`thermal_cap`, mặc định `40.0°C`) tự động hạ và phục hồi bitrate mượt mà cùng thuật toán AIMD khi máy nóng.
+- **GPU YUV Shader & Xoay 4 góc**: Shader WGSL **BT.709 NV12/I420 → RGB** kèm xoay GPU `0°/90°/180°/270°` và ma trận nghịch đảo tọa độ chạm/cuộn/pinch chuẩn từng pixel (`CMD_SET_ORIENTATION`).
+
+### 2. Transport Aeron-Style, Cauchy RS-FEC, USB Direct & P2P Relay
+- **Cauchy `GF(2^8)` Reed-Solomon FEC (`ReedSolomonGf256`)**: Đa thức `0x11D`, sinh `2`, ma trận Cauchy `M[p][d] = gfInv(p ^ (4 + d))` với `1..4` gói parity (`FLAG_RS_FEC = 0x40`) khôi phục tới **4 gói mất liên tiếp (burst loss)**; tự động fallback về XOR FEC khi `dataCount > 250`.
+- **DSCP Network QoS**: Đánh dấu `IP_TOS = 0xB8` (Expedited Forwarding, fallback `0x80` CS4) cho luồng UDP video, control và multicast.
+- **USB Direct (RNDIS/NCM/Apple USB Ethernet) + Pure-Rust ADB (`127.0.0.1:5037`)**: Tự động phát hiện giao diện USB Ethernet trực tiếp (`detect_usb_direct_iface_ips`), tinh chỉnh buffer TCP `2 MB` + `TCP_NODELAY`, truyền không mất gói qua `localabstract:` tới `28 Mbps @ 60 fps`, kèm nút bật `:5555` 1 chạm.
+- **P2P Relay (`P2pRelaySocket`, `CMD_SET_RELAY_TARGET`)**: Hỗ trợ kết nối ngoài LAN qua UDP relay có xác thực `RLY1` (`relay://host:port/token` hoặc `host:port`).
+- **Selective IDR NAK (`CMD_NACK_IDR`) & LAN Multicast `1 -> N` (`239.255.42.1:5600/5601`)**: Hồi phục mất mảnh Keyframe IDR trong ~6–10 ms và phát đồng thời 1 luồng cho nhiều thiết bị Watch-Only.
+
+### 3. Virtual Display, Virtual Webcam, Gamepad, Fleet Grid & System Tray
+- **Virtual Secondary Display (`CMD_SET_VIRTUAL_DISPLAY`)**: Tạo màn hình ảo độc lập và mở ứng dụng riêng (`am start --display <id>`) với `InputInjector` tự điều hướng chạm/nhập liệu đúng display và khôi phục về màn hình chính `0` khi tắt.
+- **Virtual Webcam (`CMD_SET_CAMERA_STREAM`)**: Truyền trực tiếp Camera sau/trước (`Camera2` → encoder surface, `FLAG_CAMERA_STREAM`) làm luồng webcam chất lượng cao.
+- **Gamepad Passthrough (`CMD_GAMEPAD_EVENT`)**: Ánh xạ tay cầm (`GameController` `GCController` trên macOS Swift; HID/bàn phím sang nút/analog/trigger/hat trên Rust) vào `SOURCE_GAMEPAD` / `SOURCE_JOYSTICK` Android.
+- **Fleet Grid & Dark Graphite Studio UI (100% Vector SVG)**: Quản lý và xếp lưới nhiều thiết bị cùng lúc trên Dashboard; giao diện đồng nhất Dark Graphite với icon SVG chuẩn nét (không emoji runtime).
+- **Cross-Platform System Tray**:
+  - **macOS**: Native `NSStatusBar` (`AppKit`) Menu Bar item.
+  - **Windows**: Native `Shell_NotifyIconW` tray + menu chuột phải.
+  - **Linux**: D-Bus `org.kde.StatusNotifierItem` (pure-Rust, không cần `libdbus-1-dev`).
+  - Đóng cửa sổ chính sẽ thu gọn xuống khay hệ thống để giữ Continuity, NotifBridge và GAP AI Agent chạy nền liên tục.
+- **Offload & Đồng bộ Âm thanh 3 Chế độ (`AUDS`/`AUDU`)**: Độc lập cho Media & Đàm thoại (`Chỉ máy gốc` • `Đồng bộ 2 máy` có bù trễ `0–150 ms` + chống hú • `Chỉ remote`), hỗ trợ `AUDU` Mic Uplink + Bluetooth HFP Bridge, dùng `AudioToolbox` (macOS), PulseAudio/PipeWire/ALSA (Linux), WASAPI (Windows), `AudioTrack` (Android).
+- **Continuity LAN `"PXDR"` v2 (cổng `5567`)**: AirDrop tệp 2 chiều (OmniDrop), Universal Clipboard chống dội vòng, thông báo thời gian thực, GPS Mock, Secure UI Tree & Haptic.
+
+---
+
+## GraphProtocol (`GAP v1.4.0`) AI Agent (`pixel-gap`)
+
+Omni-Cute v7.0 tích hợp sẵn **Embedded Graph Agent Protocol (`GAP v1.4.0`)** (`crates/pixel-gap/`) biến thiết bị Android thành endpoint AI agent chuẩn hóa có kiểm soát an toàn bằng **Cedar Policy** và nhật ký kiểm toán **BLAKE3 hash-chained**.
+
+### Khởi chạy nhanh (CLI & Studio UI)
+
+```bash
+# Khởi động GAP AI Agent gateway (HTTP + tùy chọn UDS IPC / PQC LAN)
+pixel-mirror agent serve --http 127.0.0.1:5577 --profile standard
+pixel-mirror agent serve --http 127.0.0.1:5577 --socket /tmp/omni-cute-gap.sock --profile strict --pqc-lan
+
+# Gửi prompt tiếng Việt hoặc tiếng Anh trực tiếp qua A2A agent
+pixel-mirror agent prompt "kiểm tra pin"
+pixel-mirror agent prompt "mở com.android.settings rồi bấm Network"
+
+# Kiểm tra trạng thái gateway & nhật ký kiểm toán BLAKE3
+pixel-mirror agent status
+pixel-mirror agent audit
+```
+
+Hoặc mở panel **AI Agent (GAP)** ngay trong GUI trên cả **macOS Swift** và **Rust Desktop** để bật/tắt gateway, đổi Cedar Safety Profile, nhập prompt tiếng Việt/Anh và theo dõi audit log trực tiếp.
+
+### HTTP / IPC / PQC Endpoints
+
+| Endpoint | Giao thức | Chức năng |
+| :--- | :--- | :--- |
+| `http://127.0.0.1:5577/graphql` | GAP-QL (GraphQL) | Truy vấn `devices`, `deviceHealth`, `screenTree`, `notifications` (bọc thẻ `<gap:untrusted>` chống prompt injection), `installedApps`, `clipboard`, `screenshot`; Thực thi mutation `tap`, `tapNode`, `swipe`, `typeText`, `pressKey`, `launchApp`, `setOrientation`, `setClipboard`, `dismissNotification`, `runWorkflow`. |
+| `http://127.0.0.1:5577/a2a` | A2A JSON-RPC / Text | Agent tự động hóa đa bước bằng tiếng Việt & tiếng Anh (`OmniCuteA2aAgent`). |
+| `http://127.0.0.1:5577/.well-known/agent-card.json` | A2A Agent Card | Khám phá năng lực agent, skills và URL dịch vụ chuẩn A2A. |
+| `http://127.0.0.1:5577/mcp` | MCP over HTTP | Tích hợp trực tiếp với các MCP client bên ngoài. |
+| `unix://<path>` / `lan+pqc://` | IPC / PQC TLS 1.3 | Kết nối cục bộ độ trễ thấp hoặc mạng LAN mã hóa hậu lượng tử (FIPS 203 ML-KEM / FIPS 204 ML-DSA). |
+
+### Cedar Safety Profiles (`GapSafetyProfile`)
+
+| Profile | Hành vi bảo vệ (`Cedar` + `SensitiveActionGuard`) |
+| :--- | :--- |
+| `Strict` (`strict`) | Chỉ cho phép đọc telemetry & UI không bảo mật; mọi mutation và đọc màn hình `FLAG_SECURE` đều bị chặn nếu chưa phê duyệt rõ ràng (`approved`). |
+| `Standard` (`standard`, mặc định) | Cho phép tự động hóa thông thường; chặn đọc `FLAG_SECURE` (`screenTree`, `screenshot`, `clipboard`) và chặn thao tác lên các nhãn tài chính/phá hủy (`Pay`, `Thanh toán`, `Transfer`, `Chuyển tiền`, `Send Money`, `Delete`, `Xóa`, `Uninstall`, `Factory Reset`). |
+| `AllowSecure` (`allow-secure`) | Chế độ vận hành viên cho phép đọc `FLAG_SECURE` và thao tác bảo vệ, vẫn ghi đầy đủ chuỗi hash kiểm toán BLAKE3 không thể chối bỏ. |
+
+---
+
+## Ma trận Hỗ trợ Đa nền tảng & Đa kiến trúc (v7.0)
+
+| Nền tảng | Kiến trúc | Định dạng phát hành CI (`release.yml`) | Ghi chú GPU / Audio / Đóng gói |
+| :--- | :--- | :--- | :--- |
+| **macOS** | **Universal2 (`x86_64` + `arm64`)** | `Omni-Cute-macOS-universal2.zip`, `Omni-Cute-Rust-macOS-universal2.zip`, `mirror-hub-macos-universal2`, `pixel-mirror-macos-universal2` | macOS 13+, VideoToolbox Zero-Copy `IOSurface -> Metal`, `AudioToolbox`, `GameController` |
+| **Windows** | **`x86_64`** (`x86_64-pc-windows-msvc`) | `pixel-mirror-windows-x86_64.exe`, `pixel-mirror-windows-x86_64.zip` | DX12/Vulkan, Media Foundation H.264/HEVC MFT, WASAPI, `Shell_NotifyIconW` |
+| **Windows** | **`ARM64`** (`aarch64-pc-windows-msvc`) | `pixel-mirror-windows-arm64.exe`, `pixel-mirror-windows-arm64.zip` | Native ARM64 (OpenH264 NEON fallback, không cần NASM x86), DX12, WASAPI |
+| **Linux** | **`x86_64`** (`amd64`) | `pixel-mirror_0.7.0_amd64.deb`, `pixel-mirror-linux-x86_64.tar.gz` | Vulkan/GL, GStreamer VA-API/NVDEC/AV1, PulseAudio/PipeWire/ALSA, SNI Tray |
+| **Linux** | **`ARM64`** (`aarch64` / `arm64`) | `pixel-mirror_0.7.0_arm64.deb`, `pixel-mirror-linux-arm64.tar.gz` | Native ARM64 (`ubuntu-24.04-arm`), V4L2/Vulkan/GStreamer, SNI Tray |
+| **NixOS / Nix** | `x86_64-linux`, `aarch64-linux`, `x86_64-darwin`, `aarch64-darwin` | `desktop-rust/flake.nix` (`v0.7.0`) | `nix run ./desktop-rust`, `dbus`, GStreamer/VA-API, Wayland/X11/Vulkan, Darwin SDK 14+ |
+| **Arch Linux** | `x86_64`, `aarch64` | `desktop-rust/packaging/arch/PKGBUILD` | `makepkg -si` (`nasm` chỉ yêu cầu trên `x86_64`) |
+| **Android** | Universal DEX / APK (API 26–35) | `udp-mirror-server.jar`, `Pixel3XL-Controller.apk`, `Omni-Cute-Controller.apk`, `AutoWirelessADB.apk` | `MediaCodec` H.264/HEVC/AV1 + Cauchy RS-FEC + `ForegroundService` |
 
 ---
 
@@ -40,11 +98,11 @@ Hệ sinh thái điều khiển & truyền dữ liệu siêu mượt (Wi-Fi / US
 
 | Thư mục | Mô tả |
 | :--- | :--- |
-| `desktop-rust/` | Ứng dụng Rust cross-platform (`pixel-core` + `pixel-mirror` v0.4.0), Pure-Rust ADB TCP/USB, Aeron ABR/NAK/Multicast, Audio 3 chế độ, GPU Xoay 4 góc, Nix Flake |
-| `desktop-macos-swift/` | Ứng dụng macOS Swift native (`Pixel 3 XL.app` v5.0) dùng `VideoToolbox` + `Metal` + `AudioToolbox` + Aeron ABR/NAK/Multicast + USB LMAX + `scrcpy Pro` |
-| `android-server/` | Server nhúng chạy trên Android target (`udp-mirror-server.jar` v5.0) dùng `MediaCodec` + `AeronRateController` + `AudioEngine` + `SurfaceControlCompat` + LMAX |
-| `android-controller/` | Ứng dụng điều khiển Android-to-Android v5.0 (`Foreground Service`, Aeron ABR/NAK + Watch-Only Multicast, Audio 3 chế độ, Xoay Độc lập/Force, Continuity) |
-| `android-auto-wireless-adb/` | Boot service tự bật `adb tcpip 5555` khi khởi động trên thiết bị Android rootless/Magisk |
+| `desktop-rust/` | Workspace Rust v0.7.0 (`pixel-core` + `pixel-gap` + `pixel-mirror`), Zero-Copy `IOSurface -> Metal`, HEVC/AV1, RS-FEC, USB Direct + P2P Relay, System Tray, Gamepad, Fleet Grid, GAP Agent, Nix Flake |
+| `desktop-macos-swift/` | Ứng dụng macOS Swift native v7.0 (`Omni-Cute.app` Universal2 `x86_64 + arm64`) dùng `VideoToolbox` + `Metal` + `AudioToolbox` + `GameController` + GAP Agent panel |
+| `android-server/` | Server nhúng Android v7.0 (`udp-mirror-server.jar`) với `MediaCodec` HEVC/AV1/H.264, `ReedSolomonGf256`, Idle-Zero VRR, Thermal ABR, VirtualDisplay, `CameraStreamer`, Gamepad `InputInjector` |
+| `android-controller/` | Ứng dụng Android-to-Android v7.0 (`Pixel3XL-Controller.apk` / `Omni-Cute-Controller.apk`) với `MediaCodec` HEVC/H.264, Cauchy RS-FEC, Virtual Display launcher |
+| `android-auto-wireless-adb/` | Omni Agent (`AutoWirelessADB.apk`) tự bật `adb tcpip 5555`, NotifBridge, Secure UI Bridge & PXDR v2 daemon |
 
 ---
 
@@ -55,37 +113,40 @@ Hệ sinh thái điều khiển & truyền dữ liệu siêu mượt (Wi-Fi / US
 ```bash
 cd desktop-rust
 
-# Chạy unit test & kiểm tra backend HW GPU
-cargo test
+# Kiểm tra & chạy unit test workspace (pixel-core + pixel-gap + pixel-mirror)
+cargo test --workspace --locked
 cargo run --release -p pixel-mirror -- --check
 cargo run --release -p pixel-mirror -- gpu-info
 
-# Chạy GUI (hoặc dùng như CLI thay thế adb)
+# Chạy GUI (hoặc dùng CLI thay thế adb / Continuity / GAP AI Agent)
 cargo run --release -p pixel-mirror
 ./target/release/pixel-mirror scan
 ./target/release/pixel-mirror ls <device-ip>:5555 /sdcard/Download
 ./target/release/pixel-mirror drop <peer-ip> file.zip
 ./target/release/pixel-mirror clip <peer-ip> "Hello Continuity"
+./target/release/pixel-mirror agent serve --http 127.0.0.1:5577 --profile standard
 ```
 
 Đóng gói theo nền tảng:
-- **macOS (.app)**: `./packaging/macos/package-app.sh`
+- **macOS Universal2 (`.app` x86_64 + arm64)**: `./scripts/build-macos-universal.sh` (tạo `$HOME/Applications/Omni-Cute Rust.app`; hỗ trợ `ARCH_MODE=universal2|x86_64|arm64|native`, `MACOSX_DEPLOYMENT_TARGET=13.0`, `LEGACY_SYNC_DIR`)
+- **macOS single-arch package**: `./packaging/macos/package-app.sh`
 - **NixOS / Nix**: `nix run ./desktop-rust` (hoặc `nix build ./desktop-rust`)
-- **Ubuntu / Debian (.deb)**: `./packaging/debian/build-deb.sh`
+- **Ubuntu / Debian (`.deb` `amd64` / `arm64`)**: `DEB_ARCH=amd64 ./packaging/debian/build-deb.sh` (hoặc `DEB_ARCH=arm64`)
+- **Linux tarball install**: `./packaging/linux/install.sh`
 - **Arch Linux**: `cd packaging/arch && makepkg -si`
-- **Windows (PowerShell)**: `.\packaging\windows\build-win.ps1`
+- **Windows (PowerShell `x86_64` / `ARM64`)**: `.\packaging\windows\build-win.ps1` (hoặc `.\packaging\windows\build-win.ps1 -Target aarch64-pc-windows-msvc`)
 
-### 2. macOS Swift Native (`desktop-macos-swift/`)
+### 2. macOS Swift Native Universal2 (`desktop-macos-swift/`)
 
 ```bash
 cd desktop-macos-swift
-./build.sh
-open "$HOME/Applications/Pixel 3 XL.app"
+ARCH_MODE=universal2 ./build.sh
+open "$HOME/Applications/Omni-Cute.app"
 ```
 
 ### 3. Android Server & Apps (`android-*`)
 
-Yêu cầu Android SDK Build-Tools (`aapt2`, `d8`, `zipalign`, `apksigner`, `android-34/android.jar`, mặc định `/usr/local/share/android-commandlinetools` hoặc đặt `ANDROID_SDK_ROOT`):
+Yêu cầu JDK 17 và Android SDK Build-Tools 35 (`aapt2`, `d8`, `zipalign`, `apksigner`, `platforms/android-34/android.jar`, mặc định `/usr/local/share/android-commandlinetools` hoặc đặt `ANDROID_SDK_ROOT`):
 
 ```bash
 ./android-server/build.sh
