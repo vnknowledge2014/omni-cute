@@ -3,8 +3,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gap_core::traits::GraphqlRequest;
+#[cfg(unix)]
 use gap_proto::wire::GapWireHeader;
 use gap_sec::egress::EgressPolicy;
+#[cfg(unix)]
 use gap_server::local_ipc::LocalIpcClient;
 use gap_server::net_http_client::{HttpClient, HttpRequest};
 use pixel_core::{NotificationPayload, SecureUiNode, SecureUiSnapshot};
@@ -527,7 +529,11 @@ async fn e_live_http_graphql_a2a_agent_card_mcp_uds_and_lan_pqc() {
 
     let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::demo()).expect("spawn 3/3 runtime");
     let status = rt.status();
-    assert_eq!(status.active_mode_count, 3, "expected HTTP + IPC + LAN PQC");
+    let expected_modes = if cfg!(unix) { 3 } else { 2 };
+    assert_eq!(
+        status.active_mode_count, expected_modes,
+        "expected HTTP + LAN PQC (+ Unix IPC on Unix)"
+    );
     assert_eq!(status.warnings_count, 0, "expected zero FED-013 warnings");
 
     let base_http = status.http_endpoint.clone().expect("http endpoint");

@@ -172,6 +172,7 @@ impl GapAgentRuntime {
                 (dir.clone(), Some(dir))
             }
         };
+        ensure_receipt_signing_key(&state_dir)?;
 
         let guard = SensitiveActionGuard::new(config.safety_profile);
         let policy_store = Arc::new(
@@ -254,24 +255,16 @@ impl GapAgentRuntime {
                             },
                         };
 
+                        #[cfg(unix)]
                         if let Some(ref ipc) = cfg_clone.ipc_path {
-                            #[cfg(unix)]
-                            {
-                                modes.local_ipc = LocalIpcModeConfig {
-                                    enabled: true,
-                                    unix_socket: Some(ipc.display().to_string()),
-                                    ..LocalIpcModeConfig::default()
-                                };
-                            }
-                            #[cfg(windows)]
-                            {
-                                modes.local_ipc = LocalIpcModeConfig {
-                                    enabled: true,
-                                    named_pipe: Some(ipc.display().to_string()),
-                                    ..LocalIpcModeConfig::default()
-                                };
-                            }
+                            modes.local_ipc = LocalIpcModeConfig {
+                                enabled: true,
+                                unix_socket: Some(ipc.display().to_string()),
+                                ..LocalIpcModeConfig::default()
+                            };
                         }
+                        #[cfg(not(unix))]
+                        let _ = &cfg_clone.ipc_path;
 
                         if cfg_clone.enable_lan_pqc {
                             modes.offline_lan = OfflineLanModeConfig {
@@ -549,6 +542,38 @@ fn build_in_process_context(gw: &EmbeddedGateway) -> RequestContext {
         gw.assembled().snapshot_handle.pin(),
     )
     .expect("valid default RequestContext")
+}
+
+/// Atomically pre-initializes `<state_dir>/receipt-signing.key` using the OS CSPRNG so
+/// `gap-server` never needs to open `/dev/urandom` on Windows, while preserving strict
+/// `0o600` permissions and refusing symlinks on Unix.
+fn ensure_receipt_signing_key(state_dir: &std::path::Path) -> Result<(), RuntimeError> {
+    let key_path = state_dir.join("receipt-signing.key");
+    if fs::symlink_metadata(&key_path).is_ok() {
+        return Ok(());
+    }
+    let seed = pixel_core::csprng_seed_32();
+    let encoded = format!("{}\n", hex_encode(&seed));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    match opts.open(&key_path) {
+        Ok(mut file) => {
+            use std::io::Write as _;
+            file.write_all(encoded.as_bytes()).map_err(|e| {
+                RuntimeError::Config(format!("write receipt-signing.key failed: {e}"))
+            })?;
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(RuntimeError::Config(format!(
+            "create receipt-signing.key failed: {err}"
+        ))),
+    }
 }
 
 fn build_gap_config(config: &GapAgentConfig, state_dir: &std::path::Path) -> Result<GapConfig, RuntimeError> {

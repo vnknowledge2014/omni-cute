@@ -2703,6 +2703,7 @@ fn render_gap_agent_modal(
                 .inner_margin(egui::Margin::symmetric(14.0, 12.0))
                 .show(ui, |ui| {
                     ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
                     ui.set_max_height((modal_max_h - 24.0).max(280.0));
                     draw_graphite_card_header(
                         ui,
@@ -2733,7 +2734,7 @@ fn render_gap_agent_modal(
                                 icons::split_row(
                                     ui,
                                     24.0,
-                                    122.0,
+                                    136.0,
                                     |ui| {
                                         let (st_col, st_txt) = if running {
                                             (ACCENT_GREEN, "GAP Gateway đang chạy")
@@ -2924,7 +2925,7 @@ fn render_gap_agent_modal(
                                 );
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    let input_w = (frame_inner_w - 92.0).max(160.0);
+                                    let input_w = (frame_inner_w - 118.0).max(160.0);
                                     let resp = ui.add(
                                         egui::TextEdit::singleline(prompt_draft)
                                             .hint_text(
@@ -3091,10 +3092,25 @@ fn render_gap_agent_modal(
 mod tests {
     use super::*;
 
-    #[test]
-    fn gap_modal_fits_inside_709x635_without_vertical_clipping() {
+    fn assert_gap_modal_fits_viewport(use_vietnamese_fonts: bool) {
         let ctx = egui::Context::default();
-        crate::fonts::configure_vietnamese_fonts(&ctx);
+        if use_vietnamese_fonts {
+            crate::fonts::configure_vietnamese_fonts(&ctx);
+        } else {
+            let mut defs = egui::FontDefinitions::default();
+            let prop = defs
+                .families
+                .get(&egui::FontFamily::Proportional)
+                .cloned()
+                .unwrap_or_default();
+            defs.families.insert(
+                egui::FontFamily::Name(std::sync::Arc::from("semibold")),
+                prop.clone(),
+            );
+            defs.families
+                .insert(egui::FontFamily::Name(std::sync::Arc::from("bold")), prop);
+            ctx.set_fonts(defs);
+        }
         let mut v7_prefs = crate::v7_prefs::V7Prefs::default();
         let mut gap_host = crate::gap_host::GapHost::new();
         let mut draft = String::new();
@@ -3154,5 +3170,15 @@ mod tests {
             audit_rect,
             modal_rect
         );
+    }
+
+    #[test]
+    fn gap_modal_fits_inside_709x635_without_vertical_clipping() {
+        assert_gap_modal_fits_viewport(true);
+    }
+
+    #[test]
+    fn gap_modal_fits_with_default_egui_fallback_fonts() {
+        assert_gap_modal_fits_viewport(false);
     }
 }

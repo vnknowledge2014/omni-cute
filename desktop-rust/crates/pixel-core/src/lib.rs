@@ -70,3 +70,12 @@ pub use video::{
     FLAG_FEC, FLAG_KEYFRAME, FLAG_RETRANSMIT, FLAG_RS_FEC, MAGIC_VIDEO, MAGIC_VIDEO_STREAM,
     MAX_RS_FEC_PAYLOAD,
 };
+
+/// Generates 32 cryptographically secure random bytes using the OS CSPRNG
+/// (works across macOS, Linux, and Windows without relying on `/dev/urandom`).
+pub fn csprng_seed_32() -> [u8; 32] {
+    use rand::RngCore;
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    seed
+}

@@ -281,6 +281,7 @@ mod imp {
             prefs.gap_ipc_path = "/tmp/omni-cute-gap.sock".to_string();
             let migrated = build_config_from_prefs(&prefs).expect("migrated config");
             let migrated_sock = migrated.ipc_path.expect("migrated ipc_path must be Some");
+            let _ = (&sock, &migrated_sock);
             #[cfg(not(windows))]
             assert!(
                 !migrated_sock.starts_with("/tmp") && !migrated_sock.starts_with("/private/tmp"),
