@@ -3,6 +3,7 @@ package local.mike.pixel3controller.core;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Bidirectional LMAX-queued control client over an ADB localabstract stream.
@@ -314,11 +315,17 @@ public final class ControlClient {
     private final ControlEventRing ring = new ControlEventRing();
     private final Thread writerThread;
     private final Thread readerThread;
+    private final AtomicBoolean disconnectNotified = new AtomicBoolean(false);
+    private volatile long lastRxMs = System.currentTimeMillis();
 
     private boolean wakePending = false;
     private boolean writerDone = false;
     private boolean closed = false;
     private int seq = 0;
+
+    public long getLastRxAgeMs() {
+        return Math.max(0L, System.currentTimeMillis() - lastRxMs);
+    }
 
     public ControlClient(AdbTcpClient.AdbStream stream, Listener listener) {
         this.stream = stream;
@@ -668,6 +675,7 @@ public final class ControlClient {
                 }
             }
         } catch (IOException ignored) {
+            notifyDisconnectedOnce();
         } finally {
             synchronized (ringLock) {
                 writerDone = true;
@@ -680,6 +688,7 @@ public final class ControlClient {
         try {
             while (!closed) {
                 int magic = stream.readIntBE();
+                lastRxMs = System.currentTimeMillis();
                 if (magic == REPLY_CLIPBOARD) {
                     int len = stream.readIntBE();
                     if (len < 0 || len > 65536) break;
@@ -730,13 +739,17 @@ public final class ControlClient {
             }
         } catch (IOException ignored) {
         } finally {
-            boolean wasOpen;
-            synchronized (ringLock) {
-                wasOpen = !closed;
-            }
-            if (wasOpen && listener != null) {
-                listener.onDisconnected();
-            }
+            notifyDisconnectedOnce();
+        }
+    }
+
+    private void notifyDisconnectedOnce() {
+        boolean wasOpen;
+        synchronized (ringLock) {
+            wasOpen = !closed;
+        }
+        if (wasOpen && disconnectNotified.compareAndSet(false, true) && listener != null) {
+            listener.onDisconnected();
         }
     }
 

@@ -295,9 +295,9 @@ public final class AdbTcpClient implements Closeable {
             int timeoutMs,
             NetworkSocketBinder binder
     ) throws IOException {
-        try (Socket sock = new Socket()) {
+        try (Socket sock = (binder != null) ? binder.createBoundSocketForTarget(host) : new Socket()) {
             sock.setTcpNoDelay(true);
-            if (binder != null) binder.bindSocket(sock);
+            try { sock.setKeepAlive(true); } catch (Throwable ignored) {}
             sock.connect(new InetSocketAddress(host, port), timeoutMs);
             sock.setSoTimeout(timeoutMs);
             InputStream sockIn = new BufferedInputStream(sock.getInputStream());
@@ -331,58 +331,85 @@ public final class AdbTcpClient implements Closeable {
             AuthStatusListener listener,
             NetworkSocketBinder binder
     ) throws IOException, GeneralSecurityException {
-        Socket sock = new Socket();
-        sock.setTcpNoDelay(true);
-        if (binder != null) {
-            binder.bindSocket(sock);
-        }
-        try {
-            sock.connect(new InetSocketAddress(host, port), 5000);
-        } catch (IOException boundErr) {
-            try {
-                sock.close();
-            } catch (IOException ignored) {}
-            if (binder == null) {
-                throw boundErr;
-            }
-            sock = new Socket();
+        IOException lastEof = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            Socket sock = (binder != null) ? binder.createBoundSocketForTarget(host) : new Socket();
             sock.setTcpNoDelay(true);
-            sock.connect(new InetSocketAddress(host, port), 5000);
-        }
-        sock.setSoTimeout(authTimeoutMs);
-
-        InputStream sockIn = new BufferedInputStream(sock.getInputStream());
-        OutputStream sockOut = sock.getOutputStream();
-
-        byte[] cnxnData = "host::\0".getBytes(StandardCharsets.US_ASCII);
-        writePacket(sockOut, A_CNXN, CONNECT_VERSION, DEFAULT_MAXDATA, cnxnData);
-
-        boolean sentPubKey = false;
-        while (true) {
-            AdbPacket pkt = readPacket(sockIn);
-            if (pkt.cmd == A_CNXN) {
-                sock.setSoTimeout(0);
-                int maxP = Math.min(DEFAULT_MAXDATA, Math.max(4096, pkt.arg1));
-                String banner = new String(pkt.data, StandardCharsets.UTF_8);
-                return new AdbTcpClient(sock, sockIn, sockOut, maxP, banner);
-            }
-            if (pkt.cmd == A_AUTH && pkt.arg0 == AUTH_TOKEN) {
-                if (!sentPubKey) {
-                    sentPubKey = true;
-                    byte[] sig = crypto.signToken(pkt.data);
-                    writePacket(sockOut, A_AUTH, AUTH_SIGNATURE, 0, sig);
-                } else {
-                    if (listener != null) {
-                        listener.onWaitingForDeviceAuthorization();
-                    }
-                    byte[] pub = crypto.encodeAdbPublicKeyPayload("pixel3-controller");
-                    writePacket(sockOut, A_AUTH, AUTH_RSAPUBLICKEY, 0, pub);
+            try { sock.setKeepAlive(true); } catch (Throwable ignored) {}
+            try {
+                sock.connect(new InetSocketAddress(host, port), 6000);
+            } catch (IOException boundErr) {
+                try {
+                    sock.close();
+                } catch (IOException ignored) {}
+                if (binder == null) {
+                    throw boundErr;
                 }
-            } else {
-                sock.close();
-                throw new IOException("Unexpected ADB handshake command: 0x" + Integer.toHexString(pkt.cmd));
+                sock = new Socket();
+                sock.setTcpNoDelay(true);
+                try { sock.setKeepAlive(true); } catch (Throwable ignored) {}
+                try {
+                    sock.connect(new InetSocketAddress(host, port), 6000);
+                } catch (IOException fallbackErr) {
+                    if (binder.isLastBindBlockedByVpn()) {
+                        String bErr = binder.getLastBindError();
+                        throw new IOException("Không kết nối được " + host + ":" + port
+                                + " (VPN chặn bind Wi-Fi: " + bErr + ")", fallbackErr);
+                    }
+                    throw fallbackErr;
+                }
+            }
+            sock.setSoTimeout(authTimeoutMs);
+
+            InputStream sockIn = new BufferedInputStream(sock.getInputStream());
+            OutputStream sockOut = sock.getOutputStream();
+
+            byte[] cnxnData = "host::\0".getBytes(StandardCharsets.US_ASCII);
+            try {
+                writePacket(sockOut, A_CNXN, CONNECT_VERSION, DEFAULT_MAXDATA, cnxnData);
+
+                boolean sentPubKey = false;
+                while (true) {
+                    AdbPacket pkt = readPacket(sockIn);
+                    if (pkt.cmd == A_CNXN) {
+                        sock.setSoTimeout(0);
+                        int maxP = Math.min(DEFAULT_MAXDATA, Math.max(4096, pkt.arg1));
+                        String banner = new String(pkt.data, StandardCharsets.UTF_8);
+                        return new AdbTcpClient(sock, sockIn, sockOut, maxP, banner);
+                    }
+                    if (pkt.cmd == A_AUTH && pkt.arg0 == AUTH_TOKEN) {
+                        if (!sentPubKey) {
+                            sentPubKey = true;
+                            byte[] sig = crypto.signToken(pkt.data);
+                            writePacket(sockOut, A_AUTH, AUTH_SIGNATURE, 0, sig);
+                        } else {
+                            if (listener != null) {
+                                listener.onWaitingForDeviceAuthorization();
+                            }
+                            byte[] pub = crypto.encodeAdbPublicKeyPayload("pixel3-controller");
+                            writePacket(sockOut, A_AUTH, AUTH_RSAPUBLICKEY, 0, pub);
+                        }
+                    } else {
+                        sock.close();
+                        throw new IOException("Unexpected ADB handshake command: 0x" + Integer.toHexString(pkt.cmd));
+                    }
+                }
+            } catch (EOFException eof) {
+                try { sock.close(); } catch (IOException ignored) {}
+                lastEof = eof;
+                if (attempt == 0) {
+                    try {
+                        Thread.sleep(350L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw eof;
+                    }
+                    continue;
+                }
+                throw eof;
             }
         }
+        throw (lastEof != null) ? lastEof : new EOFException("ADB handshake failed");
     }
 
     public AdbStream openStream(String destination, long timeoutMs) throws IOException {

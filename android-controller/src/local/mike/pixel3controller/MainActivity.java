@@ -699,8 +699,10 @@ public final class MainActivity extends Activity {
             wifiHelper.refreshCachedNetwork();
             boolean vpnOn = wifiHelper.isVpnActive();
 
+            List<ContinuityPeer.PeerInfo> livePeers = Collections.emptyList();
             if (continuity != null) {
-                for (ContinuityPeer.PeerInfo p : continuity.getPeers()) {
+                livePeers = continuity.getPeers();
+                for (ContinuityPeer.PeerInfo p : livePeers) {
                     if (p.isAgent()) {
                         store.upsertDiscoveredPeerDevice(p);
                     }
@@ -719,19 +721,44 @@ public final class MainActivity extends Activity {
                 list = store.loadDevices();
             }
 
+            VmSessionService activeSvc = VmSessionService.getActiveInstance();
             int onlineCount = 0;
+            boolean anyVpnBlocked = false;
+            boolean anyAgentAlive = false;
             for (DeviceStore.SavedDevice d : list) {
-                d.online = LanScanner.probeTcpPort(d.ip, d.port, 1500, wifiHelper);
+                boolean beaconAlive = false;
+                for (ContinuityPeer.PeerInfo p : livePeers) {
+                    if (p.isAgent() && d.ip.equals(p.ip)) {
+                        beaconAlive = true;
+                        break;
+                    }
+                }
+                d.agentBeaconAlive = beaconAlive;
+                if (beaconAlive) anyAgentAlive = true;
+
+                if (activeSvc != null
+                        && activeSvc.matchesTarget(d.ip, d.port)
+                        && activeSvc.getCurrentState() == VmSessionService.State.STREAMING) {
+                    d.online = true;
+                    d.vpnBlockedLan = false;
+                } else {
+                    LanScanner.ProbeResult res = LanScanner.probeTcpPortDetailed(d.ip, d.port, 2000, wifiHelper);
+                    d.online = res.reachable;
+                    d.vpnBlockedLan = res.vpnBlocked;
+                    if (res.vpnBlocked) anyVpnBlocked = true;
+                }
                 if (d.online) onlineCount++;
             }
 
             final List<DeviceStore.SavedDevice> finalList = list;
             final int finalOnline = onlineCount;
             final int finalOffline = Math.max(0, list.size() - onlineCount);
+            final boolean finalAnyVpnBlocked = anyVpnBlocked;
+            final boolean finalAnyAgentAlive = anyAgentAlive;
             final String ts = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
             mainHandler.post(() -> {
                 subtitleLabel.setText(finalOnline + " Online • " + finalOffline + " Offline • Wi-Fi: " + localIp);
-                updateVpnBanner(vpnOn, finalOnline);
+                updateVpnBanner(vpnOn, finalOnline, finalAnyVpnBlocked, finalAnyAgentAlive);
                 updateActiveVmBanner();
                 renderDevices(finalList);
                 if (continuity != null) {
@@ -866,22 +893,40 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void updateVpnBanner(boolean vpnOn, int onlineCount) {
+    private void updateVpnBanner(boolean vpnOn, int onlineCount, boolean anyVpnBlocked, boolean anyAgentAlive) {
         if (vpnBadgeLabel == null) return;
-        if (!vpnOn) {
+        if (!vpnOn && !(onlineCount == 0 && anyAgentAlive)) {
             vpnBadgeLabel.setVisibility(View.GONE);
             return;
         }
         GradientDrawable vpnBg = new GradientDrawable();
         vpnBg.setCornerRadius(dp(10));
-        if (onlineCount > 0) {
+        if (vpnOn && anyVpnBlocked) {
+            vpnBadgeLabel.setText("VPN đang chặn kết nối LAN (EPERM) — hãy tắt VPN hoặc thêm Omni-Cute vào 'Bypass LAN / Split Tunnel' trong app VPN");
+            vpnBadgeLabel.setTextColor(COLOR_WARN);
+            UiIcons.applyStartIcon(vpnBadgeLabel, R.drawable.ic_ui_alert_triangle, 15, COLOR_WARN);
+            vpnBg.setColor(0x1AF59E0B);
+            vpnBg.setStroke(dp(1), 0x44F59E0B);
+        } else if (vpnOn && onlineCount == 0 && anyAgentAlive) {
+            vpnBadgeLabel.setText("Thấy OmniAgent trên Wi-Fi (:5567) nhưng VPN chặn TCP :5555 — hãy bật 'Bypass LAN / Loại trừ Omni-Cute' trong app VPN");
+            vpnBadgeLabel.setTextColor(COLOR_WARN);
+            UiIcons.applyStartIcon(vpnBadgeLabel, R.drawable.ic_ui_alert_triangle, 15, COLOR_WARN);
+            vpnBg.setColor(0x1AF59E0B);
+            vpnBg.setStroke(dp(1), 0x44F59E0B);
+        } else if (vpnOn && onlineCount > 0) {
             vpnBadgeLabel.setText("Đang bật VPN — đã tự định tuyến LAN trực tiếp qua Wi-Fi");
             vpnBadgeLabel.setTextColor(COLOR_ONLINE);
             UiIcons.applyStartIcon(vpnBadgeLabel, R.drawable.ic_ui_shield, 15, COLOR_ONLINE);
             vpnBg.setColor(0x1A22C55E);
             vpnBg.setStroke(dp(1), 0x4422C55E);
-        } else {
+        } else if (vpnOn) {
             vpnBadgeLabel.setText("Đang bật VPN & chưa thấy máy — thử bật 'Bypass LAN' trong VPN hoặc kiểm tra Wi-Fi");
+            vpnBadgeLabel.setTextColor(COLOR_WARN);
+            UiIcons.applyStartIcon(vpnBadgeLabel, R.drawable.ic_ui_alert_triangle, 15, COLOR_WARN);
+            vpnBg.setColor(0x1AF59E0B);
+            vpnBg.setStroke(dp(1), 0x44F59E0B);
+        } else {
+            vpnBadgeLabel.setText("Thấy OmniAgent (:5567) nhưng TCP :5555 chưa vào được — kiểm tra mạng Wi-Fi (tránh 2 băng tần/AP Isolation) hoặc bấm Quét lại");
             vpnBadgeLabel.setTextColor(COLOR_WARN);
             UiIcons.applyStartIcon(vpnBadgeLabel, R.drawable.ic_ui_alert_triangle, 15, COLOR_WARN);
             vpnBg.setColor(0x1AF59E0B);
@@ -917,15 +962,17 @@ public final class MainActivity extends Activity {
             FrameLayout phoneBadge = new FrameLayout(this);
             GradientDrawable badgeBg = new GradientDrawable();
             badgeBg.setCornerRadius(dp(10));
-            badgeBg.setColor(d.online ? 0x1A22C55E : 0x14FFFFFF);
-            badgeBg.setStroke(dp(1), d.online ? 0x6622C55E : 0x22FFFFFF);
+            boolean warnBeacon = !d.online && d.agentBeaconAlive;
+            int statusColor = d.online ? COLOR_ONLINE : (warnBeacon ? COLOR_WARN : COLOR_OFFLINE);
+            badgeBg.setColor(d.online ? 0x1A22C55E : (warnBeacon ? 0x1AF59E0B : 0x14FFFFFF));
+            badgeBg.setStroke(dp(1), d.online ? 0x6622C55E : (warnBeacon ? 0x66F59E0B : 0x22FFFFFF));
             phoneBadge.setBackground(badgeBg);
 
             ImageView handsetIcon = UiIcons.makeIconView(
                     this,
                     R.drawable.ic_ui_smartphone,
                     20,
-                    d.online ? COLOR_ONLINE : COLOR_OFFLINE
+                    statusColor
             );
             FrameLayout.LayoutParams lpBody = new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER);
             phoneBadge.addView(handsetIcon, lpBody);
@@ -955,9 +1002,9 @@ public final class MainActivity extends Activity {
             TextView statusBadge = new TextView(this);
             String badgeText = d.online
                     ? (d.isDiscoveredAgent() ? "  ● Ready  " : "  ● Online  ")
-                    : "  ● Offline  ";
+                    : (warnBeacon ? "  ● Agent sống (chặn :5555)  " : "  ● Offline  ");
             statusBadge.setText(badgeText);
-            statusBadge.setTextColor(d.online ? COLOR_ONLINE : COLOR_OFFLINE);
+            statusBadge.setTextColor(statusColor);
             statusBadge.setTextSize(12);
             statusBadge.setSingleLine(true);
             statusBadge.setTypeface(Typeface.DEFAULT_BOLD);

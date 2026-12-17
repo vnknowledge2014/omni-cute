@@ -158,6 +158,7 @@ public final class AgentContinuityPeer {
     );
 
     private final ConnectivityManager cm;
+    private final ConcurrentHashMap<Network, LinkProperties> wifiLinkProps = new ConcurrentHashMap<>();
     private volatile Network wifiNetwork;
     private ConnectivityManager.NetworkCallback wifiCallback;
 
@@ -1144,16 +1145,37 @@ public final class AgentContinuityPeer {
     }
 
     private void bindDatagramToWifi(DatagramSocket udp) {
-        Network net = wifiNetwork;
-        if (net == null) {
-            refreshWifiNetwork();
-            net = wifiNetwork;
-        }
+        Network net = selectBestWifiNetwork();
         if (net != null) {
             try {
                 net.bindSocket(udp);
             } catch (Throwable ignored) {}
         }
+    }
+
+    private Network selectBestWifiNetwork() {
+        for (Map.Entry<Network, LinkProperties> e : wifiLinkProps.entrySet()) {
+            if (hasSiteIpv4(e.getValue())) {
+                return e.getKey();
+            }
+        }
+        Network net = wifiNetwork;
+        if (net == null) {
+            refreshWifiNetwork();
+            net = wifiNetwork;
+        }
+        return net;
+    }
+
+    private static boolean hasSiteIpv4(LinkProperties lp) {
+        if (lp == null) return false;
+        for (LinkAddress la : lp.getLinkAddresses()) {
+            InetAddress addr = la.getAddress();
+            if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void registerWifiTracker() {
@@ -1167,18 +1189,46 @@ public final class AgentContinuityPeer {
             wifiCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
+                    if (network == null) return;
                     wifiNetwork = network;
+                    try {
+                        LinkProperties lp = cm.getLinkProperties(network);
+                        if (lp != null) {
+                            wifiLinkProps.put(network, lp);
+                        }
+                    } catch (Throwable ignored) {}
                     DatagramSocket u = udpSocket;
                     if (u != null && !u.isClosed()) {
                         try { network.bindSocket(u); } catch (Throwable ignored) {}
                     }
+                    announceNow();
+                }
+
+                @Override
+                public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
+                    if (network == null) return;
+                    if (linkProperties != null) {
+                        wifiLinkProps.put(network, linkProperties);
+                        if (hasSiteIpv4(linkProperties)) {
+                            wifiNetwork = network;
+                        }
+                    }
+                    DatagramSocket u = udpSocket;
+                    Network best = selectBestWifiNetwork();
+                    if (u != null && !u.isClosed() && best != null) {
+                        try { best.bindSocket(u); } catch (Throwable ignored) {}
+                    }
+                    announceNow();
                 }
 
                 @Override
                 public void onLost(Network network) {
-                    if (network != null && network.equals(wifiNetwork)) {
-                        wifiNetwork = null;
-                        refreshWifiNetwork();
+                    if (network != null) {
+                        wifiLinkProps.remove(network);
+                        if (network.equals(wifiNetwork)) {
+                            wifiNetwork = null;
+                            refreshWifiNetwork();
+                        }
                     }
                 }
             };
@@ -1197,14 +1247,30 @@ public final class AgentContinuityPeer {
     public void refreshWifiNetwork() {
         if (cm == null) return;
         try {
+            Network firstWifi = null;
             for (Network net : cm.getAllNetworks()) {
                 NetworkCapabilities nc = cm.getNetworkCapabilities(net);
                 if (nc != null
                         && nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                         && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
-                    wifiNetwork = net;
-                    return;
+                    LinkProperties lp = null;
+                    try {
+                        lp = cm.getLinkProperties(net);
+                        if (lp != null) {
+                            wifiLinkProps.put(net, lp);
+                        }
+                    } catch (Throwable ignored) {}
+                    if (firstWifi == null) {
+                        firstWifi = net;
+                    }
+                    if (hasSiteIpv4(lp)) {
+                        wifiNetwork = net;
+                        return;
+                    }
                 }
+            }
+            if (wifiNetwork == null && firstWifi != null) {
+                wifiNetwork = firstWifi;
             }
         } catch (Throwable ignored) {}
     }

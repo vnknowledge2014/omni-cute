@@ -5,6 +5,7 @@ import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.ControlEventRing;
 import local.mike.pixel3controller.core.CoordinateMapper;
+import local.mike.pixel3controller.core.NetworkSocketBinder;
 import local.mike.pixel3controller.core.ReedSolomonGf256;
 import local.mike.pixel3controller.core.UdpVideoReceiver;
 import local.mike.pixel3controller.core.VideoBitstreamParser;
@@ -51,6 +52,7 @@ public final class ControllerSelfTest {
         testCoordinateMapperRotations();
         testAudioStreamClientAndImaAdpcm();
         testAdbMockServerSyncAndControl();
+        testNetworkBinderAndReconnectResilience();
         testContinuityPeerLoopback();
         System.out.println("OK: Omni-Cute v7.0 Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Ctrl v7.0 opcodes 34..39 & UDPT w1, Cauchy GF(2^8) RS-FEC 1..4 burst+tail & >250 XOR fallback, HEVC/H.264 parser, DSCP 0xB8/0x80, Aeron IDR-NAK+StatusReport+Multicast, AudioStreamClient+IMA-ADPCM+Jitter, ContinuityPeer PXDR v2, LMAX ControlEventRing, Sequence-Gap Gate, CoordinateMapper+4Rot)");
     }
@@ -2064,6 +2066,89 @@ public final class ControllerSelfTest {
         } finally {
             peerA.stop();
             peerB.stop();
+        }
+    }
+
+    private static void testNetworkBinderAndReconnectResilience() throws Exception {
+        // 1. Verify NetworkSocketBinder default createBoundSocketForTarget delegates to bindSocket
+        AtomicBoolean binderCalled = new AtomicBoolean(false);
+        NetworkSocketBinder testBinder = new NetworkSocketBinder() {
+            @Override
+            public void bindSocket(Socket socket) {
+                binderCalled.set(socket != null);
+            }
+
+            @Override
+            public void bindDatagramSocket(DatagramSocket socket) {}
+        };
+        try (Socket boundSock = testBinder.createBoundSocketForTarget("127.0.0.1")) {
+            assertTrue(boundSock != null && binderCalled.get(),
+                    "createBoundSocketForTarget did not invoke bindSocket");
+        }
+
+        // 2. Verify AdbTcpClient.connect retries cleanly once when first A_CNXN handshake gets EOF
+        File tmpDir = Files.createTempDirectory("adb-eof-retry-test").toFile();
+        AdbCrypto crypto = AdbCrypto.loadOrCreate(tmpDir);
+        AtomicInteger acceptCount = new AtomicInteger(0);
+        try (ServerSocket ss = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            Thread srv = new Thread(() -> {
+                try {
+                    // Attempt 1: read A_CNXN then close immediately (simulates adbd kicking stale session)
+                    try (Socket s1 = ss.accept()) {
+                        readAdbPkt(s1.getInputStream());
+                    }
+                    acceptCount.incrementAndGet();
+                    // Attempt 2: complete handshake + control loopback
+                    try (Socket s2 = ss.accept()) {
+                        acceptCount.incrementAndGet();
+                        InputStream in2 = s2.getInputStream();
+                        OutputStream out2 = s2.getOutputStream();
+                        readAdbPkt(in2);
+                        byte[] token = new byte[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+                        writeAdbPkt(out2, AdbTcpClient.A_AUTH, AdbTcpClient.AUTH_TOKEN, 0, token);
+                        readAdbPktWithData(in2); // AUTH_SIGNATURE
+                        writeAdbPkt(out2, AdbTcpClient.A_AUTH, AdbTcpClient.AUTH_TOKEN, 0, token);
+                        readAdbPktWithData(in2); // AUTH_RSAPUBLICKEY
+                        writeAdbPkt(out2, AdbTcpClient.A_CNXN, AdbTcpClient.CONNECT_VERSION, 65536,
+                                "device::ro.product.model=Pixel_3_XL;\0".getBytes(StandardCharsets.UTF_8));
+                        // Handle one openStream for localabstract:test_ctrl
+                        byte[][] openPkt = readAdbPktWithData(in2);
+                        int cid = readIntLE(openPkt[0], 4);
+                        writeAdbPkt(out2, AdbTcpClient.A_OKAY, 501, cid, null);
+                        writeAdbPkt(out2, AdbTcpClient.A_WRTE, 501, cid, new byte[]{0x55, 0x44, 0x50, 0x41});
+                        // Wait briefly then drop socket to test ControlClient.onDisconnected()
+                        try { Thread.sleep(180L); } catch (InterruptedException ignored) {}
+                    }
+                } catch (Throwable ignored) {}
+            }, "mock-eof-retry-adbd");
+            srv.setDaemon(true);
+            srv.start();
+
+            CountDownLatch dcLatch = new CountDownLatch(1);
+            AtomicInteger dcCount = new AtomicInteger(0);
+            try (AdbTcpClient client = AdbTcpClient.connect(
+                    "127.0.0.1", ss.getLocalPort(), crypto, 5000, null, testBinder)) {
+                assertTrue(acceptCount.get() >= 2, "Expected EOF retry on second socket accept");
+                assertTrue(client.getDeviceBanner().contains("Pixel_3_XL"), "Banner mismatch after retry");
+
+                AdbTcpClient.AdbStream ctrlStream = client.openLocalAbstractWithRetry("test_ctrl", 3000L);
+                ControlClient cc = new ControlClient(ctrlStream, new ControlClient.Listener() {
+                    @Override
+                    public void onClipboardReceived(String text) {}
+
+                    @Override
+                    public void onPongReceived(int seq) {}
+
+                    @Override
+                    public void onDisconnected() {
+                        dcCount.incrementAndGet();
+                        dcLatch.countDown();
+                    }
+                });
+                assertTrue(cc.getLastRxAgeMs() >= 0L, "getLastRxAgeMs must be non-negative");
+                assertTrue(dcLatch.await(3, TimeUnit.SECONDS), "ControlClient onDisconnected not called");
+                assertTrue(dcCount.get() == 1, "ControlClient onDisconnected called more than once: " + dcCount.get());
+            }
         }
     }
 

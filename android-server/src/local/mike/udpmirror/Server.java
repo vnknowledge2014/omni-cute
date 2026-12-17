@@ -766,8 +766,8 @@ public final class Server {
                     }
                 }
             } else {
-                if (now - startMs > 5000L && now - lastHeartbeatMs.get() > 12000L) {
-                    System.err.println("UDPMirror watchdog timeout (no keepalive for 12s), exiting.");
+                if (now - startMs > 5000L && now - lastHeartbeatMs.get() > 20000L) {
+                    System.err.println("UDPMirror watchdog timeout (no keepalive for 20s), exiting.");
                     stopServer();
                     break;
                 }

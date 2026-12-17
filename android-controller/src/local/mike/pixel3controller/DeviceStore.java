@@ -36,6 +36,8 @@ public final class DeviceStore {
         public String os;
         public int continuityPort;
         public boolean online;
+        public transient boolean agentBeaconAlive;
+        public transient boolean vpnBlockedLan;
 
         public SavedDevice(String id, String name, String ip, int port, long lastSeenMs) {
             this(id, name, ip, port, lastSeenMs, "", "", "", "", 0);

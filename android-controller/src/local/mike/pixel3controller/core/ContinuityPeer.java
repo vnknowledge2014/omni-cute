@@ -407,6 +407,17 @@ public final class ContinuityPeer {
         txPool.execute(this::sendBeaconOnce);
     }
 
+    public void rebindUdpToActiveNetwork() {
+        if (!running.get() || binder == null) return;
+        DatagramSocket sock = this.udpSocket;
+        if (sock != null && !sock.isClosed()) {
+            try {
+                binder.bindDatagramSocket(sock);
+            } catch (Throwable ignored) {}
+            announceNow();
+        }
+    }
+
     public List<PeerInfo> getPeers() {
         pruneExpired(false);
         List<PeerInfo> out = new ArrayList<>(peers.values());
@@ -715,11 +726,20 @@ public final class ContinuityPeer {
         meta.append('}');
         byte[] metaBytes = meta.toString().getBytes(StandardCharsets.UTF_8);
 
-        Socket sock = new Socket();
-        sock.setTcpNoDelay(true);
+        Socket sock;
         if (binder != null) {
-            binder.bindSocket(sock);
+            try {
+                sock = binder.createBoundSocketForTarget(ip);
+            } catch (Throwable ignored) {
+                sock = new Socket();
+            }
+        } else {
+            sock = new Socket();
         }
+        sock.setTcpNoDelay(true);
+        try {
+            sock.setKeepAlive(true);
+        } catch (Throwable ignored) {}
         try {
             sock.connect(new InetSocketAddress(ip, port), 4000);
         } catch (IOException boundErr) {
@@ -727,6 +747,9 @@ public final class ContinuityPeer {
             if (binder == null) throw boundErr;
             sock = new Socket();
             sock.setTcpNoDelay(true);
+            try {
+                sock.setKeepAlive(true);
+            } catch (Throwable ignored) {}
             sock.connect(new InetSocketAddress(ip, port), 4000);
         }
 

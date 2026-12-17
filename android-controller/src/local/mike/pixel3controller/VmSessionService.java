@@ -25,6 +25,7 @@ import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.media.MediaScannerConnection;
+import android.net.Network;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Binder;
@@ -34,6 +35,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
@@ -58,6 +60,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.CRC32;
 
 import local.mike.pixel3controller.core.AdbCrypto;
 import local.mike.pixel3controller.core.AdbTcpClient;
@@ -96,7 +99,9 @@ public final class VmSessionService extends Service {
     public static final String MIRRORED_TAG_PREFIX = "omni_m:";
     public static final int MIRRORED_NOTIF_BASE_ID = 4200;
     private static final int NOTIF_ID = 3001;
+    private static final int MAX_RECONNECT_ATTEMPTS = 15;
     private static final String REMOTE_JAR_PATH = "/data/local/tmp/udp-mirror-server-android.jar";
+    private static final String REMOTE_JAR_CRC_PATH = "/data/local/tmp/udp-mirror-server-android.crc";
 
     public enum State {
         IDLE, CONNECTING, STREAMING, RECONNECTING, ERROR
@@ -251,6 +256,12 @@ public final class VmSessionService extends Service {
         synchronized (sharedLock) {
             if (sharedWifiHelper == null) {
                 sharedWifiHelper = new WifiNetworkHelper(appCtx);
+                sharedWifiHelper.addListener(network -> {
+                    ContinuityPeer cp = sharedContinuity;
+                    if (cp != null) {
+                        cp.rebindUdpToActiveNetwork();
+                    }
+                });
                 sharedWifiHelper.register();
             }
             if (sharedContinuity == null) {
@@ -417,6 +428,8 @@ public final class VmSessionService extends Service {
     private DeviceStore.Prefs prefs;
     private WifiManager.WifiLock wifiLock;
     private WifiManager.MulticastLock multicastLock;
+    private PowerManager.WakeLock cpuWakeLock;
+    private WifiNetworkHelper.NetworkChangeListener wifiRecoveryListener;
     private ClipboardManager clipboardManager;
     private ClipboardManager.OnPrimaryClipChangedListener clipListener;
     private LocationManager locationManager;
@@ -478,6 +491,15 @@ public final class VmSessionService extends Service {
         }
     };
 
+    private final Runnable wifiRecoveryRunnable = () -> {
+        if (!sessionDesired.get() || watchOnlyMulticast || targetIp.isEmpty()) return;
+        State st = currentState;
+        if (st == State.RECONNECTING || st == State.ERROR) {
+            reconnectAttempt = 0;
+            reconnectNow();
+        }
+    };
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -486,6 +508,17 @@ public final class VmSessionService extends Service {
         prefs = store.loadPrefs();
         ensureChannelsStatic(this);
         ensureContinuityStarted(this);
+
+        final WifiNetworkHelper wifi = getSharedWifiHelper(this);
+        wifiRecoveryListener = network -> {
+            if (!sessionDesired.get() || watchOnlyMulticast || targetIp.isEmpty()) return;
+            State st = currentState;
+            if (st == State.RECONNECTING || st == State.ERROR) {
+                mainHandler.removeCallbacks(wifiRecoveryRunnable);
+                mainHandler.postDelayed(wifiRecoveryRunnable, 600L);
+            }
+        };
+        wifi.addListener(wifiRecoveryListener);
 
         locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
         clipboardManager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -543,6 +576,7 @@ public final class VmSessionService extends Service {
 
             enterForeground("Đang xem Multicast " + grp + ":" + vp);
             acquireWifiLock();
+            acquireCpuWakeLock();
             acquireMulticastLock();
             if (!sameWatch) {
                 sessionDesired.set(true);
@@ -586,6 +620,7 @@ public final class VmSessionService extends Service {
 
             enterForeground("Omni-Cute đang kết nối " + this.targetName);
             acquireWifiLock();
+            acquireCpuWakeLock();
             if (prefs.multicastEnabled) {
                 acquireMulticastLock();
             } else {
@@ -609,10 +644,16 @@ public final class VmSessionService extends Service {
                 clipboardManager.removePrimaryClipChangedListener(clipListener);
             } catch (Throwable ignored) {}
         }
+        mainHandler.removeCallbacks(reconnectRunnable);
+        mainHandler.removeCallbacks(wifiRecoveryRunnable);
+        if (sharedWifiHelper != null && wifiRecoveryListener != null) {
+            sharedWifiHelper.removeListener(wifiRecoveryListener);
+        }
         stopGpsForwarding(false);
         teardownTransportOnly();
         releaseMulticastLock();
         releaseWifiLock();
+        releaseCpuWakeLock();
         activeService = null;
         bgPool.shutdownNow();
         super.onDestroy();
@@ -1258,11 +1299,13 @@ public final class VmSessionService extends Service {
         sessionDesired.set(false);
         watchOnlyMulticast = false;
         mainHandler.removeCallbacks(reconnectRunnable);
+        mainHandler.removeCallbacks(wifiRecoveryRunnable);
         connectGen++;
         stopGpsForwarding(true);
         teardownTransportOnly();
         releaseMulticastLock();
         releaseWifiLock();
+        releaseCpuWakeLock();
         stopForeground(STOP_FOREGROUND_REMOVE);
         updateState(State.IDLE, "Đã ngắt kết nối.", false);
         stopSelf();
@@ -1669,11 +1712,27 @@ public final class VmSessionService extends Service {
                 this.adbClient = client;
                 bgPool.execute(() -> queryDeviceMetadata(client));
 
-                updateState(currentState, "Đang nạp engine Omni-Cute v7.0...", false);
+                updateState(currentState, "Đang kiểm tra / nạp engine Omni-Cute v7.0...", false);
                 try {
                     client.execShellCommand("pkill -f '[u]dp-mirror-server-android\\.jar' || true", 2000L);
                 } catch (Throwable ignored) {}
-                client.pushFileSync(jarBytes, REMOTE_JAR_PATH, 0644);
+                String expectedTag = computeCrc32Hex(jarBytes) + "_" + jarBytes.length;
+                boolean needPush = true;
+                try {
+                    String remoteTag = client.execShellCommand("cat '" + REMOTE_JAR_CRC_PATH + "' 2>/dev/null || true", 2000L).trim();
+                    if (expectedTag.equals(remoteTag)) {
+                        String existsOk = client.execShellCommand("test -s '" + REMOTE_JAR_PATH + "' && echo OK || true", 2000L).trim();
+                        if ("OK".equals(existsOk)) {
+                            needPush = false;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                if (needPush) {
+                    client.pushFileSync(jarBytes, REMOTE_JAR_PATH, 0644);
+                    try {
+                        client.execShellCommand("printf '%s' '" + expectedTag + "' > '" + REMOTE_JAR_CRC_PATH + "'", 2000L);
+                    } catch (Throwable ignored) {}
+                }
                 try {
                     client.execShellCommand("input keyevent KEYCODE_WAKEUP", 3000L);
                 } catch (Throwable ignored) {}
@@ -1851,9 +1910,17 @@ public final class VmSessionService extends Service {
                         active.sendKeepalive();
                     }
                 }, 1500L, 1500L, TimeUnit.MILLISECONDS);
+                final long streamConnectedAtMs = System.currentTimeMillis();
                 keepaliveScheduler.scheduleAtFixedRate(() -> {
                     ControlClient active = controlClient;
                     if (active != null && gen == connectGen && sessionDesired.get()) {
+                        long now = System.currentTimeMillis();
+                        if (now - streamConnectedAtMs > 6000L
+                                && currentState == State.STREAMING
+                                && active.getLastRxAgeMs() > 12_000L) {
+                            handleUnexpectedDrop("Mất phản hồi điều khiển (timeout 12s)");
+                            return;
+                        }
                         lastPingSentNs = System.nanoTime();
                         lastPingSeq = active.sendPing();
                     }
@@ -1873,13 +1940,21 @@ public final class VmSessionService extends Service {
         teardownTransportOnly();
         if (!sessionDesired.get()) return;
         reconnectAttempt++;
-        if (reconnectAttempt <= 5) {
-            long delayMs = Math.min(3000L, reconnectAttempt * 1000L);
-            updateState(State.RECONNECTING, "Mất kết nối (" + reason + ") — đang tự nối lại lần " + reconnectAttempt + "/5...", false);
+        WifiNetworkHelper wifi = sharedWifiHelper;
+        String hint = (wifi != null && wifi.isLastBindBlockedByVpn() && (reason == null || !reason.contains("VPN")))
+                ? " (VPN đang chặn Wi-Fi LAN — hãy bật Bypass LAN)"
+                : "";
+        if (reconnectAttempt <= MAX_RECONNECT_ATTEMPTS) {
+            long delayMs = Math.min(10_000L, reconnectAttempt <= 2 ? reconnectAttempt * 1000L : (reconnectAttempt * 1500L));
+            updateState(
+                    State.RECONNECTING,
+                    "Mất kết nối (" + reason + ")" + hint + "\nĐang tự nối lại lần " + reconnectAttempt + "/" + MAX_RECONNECT_ATTEMPTS + "...",
+                    false
+            );
             mainHandler.removeCallbacks(reconnectRunnable);
             mainHandler.postDelayed(reconnectRunnable, delayMs);
         } else {
-            updateState(State.ERROR, "Không thể kết nối lại: " + reason, true);
+            updateState(State.ERROR, "Không thể kết nối lại: " + reason + hint, true);
         }
     }
 
@@ -2466,6 +2541,35 @@ public final class VmSessionService extends Service {
                 wifiLock.release();
             }
         } catch (Throwable ignored) {}
+    }
+
+    private void acquireCpuWakeLock() {
+        try {
+            if (cpuWakeLock == null) {
+                PowerManager pm = (PowerManager) getApplicationContext().getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OmniCute:VmSession");
+                    cpuWakeLock.setReferenceCounted(false);
+                }
+            }
+            if (cpuWakeLock != null && !cpuWakeLock.isHeld()) {
+                cpuWakeLock.acquire();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void releaseCpuWakeLock() {
+        try {
+            if (cpuWakeLock != null && cpuWakeLock.isHeld()) {
+                cpuWakeLock.release();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static String computeCrc32Hex(byte[] data) {
+        CRC32 crc = new CRC32();
+        crc.update(data, 0, data.length);
+        return Long.toHexString(crc.getValue());
     }
 
     private void acquireMulticastLock() {

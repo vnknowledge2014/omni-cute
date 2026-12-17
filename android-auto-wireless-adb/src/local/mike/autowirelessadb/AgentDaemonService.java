@@ -8,6 +8,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -58,6 +59,8 @@ public class AgentDaemonService extends Service {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean bridgeRunning = new AtomicBoolean(false);
     private volatile DatagramSocket bridgeSocket;
+    private WifiManager.WifiLock wifiLock;
+    private volatile String lastDaemonNotifStatus = "";
     private Thread bridgeThread;
     private ScheduledExecutorService watchExecutor;
 
@@ -169,6 +172,7 @@ public class AgentDaemonService extends Service {
         createNotificationChannels();
         startForeground(NOTIF_ID_DAEMON, buildDaemonNotification());
 
+        acquireWifiLock();
         ensureMockLocationEngine(this);
         ensureContinuityPeer(this);
         AdbAutoEnabler.ensureSecureAccessibilityEnabled(this);
@@ -187,6 +191,7 @@ public class AgentDaemonService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        acquireWifiLock();
         startForeground(NOTIF_ID_DAEMON, buildDaemonNotification());
         AgentContinuityPeer peer = ensureContinuityPeer(this);
         if (peer != null) {
@@ -211,6 +216,7 @@ public class AgentDaemonService extends Service {
             watchExecutor.shutdownNow();
             watchExecutor = null;
         }
+        releaseWifiLock();
         if (sharedMockGps != null) {
             sharedMockGps.stopMocking();
         }
@@ -235,13 +241,17 @@ public class AgentDaemonService extends Service {
                 if (!AdbAutoEnabler.isAutoWatchSuppressed()) {
                     if (AdbAutoEnabler.isWifiConnected(this)
                             && AdbAutoEnabler.hasWriteSecureSettings(this)
-                            && !AdbAutoEnabler.isAdbWifiEnabled(this)) {
+                            && !AdbAutoEnabler.isAdbWifiEnabled(this)
+                            && AdbAutoEnabler.detectAdbPort(this) <= 0) {
                         AdbAutoEnabler.setAdbWifiEnabled(this, true);
                     }
                     if (AdbAutoEnabler.hasWriteSecureSettings(this)
                             && !AdbAutoEnabler.isSecureAccessibilityEnabled(this)) {
                         AdbAutoEnabler.ensureSecureAccessibilityEnabled(this);
                     }
+                }
+                if (AdbAutoEnabler.isWifiConnected(this)) {
+                    acquireWifiLock();
                 }
                 AgentContinuityPeer peer = sharedPeer;
                 if (peer != null) {
@@ -475,7 +485,19 @@ public class AgentDaemonService extends Service {
         nm.createNotificationChannel(handoff);
     }
 
-    private Notification buildDaemonNotification() {
+    private String buildDaemonStatusText() {
+        boolean adbOn = AdbAutoEnabler.isAdbWifiEnabled(this);
+        AgentContinuityPeer peer = sharedPeer;
+        int peerCount = peer != null ? peer.getPeers().size() : 0;
+        MockLocationEngine gps = sharedMockGps;
+        boolean gpsOn = gps != null && gps.isActive();
+
+        return "ADB Wi-Fi: " + (adbOn ? "ON" : "OFF")
+                + " • PXDR peers: " + peerCount
+                + (gpsOn ? " • GPS Mock: ON" : "");
+    }
+
+    private Notification buildDaemonNotification(String status) {
         Intent openIntent = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(
                 this,
@@ -484,16 +506,7 @@ public class AgentDaemonService extends Service {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
-        boolean adbOn = AdbAutoEnabler.isAdbWifiEnabled(this);
-        AgentContinuityPeer peer = sharedPeer;
-        int peerCount = peer != null ? peer.getPeers().size() : 0;
-        MockLocationEngine gps = sharedMockGps;
-        boolean gpsOn = gps != null && gps.isActive();
-
-        String status = "ADB Wi-Fi: " + (adbOn ? "ON" : "OFF")
-                + " • PXDR peers: " + peerCount
-                + (gpsOn ? " • GPS Mock: ON" : "");
-
+        lastDaemonNotifStatus = status;
         return new Notification.Builder(this, CHANNEL_DAEMON)
                 .setSmallIcon(R.drawable.ic_notif)
                 .setContentTitle("Omni Agent")
@@ -504,11 +517,42 @@ public class AgentDaemonService extends Service {
                 .build();
     }
 
+    private Notification buildDaemonNotification() {
+        return buildDaemonNotification(buildDaemonStatusText());
+    }
+
     private void updateDaemonNotification() {
         try {
+            String status = buildDaemonStatusText();
+            if (status.equals(lastDaemonNotifStatus)) {
+                return;
+            }
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null) {
-                nm.notify(NOTIF_ID_DAEMON, buildDaemonNotification());
+                nm.notify(NOTIF_ID_DAEMON, buildDaemonNotification(status));
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void acquireWifiLock() {
+        try {
+            if (wifiLock == null) {
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "OmniAgent:WifiLowLatency");
+                    wifiLock.setReferenceCounted(false);
+                }
+            }
+            if (wifiLock != null && !wifiLock.isHeld()) {
+                wifiLock.acquire();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void releaseWifiLock() {
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
             }
         } catch (Throwable ignored) {}
     }

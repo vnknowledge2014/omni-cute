@@ -167,17 +167,49 @@ public final class LanScanner {
         return "0.0.0.0";
     }
 
-    public static boolean probeTcpPort(String ip, int port, int timeoutMs, NetworkSocketBinder binder) {
-        for (int attempt = 0; attempt < 2; attempt++) {
-            try (Socket sock = new Socket()) {
-                if (attempt == 0 && binder != null) {
-                    binder.bindSocket(sock);
-                }
-                sock.connect(new InetSocketAddress(ip, port), timeoutMs);
-                return true;
-            } catch (Throwable ignored) {}
+    public static final class ProbeResult {
+        public final boolean reachable;
+        public final boolean vpnBlocked;
+        public final String error;
+
+        public ProbeResult(boolean reachable, boolean vpnBlocked, String error) {
+            this.reachable = reachable;
+            this.vpnBlocked = vpnBlocked;
+            this.error = (error != null) ? error : "";
         }
-        return false;
+    }
+
+    public static boolean probeTcpPort(String ip, int port, int timeoutMs, NetworkSocketBinder binder) {
+        return probeTcpPortDetailed(ip, port, timeoutMs, binder).reachable;
+    }
+
+    public static ProbeResult probeTcpPortDetailed(String ip, int port, int timeoutMs, NetworkSocketBinder binder) {
+        String lastErr = "";
+        boolean vpnBlocked = false;
+
+        try (Socket sock = (binder != null) ? binder.createBoundSocketForTarget(ip) : new Socket()) {
+            sock.connect(new InetSocketAddress(ip, port), timeoutMs);
+            return new ProbeResult(true, false, "");
+        } catch (Throwable t) {
+            if (t.getMessage() != null) lastErr = t.getMessage();
+            if (binder != null && binder.isLastBindBlockedByVpn()) {
+                vpnBlocked = true;
+                String bErr = binder.getLastBindError();
+                if (bErr != null && !bErr.isEmpty()) lastErr = bErr;
+            }
+        }
+
+        if (binder != null) {
+            try (Socket sock = new Socket()) {
+                sock.connect(new InetSocketAddress(ip, port), Math.min(timeoutMs, 1200));
+                return new ProbeResult(true, false, "");
+            } catch (Throwable t) {
+                if (lastErr.isEmpty() && t.getMessage() != null) {
+                    lastErr = t.getMessage();
+                }
+            }
+        }
+        return new ProbeResult(false, vpnBlocked, lastErr);
     }
 
     public static List<String> scanLocalSubnet5555(String localIp, NetworkSocketBinder binder) {
@@ -191,9 +223,8 @@ public final class LanScanner {
             final String candidate = p24 + last;
             if (candidate.equals(localIp)) continue;
             futures.add(pool.submit((Callable<String>) () -> {
-                try (Socket sock = new Socket()) {
-                    if (binder != null) binder.bindSocket(sock);
-                    sock.connect(new InetSocketAddress(candidate, 5555), 300);
+                try (Socket sock = (binder != null) ? binder.createBoundSocketForTarget(candidate) : new Socket()) {
+                    sock.connect(new InetSocketAddress(candidate, 5555), 350);
                     return candidate;
                 } catch (Throwable t) {
                     return null;
