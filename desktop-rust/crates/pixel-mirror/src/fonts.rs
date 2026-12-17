@@ -6,6 +6,7 @@ pub fn font_semibold(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name(Arc::from("semibold")))
 }
 
+#[allow(dead_code)]
 pub fn font_bold(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name(Arc::from("bold")))
 }
@@ -79,6 +80,13 @@ pub fn configure_vietnamese_fonts(ctx: &egui::Context) {
 
     if Path::new("/System/Library/Fonts/HelveticaNeue.ttc").exists() {
         if let Ok(ttc_bytes) = std::fs::read("/System/Library/Fonts/HelveticaNeue.ttc") {
+            let mut reg_fd = egui::FontData::from_owned(ttc_bytes.clone());
+            reg_fd.index = 0; // Helvetica Neue Regular — unified macOS UI family
+            fonts.font_data.insert("os_hn_reg".to_owned(), reg_fd.into());
+            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                fam.insert(0, "os_hn_reg".to_owned());
+            }
+
             let mut semi_fd = egui::FontData::from_owned(ttc_bytes.clone());
             semi_fd.index = 10; // Helvetica Neue Medium
             fonts.font_data.insert("os_semibold".to_owned(), semi_fd.into());

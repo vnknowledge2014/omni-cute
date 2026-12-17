@@ -1,0 +1,2298 @@
+use crate::app::{
+    normalized_multicast_endpoint, save_clip_image_if_needed, ConnectionMode, MirroredNotif,
+    OmniDropKind, PixelMirrorApp, UiEvent,
+};
+use crate::decoder::GpuPreference;
+use crate::fonts::{font_mono, font_semibold};
+use crate::icons::{
+    self, Icon, ACCENT_BLUE, ACCENT_GREEN, ACCENT_ORANGE, ACCENT_RED, BG_CARD, BG_CARD_HOVER,
+    BG_WELL, BORDER_SUBTLE, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY,
+};
+use crate::notifications;
+use eframe::egui;
+use pixel_core::adb_usb::connect_wifi_preferred;
+use pixel_core::continuity::{ContinuityPeer, NotificationPayload, CONTINUITY_DEFAULT_PORT};
+use pixel_core::control::{
+    MIC_STATE_BT_HFP_ACTIVE, MIC_STATE_NONROOT_USE_BT_HFP, MIC_STATE_SW_INJ, ORIENT_FOLLOW_SOURCE,
+    ORIENT_FORCE_LANDSCAPE, ORIENT_FORCE_PORTRAIT, ORIENT_FORCE_REV_LANDSCAPE,
+    ORIENT_FORCE_REV_PORTRAIT, ORIENT_INDEPENDENT_REMOTE,
+};
+use pixel_core::discovery::{split_host_port, DeviceStore};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn draw_graphite_card_header(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    icon_color: egui::Color32,
+    title: &str,
+    close_clicked: &mut bool,
+) {
+    icons::split_row(
+        ui,
+        24.0,
+        30.0,
+        |ui| {
+            icons::icon_label(
+                ui,
+                icon,
+                icon_color,
+                egui::RichText::new(title)
+                    .font(font_semibold(13.5))
+                    .color(TEXT_PRIMARY),
+            );
+        },
+        |ui| {
+            if icons::icon_only_button(ui, Icon::X, TEXT_SECONDARY, 22.0, false, "Đóng").clicked() {
+                *close_clicked = true;
+            }
+        },
+    );
+    ui.add_space(4.0);
+    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().line_segment(
+        [r.left_center(), r.right_center()],
+        egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(20)),
+    );
+    ui.add_space(6.0);
+}
+
+fn draw_selectable_chip(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
+    icons::icon_text_button(
+        ui,
+        if selected { Icon::Check } else { Icon::CircleDot },
+        egui::Color32::TRANSPARENT,
+        label,
+        22.0,
+        11.0,
+        Some(if selected { ACCENT_BLUE } else { BG_CARD_HOVER }),
+        Some(if selected { egui::Color32::WHITE } else { TEXT_PRIMARY }),
+    )
+    .clicked()
+}
+
+fn draw_compact_pill(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
+    icons::macos_text_button(ui, label, 22.0, 11.0, selected, 42.0).clicked()
+}
+
+fn render_notif_card_graphite(
+    ui: &mut egui::Ui,
+    n: &mut MirroredNotif,
+    is_banner: bool,
+    copy_otp_val: &mut Option<String>,
+    open_notif: &mut Option<NotificationPayload>,
+    dismiss_key: &mut Option<String>,
+    reply_submit: &mut Option<(String, String)>,
+) {
+    let dev = if n.payload.from_name.is_empty() {
+        n.payload.from_ip.as_str()
+    } else {
+        n.payload.from_name.as_str()
+    };
+    let app = if n.payload.app_name.is_empty() {
+        n.payload.pkg.as_str()
+    } else {
+        n.payload.app_name.as_str()
+    };
+    let frame_resp = egui::Frame::none()
+        .fill(BG_CARD)
+        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .rounding(12.0)
+        .inner_margin(10.0)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some(tex) = &n.icon_tex {
+                    ui.image((tex.id(), egui::vec2(28.0, 28.0)));
+                } else {
+                    icons::allocate_icon(ui, Icon::Bell, 20.0, ACCENT_BLUE);
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("[{dev}] {app}"))
+                                .size(11.0)
+                                .color(ACCENT_BLUE),
+                        );
+                        if !n.payload.sub_text.is_empty() {
+                            ui.label(
+                                egui::RichText::new(&n.payload.sub_text)
+                                    .size(10.5)
+                                    .color(TEXT_TERTIARY),
+                            );
+                        }
+                    });
+                    if !n.payload.title.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&n.payload.title)
+                                .font(font_semibold(12.5))
+                                .color(TEXT_PRIMARY),
+                        );
+                    }
+                    if !n.payload.text.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&n.payload.text)
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    if icons::icon_only_button(
+                        ui,
+                        Icon::X,
+                        TEXT_SECONDARY,
+                        20.0,
+                        false,
+                        "Đóng thông báo 2 chiều",
+                    )
+                    .clicked()
+                    {
+                        if n.payload.notif_key.is_empty() {
+                            n.banner_dismissed = true;
+                        } else {
+                            *dismiss_key = Some(n.payload.notif_key.clone());
+                        }
+                    }
+                    if is_banner
+                        && icons::macos_text_button(ui, "Ẩn", 20.0, 10.5, false, 32.0)
+                            .on_hover_text("Ẩn banner (giữ trong Hub)")
+                            .clicked()
+                    {
+                        n.banner_dismissed = true;
+                    }
+                });
+            });
+
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if !n.payload.otp.is_empty()
+                    && icons::icon_small_button(
+                        ui,
+                        Icon::Key,
+                        ACCENT_ORANGE,
+                        &format!("Copy OTP: {}", n.payload.otp),
+                    )
+                    .clicked()
+                {
+                    *copy_otp_val = Some(n.payload.otp.clone());
+                }
+                if !n.payload.pkg.is_empty()
+                    && icons::icon_small_button(ui, Icon::Smartphone, ACCENT_GREEN, "Mở App")
+                        .clicked()
+                {
+                    *open_notif = Some(n.payload.clone());
+                }
+                if n.payload.can_reply
+                    && icons::icon_small_button(
+                        ui,
+                        Icon::MessageSquare,
+                        ACCENT_BLUE,
+                        "Trả lời",
+                    )
+                    .clicked()
+                {
+                    n.reply_open = !n.reply_open;
+                }
+            });
+
+            if n.reply_open && n.payload.can_reply {
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut n.reply_draft)
+                            .hint_text("Nhập trả lời nhanh...")
+                            .desired_width(210.0),
+                    );
+                    let enter =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (icons::macos_text_button(ui, "Gửi", 22.0, 11.0, true, 48.0).clicked()
+                        || enter)
+                        && !n.reply_draft.trim().is_empty()
+                    {
+                        *reply_submit = Some((n.payload.notif_key.clone(), n.reply_draft.clone()));
+                        n.reply_draft.clear();
+                        n.reply_open = false;
+                    }
+                });
+            }
+        });
+
+    if is_banner && (frame_resp.response.hovered() || n.reply_open) {
+        n.received_at = Instant::now();
+    }
+}
+
+impl PixelMirrorApp {
+    pub(crate) fn ui_render_modals_and_toast(&mut self, ctx: &egui::Context) {
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        // -------------------------------------------------------------------
+        // A. Active Mirror Popovers & Sheets (Settings / Audio / Orient / Files & Apps)
+        // -------------------------------------------------------------------
+        if self.active.is_some() {
+            let mut prefs_dirty = false;
+            let mut audio_cfg_dirty = false;
+            let mut sync_delay_dirty = false;
+            let mut mic_toggle_dirty = false;
+            let mut orient_dirty = false;
+            let mut abr_dirty = false;
+            let mut action_toggle_mcast: Option<bool> = None;
+            let mut exit_mirror = false;
+
+            let mut action_push_pick = false;
+            let mut action_screenshot = false;
+            let mut action_send_clip_img = false;
+            let mut action_load_apps = false;
+            let mut action_reload_dir: Option<String> = None;
+            let mut action_pull_file: Option<(String, String)> = None;
+            let mut action_launch_pkg: Option<String> = None;
+            let mut action_stop_pkg: Option<String> = None;
+            let mut action_uninstall_pkg: Option<String> = None;
+            let mut reset_vm_dims_ctrl = false;
+
+            if let Some(m) = &mut self.active {
+                let watch_only = m.watch_only_multicast;
+                let adb_opt = m.adb.clone();
+                let current_dir = m.current_dir.clone();
+
+                // 1. Audio Mixer Popover
+                if m.show_audio_popover && !watch_only {
+                    let mut close = esc_pressed;
+                    let pop_w = (ctx.screen_rect().width() - 20.0).clamp(280.0, 344.0);
+                    egui::Area::new(egui::Id::new("mirror_audio_popover"))
+                        .constrain(true)
+                        .order(egui::Order::Foreground)
+                        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 38.0))
+                        .show(ctx, |ui| {
+                            ui.set_width(pop_w);
+                            ui.set_max_width(pop_w);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            egui::Frame::none()
+                                .fill(BG_CARD)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(12.0)
+                                .inner_margin(12.0)
+                                .show(ui, |ui| {
+                                    draw_graphite_card_header(
+                                        ui,
+                                        Icon::Volume2,
+                                        ACCENT_GREEN,
+                                        "Bộ trộn Âm thanh & Mic Uplink",
+                                        &mut close,
+                                    );
+
+                                    // Media Audio
+                                    egui::Frame::none()
+                                        .fill(BG_WELL)
+                                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .rounding(9.0)
+                                        .inner_margin(9.0)
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            icons::icon_label(
+                                                ui,
+                                                Icon::Music,
+                                                ACCENT_BLUE,
+                                                egui::RichText::new("Media Audio (Nhạc / Video / Game)")
+                                                    .font(font_semibold(12.0))
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ui.add_space(5.0);
+                                            let tabs = [
+                                                (0u8, None, "Máy gốc"),
+                                                (1u8, None, "Đồng bộ 2 máy"),
+                                                (2u8, None, "Chỉ Remote"),
+                                            ];
+                                            if let Some(v) = icons::draw_segmented_bar(
+                                                ui,
+                                                self.prefs.media_audio_mode,
+                                                &tabs,
+                                                25.0,
+                                                11.0,
+                                            ) {
+                                                self.prefs.media_audio_mode = v;
+                                                audio_cfg_dirty = true;
+                                                prefs_dirty = true;
+                                            }
+                                            ui.add_space(5.0);
+                                            let mut mute_sys = !self.prefs.keep_system_audio_on_source;
+                                            if icons::icon_checkbox(
+                                                ui,
+                                                &mut mute_sys,
+                                                Icon::BellOff,
+                                                ACCENT_ORANGE,
+                                                "Tắt tiếng bàn phím/thông báo máy gốc",
+                                            ) {
+                                                self.prefs.keep_system_audio_on_source = !mute_sys;
+                                                audio_cfg_dirty = true;
+                                                prefs_dirty = true;
+                                            }
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Sync Delay:")
+                                                        .size(11.5)
+                                                        .color(TEXT_SECONDARY),
+                                                );
+                                                let resp = ui.add(
+                                                    egui::Slider::new(
+                                                        &mut self.prefs.audio_sync_delay_ms,
+                                                        0..=120,
+                                                    )
+                                                    .suffix(" ms"),
+                                                );
+                                                if resp.changed() {
+                                                    sync_delay_dirty = true;
+                                                }
+                                                if resp.drag_stopped() {
+                                                    prefs_dirty = true;
+                                                }
+                                            });
+                                        });
+
+                                    ui.add_space(6.0);
+
+                                    // Call Audio + Mic Uplink
+                                    egui::Frame::none()
+                                        .fill(BG_WELL)
+                                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .rounding(9.0)
+                                        .inner_margin(9.0)
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            icons::split_row(
+                                                ui,
+                                                20.0,
+                                                90.0,
+                                                |ui| {
+                                                    icons::icon_label(
+                                                        ui,
+                                                        Icon::Phone,
+                                                        ACCENT_GREEN,
+                                                        egui::RichText::new("Đàm thoại Audio")
+                                                            .font(font_semibold(12.0))
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                },
+                                                |ui| {
+                                                    if m.audio_status.in_call {
+                                                        icons::status_dot_label(
+                                                            ui,
+                                                            ACCENT_GREEN,
+                                                            egui::RichText::new("Đang gọi")
+                                                                .size(11.0)
+                                                                .color(ACCENT_GREEN),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                            ui.add_space(5.0);
+                                            let call_tabs = [
+                                                (0u8, None, "Máy gốc"),
+                                                (1u8, None, "Đồng bộ"),
+                                                (2u8, None, "Chỉ Remote"),
+                                            ];
+                                            if let Some(v) = icons::draw_segmented_bar(
+                                                ui,
+                                                self.prefs.call_audio_mode,
+                                                &call_tabs,
+                                                25.0,
+                                                11.0,
+                                            ) {
+                                                self.prefs.call_audio_mode = v;
+                                                audio_cfg_dirty = true;
+                                                prefs_dirty = true;
+                                            }
+                                            ui.add_space(5.0);
+                                            if icons::icon_checkbox(
+                                                ui,
+                                                &mut self.prefs.mic_uplink_enabled,
+                                                Icon::Mic,
+                                                ACCENT_BLUE,
+                                                "Gửi Mic desktop vào cuộc gọi VM",
+                                            ) {
+                                                audio_cfg_dirty = true;
+                                                mic_toggle_dirty = true;
+                                                prefs_dirty = true;
+                                            }
+                                            if icons::icon_checkbox(
+                                                ui,
+                                                &mut self.prefs.prefer_bt_hfp,
+                                                Icon::Headphones,
+                                                TEXT_SECONDARY,
+                                                "Ưu tiên Bluetooth HFP Mic",
+                                            ) {
+                                                audio_cfg_dirty = true;
+                                                prefs_dirty = true;
+                                            }
+
+                                            ui.add_space(3.0);
+                                            let st = &m.audio_status;
+                                            let mic_state_str = match st.mic_uplink_state {
+                                                MIC_STATE_BT_HFP_ACTIVE => "BT HFP đang chạy",
+                                                MIC_STATE_SW_INJ => "SW Inject (Root)",
+                                                MIC_STATE_NONROOT_USE_BT_HFP => {
+                                                    "Non-root (cần BT HFP)"
+                                                }
+                                                _ => "Chờ Mic",
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Capture: {} • Mic: {mic_state_str}",
+                                                    st.backend_label()
+                                                ))
+                                                .size(10.5)
+                                                .color(TEXT_SECONDARY),
+                                            );
+                                            if st.feedback_tripped {
+                                                ui.add_space(3.0);
+                                                icons::icon_label(
+                                                    ui,
+                                                    Icon::AlertTriangle,
+                                                    ACCENT_ORANGE,
+                                                    egui::RichText::new(
+                                                        "Phát hiện vọng/hú âm — đã bật chống lặp tự động",
+                                                    )
+                                                    .size(10.5)
+                                                    .color(ACCENT_ORANGE),
+                                                );
+                                            }
+                                        });
+                                });
+                        });
+                    if close {
+                        m.show_audio_popover = false;
+                    }
+                }
+
+                // 2. Orientation Popover
+                if m.show_orient_popover {
+                    let mut close = esc_pressed;
+                    egui::Area::new(egui::Id::new("mirror_orient_popover"))
+                        .order(egui::Order::Foreground)
+                        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 38.0))
+                        .show(ctx, |ui| {
+                            ui.set_width(310.0);
+                            egui::Frame::none()
+                                .fill(BG_CARD)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(12.0)
+                                .inner_margin(12.0)
+                                .show(ui, |ui| {
+                                    draw_graphite_card_header(
+                                        ui,
+                                        Icon::RotateCw,
+                                        ACCENT_BLUE,
+                                        "Xoay màn hình & Định hướng",
+                                        &mut close,
+                                    );
+
+                                    egui::Frame::none()
+                                        .fill(BG_WELL)
+                                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .rounding(9.0)
+                                        .inner_margin(9.0)
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            let cur_deg = match self.prefs.remote_local_rot & 3 {
+                                                1 => "90° CW",
+                                                2 => "180°",
+                                                3 => "270° (-90°)",
+                                                _ => "0° (Mặc định)",
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(format!("Xoay nhanh trên cửa sổ này: {cur_deg}"))
+                                                    .font(font_semibold(11.5))
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ui.add_space(5.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if icons::icon_small_button(ui, Icon::RotateCcw, TEXT_PRIMARY, "-90°").clicked() {
+                                                    self.prefs.orientation_mode = ORIENT_INDEPENDENT_REMOTE as u8;
+                                                    self.prefs.remote_local_rot = (self.prefs.remote_local_rot + 3) & 3;
+                                                    prefs_dirty = true;
+                                                    orient_dirty = true;
+                                                }
+                                                if icons::macos_text_button(ui, "0°", 22.0, 11.5, (self.prefs.remote_local_rot & 3) == 0, 56.0).clicked() {
+                                                    self.prefs.remote_local_rot = 0;
+                                                    prefs_dirty = true;
+                                                    orient_dirty = true;
+                                                }
+                                                if icons::icon_small_button(ui, Icon::RotateCw, TEXT_PRIMARY, "+90°").clicked() {
+                                                    self.prefs.orientation_mode = ORIENT_INDEPENDENT_REMOTE as u8;
+                                                    self.prefs.remote_local_rot = (self.prefs.remote_local_rot + 1) & 3;
+                                                    prefs_dirty = true;
+                                                    orient_dirty = true;
+                                                }
+                                            });
+                                        });
+
+                                    ui.add_space(6.0);
+                                    if !watch_only {
+                                        egui::Frame::none()
+                                            .fill(BG_WELL)
+                                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .rounding(9.0)
+                                            .inner_margin(9.0)
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                ui.label(
+                                                    egui::RichText::new("Chế độ xoay nguồn (Pixel):")
+                                                        .font(font_semibold(11.5))
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                                ui.add_space(5.0);
+                                                for (mode_i, lbl) in [
+                                                    (ORIENT_FOLLOW_SOURCE, "Theo máy gốc (Auto)"),
+                                                    (ORIENT_INDEPENDENT_REMOTE, "Độc lập trên máy này"),
+                                                    (ORIENT_FORCE_PORTRAIT, "Ép dọc (Portrait)"),
+                                                    (ORIENT_FORCE_LANDSCAPE, "Ép ngang (Landscape)"),
+                                                    (ORIENT_FORCE_REV_PORTRAIT, "Ép dọc ngược (180°)"),
+                                                    (ORIENT_FORCE_REV_LANDSCAPE, "Ép ngang ngược (270°)"),
+                                                ] {
+                                                    let sel = self.prefs.orientation_mode as i32 == mode_i;
+                                                    if icons::macos_text_button(ui, lbl, 24.0, 11.5, sel, ui.available_width()).clicked() {
+                                                        self.prefs.orientation_mode = mode_i as u8;
+                                                        prefs_dirty = true;
+                                                        orient_dirty = true;
+                                                    }
+                                                }
+                                                ui.add_space(5.0);
+                                                if icons::macos_checkbox(
+                                                    ui,
+                                                    &mut self.prefs.force_ignore_app_orient,
+                                                    "Ép bỏ qua xoay tự động của App",
+                                                ) {
+                                                    prefs_dirty = true;
+                                                    orient_dirty = true;
+                                                }
+                                            });
+                                    }
+                                });
+                        });
+                    if close {
+                        m.show_orient_popover = false;
+                    }
+                }
+
+                // 3. Settings Popover (works in BOTH Normal & Watch-only modes)
+                if m.show_settings_popover {
+                    let mut close = esc_pressed;
+                    let pop_w = (ctx.screen_rect().width() - 20.0).clamp(280.0, 356.0);
+                    egui::Area::new(egui::Id::new("mirror_settings_popover"))
+                        .constrain(true)
+                        .order(egui::Order::Foreground)
+                        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 38.0))
+                        .show(ctx, |ui| {
+                            ui.set_width(pop_w);
+                            ui.set_max_width(pop_w);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            egui::Frame::none()
+                                .fill(BG_CARD)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(12.0)
+                                .inner_margin(12.0)
+                                .show(ui, |ui| {
+                                    ui.set_max_width(pop_w - 24.0);
+                                    draw_graphite_card_header(
+                                        ui,
+                                        Icon::Settings,
+                                        ACCENT_BLUE,
+                                        "Cài đặt, Chất lượng & Sức khỏe",
+                                        &mut close,
+                                    );
+
+                                    let max_sh = (ctx.screen_rect().height() - 120.0).clamp(260.0, 520.0);
+                                    egui::ScrollArea::vertical().max_height(max_sh).show(ui, |ui| {
+                                        ui.set_max_width(pop_w - 28.0);
+                                        ui.spacing_mut().item_spacing.y = 6.0;
+
+                                        // Telemetry + Aeron v5.0 Card
+                                        egui::Frame::none()
+                                            .fill(BG_WELL)
+                                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .rounding(9.0)
+                                            .inner_margin(9.0)
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                icons::icon_label(
+                                                    ui,
+                                                    Icon::Activity,
+                                                    ACCENT_GREEN,
+                                                    egui::RichText::new(format!(
+                                                        "{}×{} • {}",
+                                                        m.video_w,
+                                                        m.video_h,
+                                                        m.decoder.backend_label(),
+                                                    ))
+                                                    .font(font_mono(11.0))
+                                                    .color(TEXT_PRIMARY),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&self.active_gpu_label)
+                                                            .size(10.5)
+                                                            .color(TEXT_SECONDARY),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                let abr_mbps = if m.transport_stats.applied_bitrate_kbps > 0 {
+                                                    m.transport_stats.applied_bitrate_kbps as f32 / 1000.0
+                                                } else {
+                                                    self.prefs.bitrate_bps as f32 / 1_000_000.0
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(format!(
+                                                            "ABR: {abr_mbps:.2} Mbps • FEC: {} • Pacing: {} µs",
+                                                            m.transport_stats.fec_label(),
+                                                            m.transport_stats.pacing_us_per_pkt
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(TEXT_SECONDARY),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(format!(
+                                                            "NAK gửi: {} • NAK cứu: {} (Retx: {}) • Jitter: {:.1} ms • RTT: {} ms",
+                                                            m.telemetry.nack_sent,
+                                                            m.telemetry.nack_recovered,
+                                                            m.transport_stats.nack_retransmits_total,
+                                                            m.telemetry.jitter_ms,
+                                                            m.rtt_ms
+                                                        ))
+                                                        .size(10.5)
+                                                        .color(ACCENT_GREEN),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+
+                                        // Device Health Card
+                                        if let Some(dh) = m.device_health {
+                                            egui::Frame::none()
+                                                .fill(BG_WELL)
+                                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                                .rounding(9.0)
+                                                .inner_margin(9.0)
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    let chg = if dh.charging { " (Đang sạc)" } else { "" };
+                                                    icons::icon_label(
+                                                        ui,
+                                                        if dh.charging { Icon::BatteryCharging } else { Icon::Battery },
+                                                        if dh.battery_pct <= 15 { ACCENT_RED } else { ACCENT_GREEN },
+                                                        egui::RichText::new(format!(
+                                                            "Pin {}%{chg} • Nhiệt {:.1}°C • RAM trống {} MB",
+                                                            dh.battery_pct,
+                                                            dh.temp_celsius(),
+                                                            dh.free_ram_mb
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(TEXT_PRIMARY),
+                                                    );
+                                                    icons::icon_label(
+                                                        ui,
+                                                        Icon::Signal,
+                                                        ACCENT_BLUE,
+                                                        egui::RichText::new(format!(
+                                                            "Wi-Fi {} dBm ({}/4) • Android SDK {}",
+                                                            dh.wifi_rssi,
+                                                            dh.wifi_signal_level,
+                                                            dh.android_sdk
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(TEXT_SECONDARY),
+                                                    );
+                                                });
+                                        }
+
+                                        // Bitrate & Display Presets
+                                        if !watch_only {
+                                            egui::Frame::none()
+                                                .fill(BG_WELL)
+                                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                                .rounding(9.0)
+                                                .inner_margin(9.0)
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    ui.label(
+                                                        egui::RichText::new("Bitrate (áp dụng nhanh):")
+                                                            .font(font_semibold(11.5))
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        for (bps, lbl) in [
+                                                            (6_000_000, "6M"),
+                                                            (12_000_000, "12M"),
+                                                            (16_000_000, "16M"),
+                                                            (24_000_000, "24M"),
+                                                            (28_000_000, "28M"),
+                                                        ] {
+                                                            if draw_compact_pill(ui, self.prefs.bitrate_bps == bps, lbl) {
+                                                                self.prefs.bitrate_bps = bps;
+                                                                prefs_dirty = true;
+                                                            }
+                                                        }
+                                                    });
+                                                    ui.add_space(4.0);
+                                                    if icons::macos_checkbox(
+                                                        ui,
+                                                        &mut self.prefs.fit_vm_display,
+                                                        "Khớp độ phân giải VM theo cửa sổ này",
+                                                    ) {
+                                                        prefs_dirty = true;
+                                                        if !self.prefs.fit_vm_display {
+                                                            m.last_sent_vm_dims = (0, 0);
+                                                            reset_vm_dims_ctrl = true;
+                                                        }
+                                                    }
+                                                    if icons::macos_checkbox(
+                                                        ui,
+                                                        &mut self.prefs.adaptive_bitrate,
+                                                        "Aeron ABR/FEC tự động theo Wi-Fi",
+                                                    ) {
+                                                        m.abr_enabled_atomic.store(self.prefs.adaptive_bitrate, Ordering::Relaxed);
+                                                        prefs_dirty = true;
+                                                        abr_dirty = true;
+                                                    }
+                                                    if icons::macos_checkbox(
+                                                        ui,
+                                                        &mut m.pixel_screen_on,
+                                                        "Bật màn hình vật lý trên Pixel",
+                                                    ) {
+                                                        if let Some(cc) = &m.ctrl {
+                                                            cc.send_screen_power(m.pixel_screen_on);
+                                                        }
+                                                    }
+                                                });
+
+                                            if m.mode == ConnectionMode::WifiSmooth {
+                                                let next_mcast = !m.multicast_active_local;
+                                                let mcast_lbl = if m.multicast_active_local {
+                                                    "Tắt phát Multicast 1→N"
+                                                } else {
+                                                    "Bật phát Multicast 1→N"
+                                                };
+                                                if icons::icon_text_button(
+                                                    ui,
+                                                    Icon::Radio,
+                                                    if m.multicast_active_local {
+                                                        egui::Color32::WHITE
+                                                    } else {
+                                                        ACCENT_GREEN
+                                                    },
+                                                    mcast_lbl,
+                                                    26.0,
+                                                    11.5,
+                                                    if m.multicast_active_local {
+                                                        Some(ACCENT_GREEN)
+                                                    } else {
+                                                        None
+                                                    },
+                                                    None,
+                                                )
+                                                .clicked()
+                                                {
+                                                    action_toggle_mcast = Some(next_mcast);
+                                                }
+                                            }
+
+                                            // Quick Actions & Continuity Card
+                                            egui::Frame::none()
+                                                .fill(BG_WELL)
+                                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                                .rounding(9.0)
+                                                .inner_margin(9.0)
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    ui.label(
+                                                        egui::RichText::new("Tệp, Ứng dụng & Tiện ích nhanh:")
+                                                            .font(font_semibold(11.5))
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                                                        if icons::icon_small_button(ui, Icon::FolderOpen, ACCENT_BLUE, "Tệp & App VM")
+                                                            .clicked()
+                                                        {
+                                                            m.show_files_modal = true;
+                                                            m.files_tab_apps = false;
+                                                            m.show_settings_popover = false;
+                                                            action_reload_dir = Some(current_dir.clone());
+                                                            action_load_apps = true;
+                                                        }
+                                                        if icons::icon_small_button(ui, Icon::Camera, ACCENT_GREEN, "Chụp ảnh VM")
+                                                            .clicked()
+                                                        {
+                                                            action_screenshot = true;
+                                                        }
+                                                        if icons::icon_small_button(ui, Icon::Image, TEXT_PRIMARY, "Gửi Ảnh Clip")
+                                                            .clicked()
+                                                        {
+                                                            action_send_clip_img = true;
+                                                        }
+                                                        if icons::icon_small_button(ui, Icon::Upload, TEXT_PRIMARY, "Đẩy tệp / APK")
+                                                            .clicked()
+                                                        {
+                                                            action_push_pick = true;
+                                                        }
+                                                    });
+                                                    ui.add_space(5.0);
+                                                    ui.horizontal(|ui| {
+                                                        let resp = ui.add(
+                                                            egui::TextEdit::singleline(&mut m.quick_text_draft)
+                                                                .hint_text("Gõ tiếng Việt / Unicode...")
+                                                                .desired_width((pop_w - 118.0).max(120.0)),
+                                                        );
+                                                        let enter = resp.lost_focus()
+                                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                                        if (icons::macos_text_button(ui, "Gửi", 22.0, 11.0, true, 52.0).clicked() || enter)
+                                                            && !m.quick_text_draft.trim().is_empty()
+                                                        {
+                                                            if let Some(cc) = &m.ctrl {
+                                                                cc.send_commit_text(&m.quick_text_draft);
+                                                            }
+                                                            m.quick_text_draft.clear();
+                                                        }
+                                                    });
+                                                });
+                                        }
+
+                                        if icons::icon_text_button(
+                                            ui,
+                                            Icon::LogOut,
+                                            egui::Color32::WHITE,
+                                            "Đóng phiên (Về Dashboard)",
+                                            26.0,
+                                            11.5,
+                                            Some(egui::Color32::from_rgb(138, 42, 42)),
+                                            Some(egui::Color32::WHITE),
+                                        )
+                                        .clicked()
+                                        {
+                                            exit_mirror = true;
+                                        }
+                                    });
+                                });
+                        });
+                    if close {
+                        m.show_settings_popover = false;
+                    }
+                }
+
+                // 4. VM File Explorer & App Manager Sheet
+                if m.show_files_modal && !watch_only {
+                    let mut close = esc_pressed;
+                    let sheet_w = (ctx.screen_rect().width() - 24.0).clamp(300.0, 456.0);
+                    egui::Area::new(egui::Id::new("vm_files_apps_sheet"))
+                        .constrain(true)
+                        .order(egui::Order::Foreground)
+                        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 8.0))
+                        .show(ctx, |ui| {
+                            ui.set_width(sheet_w);
+                            ui.set_max_width(sheet_w);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            egui::Frame::none()
+                                .fill(BG_CARD)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(14.0)
+                                .inner_margin(14.0)
+                                .show(ui, |ui| {
+                                    draw_graphite_card_header(
+                                        ui,
+                                        Icon::FolderOpen,
+                                        ACCENT_BLUE,
+                                        "Quản lý Tệp & Ứng dụng VM",
+                                        &mut close,
+                                    );
+
+                                    let tabs = [
+                                        (false, Some(Icon::Folder), "Tệp trên VM"),
+                                        (true, Some(Icon::Package), "Ứng dụng VM"),
+                                    ];
+                                    if let Some(tab) = icons::draw_segmented_bar(
+                                        ui,
+                                        m.files_tab_apps,
+                                        &tabs,
+                                        26.0,
+                                        11.5,
+                                    ) {
+                                        m.files_tab_apps = tab;
+                                        if tab && m.vm_apps.is_empty() {
+                                            action_load_apps = true;
+                                        } else if !tab && m.remote_files.is_empty() {
+                                            action_reload_dir = Some(m.current_dir.clone());
+                                        }
+                                    }
+
+                                    ui.add_space(6.0);
+                                    if !m.files_tab_apps {
+                                        // Files Tab
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                            for dir in [
+                                                "/sdcard/Download",
+                                                "/sdcard/DCIM/Camera",
+                                                "/sdcard/Pictures",
+                                                "/sdcard/Documents",
+                                                "/sdcard",
+                                            ] {
+                                                let lbl = if dir == "/sdcard" {
+                                                    "sdcard"
+                                                } else {
+                                                    dir.rsplit('/').next().unwrap_or(dir)
+                                                };
+                                                if draw_selectable_chip(ui, m.current_dir == dir, lbl) {
+                                                    action_reload_dir = Some(dir.to_string());
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        icons::split_row(
+                                            ui,
+                                            24.0,
+                                            212.0,
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&m.current_dir)
+                                                            .font(font_mono(11.0))
+                                                            .color(ACCENT_BLUE),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                if icons::icon_small_button(ui, Icon::ArrowUp, TEXT_PRIMARY, "Lên")
+                                                    .clicked()
+                                                {
+                                                    let trimmed = m.current_dir.trim_end_matches('/');
+                                                    let parent = match trimmed.rsplit_once('/') {
+                                                        Some(("", _)) | None => "/sdcard",
+                                                        Some((p, _)) if p.is_empty() => "/sdcard",
+                                                        Some((p, _)) => p,
+                                                    };
+                                                    action_reload_dir = Some(parent.to_string());
+                                                }
+                                                if icons::icon_small_button(ui, Icon::Upload, ACCENT_GREEN, "Đẩy tệp")
+                                                    .clicked()
+                                                {
+                                                    action_push_pick = true;
+                                                }
+                                                if icons::icon_only_button(
+                                                    ui,
+                                                    Icon::FolderOpen,
+                                                    TEXT_PRIMARY,
+                                                    22.0,
+                                                    false,
+                                                    "Mở Downloads/OmniDrop",
+                                                )
+                                                .clicked()
+                                                {
+                                                    let dl = ContinuityPeer::default_download_dir();
+                                                    let _ = std::fs::create_dir_all(&dl);
+                                                    notifications::open_file(&dl);
+                                                }
+                                                if icons::icon_only_button(
+                                                    ui,
+                                                    Icon::RefreshCw,
+                                                    TEXT_PRIMARY,
+                                                    22.0,
+                                                    false,
+                                                    "Làm mới",
+                                                )
+                                                .clicked()
+                                                {
+                                                    action_reload_dir = Some(m.current_dir.clone());
+                                                }
+                                            },
+                                        );
+                                        ui.add_space(4.0);
+                                        egui::Frame::none()
+                                            .fill(BG_WELL)
+                                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .rounding(9.0)
+                                            .inner_margin(8.0)
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                egui::ScrollArea::vertical()
+                                                    .max_height(310.0)
+                                                    .auto_shrink([false, false])
+                                                    .show(ui, |ui| {
+                                                        if m.remote_files.is_empty() {
+                                                            ui.label(
+                                                                egui::RichText::new("Thư mục trống hoặc bấm Làm mới.")
+                                                                    .size(11.5)
+                                                                    .color(TEXT_SECONDARY),
+                                                            );
+                                                        } else {
+                                                            let mut sorted = m.remote_files.clone();
+                                                            sorted.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+                                                            for f in &sorted {
+                                                                icons::split_row(
+                                                                    ui,
+                                                                    22.0,
+                                                                    92.0,
+                                                                    |ui| {
+                                                                        if f.is_dir {
+                                                                            if icons::icon_small_button(ui, Icon::Folder, ACCENT_ORANGE, &f.name)
+                                                                                .clicked()
+                                                                            {
+                                                                                let next = if m.current_dir.ends_with('/') {
+                                                                                    format!("{}{}", m.current_dir, f.name)
+                                                                                } else {
+                                                                                    format!("{}/{}", m.current_dir, f.name)
+                                                                                };
+                                                                                action_reload_dir = Some(next);
+                                                                            }
+                                                                        } else {
+                                                                            icons::icon_label(
+                                                                                ui,
+                                                                                Icon::File,
+                                                                                TEXT_SECONDARY,
+                                                                                egui::RichText::new(&f.name)
+                                                                                    .size(11.5)
+                                                                                    .color(TEXT_PRIMARY),
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                    |ui| {
+                                                                        if !f.is_dir {
+                                                                            let kb = (f.size / 1024).max(1);
+                                                                            ui.label(
+                                                                                egui::RichText::new(format!("{kb} KB"))
+                                                                                    .size(10.5)
+                                                                                    .color(TEXT_TERTIARY),
+                                                                            );
+                                                                            if icons::icon_only_button(
+                                                                                ui,
+                                                                                Icon::Download,
+                                                                                ACCENT_BLUE,
+                                                                                20.0,
+                                                                                false,
+                                                                                "Tải về Downloads/OmniDrop",
+                                                                            )
+                                                                            .clicked()
+                                                                            {
+                                                                                let full = if m.current_dir.ends_with('/') {
+                                                                                    format!("{}{}", m.current_dir, f.name)
+                                                                                } else {
+                                                                                    format!("{}/{}", m.current_dir, f.name)
+                                                                                };
+                                                                                action_pull_file = Some((full, f.name.clone()));
+                                                                            }
+                                                                        }
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                            });
+                                    } else {
+                                        // Apps Tab
+                                        icons::split_row(
+                                            ui,
+                                            24.0,
+                                            118.0,
+                                            |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut m.app_search)
+                                                        .hint_text("Tìm package ứng dụng...")
+                                                        .desired_width(ui.available_width() - 6.0),
+                                                );
+                                            },
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                if icons::icon_small_button(ui, Icon::Upload, ACCENT_GREEN, "Cài APK")
+                                                    .clicked()
+                                                {
+                                                    action_push_pick = true;
+                                                }
+                                                if icons::icon_only_button(ui, Icon::RefreshCw, TEXT_PRIMARY, 22.0, false, "Tải lại")
+                                                    .clicked()
+                                                {
+                                                    action_load_apps = true;
+                                                }
+                                            },
+                                        );
+                                        ui.add_space(4.0);
+                                        egui::Frame::none()
+                                            .fill(BG_WELL)
+                                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .rounding(9.0)
+                                            .inner_margin(8.0)
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                egui::ScrollArea::vertical()
+                                                    .max_height(310.0)
+                                                    .auto_shrink([false, false])
+                                                    .show(ui, |ui| {
+                                                        let q = m.app_search.trim().to_ascii_lowercase();
+                                                        let filtered: Vec<String> = m
+                                                            .vm_apps
+                                                            .iter()
+                                                            .filter(|p| q.is_empty() || p.to_ascii_lowercase().contains(&q))
+                                                            .cloned()
+                                                            .collect();
+                                                        if filtered.is_empty() {
+                                                            ui.label(
+                                                                egui::RichText::new("Chưa có dữ liệu ứng dụng — bấm Tải lại.")
+                                                                    .size(11.5)
+                                                                    .color(TEXT_SECONDARY),
+                                                            );
+                                                        } else {
+                                                            for pkg in filtered {
+                                                                let confirming = m.pending_uninstall_pkg.as_deref() == Some(pkg.as_str());
+                                                                icons::split_row(
+                                                                    ui,
+                                                                    24.0,
+                                                                    if confirming { 140.0 } else { 88.0 },
+                                                                    |ui| {
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(&pkg)
+                                                                                    .font(font_mono(11.0))
+                                                                                    .color(TEXT_PRIMARY),
+                                                                            )
+                                                                            .truncate(),
+                                                                        );
+                                                                    },
+                                                                    |ui| {
+                                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                                        if confirming {
+                                                                            if icons::macos_text_button(ui, "Xác nhận gỡ", 21.0, 10.5, true, 78.0)
+                                                                                .clicked()
+                                                                            {
+                                                                                action_uninstall_pkg = Some(pkg.clone());
+                                                                                m.pending_uninstall_pkg = None;
+                                                                            }
+                                                                            if icons::macos_text_button(ui, "Hủy", 21.0, 10.5, false, 44.0)
+                                                                                .clicked()
+                                                                            {
+                                                                                m.pending_uninstall_pkg = None;
+                                                                            }
+                                                                        } else {
+                                                                            if icons::icon_only_button(ui, Icon::Play, ACCENT_GREEN, 21.0, false, "Mở App")
+                                                                                .clicked()
+                                                                            {
+                                                                                action_launch_pkg = Some(pkg.clone());
+                                                                            }
+                                                                            if icons::icon_only_button(ui, Icon::Power, ACCENT_ORANGE, 21.0, false, "Force Stop")
+                                                                                .clicked()
+                                                                            {
+                                                                                action_stop_pkg = Some(pkg.clone());
+                                                                            }
+                                                                            if icons::icon_only_button(ui, Icon::Trash2, ACCENT_RED, 21.0, false, "Gỡ cài đặt")
+                                                                                .clicked()
+                                                                            {
+                                                                                m.pending_uninstall_pkg = Some(pkg.clone());
+                                                                            }
+                                                                        }
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                            });
+                                    }
+                                });
+                        });
+                    if close {
+                        m.show_files_modal = false;
+                        m.pending_uninstall_pkg = None;
+                    }
+                }
+
+                // Clear local borrow before post-UI async work
+                let _ = adb_opt;
+            }
+
+            if prefs_dirty {
+                self.store.save_prefs(&self.prefs);
+            }
+            if reset_vm_dims_ctrl {
+                if let Some(m) = &self.active {
+                    if let Some(cc) = &m.ctrl {
+                        cc.send_reset_vm_display();
+                    }
+                }
+            }
+            if audio_cfg_dirty {
+                self.sync_audio_config();
+            } else if sync_delay_dirty {
+                if let Some(m) = &self.active {
+                    if let Some(cc) = &m.ctrl {
+                        cc.send_audio_sync_offset(self.prefs.audio_sync_delay_ms);
+                    }
+                }
+            }
+            if mic_toggle_dirty {
+                self.sync_mic_capture();
+            }
+            if orient_dirty {
+                if let Some(m) = &self.active {
+                    if let Some(cc) = &m.ctrl {
+                        cc.send_orientation(
+                            self.prefs.orientation_mode as i32,
+                            self.prefs.force_ignore_app_orient,
+                        );
+                    }
+                }
+            }
+            if abr_dirty {
+                if let Some(m) = &self.active {
+                    if let Some(cc) = &m.ctrl {
+                        cc.send_receiver_status(
+                            m.telemetry.loss_permille,
+                            m.telemetry.fec_permille,
+                            m.telemetry.jitter_ms.round().clamp(0.0, 65535.0) as u16,
+                            m.rtt_ms,
+                            0,
+                            self.prefs.adaptive_bitrate,
+                        );
+                    }
+                }
+            }
+            if let Some(enable) = action_toggle_mcast {
+                self.toggle_session_multicast(enable);
+            }
+
+            let adb_handle = self.active.as_ref().and_then(|m| m.adb.clone());
+            let dir_now = self
+                .active
+                .as_ref()
+                .map(|m| m.current_dir.clone())
+                .unwrap_or_else(|| "/sdcard/Download".to_string());
+            if action_push_pick {
+                if let (Some(adb), Some(path)) = (adb_handle.clone(), rfd::FileDialog::new().pick_file()) {
+                    self.push_or_install_path_async(adb, path, dir_now);
+                }
+            }
+            if action_screenshot {
+                if let Some(adb) = adb_handle.clone() {
+                    self.capture_screenshot_async(adb);
+                }
+            }
+            if action_load_apps {
+                if let Some(adb) = adb_handle.clone() {
+                    self.load_apps_async(adb);
+                }
+            }
+            if let Some(dir) = action_reload_dir {
+                if let Some(adb) = adb_handle.clone() {
+                    self.fetch_dir_async(adb, dir);
+                }
+            }
+            if let Some((rp, name)) = action_pull_file {
+                if let Some(adb) = adb_handle.clone() {
+                    self.pull_file_async(adb, rp, name);
+                }
+            }
+            if let Some(pkg) = action_launch_pkg {
+                if let Some(adb) = adb_handle.clone() {
+                    std::thread::spawn(move || {
+                        let _ = adb.exec_shell(
+                            &format!("monkey -p '{pkg}' -c android.intent.category.LAUNCHER 1"),
+                            Duration::from_secs(4),
+                        );
+                    });
+                }
+            }
+            if let Some(pkg) = action_stop_pkg {
+                if let Some(adb) = adb_handle.clone() {
+                    std::thread::spawn(move || {
+                        let _ = adb.exec_shell(&format!("am force-stop '{pkg}'"), Duration::from_secs(4));
+                    });
+                }
+            }
+            if let Some(pkg) = action_uninstall_pkg {
+                if let Some(adb) = adb_handle {
+                    let ev = Arc::clone(&self.events);
+                    let ctx_c = ctx.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(out) = adb.exec_shell(&format!("pm uninstall '{pkg}'"), Duration::from_secs(15)) {
+                            ev.lock()
+                                .unwrap()
+                                .push_back(UiEvent::Status(format!("Gỡ {pkg}: {}", out.trim())));
+                            if let Ok(raw) = adb.exec_shell("pm list packages -3", Duration::from_secs(5)) {
+                                let mut pkgs: Vec<String> = raw
+                                    .lines()
+                                    .filter_map(|l| l.trim().strip_prefix("package:").map(|s| s.trim().to_string()))
+                                    .collect();
+                                pkgs.sort();
+                                ev.lock().unwrap().push_back(UiEvent::VmApps(pkgs));
+                            }
+                            ctx_c.request_repaint();
+                        }
+                    });
+                }
+            }
+            if action_send_clip_img {
+                self.send_clipboard_image_now(None);
+            }
+            if exit_mirror {
+                self.handle_exit_mirror(ctx);
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // B. QR Pairing Sheet (260x260 white QR card + Live Poll + Manual 6-digit switch)
+        // -------------------------------------------------------------------
+        if self.show_qr_modal {
+            let mut close = esc_pressed;
+            let mut regen = false;
+            let mut open_manual = false;
+            egui::Area::new(egui::Id::new("qr_pairing_sheet"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(370.0);
+                    egui::Frame::none()
+                        .fill(BG_CARD)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(14.0)
+                        .inner_margin(16.0)
+                        .show(ui, |ui| {
+                            draw_graphite_card_header(
+                                ui,
+                                Icon::QrCode,
+                                ACCENT_BLUE,
+                                "Ghép nối Wireless Debugging QR",
+                                &mut close,
+                            );
+
+                            ui.label(
+                                egui::RichText::new(
+                                    "Trên điện thoại: Tùy chọn nhà phát triển -> Gỡ lỗi qua Wi-Fi -> Ghép nối thiết bị bằng mã QR.",
+                                )
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                            );
+                            ui.add_space(10.0);
+
+                            ui.vertical_centered(|ui| {
+                                let n = self.qr_matrix.len();
+                                let size = 260.0_f32;
+                                let (rect, _) =
+                                    ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+                                let painter = ui.painter();
+                                painter.rect_filled(rect, 10.0, egui::Color32::WHITE);
+                                if n > 0 {
+                                    let pad = 14.0_f32;
+                                    let cell = (size - pad * 2.0) / (n as f32);
+                                    for (r, row) in self.qr_matrix.iter().enumerate() {
+                                        for (c, &dark) in row.iter().enumerate() {
+                                            if dark {
+                                                let min = egui::pos2(
+                                                    rect.min.x + pad + c as f32 * cell,
+                                                    rect.min.y + pad + r as f32 * cell,
+                                                );
+                                                painter.rect_filled(
+                                                    egui::Rect::from_min_size(
+                                                        min,
+                                                        egui::vec2(cell + 0.3, cell + 0.3),
+                                                    ),
+                                                    0.0,
+                                                    egui::Color32::BLACK,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+
+                            ui.add_space(10.0);
+                            egui::Frame::none()
+                                .fill(BG_WELL)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(8.0)
+                                .inner_margin(8.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        if self.qr_busy {
+                                            ui.add(egui::Spinner::new().size(14.0).color(ACCENT_BLUE));
+                                        } else if self.qr_paired_ok {
+                                            icons::allocate_icon(ui, Icon::Check, 14.0, ACCENT_GREEN);
+                                        } else {
+                                            icons::allocate_icon(ui, Icon::Wifi, 14.0, TEXT_SECONDARY);
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(&self.qr_status)
+                                                .size(11.5)
+                                                .color(if self.qr_paired_ok { ACCENT_GREEN } else { TEXT_PRIMARY }),
+                                        );
+                                    });
+                                });
+
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if icons::icon_small_button(ui, Icon::RefreshCw, TEXT_PRIMARY, "Tạo mã mới").clicked() {
+                                    regen = true;
+                                }
+                                if icons::icon_small_button(ui, Icon::Key, ACCENT_BLUE, "Nhập mã 6 số").clicked() {
+                                    open_manual = true;
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if icons::macos_text_button(ui, "Đóng", 24.0, 11.5, false, 64.0).clicked() {
+                                        close = true;
+                                    }
+                                });
+                            });
+                        });
+                });
+            if regen {
+                self.start_qr_pairing_session();
+            }
+            if open_manual {
+                self.show_manual_code_modal = true;
+            }
+            if close {
+                self.show_qr_modal = false;
+                self.qr_poll_active.store(false, Ordering::SeqCst);
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // C. Manual 6-Digit Pairing Sheet
+        // -------------------------------------------------------------------
+        if self.show_manual_code_modal {
+            let mut close = esc_pressed;
+            let mut submit = false;
+            egui::Area::new(egui::Id::new("manual_pair_code_sheet"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(340.0);
+                    egui::Frame::none()
+                        .fill(BG_CARD)
+                        .stroke(egui::Stroke::new(1.0_f32, ACCENT_BLUE))
+                        .rounding(14.0)
+                        .inner_margin(16.0)
+                        .show(ui, |ui| {
+                            draw_graphite_card_header(
+                                ui,
+                                Icon::Key,
+                                ACCENT_BLUE,
+                                "Ghép nối bằng mã 6 chữ số",
+                                &mut close,
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Chọn 'Ghép nối thiết bị bằng mã ghép nối' trên điện thoại rồi nhập mã 6 số (kèm IP:Cổng nếu mDNS chưa hiện):",
+                                )
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new("Mã 6 chữ số:").size(11.5).color(TEXT_PRIMARY));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.manual_pair_code)
+                                    .hint_text("VD: 482910")
+                                    .desired_width(ui.available_width()),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("IP hoặc IP:Cổng (tuỳ chọn):").size(11.5).color(TEXT_PRIMARY));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.manual_peer_ip)
+                                    .hint_text("VD: 192.168.1.50:37123")
+                                    .desired_width(ui.available_width()),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if icons::macos_text_button(ui, "Ghép nối ngay", 26.0, 12.0, true, 120.0).clicked() {
+                                    submit = true;
+                                }
+                                if icons::macos_text_button(ui, "Hủy", 26.0, 12.0, false, 70.0).clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                });
+            if submit {
+                self.submit_manual_pair_code();
+            }
+            if close {
+                self.show_manual_code_modal = false;
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // D. 4-Tab OEM Guide Sheet (matching Swift OEMGuidePopoverController)
+        // -------------------------------------------------------------------
+        if self.show_oem_guide {
+            let mut close = esc_pressed;
+            egui::Area::new(egui::Id::new("oem_guide_sheet"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(500.0);
+                    egui::Frame::none()
+                        .fill(BG_CARD)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(14.0)
+                        .inner_margin(16.0)
+                        .show(ui, |ui| {
+                            draw_graphite_card_header(
+                                ui,
+                                Icon::BookOpen,
+                                ACCENT_BLUE,
+                                "Hướng dẫn nhanh OEM (Android 10–16)",
+                                &mut close,
+                            );
+
+                            let tabs = [
+                                (0usize, None, "Xiaomi"),
+                                (1usize, None, "Oppo / OnePlus"),
+                                (2usize, None, "Samsung"),
+                                (3usize, None, "Android 14–16"),
+                            ];
+                            if let Some(t) = icons::draw_segmented_bar(ui, self.oem_tab, &tabs, 26.0, 11.5) {
+                                self.oem_tab = t;
+                            }
+                            ui.add_space(8.0);
+                            egui::Frame::none()
+                                .fill(BG_WELL)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(9.0)
+                                .inner_margin(12.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    let (title, body) = match self.oem_tab {
+                                        0 => (
+                                            "Xiaomi / Redmi / POCO (MIUI / HyperOS)",
+                                            "1. Bật 'USB debugging (Security settings)' để cho phép cảm ứng & bàn phím từ xa.\n\
+                                             2. Nếu bị chặn cài APK hoặc tạo màn hình ảo, bật 'Install via USB' / tắt 'MIUI Optimization' (nếu có).\n\
+                                             3. Cài đặt ứng dụng -> Omni Agent -> Bật Tự khởi chạy (Autostart) + Tiết kiệm pin: 'Không hạn chế' và khóa app trong Đa nhiệm.",
+                                        ),
+                                        1 => (
+                                            "Oppo / Realme / OnePlus (ColorOS / OxygenOS)",
+                                            "1. Vào Tùy chọn nhà phát triển -> cuối danh sách bật 'Disable Permission Monitoring'.\n\
+                                             2. Bật Autostart & Cho phép chạy nền / gỡ tối ưu pin cho Omni Agent để giữ Continuity :5567, OTP & OmniDrop ổn định.",
+                                        ),
+                                        2 => (
+                                            "Samsung (One UI)",
+                                            "1. Cấp quyền Notification Access cho Omni Agent; vào Pin -> Ứng dụng không ngủ để giữ kết nối PXDR :5567.\n\
+                                             2. Nếu dùng Mock GPS / chia sẻ vị trí, chọn Omni Agent trong 'Select mock location app'.",
+                                        ),
+                                        _ => (
+                                            "Android 14 / 15 / 16 (Pixel & AOSP)",
+                                            "1. Với APK cài ngoài: App Info -> nút ⋮ góc trên -> 'Allow restricted settings' trước khi bật Accessibility & Notification Listener.\n\
+                                             2. Cấp quyền POST_NOTIFICATIONS và Wi-Fi LAN; bấm 'Quét QR' trên Omni-Cute để ghép nối không cần cáp.",
+                                        ),
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(title)
+                                            .font(font_semibold(13.0))
+                                            .color(ACCENT_BLUE),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(body)
+                                            .size(12.0)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                });
+                            ui.add_space(8.0);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if icons::macos_text_button(ui, "Đóng", 24.0, 11.5, false, 70.0).clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                });
+            if close {
+                self.show_oem_guide = false;
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // E. Add IP / Continuity Peer Unified Sheet
+        // -------------------------------------------------------------------
+        if self.show_peer_ip_modal || self.show_add_dialog {
+            let mut close = esc_pressed;
+            let mut connect_now = false;
+            egui::Area::new(egui::Id::new("add_ip_unified_sheet"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(370.0);
+                    egui::Frame::none()
+                        .fill(BG_CARD)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(14.0)
+                        .inner_margin(16.0)
+                        .show(ui, |ui| {
+                            draw_graphite_card_header(
+                                ui,
+                                Icon::Plus,
+                                ACCENT_BLUE,
+                                "Thêm IP LAN (ADB Wi-Fi & Continuity)",
+                                &mut close,
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Nhập địa chỉ IP LAN (ví dụ 192.168.1.50 hoặc IP:cổng) để kết nối cả Continuity :5567 lẫn ADB :5555:",
+                                )
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new("IP hoặc IP:Cổng:").size(11.5).color(TEXT_PRIMARY));
+                            let ip_buf = if self.show_add_dialog {
+                                &mut self.add_ip
+                            } else {
+                                &mut self.manual_peer_ip
+                            };
+                            let ip_resp = ui.add(
+                                egui::TextEdit::singleline(ip_buf)
+                                    .hint_text("192.168.1.50:5555")
+                                    .desired_width(ui.available_width()),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("Tên gợi ý (tuỳ chọn):").size(11.5).color(TEXT_PRIMARY));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.add_name)
+                                    .hint_text("Pixel 3 XL")
+                                    .desired_width(ui.available_width()),
+                            );
+                            if ip_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                connect_now = true;
+                            }
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if icons::macos_text_button(ui, "Dò & Lưu", 26.0, 12.0, true, 96.0).clicked() {
+                                    connect_now = true;
+                                }
+                                if icons::macos_text_button(ui, "Hủy", 26.0, 12.0, false, 68.0).clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                });
+            if connect_now {
+                let raw = if self.show_add_dialog {
+                    self.add_ip.trim().to_string()
+                } else {
+                    self.manual_peer_ip.trim().to_string()
+                };
+                let def_port = self.add_port.trim().parse::<u16>().unwrap_or(5555);
+                let (ip, port) = split_host_port(&raw, def_port);
+                let name_hint = self.add_name.trim().to_string();
+                if !ip.is_empty() {
+                    if let Some(cp) = &self.continuity {
+                        cp.add_hint_ip(&ip);
+                        cp.add_manual_peer(
+                            format!("manual_{ip}"),
+                            if name_hint.is_empty() { ip.clone() } else { name_hint.clone() },
+                            "lan".into(),
+                            ip.clone(),
+                            CONTINUITY_DEFAULT_PORT,
+                        );
+                        cp.announce_now();
+                    }
+                    let ev = Arc::clone(&self.events);
+                    let ctx_c = ctx.clone();
+                    let ip_c = ip.clone();
+                    std::thread::spawn(move || {
+                        let st = DeviceStore::open_default();
+                        match connect_wifi_preferred(&ip_c, port, Duration::from_secs(4), None) {
+                            Ok(adb) => {
+                                let props = adb
+                                    .exec_shell(
+                                        "getprop ro.product.model; echo '|'; getprop ro.build.version.release; echo '|'; getprop ro.serialno",
+                                        Duration::from_secs(3),
+                                    )
+                                    .unwrap_or_default();
+                                let parts: Vec<&str> = props.split('|').collect();
+                                let model = parts.first().map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or(&ip_c);
+                                let resolved_name = if name_hint.is_empty() {
+                                    model.to_string()
+                                } else {
+                                    name_hint.clone()
+                                };
+                                let rel = parts.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("");
+                                let ser = parts.get(2).map(|s| s.trim()).unwrap_or("");
+                                st.upsert_device_with_serial(&resolved_name, &ip_c, port, rel, ser);
+                                adb.close();
+                                ev.lock().unwrap().push_back(UiEvent::Status(format!(
+                                    "Đã thêm & kết nối {resolved_name} ({ip_c}:{port})"
+                                )));
+                            }
+                            Err(_) => {
+                                let saved_name = if name_hint.is_empty() {
+                                    format!("Android ({ip_c})")
+                                } else {
+                                    name_hint
+                                };
+                                st.upsert_device(&saved_name, &ip_c, port, "");
+                                ev.lock().unwrap().push_back(UiEvent::Status(format!(
+                                    "Đã thêm Continuity peer {ip_c} (ADB :{port} chưa phản hồi)"
+                                )));
+                            }
+                        }
+                        let devs = st.load_devices();
+                        let usbs = pixel_core::adb_usb::list_usb_devices().unwrap_or_default();
+                        ev.lock().unwrap().push_back(UiEvent::DevicesRefreshed(devs, usbs, String::new()));
+                        ctx_c.request_repaint();
+                    });
+                    self.set_toast(format!("Đang dò OmniDrop & ADB tại {ip}:{port}..."));
+                    self.show_peer_ip_modal = false;
+                    self.show_add_dialog = false;
+                }
+            }
+            if close {
+                self.show_peer_ip_modal = false;
+                self.show_add_dialog = false;
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // F. Dashboard Advanced Quality, Multicast & GPU Sheet
+        // -------------------------------------------------------------------
+        if self.show_advanced_settings && self.active.is_none() {
+            let mut close = esc_pressed;
+            let mut changed = false;
+            egui::Area::new(egui::Id::new("dash_advanced_sheet"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(450.0);
+                    egui::Frame::none()
+                        .fill(BG_CARD)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(14.0)
+                        .inner_margin(16.0)
+                        .show(ui, |ui| {
+                            draw_graphite_card_header(
+                                ui,
+                                Icon::Sliders,
+                                ACCENT_BLUE,
+                                "Chất lượng hình ảnh, Multicast & GPU",
+                                &mut close,
+                            );
+                            ui.spacing_mut().item_spacing.y = 8.0;
+
+                            egui::Frame::none()
+                                .fill(BG_WELL)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(9.0)
+                                .inner_margin(10.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(
+                                        egui::RichText::new("Độ phân giải tối đa & Bitrate:")
+                                            .font(font_semibold(12.0))
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (ms, lbl) in [
+                                            (0, "Native"),
+                                            (1920, "1920p"),
+                                            (1440, "1440p"),
+                                            (1080, "1080p"),
+                                        ] {
+                                            if draw_compact_pill(ui, self.prefs.max_size == ms, lbl) {
+                                                self.prefs.max_size = ms;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (bps, lbl) in [
+                                            (4_000_000, "4M"),
+                                            (8_000_000, "8M"),
+                                            (12_000_000, "12M"),
+                                            (16_000_000, "16M"),
+                                            (24_000_000, "24M"),
+                                            (28_000_000, "28M"),
+                                        ] {
+                                            if draw_compact_pill(ui, self.prefs.bitrate_bps == bps, lbl) {
+                                                self.prefs.bitrate_bps = bps;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                    changed |= icons::macos_checkbox(
+                                        ui,
+                                        &mut self.prefs.fit_vm_display,
+                                        "Khớp độ phân giải máy ảo theo cửa sổ desktop",
+                                    );
+                                });
+
+                            egui::Frame::none()
+                                .fill(BG_WELL)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(9.0)
+                                .inner_margin(10.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(
+                                        egui::RichText::new("Multicast LAN Endpoint:")
+                                            .font(font_semibold(12.0))
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new("Group:").size(11.5).color(TEXT_SECONDARY));
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut self.prefs.multicast_group)
+                                                    .desired_width(120.0),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        ui.label("V:");
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut self.mcast_vid_port_edit)
+                                                    .desired_width(54.0),
+                                            )
+                                            .changed()
+                                        {
+                                            if let Ok(p) = self.mcast_vid_port_edit.trim().parse::<u16>() {
+                                                if p > 0 {
+                                                    self.prefs.multicast_video_port = p;
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                        ui.label("A:");
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut self.mcast_aud_port_edit)
+                                                    .desired_width(54.0),
+                                            )
+                                            .changed()
+                                        {
+                                            if let Ok(p) = self.mcast_aud_port_edit.trim().parse::<u16>() {
+                                                if p > 0 {
+                                                    self.prefs.multicast_audio_port = p;
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                    });
+                                    let (g, vp, ap) = normalized_multicast_endpoint(&self.prefs);
+                                    ui.label(
+                                        egui::RichText::new(format!("Đang cấu hình: {g}:{vp}/{ap}"))
+                                            .size(10.5)
+                                            .color(TEXT_TERTIARY),
+                                    );
+                                });
+
+                            egui::Frame::none()
+                                .fill(BG_WELL)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(9.0)
+                                .inner_margin(10.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(
+                                        egui::RichText::new("Tăng tốc phần cứng & GPU:")
+                                            .font(font_semibold(12.0))
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    let cur_pref = GpuPreference::from_str_pref(&self.prefs.gpu_preference);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for pref in [
+                                            GpuPreference::Auto,
+                                            GpuPreference::Discrete,
+                                            GpuPreference::Integrated,
+                                            GpuPreference::CpuOnly,
+                                        ] {
+                                            if icons::macos_text_button(
+                                                ui,
+                                                pref.label_vi(),
+                                                23.0,
+                                                11.0,
+                                                cur_pref == pref,
+                                                72.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.prefs.gpu_preference = pref.as_str().to_string();
+                                                changed = true;
+                                                self.set_toast(format!(
+                                                    "Đã chọn GPU: {} (khởi động lại app để đổi adapter wgpu)",
+                                                    pref.label_vi()
+                                                ));
+                                            }
+                                        }
+                                    });
+                                    if !self.gpu_adapters.is_empty() {
+                                        let summary: Vec<String> = self
+                                            .gpu_adapters
+                                            .iter()
+                                            .map(|g| {
+                                                let kind = if g.is_discrete {
+                                                    "dGPU"
+                                                } else if g.is_integrated {
+                                                    "iGPU"
+                                                } else {
+                                                    &g.device_type
+                                                };
+                                                format!("{} [{} • {}]", g.name, kind, g.backend)
+                                            })
+                                            .collect();
+                                        ui.label(
+                                            egui::RichText::new(format!("GPU phát hiện: {}", summary.join(" | ")))
+                                                .size(10.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                    }
+                                });
+                        });
+                });
+            if changed {
+                self.store.save_prefs(&self.prefs);
+            }
+            if close {
+                self.show_advanced_settings = false;
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // G. Notification Hub Sheet (Dark Graphite, zero raw Window chrome)
+        // -------------------------------------------------------------------
+        if self.show_notif_hub {
+            let mut copy_otp_val: Option<String> = None;
+            let mut open_notif: Option<NotificationPayload> = None;
+            let mut dismiss_key: Option<String> = None;
+            let mut reply_submit: Option<(String, String)> = None;
+            let mut clear_all = false;
+            let mut prefs_dirty = false;
+            let mut close = esc_pressed;
+
+            let y_off = if self.active.is_some() { 38.0 } else { 36.0 };
+            let hub_w = (ctx.screen_rect().width() - 20.0).clamp(280.0, 368.0);
+            egui::Area::new(egui::Id::new("notif_hub_popover"))
+                .constrain(true)
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, y_off))
+                .show(ctx, |ui| {
+                    ui.set_width(hub_w);
+                    ui.set_max_width(hub_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    egui::Frame::none()
+                        .fill(BG_CARD)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(14.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            draw_graphite_card_header(
+                                ui,
+                                Icon::Bell,
+                                ACCENT_BLUE,
+                                "Trung tâm thông báo Android",
+                                &mut close,
+                            );
+
+                            ui.horizontal(|ui| {
+                                if icons::icon_checkbox(
+                                    ui,
+                                    &mut self.prefs.auto_copy_otp,
+                                    Icon::Key,
+                                    ACCENT_ORANGE,
+                                    "Tự copy OTP",
+                                ) {
+                                    prefs_dirty = true;
+                                }
+                                if icons::icon_checkbox(
+                                    ui,
+                                    &mut self.prefs.native_notifications,
+                                    Icon::Bell,
+                                    ACCENT_BLUE,
+                                    "Thông báo OS",
+                                ) {
+                                    prefs_dirty = true;
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if !self.notifications.is_empty()
+                                        && icons::macos_text_button(ui, "Xóa hết", 21.0, 10.5, false, 58.0)
+                                            .clicked()
+                                    {
+                                        clear_all = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+
+                            if self.notifications.is_empty() {
+                                egui::Frame::none()
+                                    .fill(BG_WELL)
+                                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .rounding(9.0)
+                                    .inner_margin(16.0)
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.vertical_centered(|ui| {
+                                            icons::allocate_icon(ui, Icon::BellOff, 24.0, TEXT_TERTIARY);
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                egui::RichText::new("Chưa có thông báo nào từ OmniAgent.")
+                                                    .size(11.5)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                        });
+                                    });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .min_scrolled_height(280.0)
+                                    .max_height(360.0)
+                                    .show(ui, |ui| {
+                                    for n in &mut self.notifications {
+                                        render_notif_card_graphite(
+                                            ui,
+                                            n,
+                                            false,
+                                            &mut copy_otp_val,
+                                            &mut open_notif,
+                                            &mut dismiss_key,
+                                            &mut reply_submit,
+                                        );
+                                        ui.add_space(6.0);
+                                    }
+                                });
+                            }
+                        });
+                });
+
+            if close {
+                self.show_notif_hub = false;
+            }
+            if prefs_dirty {
+                self.store.save_prefs(&self.prefs);
+            }
+            if clear_all {
+                self.notifications.clear();
+            }
+            if let Some(otp) = copy_otp_val {
+                self.last_synced_clip = otp.clone();
+                if let Some(cb) = &mut self.clipboard {
+                    let _ = cb.set_text(otp.clone());
+                }
+                self.set_toast(format!("Đã copy OTP: {otp}"));
+            }
+            if let Some((key, txt)) = reply_submit {
+                self.send_reply_for_notif(&key, &txt);
+            }
+            if let Some(key) = dismiss_key {
+                self.dismiss_mirrored_notif(&key);
+            }
+            if let Some(payload) = open_notif {
+                self.open_app_from_notif(payload, ctx);
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // H. Floating Notification Banners (top-right, max 2, hover pauses timer)
+        // -------------------------------------------------------------------
+        let has_banner = !self.show_notif_hub
+            && self.notifications.iter().any(|n| {
+                !n.banner_dismissed
+                    && (n.reply_open || n.received_at.elapsed() < Duration::from_secs(12))
+            });
+        if has_banner {
+            let mut copy_otp_val: Option<String> = None;
+            let mut open_notif: Option<NotificationPayload> = None;
+            let mut dismiss_key: Option<String> = None;
+            let mut reply_submit: Option<(String, String)> = None;
+            let y_off = if self.active.is_some() { 42.0 } else { 36.0 };
+            egui::Area::new(egui::Id::new("notif_floating_banners"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, y_off))
+                .show(ctx, |ui| {
+                    ui.set_max_width(336.0);
+                    let mut shown = 0usize;
+                    for n in &mut self.notifications {
+                        if n.banner_dismissed
+                            || (!n.reply_open && n.received_at.elapsed() >= Duration::from_secs(12))
+                        {
+                            continue;
+                        }
+                        render_notif_card_graphite(
+                            ui,
+                            n,
+                            true,
+                            &mut copy_otp_val,
+                            &mut open_notif,
+                            &mut dismiss_key,
+                            &mut reply_submit,
+                        );
+                        ui.add_space(6.0);
+                        shown += 1;
+                        if shown >= 2 {
+                            break;
+                        }
+                    }
+                });
+            if let Some(otp) = copy_otp_val {
+                self.last_synced_clip = otp.clone();
+                if let Some(cb) = &mut self.clipboard {
+                    let _ = cb.set_text(otp.clone());
+                }
+                self.set_toast(format!("Đã copy OTP: {otp}"));
+            }
+            if let Some((key, txt)) = reply_submit {
+                self.send_reply_for_notif(&key, &txt);
+            }
+            if let Some(key) = dismiss_key {
+                self.dismiss_mirrored_notif(&key);
+            }
+            if let Some(payload) = open_notif {
+                self.open_app_from_notif(payload, ctx);
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // I. Recent OmniDrop Floating Card during Active Mirror
+        // -------------------------------------------------------------------
+        if self.active.is_some() {
+            if let Some(card) = self.omnidrop_cards.front_mut() {
+                if card.received_at.elapsed() < Duration::from_secs(10) {
+                    let mut close_card = false;
+                    let mut copied_url = None;
+                    egui::Area::new(egui::Id::new("omnidrop_mirror_card"))
+                        .order(egui::Order::Foreground)
+                        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -16.0))
+                        .show(ctx, |ui| {
+                            ui.set_max_width(320.0);
+                            egui::Frame::none()
+                                .fill(BG_CARD)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(12.0)
+                                .inner_margin(10.0)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        match &card.kind {
+                                            OmniDropKind::File { thumb: Some(tex), .. }
+                                            | OmniDropKind::ImageClip { thumb: Some(tex), .. } => {
+                                                ui.image((tex.id(), egui::vec2(36.0, 36.0)));
+                                            }
+                                            _ => {}
+                                        }
+                                        ui.vertical(|ui| {
+                                            match &mut card.kind {
+                                                OmniDropKind::File { path, size, .. } => {
+                                                    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                                                    let kb = (*size / 1024).max(1);
+                                                    icons::icon_label(
+                                                        ui,
+                                                        Icon::File,
+                                                        ACCENT_BLUE,
+                                                        egui::RichText::new(format!("{name} ({kb} KB)"))
+                                                            .font(font_semibold(12.0))
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        if icons::macos_text_button(ui, "Mở ngay", 21.0, 10.5, false, 58.0).clicked() {
+                                                            notifications::open_file(path);
+                                                        }
+                                                        if icons::macos_text_button(ui, "Thư mục", 21.0, 10.5, false, 58.0).clicked() {
+                                                            notifications::reveal_in_file_manager(path);
+                                                        }
+                                                    });
+                                                }
+                                                OmniDropKind::ImageClip { width, height, png_bytes, saved_path, .. } => {
+                                                    icons::icon_label(
+                                                        ui,
+                                                        Icon::Image,
+                                                        ACCENT_BLUE,
+                                                        egui::RichText::new(format!("Ảnh Clip ({width}×{height})"))
+                                                            .font(font_semibold(12.0))
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        if icons::macos_text_button(ui, "Mở ngay", 21.0, 10.5, false, 58.0).clicked() {
+                                                            if let Some(ref p) = save_clip_image_if_needed(saved_path, png_bytes) {
+                                                                notifications::open_file(p);
+                                                            }
+                                                        }
+                                                        if icons::macos_text_button(ui, "Thư mục", 21.0, 10.5, false, 58.0).clicked() {
+                                                            if let Some(ref p) = save_clip_image_if_needed(saved_path, png_bytes) {
+                                                                notifications::reveal_in_file_manager(p);
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                                OmniDropKind::Url { url, title } => {
+                                                    let ttl = if title.is_empty() { "Liên kết OmniDrop" } else { title.as_str() };
+                                                    icons::icon_label(
+                                                        ui,
+                                                        Icon::Link,
+                                                        ACCENT_BLUE,
+                                                        egui::RichText::new(ttl)
+                                                            .font(font_semibold(12.0))
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        if icons::macos_text_button(ui, "Mở URL", 21.0, 10.5, true, 56.0).clicked() {
+                                                            notifications::open_url(url);
+                                                        }
+                                                        if icons::macos_text_button(ui, "Copy", 21.0, 10.5, false, 48.0).clicked() {
+                                                            copied_url = Some(url.clone());
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        });
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                                            if icons::icon_only_button(ui, Icon::X, TEXT_SECONDARY, 20.0, false, "Đóng").clicked() {
+                                                close_card = true;
+                                            }
+                                        });
+                                    });
+                                });
+                        });
+                    if let Some(url) = copied_url {
+                        if let Some(cb) = &mut self.clipboard {
+                            let _ = cb.set_text(url.clone());
+                        }
+                        self.last_synced_clip = url;
+                        self.set_toast("Đã copy URL");
+                    }
+                    if close_card {
+                        self.omnidrop_cards.pop_front();
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // J. Toast Overlay
+        // -------------------------------------------------------------------
+        if let Some((msg, at)) = &self.toast {
+            if at.elapsed() < Duration::from_secs(4) {
+                let y_off = if self.active.is_some() { -18.0 } else { -18.0 };
+                egui::Area::new(egui::Id::new("toast_overlay"))
+                    .order(egui::Order::Tooltip)
+                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, y_off))
+                    .show(ctx, |ui| {
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgba_unmultiplied(38, 39, 44, 244))
+                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .rounding(10.0)
+                            .inner_margin(egui::Margin::symmetric(14.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(msg).color(TEXT_PRIMARY).size(12.0));
+                            });
+                    });
+            } else {
+                self.toast = None;
+            }
+        }
+    }
+}

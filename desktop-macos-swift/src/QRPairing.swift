@@ -276,6 +276,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
             while let self, self.pollingActive {
                 let snap = self.state.snapshot()
                 if !snap.busy {
+                    var matchedAddr: String?
                     let res = runCommand(adbPath, ["mdns", "services"])
                     if res.status == 0 {
                         for line in res.output.split(whereSeparator: \.isNewline) {
@@ -288,11 +289,22 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
                             let nameMatches = (svcName == snap.serviceName || svcName.hasPrefix(snap.serviceName + "."))
                             let typeMatches = svcType.hasPrefix("_adb-tls-pairing._tcp")
                             if nameMatches && typeMatches {
-                                if let active = self.state.tryBeginAttempt(for: snap.sessionID) {
-                                    self.handlePairing(sessionID: snap.sessionID, addr: addr, password: active.password, pairedVia: "qr")
-                                }
+                                matchedAddr = addr
                                 break
                             }
+                        }
+                    }
+                    if matchedAddr == nil {
+                        for entry in discoverBonjourAdbPairing() {
+                            if entry.serial == snap.serviceName || entry.serial.hasPrefix(snap.serviceName + ".") {
+                                matchedAddr = entry.target
+                                break
+                            }
+                        }
+                    }
+                    if let addr = matchedAddr {
+                        if let active = self.state.tryBeginAttempt(for: snap.sessionID) {
+                            self.handlePairing(sessionID: snap.sessionID, addr: addr, password: active.password, pairedVia: "qr")
                         }
                     }
                 }
@@ -456,6 +468,9 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
                         }
                     }
                     if discoveredIP.isEmpty {
+                        discoveredIP = discoverBonjourAdbPairing().first?.host ?? ""
+                    }
+                    if discoveredIP.isEmpty {
                         discoveredIP = self.store.load().devices.first?.lastIP ?? ""
                     }
                     if !discoveredIP.isEmpty {
@@ -470,6 +485,9 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
                         pairAddr = f[2]
                         break
                     }
+                }
+                if pairAddr.isEmpty {
+                    pairAddr = discoverBonjourAdbPairing().first?.target ?? ""
                 }
             }
 

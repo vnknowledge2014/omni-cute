@@ -3,14 +3,14 @@ use eframe::egui::{self, Color32, Pos2, Rect, Response, Rounding, Sense, Stroke,
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-// Apple macOS Sequoia Dark Graphite Palette
-pub const BG_CANVAS: Color32 = Color32::from_rgb(30, 31, 34);
-pub const BG_CARD: Color32 = Color32::from_rgb(40, 41, 46);
-pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(48, 50, 56);
-pub const BG_WELL: Color32 = Color32::from_rgb(24, 25, 28);
-pub const BG_BTN: Color32 = Color32::from_rgb(58, 60, 66);
-pub const BG_BTN_HOVER: Color32 = Color32::from_rgb(70, 72, 80);
-pub const BG_MIRROR_CHROME: Color32 = Color32::from_rgb(20, 20, 23);
+// Apple macOS Sequoia Dark Graphite Palette (matching Omni-Cute Swift)
+pub const BG_CANVAS: Color32 = Color32::from_rgb(54, 55, 60);
+pub const BG_CARD: Color32 = Color32::from_rgb(41, 42, 46);
+pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(50, 52, 58);
+pub const BG_WELL: Color32 = Color32::from_rgb(31, 32, 36);
+pub const BG_BTN: Color32 = Color32::from_rgb(68, 70, 76);
+pub const BG_BTN_HOVER: Color32 = Color32::from_rgb(82, 84, 92);
+pub const BG_MIRROR_CHROME: Color32 = Color32::from_rgb(20, 20, 24);
 
 pub const ACCENT_BLUE: Color32 = Color32::from_rgb(10, 132, 255);
 pub const ACCENT_BLUE_HOVER: Color32 = Color32::from_rgb(36, 148, 255);
@@ -18,11 +18,13 @@ pub const ACCENT_GREEN: Color32 = Color32::from_rgb(48, 209, 88);
 pub const ACCENT_ORANGE: Color32 = Color32::from_rgb(255, 159, 10);
 pub const ACCENT_RED: Color32 = Color32::from_rgb(255, 69, 58);
 
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
-pub const BORDER_BTN: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24);
+pub const BORDER_BTN: Color32 = Color32::from_rgba_premultiplied(30, 30, 30, 30);
+pub const BORDER_ONLINE: Color32 = Color32::from_rgba_premultiplied(20, 89, 37, 108);
+pub const BORDER_WARN: Color32 = Color32::from_rgba_premultiplied(82, 51, 3, 82);
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(245, 245, 247);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(152, 152, 157);
-pub const TEXT_TERTIARY: Color32 = Color32::from_rgb(110, 110, 115);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(164, 164, 170);
+pub const TEXT_TERTIARY: Color32 = Color32::from_rgb(120, 120, 126);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
@@ -38,6 +40,7 @@ pub enum Icon {
     Camera,
     Check,
     ChevronDown,
+    ChevronLeft,
     ChevronRight,
     CircleDot,
     Clipboard,
@@ -57,16 +60,20 @@ pub enum Icon {
     Key,
     Keyboard,
     Laptop,
+    Layers,
     Link,
     Lock,
     LogOut,
     MapPin,
+    Maximize2,
     MessageSquare,
     Mic,
+    Minimize2,
     Moon,
     Music,
     Package,
     Phone,
+    Pin,
     Play,
     Plus,
     Power,
@@ -101,12 +108,13 @@ impl Icon {
         use Icon::*;
         &[
             Activity, AlertTriangle, ArrowLeft, ArrowUp, Battery, BatteryCharging, Bell, BellOff,
-            BookOpen, Camera, Check, ChevronDown, ChevronRight, CircleDot, Clipboard, Compass,
+            BookOpen, Camera, Check, ChevronDown, ChevronLeft, ChevronRight, CircleDot, Clipboard, Compass,
             CornerDownLeft, Crosshair, Download, File, Film, Folder, FolderOpen, Globe, Headphones,
-            Home, Image, Info, Key, Keyboard, Laptop, Link, Lock, LogOut, MapPin, MessageSquare,
-            Mic, Moon, Music, Package, Phone, Play, Plus, Power, QrCode, Radio, RefreshCw, Rocket,
-            RotateCcw, RotateCw, Settings, Shield, Signal, Sliders, Smartphone, Square, Sun,
-            Trash2, Upload, Usb, Vibrate, Volume1, Volume2, VolumeX, Wifi, Wrench, X, Zap,
+            Home, Image, Info, Key, Keyboard, Laptop, Layers, Link, Lock, LogOut, MapPin,
+            Maximize2, MessageSquare, Mic, Minimize2, Moon, Music, Package, Phone, Pin, Play, Plus,
+            Power, QrCode, Radio, RefreshCw, Rocket, RotateCcw, RotateCw, Settings, Shield, Signal,
+            Sliders, Smartphone, Square, Sun, Trash2, Upload, Usb, Vibrate, Volume1, Volume2,
+            VolumeX, Wifi, Wrench, X, Zap,
         ]
     }
 
@@ -125,6 +133,7 @@ impl Icon {
             Camera => include_str!("../../../assets/icons/ui/camera.svg"),
             Check => include_str!("../../../assets/icons/ui/check.svg"),
             ChevronDown => include_str!("../../../assets/icons/ui/chevron-down.svg"),
+            ChevronLeft => r#"<svg viewBox="0 0 24 24"><path d="M15 18L9 12L15 6"/></svg>"#,
             ChevronRight => include_str!("../../../assets/icons/ui/chevron-right.svg"),
             CircleDot => include_str!("../../../assets/icons/ui/circle-dot.svg"),
             Clipboard => include_str!("../../../assets/icons/ui/clipboard.svg"),
@@ -144,16 +153,20 @@ impl Icon {
             Key => include_str!("../../../assets/icons/ui/key.svg"),
             Keyboard => include_str!("../../../assets/icons/ui/keyboard.svg"),
             Laptop => include_str!("../../../assets/icons/ui/laptop.svg"),
+            Layers => r#"<svg viewBox="0 0 24 24"><path d="M4 8H15V19H4V8Z"/><path d="M9 5H19V15"/></svg>"#,
             Link => include_str!("../../../assets/icons/ui/link.svg"),
             Lock => include_str!("../../../assets/icons/ui/lock.svg"),
             LogOut => include_str!("../../../assets/icons/ui/log-out.svg"),
             MapPin => include_str!("../../../assets/icons/ui/map-pin.svg"),
+            Maximize2 => r#"<svg viewBox="0 0 24 24"><path d="M15 4H20V9"/><path d="M9 20H4V15"/><path d="M20 4L14 10"/><path d="M4 20L10 14"/></svg>"#,
             MessageSquare => include_str!("../../../assets/icons/ui/message-square.svg"),
             Mic => include_str!("../../../assets/icons/ui/mic.svg"),
+            Minimize2 => r#"<svg viewBox="0 0 24 24"><path d="M4 14H10V20"/><path d="M20 10H14V4"/><path d="M14 10L20 4"/><path d="M10 14L4 20"/></svg>"#,
             Moon => include_str!("../../../assets/icons/ui/moon.svg"),
             Music => include_str!("../../../assets/icons/ui/music.svg"),
             Package => include_str!("../../../assets/icons/ui/package.svg"),
             Phone => include_str!("../../../assets/icons/ui/phone.svg"),
+            Pin => r#"<svg viewBox="0 0 24 24"><path d="M9 4H15V10L17 13V15H7V13L9 10V4Z"/><path d="M12 15V21"/></svg>"#,
             Play => include_str!("../../../assets/icons/ui/play.svg"),
             Plus => include_str!("../../../assets/icons/ui/plus.svg"),
             Power => include_str!("../../../assets/icons/ui/power.svg"),
@@ -275,6 +288,7 @@ pub fn icon_label(ui: &mut Ui, icon: Icon, icon_color: Color32, text: impl Into<
     });
 }
 
+#[allow(dead_code)]
 pub fn icon_heading(
     ui: &mut Ui,
     icon: Icon,
@@ -301,11 +315,14 @@ pub fn split_row(
 ) -> Rect {
     let avail_w = ui.available_width().max(right_width + 32.0);
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, height), Sense::hover());
+    let id = ui.next_auto_id();
+    let prev_w: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(right_width);
+    let eff_right_w = prev_w.min((avail_w - 40.0).max(24.0));
     let gap = 8.0_f32;
-    let left_max_x = (row_rect.max.x - right_width - gap).max(row_rect.min.x + 16.0);
+    let left_max_x = (row_rect.max.x - eff_right_w - gap).max(row_rect.min.x + 16.0);
     let left_rect = Rect::from_min_max(row_rect.min, Pos2::new(left_max_x, row_rect.max.y));
     let right_rect = Rect::from_min_max(
-        Pos2::new(row_rect.max.x - right_width, row_rect.min.y),
+        Pos2::new(row_rect.max.x - eff_right_w, row_rect.min.y),
         row_rect.max,
     );
 
@@ -320,10 +337,15 @@ pub fn split_row(
     let mut right_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(right_rect)
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    right_ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
+    right_ui.set_clip_rect(row_rect.intersect(ui.clip_rect()));
     add_right(&mut right_ui);
+    let actual_w = right_ui.min_rect().width().ceil();
+    if actual_w > 1.0 && (actual_w - prev_w).abs() > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(id, actual_w));
+        ui.ctx().request_repaint();
+    }
 
     row_rect
 }
@@ -679,6 +701,96 @@ pub fn status_dot_label(ui: &mut Ui, dot_color: Color32, text: impl Into<egui::R
         }
         ui.label(text.into());
     });
+}
+
+/// Renders an AppKit-style N-segment capsule track (`tabs` = `(id, optional_icon, label)`).
+pub fn draw_segmented_bar<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: T,
+    tabs: &[(T, Option<Icon>, &str)],
+    height: f32,
+    font_size: f32,
+) -> Option<T> {
+    let mut picked = None;
+    let count = tabs.len().max(1);
+    egui::Frame::none()
+        .fill(BG_WELL)
+        .stroke(Stroke::NONE)
+        .rounding(8.0)
+        .inner_margin(2.5)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let tray_w = ui.available_width();
+            let gap = 3.0_f32;
+            let seg_w = ((tray_w - gap * (count as f32 - 1.0)) / count as f32).max(56.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (idx, &(val, opt_ico, lbl)) in tabs.iter().enumerate() {
+                    let active = current == val;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(seg_w, height), Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        let fill = if active {
+                            ACCENT_BLUE
+                        } else if resp.hovered() {
+                            Color32::from_white_alpha(14)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if fill != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(rect, 6.0, fill);
+                        }
+                        if active {
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(rect.min.x + 6.0, rect.min.y + 0.8),
+                                    Pos2::new(rect.max.x - 6.0, rect.min.y + 0.8),
+                                ],
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+                            );
+                        } else if idx > 0 && current != tabs[idx - 1].0 {
+                            let sx = rect.min.x - gap * 0.5;
+                            ui.painter().line_segment(
+                                [Pos2::new(sx, rect.min.y + 5.0), Pos2::new(sx, rect.max.y - 5.0)],
+                                Stroke::new(1.0_f32, Color32::from_white_alpha(20)),
+                            );
+                        }
+                        let txt_col = if active { Color32::WHITE } else { TEXT_PRIMARY };
+                        let ico_col = if active { Color32::WHITE } else { TEXT_SECONDARY };
+                        let galley = ui.painter().layout_no_wrap(
+                            lbl.to_string(),
+                            fonts::font_semibold(font_size),
+                            txt_col,
+                        );
+                        if let Some(ico) = opt_ico {
+                            let ico_sz = (font_size + 1.0).clamp(11.0, 14.0);
+                            let ico_gap = 5.0_f32;
+                            let total_w = ico_sz + ico_gap + galley.size().x;
+                            let start_x = rect.center().x - total_w * 0.5;
+                            let ico_rect = Rect::from_center_size(
+                                Pos2::new(start_x + ico_sz * 0.5, rect.center().y),
+                                Vec2::splat(ico_sz),
+                            );
+                            draw_icon(ui.painter(), ico_rect, ico, ico_col);
+                            ui.painter().galley(
+                                Pos2::new(start_x + ico_sz + ico_gap, rect.center().y - galley.size().y * 0.5),
+                                galley,
+                                txt_col,
+                            );
+                        } else {
+                            ui.painter().galley(
+                                Pos2::new(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
+                                galley,
+                                txt_col,
+                            );
+                        }
+                    }
+                    if resp.clicked() {
+                        picked = Some(val);
+                    }
+                }
+            });
+        });
+    picked
 }
 
 // ---------------------------------------------------------------------------

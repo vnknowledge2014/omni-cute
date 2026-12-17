@@ -1,8 +1,10 @@
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
+
+static NEXT_DECODER_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuPreference {
@@ -176,6 +178,9 @@ enum BackendEngine {
 }
 
 pub struct H264Decoder {
+    session_id: u64,
+    #[allow(dead_code)]
+    gpu_pref: GpuPreference,
     inner: Mutex<BackendEngine>,
     fallback_sw: Mutex<Option<Decoder>>,
     latest: Mutex<Option<DecodedFrame>>,
@@ -186,6 +191,7 @@ pub struct H264Decoder {
     video_h: AtomicI32,
     backend_desc: Mutex<String>,
     hw_active: std::sync::atomic::AtomicBool,
+    hw_consec_errors: AtomicU32,
     cached_sps_pps: Mutex<(Vec<u8>, Vec<u8>)>,
     latest_format: Mutex<PixelFormat>,
 }
@@ -228,6 +234,8 @@ impl H264Decoder {
         };
 
         Ok(Self {
+            session_id: NEXT_DECODER_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+            gpu_pref: pref,
             inner: Mutex::new(chosen_engine),
             fallback_sw: Mutex::new(None),
             latest: Mutex::new(None),
@@ -238,9 +246,14 @@ impl H264Decoder {
             video_h: AtomicI32::new(0),
             backend_desc: Mutex::new(desc),
             hw_active: std::sync::atomic::AtomicBool::new(hw),
+            hw_consec_errors: AtomicU32::new(0),
             cached_sps_pps: Mutex::new((Vec::new(), Vec::new())),
             latest_format: Mutex::new(if hw { PixelFormat::Nv12 } else { PixelFormat::I420 }),
         })
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
     }
 
     pub fn backend_label(&self) -> String {
@@ -322,9 +335,23 @@ impl H264Decoder {
         };
 
         let got = match decode_res {
-            Ok(v) => v,
+            Ok(v) => {
+                self.hw_consec_errors.store(0, Ordering::Relaxed);
+                v
+            }
             Err(hw_err) if !matches!(&*engine, BackendEngine::OpenH264(_)) => {
-                // Automatic safe fallback to OpenH264 if HW session errors at runtime
+                let err_streak = self.hw_consec_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                if err_streak < 5 {
+                    #[cfg(target_os = "macos")]
+                    if matches!(&*engine, BackendEngine::VideoToolbox(_)) {
+                        if let Ok(fresh_vt) = crate::decoder_vt::VideoToolboxDecoder::new(self.gpu_pref) {
+                            *engine = BackendEngine::VideoToolbox(fresh_vt);
+                        }
+                    }
+                    *self.recycled.lock().unwrap() = Some(frame);
+                    return Ok(false);
+                }
+                // Automatic safe fallback to OpenH264 after repeated unrecoverable HW failures
                 let mut sw = match Decoder::new() {
                     Ok(d) => d,
                     Err(e) => {

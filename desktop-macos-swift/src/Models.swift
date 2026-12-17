@@ -960,14 +960,23 @@ struct BonjourAdbTlsEntry {
 }
 
 func discoverBonjourAdbTls() -> [BonjourAdbTlsEntry] {
-    let browseOut = runBoundedCommand("/usr/bin/dns-sd", ["-B", "_adb-tls-connect._tcp", "local."], timeoutMs: 650)
+    discoverBonjourAdbService("_adb-tls-connect._tcp")
+}
+
+func discoverBonjourAdbPairing() -> [BonjourAdbTlsEntry] {
+    discoverBonjourAdbService("_adb-tls-pairing._tcp")
+}
+
+private func discoverBonjourAdbService(_ serviceType: String) -> [BonjourAdbTlsEntry] {
+    let browseOut = runBoundedCommand("/usr/bin/dns-sd", ["-B", serviceType, "local."], timeoutMs: 650)
     var seenNames = Set<String>()
     var serviceNames: [String] = []
     for line in browseOut.split(whereSeparator: \.isNewline) {
         let s = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard s.contains("_adb-tls-connect._tcp.") else { continue }
+        guard s.contains("\(serviceType).") else { continue }
         let fields = s.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard let last = fields.last, last.hasPrefix("adb-") else { continue }
+        guard let last = fields.last, !last.isEmpty else { continue }
+        if serviceType == "_adb-tls-connect._tcp" && !last.hasPrefix("adb-") { continue }
         if !fields.contains("Add") { continue }
         if seenNames.insert(last).inserted {
             serviceNames.append(last)
@@ -977,8 +986,8 @@ func discoverBonjourAdbTls() -> [BonjourAdbTlsEntry] {
 
     var results: [BonjourAdbTlsEntry] = []
     for svcName in serviceNames {
-        guard let serial = extractSerialFromMDNSName(svcName) else { continue }
-        let lookupOut = runBoundedCommand("/usr/bin/dns-sd", ["-L", svcName, "_adb-tls-connect._tcp", "local."], timeoutMs: 450)
+        let serial = extractSerialFromMDNSName(svcName) ?? svcName
+        let lookupOut = runBoundedCommand("/usr/bin/dns-sd", ["-L", svcName, serviceType, "local."], timeoutMs: 450)
         var srvHost = ""
         var srvPort = 0
         for line in lookupOut.split(whereSeparator: \.isNewline) {
@@ -1103,7 +1112,7 @@ final class DeviceScanner: @unchecked Sendable {
 
     func updateAgentPeers(_ peers: [ContinuityPeerInfo]) {
         lock.lock()
-        agentPeers = peers.filter { $0.role.lowercased() == "agent" && $0.adbPort > 0 && !$0.ip.isEmpty }
+        agentPeers = peers.filter { $0.role.lowercased() == "agent" && !$0.ip.isEmpty }
         lock.unlock()
     }
 
@@ -1359,30 +1368,68 @@ final class DeviceScanner: @unchecked Sendable {
             }
         }
 
-        // 3c. Auto-register OmniAgent peers discovered via PXDR :5567 (role == "agent", adbPort > 0)
+        // 3c. Auto-register & DHCP-reconcile OmniAgent peers discovered via PXDR :5567
         lock.lock()
         let agentSnapshot = agentPeers
         lock.unlock()
 
         for agent in agentSnapshot {
-            let savedMatch = history.devices.first(where: { $0.lastIP == agent.ip })
+            let ipMatch = history.devices.first(where: { $0.lastIP == agent.ip })
+            let modelMatch = ipMatch ?? history.devices.first(where: {
+                !agent.name.isEmpty && $0.model.caseInsensitiveCompare(agent.name) == .orderedSame
+            })
             let existingBucketSerial = buckets.values.first(where: { $0.ip == agent.ip || $0.wifi?.ip == agent.ip })?.serial
-            let targetSerial = savedMatch?.serial ?? existingBucketSerial ?? "agent-\(agent.id)"
-            if buckets[targetSerial]?.wifi != nil {
+            let targetSerial = modelMatch?.serial ?? existingBucketSerial ?? "agent-\(agent.id)"
+            if let existing = buckets[targetSerial]?.wifi, existing.ip == agent.ip {
                 continue
             }
-            if checkTCPOpen(host: agent.ip, port: agent.adbPort, timeoutMs: 220) {
-                mergeWifi(
-                    targetSerial,
-                    modelHint: savedMatch?.model ?? agent.name,
-                    cand: WifiCandidate(
-                        target: formatAdbTarget(host: agent.ip, port: agent.adbPort),
-                        ip: agent.ip,
-                        port: agent.adbPort,
-                        transport: (agent.adbPort == 5555) ? .tcpip : .tls,
-                        needsConnect: true
+            var candidatePorts: [Int] = []
+            if agent.adbPort > 0 { candidatePorts.append(agent.adbPort) }
+            if !candidatePorts.contains(5555) { candidatePorts.append(5555) }
+            for candPort in candidatePorts {
+                if checkTCPOpen(host: agent.ip, port: candPort, timeoutMs: 250) {
+                    var resolvedSerial = targetSerial
+                    var resolvedModel = modelMatch?.model ?? agent.name
+                    if let saved = modelMatch, saved.lastIP != agent.ip || saved.lastPort != candPort {
+                        let candidateTarget = formatAdbTarget(host: agent.ip, port: candPort)
+                        _ = runCommand(adbPath, ["connect", candidateTarget])
+                        if let props = queryDeviceProps(target: candidateTarget) {
+                            resolvedSerial = props.serial
+                            resolvedModel = props.model
+                            store.upsertDevice(
+                                serial: props.serial,
+                                model: props.model,
+                                androidVersion: props.androidVersion,
+                                hardware: props.hardware,
+                                ip: agent.ip,
+                                port: candPort,
+                                transport: (candPort == 5555) ? "Wi-Fi TCP" : "Wi-Fi"
+                            )
+                        } else {
+                            store.upsertDevice(
+                                serial: saved.serial,
+                                model: saved.model,
+                                androidVersion: saved.androidVersion,
+                                hardware: saved.hardware,
+                                ip: agent.ip,
+                                port: candPort,
+                                transport: (candPort == 5555) ? "Wi-Fi TCP" : "Wi-Fi"
+                            )
+                        }
+                    }
+                    mergeWifi(
+                        resolvedSerial,
+                        modelHint: resolvedModel,
+                        cand: WifiCandidate(
+                            target: formatAdbTarget(host: agent.ip, port: candPort),
+                            ip: agent.ip,
+                            port: candPort,
+                            transport: (candPort == 5555) ? .tcpip : .tls,
+                            needsConnect: true
+                        )
                     )
-                )
+                    break
+                }
             }
         }
 

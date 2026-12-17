@@ -484,6 +484,7 @@ impl egui_wgpu::CallbackTrait for VideoPaintCallback {
             if res.cur_session_id != self.session_id {
                 res.cur_session_id = self.session_id;
                 res.last_uploaded_seq = 0;
+                res.bind_group = None;
             }
             let rq = (self.rot_quarter & 3) as u32;
             if let Some(frame) = self.decoder.take_latest_if_newer(res.last_uploaded_seq) {
@@ -518,7 +519,7 @@ pub fn make_video_paint_callback(
     target_format: wgpu::TextureFormat,
     rot_quarter: u8,
 ) -> egui::PaintCallback {
-    let session_id = Arc::as_ptr(&decoder) as usize;
+    let session_id = decoder.session_id() as usize;
     egui_wgpu::Callback::new_paint_callback(
         rect,
         VideoPaintCallback {

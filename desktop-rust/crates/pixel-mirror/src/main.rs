@@ -17,12 +17,23 @@ mod decoder_win;
 mod fonts;
 mod gpu_video;
 mod icons;
+mod macos_native;
 mod notifications;
+mod ui_dashboard;
+mod ui_mirror;
+mod ui_modals;
 
 use eframe::egui;
 use pixel_core::discovery::DeviceStore;
 
 pub const EMBEDDED_SERVER_JAR: &[u8] = include_bytes!("../../../assets/udp-mirror-server.jar");
+
+#[derive(Debug, Clone, Default)]
+pub struct GuiLaunchArgs {
+    pub connect: Option<String>,
+    pub mode: Option<String>,
+    pub qa_panel: Option<String>,
+}
 
 fn load_window_icon() -> Option<std::sync::Arc<egui::IconData>> {
     const ICON_PNG: &[u8] = include_bytes!("../../../assets/omni-cute-icon-256.png");
@@ -34,17 +45,18 @@ fn load_window_icon() -> Option<std::sync::Arc<egui::IconData>> {
     }))
 }
 
-fn parse_auto_connect_arg(args: &[String]) -> Option<String> {
+fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
+    let eq_prefix = format!("{flag}=");
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--connect" {
+        if args[i] == flag {
             if let Some(val) = args.get(i + 1) {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
                     return Some(trimmed.to_string());
                 }
             }
-        } else if let Some(rest) = args[i].strip_prefix("--connect=") {
+        } else if let Some(rest) = args[i].strip_prefix(&eq_prefix) {
             let trimmed = rest.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
@@ -55,12 +67,20 @@ fn parse_auto_connect_arg(args: &[String]) -> Option<String> {
     None
 }
 
+fn parse_gui_launch_args(args: &[String]) -> GuiLaunchArgs {
+    GuiLaunchArgs {
+        connect: parse_flag_value(args, "--connect"),
+        mode: parse_flag_value(args, "--mode"),
+        qa_panel: parse_flag_value(args, "--qa-panel"),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(code) = cli::try_run_cli(&args) {
         std::process::exit(code);
     }
-    let auto_connect = parse_auto_connect_arg(&args);
+    let launch_args = parse_gui_launch_args(&args);
 
     let prefs = DeviceStore::open_default().load_prefs();
     let power_preference = match prefs.gpu_preference.trim().to_ascii_lowercase().as_str() {
@@ -69,8 +89,8 @@ fn main() {
     };
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([650.0, 560.0])
-        .with_min_inner_size([580.0, 480.0])
+        .with_inner_size([709.0, 635.0])
+        .with_min_inner_size([620.0, 520.0])
         .with_title("Omni-Cute");
     #[cfg(target_os = "macos")]
     {
@@ -98,7 +118,7 @@ fn main() {
     if let Err(e) = eframe::run_native(
         "Omni-Cute",
         options,
-        Box::new(move |cc| Ok(Box::new(app::PixelMirrorApp::new_with_connect(cc, auto_connect)))),
+        Box::new(move |cc| Ok(Box::new(app::PixelMirrorApp::new_with_args(cc, launch_args)))),
     ) {
         eprintln!("GUI failed to start: {e}");
         std::process::exit(1);

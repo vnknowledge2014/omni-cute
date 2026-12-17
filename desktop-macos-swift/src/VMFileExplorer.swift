@@ -7,6 +7,10 @@ struct VMRemoteEntry {
     let sizeText: String
 }
 
+private final class FlippedFileListView: NSStackView {
+    override var isFlipped: Bool { true }
+}
+
 final class VMFileExplorerController: NSWindowController {
     private let device: DisplayDevice
     private let adbTarget: String
@@ -40,8 +44,10 @@ final class VMFileExplorerController: NSWindowController {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func show() {
+    func show(windowLevel: NSWindow.Level = .normal) {
+        window?.level = windowLevel
         window?.makeKeyAndOrderFront(nil)
+        window?.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
         loadDir(currentDir)
     }
@@ -100,7 +106,7 @@ final class VMFileExplorerController: NSWindowController {
         scroll.borderType = .bezelBorder
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
-        listStack = NSStackView()
+        listStack = FlippedFileListView()
         listStack.orientation = .vertical
         listStack.alignment = .width
         listStack.spacing = 4

@@ -239,7 +239,7 @@ impl Drop for MacAudioOutput {
 }
 
 struct MacInputCtx {
-    on_pcm: Mutex<Box<dyn FnMut(&[i16]) + Send>>,
+    tx: std::sync::mpsc::SyncSender<Vec<i16>>,
     stopped: AtomicBool,
 }
 
@@ -262,9 +262,7 @@ unsafe extern "C" fn aq_input_cb(
     let byte_len = buf.m_audio_data_byte_size as usize;
     if !buf.m_audio_data.is_null() && byte_len >= 2 {
         let samples = std::slice::from_raw_parts(buf.m_audio_data as *const i16, byte_len / 2);
-        if let Ok(mut cb) = ctx.on_pcm.lock() {
-            cb(samples);
-        }
+        let _ = ctx.tx.try_send(samples.to_vec());
     }
     if !ctx.stopped.load(Ordering::Acquire) {
         let _ = AudioQueueEnqueueBuffer(in_aq, in_buffer, 0, ptr::null());
@@ -280,10 +278,19 @@ unsafe impl Send for MacMicCapture {}
 unsafe impl Sync for MacMicCapture {}
 
 impl MacMicCapture {
-    pub fn start(on_pcm: Box<dyn FnMut(&[i16]) + Send>) -> Result<(Self, String), String> {
+    pub fn start(mut on_pcm: Box<dyn FnMut(&[i16]) + Send>) -> Result<(Self, String), String> {
         let asbd = pcm16_asbd(MIC_RATE, MIC_CHANNELS);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(8);
+        std::thread::Builder::new()
+            .name("mac-mic-uplink".into())
+            .spawn(move || {
+                while let Ok(buf) = rx.recv() {
+                    on_pcm(&buf);
+                }
+            })
+            .map_err(|e| format!("Failed spawning mic uplink thread: {e}"))?;
         let ctx = Box::new(MacInputCtx {
-            on_pcm: Mutex::new(on_pcm),
+            tx,
             stopped: AtomicBool::new(false),
         });
         let ctx_ptr = Box::into_raw(ctx);

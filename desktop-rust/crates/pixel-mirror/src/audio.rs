@@ -57,11 +57,17 @@ pub struct AudioPlayer {
 }
 
 impl AudioPlayer {
+    #[allow(dead_code)]
     pub fn new() -> Result<Self, String> {
+        Self::new_with_smooth(false)
+    }
+
+    pub fn new_with_smooth(smooth_mode: bool) -> Result<Self, String> {
+        let target_fill_ms = if smooth_mode { 30 } else { 20 };
         let ring = Arc::new(Mutex::new(AudioJitterRing::new(
             PLAYBACK_RATE,
             PLAYBACK_CHANNELS,
-            20,
+            target_fill_ms,
             60,
         )));
         let muted = Arc::new(AtomicBool::new(false));
@@ -104,6 +110,7 @@ impl AudioPlayer {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_muted(&self) -> bool {
         self.muted.load(Ordering::Relaxed)
     }
@@ -113,6 +120,7 @@ impl AudioPlayer {
         &self.backend_label
     }
 
+    #[allow(dead_code)]
     pub fn stats(&self) -> AudioPlaybackStats {
         let g = self.ring.lock().unwrap();
         AudioPlaybackStats {

@@ -517,6 +517,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private let pairOnlyMode: Bool
     private let selfTestReportPath: String?
     private let autoConnectTarget: String?
+    private let cliMode: String?
+    private let qaPanel: String?
     private let interopPort: UInt16
     private let interopOutPath: String?
     private var autoConnectController: UDPMirrorWindowController?
@@ -569,6 +571,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         pairOnlyMode: Bool,
         selfTestReportPath: String? = nil,
         autoConnectTarget: String? = nil,
+        cliMode: String? = nil,
+        qaPanel: String? = nil,
         interopPort: UInt16 = 0,
         interopOutPath: String? = nil
     ) {
@@ -576,6 +580,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         self.pairOnlyMode = pairOnlyMode
         self.selfTestReportPath = selfTestReportPath
         self.autoConnectTarget = autoConnectTarget
+        self.cliMode = cliMode
+        self.qaPanel = qaPanel
         self.interopPort = interopPort
         self.interopOutPath = interopOutPath
         super.init()
@@ -619,6 +625,26 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         if qrOnlyMode {
             openQRWindow(exitOnFinish: false)
+        } else if let qa = qaPanel {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self else { return }
+                switch qa {
+                case "modes-usb":
+                    self.modeSegment.selectedSegment = 0
+                    self.onModeChanged()
+                case "modes-tcp":
+                    self.modeSegment.selectedSegment = 2
+                    self.onModeChanged()
+                case "qr":
+                    self.openQRWindow(exitOnFinish: false)
+                case "oem":
+                    self.onOEMGuideClicked()
+                case "multicast":
+                    self.onWatchMulticastClicked()
+                default:
+                    break
+                }
+            }
         }
     }
 
@@ -1147,7 +1173,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             scrcpyFallbackCheck.isHidden = true
             awdlRow.isHidden = false
         case .scrcpy:
-            modeDescLabel.stringValue = "Không dây sắc nét (Native TCP 12 Mbps) — video không mất gói, âm thanh 3 chế độ & xoay độc lập."
+            modeDescLabel.stringValue = "Không dây sắc nét (Native TCP 16 Mbps) — video không mất gói, âm thanh 3 chế độ & xoay độc lập."
             prefsRow2.isHidden = false
             audioCheck.isHidden = false
             smoothCheck.isHidden = !curPrefs.wifiFullUseScrcpy
@@ -1249,10 +1275,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.scanner.updateAgentPeers(peers)
-                let prevAgentIds = Set(self.continuityPeers.filter { $0.role.lowercased() == "agent" && $0.adbPort > 0 }.map(\.id))
-                let nextAgentIds = Set(peers.filter { $0.role.lowercased() == "agent" && $0.adbPort > 0 }.map(\.id))
+                let prevAgentKeys = Set(self.continuityPeers.filter { $0.role.lowercased() == "agent" }.map { "\($0.id)|\($0.ip)|\($0.adbPort)" })
+                let nextAgentKeys = Set(peers.filter { $0.role.lowercased() == "agent" }.map { "\($0.id)|\($0.ip)|\($0.adbPort)" })
                 self.renderContinuityPeers(peers)
-                if prevAgentIds != nextAgentIds {
+                if prevAgentKeys != nextAgentKeys {
                     self.refreshDevicesAsync(force: true)
                 }
             }
@@ -1425,6 +1451,13 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         cp.onSecureUiReceived = { [weak self] _, fromIP, snapshot in
             DispatchQueue.main.async {
                 self?.findActiveMirrorController(forPeerIP: fromIP)?.handleSecureUiUpdate(snapshot)
+            }
+        }
+        cp.onHapticEventReceived = { ev in
+            guard ev.durationMs > 0 && ev.intensity > 0 else { return }
+            DispatchQueue.main.async {
+                let pattern: NSHapticFeedbackManager.FeedbackPattern = (ev.kind == 3) ? .alignment : .generic
+                NSHapticFeedbackManager.defaultPerformer.perform(pattern, performanceTime: .now)
             }
         }
 
@@ -1798,6 +1831,37 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                     tcpPort: ContinuityPeer.defaultPort
                 )
                 continuity?.announceNow()
+                setFooterStatus("Đang dò OmniDrop & ADB tại \(ip):5555...", isError: false)
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let target = formatAdbTarget(host: ip, port: 5555)
+                    if checkTCPOpen(host: ip, port: 5555, timeoutMs: 350) {
+                        _ = runCommand(adbPath, ["connect", target])
+                        if let props = queryDeviceProps(target: target) {
+                            self?.store.upsertDevice(
+                                serial: props.serial,
+                                model: props.model,
+                                androidVersion: props.androidVersion,
+                                hardware: props.hardware,
+                                ip: ip,
+                                port: 5555,
+                                transport: "Wi-Fi TCP"
+                            )
+                        } else {
+                            self?.store.upsertDevice(
+                                serial: target,
+                                model: "Android (\(ip))",
+                                androidVersion: "",
+                                hardware: "",
+                                ip: ip,
+                                port: 5555,
+                                transport: "Wi-Fi TCP"
+                            )
+                        }
+                        DispatchQueue.main.async {
+                            self?.refreshDevicesAsync(force: true)
+                        }
+                    }
+                }
             }
         }
     }
@@ -2231,7 +2295,17 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             var connectedTarget = ""
-            if !device.ip.isEmpty {
+            if let agentMatch = self.continuity?.getPeers().first(where: {
+                $0.role.lowercased() == "agent" && !$0.ip.isEmpty && $0.name.caseInsensitiveCompare(device.model) == .orderedSame
+            }) {
+                let port = agentMatch.adbPort > 0 ? agentMatch.adbPort : 5555
+                let candidate = formatAdbTarget(host: agentMatch.ip, port: port)
+                let res = runCommand(adbPath, ["connect", candidate])
+                if res.status == 0 && (res.output.contains("connected") || res.output.contains("already")) {
+                    connectedTarget = candidate
+                }
+            }
+            if connectedTarget.isEmpty && !device.ip.isEmpty {
                 let port = device.port > 0 ? device.port : 5555
                 let candidate = formatAdbTarget(host: device.ip, port: port)
                 let res = runCommand(adbPath, ["connect", candidate])
@@ -2711,6 +2785,15 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     private func runAutoConnect(target: String) {
+        if cliMode == "multicast" {
+            startContinuity()
+            DispatchQueue.main.async { [weak self] in
+                self?.onWatchMulticastClicked()
+            }
+            return
+        }
+        startContinuity()
+        startClipboardMonitor()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             _ = runCommand(adbPath, ["start-server"])
@@ -2737,12 +2820,94 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                     activeMode: nil
                 )
             let prefs = self.store.load().preferences
+            let transportMode: MirrorTransportMode = {
+                switch self.cliMode?.lowercased() {
+                case "tcp", "wifi-full", "wififull": return .tcpWifiLocalStream
+                case "usb": return .usbLocalStream
+                default: return .udpWifi
+                }
+            }()
             DispatchQueue.main.async {
-                let ctrl = UDPMirrorWindowController(device: dev, adbTarget: target, prefs: prefs)
+                let ctrl = UDPMirrorWindowController(
+                    device: dev,
+                    adbTarget: target,
+                    prefs: prefs,
+                    transportMode: transportMode,
+                    store: self.store
+                )
                 self.autoConnectController = ctrl
-                ctrl.onClosed = { [weak self] _ in
+                self.procLock.lock()
+                self.activeUDP[dev.serial] = ctrl
+                self.procLock.unlock()
+                ctrl.onClosed = { [weak self] serial in
+                    self?.procLock.lock()
+                    self?.activeUDP.removeValue(forKey: serial)
+                    self?.procLock.unlock()
                     self?.autoConnectController = nil
                     NSApp.terminate(nil)
+                }
+                ctrl.onError = { [weak self] msg in
+                    self?.setFooterStatus(msg, isError: true)
+                }
+                ctrl.onRemoteClipboardForContinuity = { [weak self] text in
+                    self?.handleIncomingRemoteClipboard(text)
+                }
+                ctrl.onPreferencesUpdated = { [weak self] updated in
+                    DispatchQueue.main.async {
+                        self?.syncPreferencesFromMirror(updated)
+                    }
+                }
+                ctrl.onForwardDroppedFilesToContinuity = { [weak self] urls, devIP in
+                    guard let self, let cp = self.continuity else { return false }
+                    let peers = cp.getPeers()
+                    guard let peer = peers.first(where: { $0.ip == devIP }) ?? peers.first(where: { $0.os.lowercased() == "android" }) else {
+                        return false
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        for u in urls { try? cp.sendFile(to: peer, fileURL: u) }
+                    }
+                    return true
+                }
+                ctrl.onForwardDroppedImageToContinuity = { [weak self] pngData, w, h, devIP in
+                    guard let self, let cp = self.continuity else { return false }
+                    let peers = cp.getPeers()
+                    guard let peer = peers.first(where: { $0.ip == devIP }) ?? peers.first(where: { $0.os.lowercased() == "android" }) else {
+                        return false
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        try? cp.sendImageClipboard(to: peer, pngData: pngData, width: w, height: h)
+                    }
+                    return true
+                }
+                ctrl.onSendSecureUiAction = { [weak self] devIP, action, nodeId, nx, ny, submit, globalAction, secret in
+                    guard let self, let cp = self.continuity else { return }
+                    let peers = cp.getPeers()
+                    let match = peers.first(where: { !$0.ip.isEmpty && !devIP.isEmpty && $0.ip == devIP })
+                        ?? peers.first(where: { $0.role.lowercased() == "agent" })
+                        ?? peers.first(where: { $0.os.lowercased() == "android" })
+                    let targetIP = match?.ip ?? devIP
+                    let targetPort = match?.tcpPort ?? ContinuityPeer.defaultPort
+                    guard !targetIP.isEmpty, targetIP != "127.0.0.1" else { return }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        try? cp.sendSecureUiAction(
+                            toIP: targetIP,
+                            port: targetPort,
+                            action: action,
+                            nodeId: nodeId,
+                            nx: nx,
+                            ny: ny,
+                            submit: submit,
+                            globalAction: globalAction,
+                            secretText: secret
+                        )
+                    }
+                }
+                if let qa = self.qaPanel {
+                    ctrl.onControlReady = { [weak ctrl] in
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                            ctrl?.triggerQAAction(qa)
+                        }
+                    }
                 }
                 _ = ctrl.start()
                 NSApp.activate(ignoringOtherApps: true)
@@ -3100,6 +3265,14 @@ struct MirrorHubEntry {
         if let idx = args.firstIndex(of: "--connect"), idx + 1 < args.count {
             autoConnectTarget = args[idx + 1]
         }
+        var cliMode: String?
+        if let idx = args.firstIndex(of: "--mode"), idx + 1 < args.count {
+            cliMode = args[idx + 1]
+        }
+        var qaPanel: String?
+        if let idx = args.firstIndex(of: "--qa-panel"), idx + 1 < args.count {
+            qaPanel = args[idx + 1]
+        }
         var interopPort: UInt16 = 0
         var interopOutPath: String?
         if let idx = args.firstIndex(of: "--continuity-interop-test"), idx + 2 < args.count {
@@ -3113,6 +3286,8 @@ struct MirrorHubEntry {
             pairOnlyMode: pairOnly,
             selfTestReportPath: reportPath,
             autoConnectTarget: autoConnectTarget,
+            cliMode: cliMode,
+            qaPanel: qaPanel,
             interopPort: interopPort,
             interopOutPath: interopOutPath
         )

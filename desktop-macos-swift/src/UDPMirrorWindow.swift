@@ -365,7 +365,7 @@ final class VideoReassemblySlot {
 
     func firstMissingBitmap32() -> (baseFragIdx: UInt32, mask: UInt32, missingCount: Int)? {
         let missingTotal = dataCount - dataReceivedCount
-        guard missingTotal >= 1 && missingTotal <= 32 else { return nil }
+        guard missingTotal >= 1 else { return nil }
         var firstMissing = -1
         for i in 0..<dataCount {
             if chunkPresent[i] == 0 {
@@ -1591,6 +1591,7 @@ final class StreamVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
     private var lastStatsNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     private var lastVidW = 0
     private var lastVidH = 0
+    private var lastSrcRot = -1
 
     var onSampleBuffer: ((CMSampleBuffer, Int, Int) -> Void)? {
         didSet { assembler.onSampleBuffer = onSampleBuffer }
@@ -1599,6 +1600,7 @@ final class StreamVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
         didSet { assembler.onRequestIDR = onRequestIDR }
     }
     var onTelemetry: ((UDPTelemetry) -> Void)?
+    var onRotationChanged: ((Int) -> Void)?
 
     init(port: UInt16) {
         self.port = port
@@ -1736,6 +1738,10 @@ final class StreamVideoReceiver: VideoReceiverProtocol, @unchecked Sendable {
                 if vHdr.vidW > 0 && vHdr.vidH > 0 {
                     lastVidW = vHdr.vidW
                     lastVidH = vHdr.vidH
+                }
+                if vHdr.rot != lastSrcRot {
+                    lastSrcRot = vHdr.rot
+                    onRotationChanged?(vHdr.rot)
                 }
 
                 let isKey = (vHdr.flags & flagKeyFrame) != 0
@@ -4347,6 +4353,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     private var fileExplorer: VMFileExplorerController?
     private var rawVideoAspect: CGFloat = 1440.0 / 2960.0
     private var currentVideoAspect: CGFloat = 1440.0 / 2960.0
+    private var lastEnqueuedW = 0
+    private var lastEnqueuedH = 0
     private var remoteAudioStatus = RemoteAudioStatus()
     private var lastFeedbackTripped = false
     private var isScreenOn: Bool
@@ -4403,6 +4411,41 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     var debugControlSocketName: String { controlSocketName }
     func debugControlClient() -> ADBControlClient? { ctrlClient }
     func debugToggleFullScreen() { toggleFullScreenAction() }
+
+    func triggerQAAction(_ action: String) {
+        switch action {
+        case "settings":
+            if !(settingsPopover?.isShown ?? false) { onSettingsPopoverClicked() }
+        case "audio":
+            if !(audioPopover?.isShown ?? false) { onAudioPopoverClicked() }
+        case "orient":
+            if !(orientPopover?.isShown ?? false) { onRotatePopoverClicked() }
+        case "orient-90":
+            applyOrientationChange(
+                mode: OrientationMode.independentRemote.rawValue,
+                forceIgnoreApp: prefs.forceIgnoreAppOrient,
+                localRot: 1
+            )
+            if !(orientPopover?.isShown ?? false) { onRotatePopoverClicked() }
+        case "files":
+            onFilesClicked()
+        case "secure":
+            if !secureUiPinned { onToggleSecureUiClicked() }
+        case "fullscreen":
+            if !isCurrentlyFullScreen { toggleFullScreenAction() }
+        case "multicast":
+            if !isMulticastActiveLocal {
+                applyMulticastConfig(
+                    enable: true,
+                    group: prefs.multicastGroup,
+                    videoPort: max(1024, min(65535, prefs.multicastVideoPort)),
+                    audioPort: max(1024, min(65535, prefs.multicastAudioPort))
+                )
+            }
+        default:
+            break
+        }
+    }
 
     func displayedPixelBufferInfo() -> (width: Int, height: Int, nonBlack: Int)? {
         if #available(macOS 14.4, *) {
@@ -4641,6 +4684,17 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
                 self?.enqueueSample(sample, width: w, height: h)
             }
         }
+        if let tcpRx = rx as? StreamVideoReceiver {
+            tcpRx.onRotationChanged = { [weak self] rot in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if self.remoteAudioStatus.sourceRotation != rot {
+                        self.remoteAudioStatus.sourceRotation = rot
+                        self.orientPopoverVC?.updateState(prefs: self.prefs, sourceRotation: rot)
+                    }
+                }
+            }
+        }
         if let udpRx = rx as? UDPVideoReceiver {
             udpRx.onNackIDR = { [weak self] frameSeq, baseFragIdx, missingMask32 in
                 guard let self, !self.watchOnlyMulticast else { return }
@@ -4863,9 +4917,12 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         healthPillLabel = NSTextField(labelWithString: "")
         healthPillLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
         healthPillLabel.textColor = NSColor.white.withAlphaComponent(0.86)
+        healthPillLabel.lineBreakMode = .byTruncatingTail
+        healthPillLabel.usesSingleLineMode = true
         healthPillLabel.wantsLayer = true
         healthPillLabel.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
         healthPillLabel.layer?.cornerRadius = 7
+        healthPillLabel.setContentCompressionResistancePriority(.init(rawValue: 200), for: .horizontal)
         healthPillLabel.isHidden = true
         healthPillLabel.translatesAutoresizingMaskIntoConstraints = false
 
@@ -4978,7 +5035,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             toolbar.trailingAnchor.constraint(equalTo: chassis.trailingAnchor),
             toolbarHeightConstraint,
 
-            telemetryLabel.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 68),
+            telemetryLabel.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 80),
             telemetryLabel.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
             telemetryLabel.trailingAnchor.constraint(lessThanOrEqualTo: healthPillLabel.leadingAnchor, constant: -5),
 
@@ -5638,6 +5695,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             if !watchOnlyMulticast {
                 prefs.multicastEnabled = true
                 ctrlClient?.sendSetMulticast(enabled: true, groupIPv4BE: groupBE, videoPort: Int(vPort), audioPort: Int(aPort))
+                ctrlClient?.sendRequestIDR()
             }
             persistPrefs()
             refreshTransportPopover()
@@ -5738,9 +5796,18 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             } else {
                 pillColor = NSColor.white.withAlphaComponent(0.88)
             }
+            let winW = window?.frame.width ?? 480
+            let compactHealth: String
+            if winW >= 510 {
+                compactHealth = " \(health.batteryPct)% • \(tempStr) • \(ramStr) "
+            } else if winW >= 420 {
+                compactHealth = " \(health.batteryPct)% • \(tempStr) "
+            } else {
+                compactHealth = " \(health.batteryPct)% "
+            }
             pill.attributedStringValue = SvgIcons.attributed(
                 icon: iconName,
-                text: "\(health.batteryPct)% • \(tempStr) • \(ramStr)",
+                text: compactHealth,
                 size: 11,
                 font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
                 tint: pillColor,
@@ -6017,6 +6084,15 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         isFloating.toggle()
         applyWindowLevel()
         floatBtn?.image = NSImage(systemSymbolName: isFloating ? "pin.fill" : "pin", accessibilityDescription: nil)
+        if !watchOnlyMulticast {
+            let pinnedNow = isFloating
+            if let store {
+                let updated = store.updatePreferences { p in
+                    p.alwaysOnTop = pinnedNow
+                }
+                onPreferencesUpdated?(updated)
+            }
+        }
     }
 
     @objc private func onToggleFullScreenClicked() {
@@ -6034,7 +6110,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         if fileExplorer == nil {
             fileExplorer = VMFileExplorerController(device: device, adbTarget: adbTarget)
         }
-        fileExplorer?.show()
+        fileExplorer?.show(windowLevel: currentWindowLevel)
     }
 
     @objc private func onScreenshotClicked() {
@@ -6155,26 +6231,55 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
 
     private func enqueueSample(_ sampleBuffer: CMSampleBuffer, width: Int, height: Int) {
         guard canvas != nil else { return }
+        let dimChanged = width > 0 && height > 0 && (width != lastEnqueuedW || height != lastEnqueuedH)
         if width > 0 && height > 0 {
             rawVideoAspect = CGFloat(width) / CGFloat(height)
             updateAspectForCurrentRotation()
         }
 
+        var isSync = true
+        if let atts = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false),
+           CFArrayGetCount(atts) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(atts, 0), to: CFDictionary.self)
+            if let notSync = CFDictionaryGetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque()),
+               unsafeBitCast(notSync, to: CFBoolean.self) == kCFBooleanTrue {
+                isSync = false
+            }
+        }
+
         if #available(macOS 14.0, *) {
             let renderer = canvas.displayLayer.sampleBufferRenderer
-            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding || (dimChanged && lastEnqueuedW > 0) {
                 renderer.flush()
+                if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+                    receiver?.invalidateSync()
+                    ctrlClient?.sendRequestIDR()
+                }
+            }
+            if !renderer.isReadyForMoreMediaData && !isSync {
                 receiver?.invalidateSync()
                 ctrlClient?.sendRequestIDR()
+                return
             }
             renderer.enqueue(sampleBuffer)
         } else {
-            if canvas.displayLayer.status == .failed {
+            if canvas.displayLayer.status == .failed || (dimChanged && lastEnqueuedW > 0) {
                 canvas.displayLayer.flush()
+                if canvas.displayLayer.status == .failed {
+                    receiver?.invalidateSync()
+                    ctrlClient?.sendRequestIDR()
+                }
+            }
+            if !canvas.displayLayer.isReadyForMoreMediaData && !isSync {
                 receiver?.invalidateSync()
                 ctrlClient?.sendRequestIDR()
+                return
             }
             canvas.displayLayer.enqueue(sampleBuffer)
+        }
+        if width > 0 && height > 0 {
+            lastEnqueuedW = width
+            lastEnqueuedH = height
         }
     }
 
@@ -6579,8 +6684,13 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
 
         if !watchOnlyMulticast && !adbTarget.isEmpty {
             let target = self.adbTarget
-            for p in [pCtrl, pVid, pAud] where p > 0 {
-                _ = runCommand(adbPath, ["-s", target, "forward", "--remove", "tcp:\(p)"])
+            let portsToRemove = [pCtrl, pVid, pAud].filter { $0 > 0 }
+            if !portsToRemove.isEmpty {
+                DispatchQueue.global(qos: .utility).async {
+                    for p in portsToRemove {
+                        _ = runCommand(adbPath, ["-s", target, "forward", "--remove", "tcp:\(p)"])
+                    }
+                }
             }
         }
 

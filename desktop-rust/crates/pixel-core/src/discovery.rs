@@ -77,6 +77,10 @@ pub struct StreamPrefs {
     pub auto_open_handoff_url: bool,
     #[serde(default = "default_true")]
     pub native_notifications: bool,
+    #[serde(default = "default_true")]
+    pub always_on_top: bool,
+    #[serde(default = "default_true")]
+    pub smooth_mode: bool,
 }
 
 fn default_true() -> bool {
@@ -117,7 +121,7 @@ impl Default for StreamPrefs {
             bitrate_bps: 12_000_000,
             gpu_preference: "auto".to_string(),
             connection_mode: "udp".to_string(),
-            media_audio_mode: 0,
+            media_audio_mode: 2,
             call_audio_mode: 0,
             audio_sync_delay_ms: 25,
             mic_uplink_enabled: false,
@@ -135,6 +139,8 @@ impl Default for StreamPrefs {
             auto_copy_otp: true,
             auto_open_handoff_url: false,
             native_notifications: true,
+            always_on_top: true,
+            smooth_mode: true,
         }
     }
 }
@@ -711,12 +717,24 @@ pub fn start_mdns_discovery(on_found: Arc<dyn Fn(String, String, u16) + Send + S
 /// actually listens on the advertised random TLS port (handles `Android.local.` collisions).
 #[cfg(target_os = "macos")]
 pub fn discover_adb_tls_bonjour() -> Vec<(String, String, u16)> {
-    let browse_out = run_bounded_cmd("/usr/bin/dns-sd", &["-B", "_adb-tls-connect._tcp", "local."], 650);
+    discover_adb_service_bonjour("_adb-tls-connect._tcp", true)
+}
+
+#[cfg(target_os = "macos")]
+pub fn discover_adb_pairing_bonjour() -> Vec<(String, String, u16)> {
+    discover_adb_service_bonjour("_adb-tls-pairing._tcp", false)
+}
+
+#[cfg(target_os = "macos")]
+fn discover_adb_service_bonjour(service_type: &str, require_adb_prefix: bool) -> Vec<(String, String, u16)> {
+    let browse_type = service_type;
+    let browse_dot = format!("{service_type}.");
+    let browse_out = run_bounded_cmd("/usr/bin/dns-sd", &["-B", browse_type, "local."], 650);
     let mut seen_names = HashSet::new();
     let mut service_names = Vec::new();
     for line in browse_out.lines() {
         let s = line.trim();
-        if !s.contains("_adb-tls-connect._tcp.") {
+        if !s.contains(&browse_dot) {
             continue;
         }
         let fields: Vec<&str> = s.split_whitespace().collect();
@@ -724,7 +742,7 @@ pub fn discover_adb_tls_bonjour() -> Vec<(String, String, u16)> {
             continue;
         }
         if let Some(last) = fields.last() {
-            if last.starts_with("adb-") && seen_names.insert((*last).to_string()) {
+            if (!require_adb_prefix || last.starts_with("adb-")) && seen_names.insert((*last).to_string()) {
                 service_names.push((*last).to_string());
             }
         }
@@ -737,7 +755,7 @@ pub fn discover_adb_tls_bonjour() -> Vec<(String, String, u16)> {
     for svc in service_names {
         let lookup = run_bounded_cmd(
             "/usr/bin/dns-sd",
-            &["-L", &svc, "_adb-tls-connect._tcp", "local."],
+            &["-L", &svc, browse_type, "local."],
             450,
         );
         let mut srv_host = String::new();
