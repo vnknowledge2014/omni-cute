@@ -11,8 +11,9 @@ use gap_server::local_ipc::LocalIpcClient;
 use gap_server::net_http_client::{HttpClient, HttpRequest};
 use pixel_core::{NotificationPayload, SecureUiNode, SecureUiSnapshot};
 use pixel_gap::{
-    BridgeAction, DeviceBridge, GapAgentConfig, GapAgentRuntime, GapSafetyProfile,
+    BridgeAction, DeviceBridge, GapAgentConfig, GapAgentRuntime, GapRouterConfig, GapSafetyProfile,
     MockDeviceBridge, OrientationMode, SecureUiTree, SharedDeviceBridge, UiNodeInfo,
+    validate_gap_config,
 };
 use serde_json::{Map, Value, json};
 
@@ -525,6 +526,7 @@ async fn e_live_http_graphql_a2a_agent_card_mcp_uds_and_lan_pqc() {
         node_id: "omni-cute-e2e".to_owned(),
         api_key: None,
         lan_tls_material: None,
+        router: None,
     };
 
     let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::demo()).expect("spawn 3/3 runtime");
@@ -670,4 +672,166 @@ async fn e_live_http_graphql_a2a_agent_card_mcp_uds_and_lan_pqc() {
     }
 
     rt.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f_gap_v141_s1_decision_router_and_noul_criteria() {
+    let mut cfg = ephemeral_http_config(GapSafetyProfile::Standard);
+    cfg.router = Some(GapRouterConfig {
+        provider: "laya_candle".to_owned(),
+        ..GapRouterConfig::default()
+    });
+    let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::demo())
+        .expect("spawn S1 laya_candle runtime");
+    let status = rt.status();
+    assert!(status.using_s1, "expected using_s1=true, got {status:?}");
+    assert!(
+        status.router_id.starts_with("s1:"),
+        "expected s1:* router_id, got {}",
+        status.router_id
+    );
+
+    let base_http = status.http_endpoint.clone().expect("http endpoint");
+    let client = loopback_http_client(&base_http);
+    let gql_url = format!("{base_http}/graphql");
+
+    let decide_query = r#"
+        query {
+          gap {
+            decide(input: {
+              state: { text: "Pixel 3 XL battery low and user asked to mirror screen" },
+              questions: [
+                {
+                  key: "route",
+                  kind: CHOICE,
+                  instructions: "Pick target subsystem",
+                  criteria: [
+                    { key: "video", description: "Mirror display stream and FPS control" },
+                    { key: "audio", description: "Audio offload and uplink routing" }
+                  ]
+                },
+                {
+                  key: "urgent",
+                  kind: NOUL,
+                  instructions: "Does this require immediate alert?",
+                  criteria: [
+                    { key: "false", description: "Normal telemetry status" },
+                    { key: "true", description: "Critical hardware warning" }
+                  ]
+                }
+              ]
+            }) {
+              status
+              model
+              router
+              answers {
+                key
+                kind
+                choice
+                noul
+                yes
+                confidence
+                probabilities { key probability }
+              }
+            }
+          }
+        }
+    "#;
+    let decide_req = HttpRequest::post(
+        gql_url.clone(),
+        serde_json::to_vec(&json!({ "query": decide_query })).unwrap(),
+    )
+    .with_header_str("content-type", "application/json")
+    .unwrap();
+    let decide_resp = client.send(decide_req).await.expect("POST /graphql decide");
+    assert_eq!(decide_resp.status.as_u16(), 200);
+    let decide_json: Value = serde_json::from_slice(&decide_resp.body).unwrap();
+    assert!(
+        decide_json["errors"].is_null()
+            || decide_json["errors"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
+        "unexpected GraphQL errors: {decide_json}"
+    );
+    let answers = decide_json["data"]["gap"]["decide"]["answers"]
+        .as_array()
+        .expect("answers array");
+    assert_eq!(answers.len(), 2, "got {decide_json}");
+    assert_eq!(answers[0]["key"], "route");
+    assert_eq!(answers[1]["key"], "urgent");
+
+    // Verify invalid 1-key NOUL criteria fails closed with GAP_VALIDATION_ERROR
+    let invalid_noul_query = r#"
+        query {
+          gap {
+            decide(input: {
+              state: { text: "Check battery" },
+              questions: [
+                {
+                  key: "bad_noul",
+                  kind: NOUL,
+                  instructions: "Missing false key",
+                  criteria: [
+                    { key: "true", description: "Only one key" }
+                  ]
+                }
+              ]
+            }) {
+              status
+            }
+          }
+        }
+    "#;
+    let invalid_req = HttpRequest::post(
+        gql_url,
+        serde_json::to_vec(&json!({ "query": invalid_noul_query })).unwrap(),
+    )
+    .with_header_str("content-type", "application/json")
+    .unwrap();
+    let invalid_resp = client.send(invalid_req).await.expect("POST invalid NOUL");
+    let invalid_json: Value = serde_json::from_slice(&invalid_resp.body).unwrap();
+    let has_errs = invalid_json["errors"]
+        .as_array()
+        .is_some_and(|errs| !errs.is_empty());
+    assert!(has_errs, "expected NOUL validation error, got {invalid_json}");
+
+    rt.shutdown();
+
+    // Validate GAP v1.4.1 System-1 v2 provider configs (`gemini_decisions`, `jev_lts`, `laya_serve`)
+    for (prov, ep, model, min_conf, max_len) in [
+        (
+            "gemini_decisions",
+            "https://router.example.com/v1beta/decisions",
+            Some("gemini-decision-2"),
+            None,
+            None,
+        ),
+        (
+            "jev_lts",
+            "https://router.example.com/v1/systemone",
+            Some("jev-1.16.0"),
+            None,
+            None,
+        ),
+        (
+            "laya_serve",
+            "https://router.example.com/v1/systemone",
+            Some("vega"),
+            Some(0.85),
+            Some(73_728),
+        ),
+    ] {
+        let mut rcfg = ephemeral_http_config(GapSafetyProfile::Standard);
+        rcfg.router = Some(GapRouterConfig {
+            provider: prov.to_owned(),
+            endpoint: Some(ep.to_owned()),
+            model: model.map(ToOwned::to_owned),
+            api_key_env: Some("GAP_ROUTER_TEST_KEY".to_owned()),
+            pqc_tls_mode: "hybrid_preferred".to_owned(),
+            min_confidence: min_conf,
+            max_len,
+            timeout_ms: 400,
+        });
+        validate_gap_config(&rcfg).unwrap_or_else(|e| panic!("{prov} config invalid: {e}"));
+    }
 }

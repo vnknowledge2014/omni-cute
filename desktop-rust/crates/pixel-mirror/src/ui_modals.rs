@@ -2709,7 +2709,7 @@ fn render_gap_agent_modal(
                         ui,
                         Icon::Cpu,
                         ACCENT_GREEN,
-                        "GraphProtocol AI Agent (GAP v7.0)",
+                        "GraphProtocol AI Agent (GAP v1.4.1)",
                         close,
                     );
 
@@ -2725,21 +2725,25 @@ fn render_gap_agent_modal(
                         .max_height(scroll_max_h)
                         .show(ui, |ui| {
                             ui.set_max_width(card_w);
-                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.spacing_mut().item_spacing.y = 4.5;
 
                             // 1. Runtime Control & Cedar Safety Profile
                             gap_well_frame().show(ui, |ui| {
                                 ui.set_width(frame_inner_w);
-                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.spacing_mut().item_spacing.y = 3.5;
                                 icons::split_row(
                                     ui,
                                     24.0,
                                     136.0,
                                     |ui| {
                                         let (st_col, st_txt) = if running {
-                                            (ACCENT_GREEN, "GAP Gateway đang chạy")
+                                            let r_tag = status_snap
+                                                .as_ref()
+                                                .map(|s| s.router_id.as_str())
+                                                .unwrap_or("baseline");
+                                            (ACCENT_GREEN, format!("GAP v1.4.1 • {r_tag}"))
                                         } else {
-                                            (TEXT_SECONDARY, "GAP Gateway đang dừng")
+                                            (TEXT_SECONDARY, "GAP Gateway đang dừng".to_string())
                                         };
                                         icons::icon_label(
                                             ui,
@@ -2810,6 +2814,104 @@ fn render_gap_agent_modal(
                                         }
                                     }
                                 });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                                    ui.label(
+                                        egui::RichText::new("S1 Router:")
+                                            .size(11.0)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    for (sp_id, sp_lbl, bw) in [
+                                        ("disabled", "Off", 30.0),
+                                        ("laya_candle", "LayaCandle", 68.0),
+                                        ("laya_serve", "Laya 0.6", 54.0),
+                                        ("jev_lts", "Jev LTS", 52.0),
+                                        ("gemini_decisions", "Gemini 2", 58.0),
+                                    ] {
+                                        if icons::macos_text_button(
+                                            ui,
+                                            sp_lbl,
+                                            19.0,
+                                            10.0,
+                                            v7_prefs.gap_s1_provider == sp_id,
+                                            bw,
+                                        )
+                                        .clicked()
+                                        {
+                                            v7_prefs.gap_s1_provider = sp_id.to_string();
+                                            *v7_changed = true;
+                                            if running {
+                                                *action_toast = Some(
+                                                    "Khởi động lại GAP để áp dụng S1 Router mới"
+                                                        .to_string(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+                                if matches!(
+                                    v7_prefs.gap_s1_provider.as_str(),
+                                    "laya_serve" | "jev_lts" | "gemini_decisions" | "http_sidecar"
+                                ) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(
+                                            egui::RichText::new("Endpoint:")
+                                                .size(10.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut v7_prefs.gap_s1_endpoint,
+                                                )
+                                                .hint_text("https://... (PQC HTTPS)")
+                                                .desired_width((frame_inner_w - 64.0).max(160.0)),
+                                            )
+                                            .changed()
+                                        {
+                                            *v7_changed = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(
+                                            egui::RichText::new("Model:")
+                                                .size(10.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        let m_w = ((frame_inner_w - 132.0) * 0.5).max(80.0);
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut v7_prefs.gap_s1_model,
+                                                )
+                                                .hint_text("auto")
+                                                .desired_width(m_w),
+                                            )
+                                            .changed()
+                                        {
+                                            *v7_changed = true;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new("Key Env:")
+                                                .size(10.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut v7_prefs.gap_s1_api_key_env,
+                                                )
+                                                .hint_text("GEMINI_API_KEY")
+                                                .desired_width(m_w),
+                                            )
+                                            .changed()
+                                        {
+                                            *v7_changed = true;
+                                        }
+                                    });
+                                }
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 3.0);
                                     if icons::macos_checkbox(

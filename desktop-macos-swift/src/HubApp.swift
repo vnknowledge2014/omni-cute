@@ -565,11 +565,11 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         cpuIcon.widthAnchor.constraint(equalToConstant: 22).isActive = true
         cpuIcon.heightAnchor.constraint(equalToConstant: 22).isActive = true
 
-        let titleLbl = NSTextField(labelWithString: "GraphProtocol AI Agent (GAP)")
+        let titleLbl = NSTextField(labelWithString: "GraphProtocol AI Agent (GAP v1.4.1)")
         titleLbl.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
         titleLbl.textColor = .white
 
-        let subLbl = NSTextField(labelWithString: "A2A JSON-RPC • GraphQL • Cedar Policy Guard • /.well-known/agent-card.json")
+        let subLbl = NSTextField(labelWithString: "A2A JSON-RPC • GraphQL / S1 Decide • Cedar Policy Guard • /.well-known/agent-card.json")
         subLbl.font = NSFont.systemFont(ofSize: 10.5)
         subLbl.textColor = NSColor(srgbRed: 0.62, green: 0.67, blue: 0.74, alpha: 1.0)
 

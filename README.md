@@ -37,16 +37,19 @@ Hệ sinh thái điều khiển, trình chiếu phần cứng độ trễ siêu 
 
 ---
 
-## GraphProtocol (`GAP v1.4.0`) AI Agent (`pixel-gap`)
+## GraphProtocol (`GAP v1.4.1`) AI Agent (`pixel-gap`)
 
-Omni-Cute v7.0 tích hợp sẵn **Embedded Graph Agent Protocol (`GAP v1.4.0`)** (`crates/pixel-gap/`) biến thiết bị Android thành endpoint AI agent chuẩn hóa có kiểm soát an toàn bằng **Cedar Policy** và nhật ký kiểm toán **BLAKE3 hash-chained**.
+Omni-Cute v7.0 tích hợp sẵn **Embedded Graph Agent Protocol (`GAP v1.4.1`)** (upstream `GraphProtocol` commit `01fd2e6`, `crates/pixel-gap/`) biến thiết bị Android thành endpoint AI agent chuẩn hóa với **System-1 Decision Router v2**, **Cedar Policy Guard**, và nhật ký kiểm toán **BLAKE3 hash-chained**.
+
+- **System-1 Decision Router v2 (`Query.gap.decide` + `[router]`)**: Hỗ trợ `LayaCandle` in-process, `NandhaKishorM/laya` `0.6.0` / `Vega-U` (`laya_serve`, conformal `min_confidence` + `max_len` tới `73,728` token), TypeSafe `Jev 1.16.0 LTSafe` (`jev_lts`), và Google `Gemini Decision 2` (`gemini_decisions`) qua HTTPS PQC `gap-net` gốc, đồng thời kiểm tra nghiêm ngặt tiêu chí 2 khóa `{"false","true"}` cho câu hỏi `NOUL` và tích hợp bản vá chống tràn stack `LockFreeLog` + `Box::pin`.
 
 ### Khởi chạy nhanh (CLI & Studio UI)
 
 ```bash
-# Khởi động GAP AI Agent gateway (HTTP + tùy chọn UDS IPC / PQC LAN)
+# Khởi động GAP v1.4.1 AI Agent gateway (HTTP + tùy chọn UDS IPC / PQC LAN / S1 Router)
 pixel-mirror agent serve --http 127.0.0.1:5577 --profile standard
-pixel-mirror agent serve --http 127.0.0.1:5577 --socket /tmp/omni-cute-gap.sock --profile strict --pqc-lan
+pixel-mirror agent serve --http 127.0.0.1:5577 --profile standard --s1-provider laya_candle
+pixel-mirror agent serve --http 127.0.0.1:5577 --profile strict --pqc-lan --s1-provider gemini_decisions --s1-endpoint https://router.example.com/v1beta/decisions --s1-key-env GEMINI_API_KEY
 
 # Gửi prompt tiếng Việt hoặc tiếng Anh trực tiếp qua A2A agent
 pixel-mirror agent prompt "kiểm tra pin"

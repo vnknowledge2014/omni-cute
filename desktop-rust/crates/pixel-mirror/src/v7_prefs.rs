@@ -25,6 +25,13 @@ pub struct V7Prefs {
     pub gap_ipc_path: String,
     pub gap_lan_pqc: bool,
     pub gap_auto_start: bool,
+    pub gap_s1_provider: String,
+    pub gap_s1_endpoint: String,
+    pub gap_s1_model: String,
+    pub gap_s1_api_key_env: String,
+    pub gap_s1_pqc_tls_mode: String,
+    pub gap_s1_min_confidence: f64,
+    pub gap_s1_max_len: usize,
     pub tray_enabled: bool,
 }
 
@@ -46,6 +53,13 @@ impl Default for V7Prefs {
             gap_ipc_path: default_gap_ipc_path(),
             gap_lan_pqc: false,
             gap_auto_start: false,
+            gap_s1_provider: "disabled".to_string(),
+            gap_s1_endpoint: String::new(),
+            gap_s1_model: String::new(),
+            gap_s1_api_key_env: String::new(),
+            gap_s1_pqc_tls_mode: "hybrid_preferred".to_string(),
+            gap_s1_min_confidence: 0.0,
+            gap_s1_max_len: 0,
             tray_enabled: true,
         }
     }

@@ -8,12 +8,12 @@ description = "Embedded Graph Agent Protocol (GAP) gateway, Android device conne
 
 [dependencies]
 pixel-core = { path = "../pixel-core" }
-gap-core = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "78d355d" }
-gap-sec = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "78d355d" }
-gap-ngc-sdk = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "78d355d" }
-gap-proto = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "78d355d" }
-gap-transport = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "78d355d", default-features = false, features = ["embed-ipc"] }
-gap-server = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "78d355d", default-features = false, features = ["embed-minimal", "embed-ipc"] }
+gap-core = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "01fd2e6" }
+gap-sec = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "01fd2e6" }
+gap-ngc-sdk = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "01fd2e6" }
+gap-proto = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "01fd2e6" }
+gap-transport = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "01fd2e6", default-features = false, features = ["embed-ipc"] }
+gap-server = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "01fd2e6", default-features = false, features = ["embed-minimal", "embed-ipc", "s1"] }
 
 axum = "0.8.9"
 blake3 = "1.8.9"

@@ -18,4 +18,7 @@ pub use policy::{
     AuditRecord, GapSafetyProfile, GuardDecision, GuardDenial, SENSITIVE_UI_KEYWORDS,
     SensitiveActionGuard, audit_genesis_hash, detect_sensitive_ui_label, verify_audit_chain,
 };
-pub use runtime::{GapAgentConfig, GapAgentRuntime, GapAgentStatus, RuntimeError};
+pub use runtime::{
+    GapAgentConfig, GapAgentRuntime, GapAgentStatus, GapRouterConfig, RuntimeError,
+    validate_gap_config,
+};

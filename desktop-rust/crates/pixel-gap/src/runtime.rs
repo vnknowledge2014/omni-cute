@@ -49,6 +49,44 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
+/// Optional GAP `v1.4.1` System-1 (`Laya` / `Jev` / `Gemini Decisions`) router configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GapRouterConfig {
+    /// Selected System-1 decision provider (`disabled`, `laya_candle`, `laya_serve`,
+    /// `jev_lts`, `gemini_decisions`, `http_sidecar`, or legacy `jev` / `gemini_decision_1` / `receptron_laya`).
+    pub provider: String,
+    /// Optional provider base or full endpoint URL (`http://` or native `gap-net` PQC `https://`).
+    pub endpoint: Option<String>,
+    /// Optional provider model override (`gemini-decision-2`, `jev-1.16.0`, `vega`, etc.).
+    pub model: Option<String>,
+    /// Environment variable NAME (never raw secret) mapped to `api_key_secret = "env://<VAR>"`.
+    pub api_key_env: Option<String>,
+    /// Outbound PQC TLS 1.3 mode (`hybrid_preferred`, `hybrid_strict`, or `classical_only`).
+    pub pqc_tls_mode: String,
+    /// Optional conformal abstention threshold in `0.0..=1.0` (e.g. `laya_serve`).
+    pub min_confidence: Option<f64>,
+    /// Optional token budget override (`64..=131_072`, e.g. `73_728` for `Vega-U`).
+    pub max_len: Option<usize>,
+    /// Per-call S1 inference preemption timeout in milliseconds (`10..=10_000`, default `400`).
+    pub timeout_ms: u64,
+}
+
+impl Default for GapRouterConfig {
+    fn default() -> Self {
+        Self {
+            provider: "disabled".to_owned(),
+            endpoint: None,
+            model: None,
+            api_key_env: None,
+            pqc_tls_mode: "hybrid_preferred".to_owned(),
+            min_confidence: None,
+            max_len: None,
+            timeout_ms: 400,
+        }
+    }
+}
+
 /// Configuration for [`GapAgentRuntime`].
 #[derive(Clone)]
 pub struct GapAgentConfig {
@@ -74,6 +112,8 @@ pub struct GapAgentConfig {
     pub api_key: Option<String>,
     /// Optional explicit TLS certificate/key material for `offline_lan`.
     pub lan_tls_material: Option<LanPqcServerMaterial>,
+    /// Optional GAP `v1.4.1` System-1 Decision Router v2 configuration (`[router]`).
+    pub router: Option<GapRouterConfig>,
 }
 
 impl fmt::Debug for GapAgentConfig {
@@ -89,6 +129,7 @@ impl fmt::Debug for GapAgentConfig {
             .field("node_id", &self.node_id)
             .field("has_api_key", &self.api_key.is_some())
             .field("has_lan_tls_material", &self.lan_tls_material.is_some())
+            .field("router", &self.router)
             .finish()
     }
 }
@@ -106,6 +147,7 @@ impl Default for GapAgentConfig {
             node_id: "omni-cute-gap".to_owned(),
             api_key: None,
             lan_tls_material: None,
+            router: None,
         }
     }
 }
@@ -124,6 +166,8 @@ pub struct GapAgentStatus {
     pub warnings: Vec<String>,
     pub audit_entries: usize,
     pub snapshot_generation: u64,
+    pub router_id: String,
+    pub using_s1: bool,
 }
 
 /// Isolated background Tokio runtime hosting an embedded GAP gateway for Omni-Cute.
@@ -358,6 +402,7 @@ impl GapAgentRuntime {
     pub fn status(&self) -> GapAgentStatus {
         let running = !self.stopped.load(std::sync::atomic::Ordering::Acquire);
         let t_status = self.gateway.transport_controller().status();
+        let discovery = &self.gateway.assembled().discovery;
         GapAgentStatus {
             running,
             safety_profile: self.guard.profile(),
@@ -369,6 +414,8 @@ impl GapAgentRuntime {
             warnings: self.warnings.clone(),
             audit_entries: self.guard.audit_log().len(),
             snapshot_generation: self.gateway.assembled().snapshot_handle.generation(),
+            router_id: discovery.router_id().to_owned(),
+            using_s1: discovery.using_s1,
         }
     }
 
@@ -576,13 +623,30 @@ fn ensure_receipt_signing_key(state_dir: &std::path::Path) -> Result<(), Runtime
     }
 }
 
+/// Validates that `config` yields a valid GAP `v1.4.1` `GapConfig` (including `[router]`).
+pub fn validate_gap_config(config: &GapAgentConfig) -> Result<(), RuntimeError> {
+    let temp = std::env::temp_dir().join("pixel-gap-validate");
+    let cfg = build_gap_config(config, &temp)?;
+    cfg.validate()
+        .map_err(|e| RuntimeError::Config(format!("GapConfig validation failed: {e}")))
+}
+
+fn toml_escape(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn build_gap_config(config: &GapAgentConfig, state_dir: &std::path::Path) -> Result<GapConfig, RuntimeError> {
-    let escaped_sqlite = state_dir
-        .join("context.db")
-        .display()
-        .to_string()
-        .replace('\\', "\\\\");
-    let escaped_node = config.node_id.replace('"', "\\\"");
+    let escaped_sqlite = toml_escape(&state_dir.join("context.db").display().to_string());
+    let escaped_node = toml_escape(&config.node_id);
     let mut toml = format!(
         r#"
 profile = "dev"
@@ -617,8 +681,73 @@ scopes = ["read", "read:all", "mutate:run", "tasks:decide", "admin:schema", "wri
         ));
     }
 
-    GapConfig::from_toml_str(&toml)
-        .map_err(|e| RuntimeError::Config(format!("invalid GapConfig: {e}")))
+    if let Some(ref router) = config.router {
+        let prov = router.provider.trim();
+        if !prov.is_empty() && !prov.eq_ignore_ascii_case("disabled") {
+            let escaped_prov = toml_escape(prov);
+            let pqc_mode = if router.pqc_tls_mode.trim().is_empty() {
+                "hybrid_preferred"
+            } else {
+                router.pqc_tls_mode.trim()
+            };
+            let escaped_pqc = toml_escape(pqc_mode);
+            let timeout_ms = router.timeout_ms.clamp(10, 10_000);
+            toml.push_str(&format!(
+                r#"
+[router]
+provider = "{escaped_prov}"
+timeout_ms = {timeout_ms}
+use_system_ca_bundle = true
+pqc_tls_mode = "{escaped_pqc}"
+"#
+            ));
+            if let Some(ref ep) = router.endpoint {
+                let ep_trimmed = ep.trim();
+                if !ep_trimmed.is_empty() {
+                    toml.push_str(&format!("endpoint = \"{}\"\n", toml_escape(ep_trimmed)));
+                }
+            }
+            if let Some(ref model) = router.model {
+                let m_trimmed = model.trim();
+                if !m_trimmed.is_empty() {
+                    toml.push_str(&format!("model = \"{}\"\n", toml_escape(m_trimmed)));
+                }
+            }
+            if let Some(ref env_var) = router.api_key_env {
+                let var_trimmed = env_var.trim();
+                if !var_trimmed.is_empty() {
+                    if !is_valid_env_var_name(var_trimmed) {
+                        return Err(RuntimeError::Config(format!(
+                            "invalid router api_key_env identifier `{var_trimmed}` (expected [A-Za-z_][A-Za-z0-9_]*)"
+                        )));
+                    }
+                    toml.push_str(&format!("api_key_secret = \"env://{var_trimmed}\"\n"));
+                }
+            }
+            if let Some(min_conf) = router.min_confidence {
+                if !(0.0..=1.0).contains(&min_conf) {
+                    return Err(RuntimeError::Config(format!(
+                        "router min_confidence `{min_conf}` out of range 0.0..=1.0"
+                    )));
+                }
+                toml.push_str(&format!("min_confidence = {min_conf}\n"));
+            }
+            if let Some(max_len) = router.max_len {
+                if !(64..=131_072).contains(&max_len) {
+                    return Err(RuntimeError::Config(format!(
+                        "router max_len `{max_len}` out of range 64..=131072"
+                    )));
+                }
+                toml.push_str(&format!("max_len = {max_len}\n"));
+            }
+        }
+    }
+
+    let cfg = GapConfig::from_toml_str(&toml)
+        .map_err(|e| RuntimeError::Config(format!("invalid GapConfig: {e}")))?;
+    cfg.validate()
+        .map_err(|e| RuntimeError::Config(format!("invalid GapConfig: {e}")))?;
+    Ok(cfg)
 }
 
 /// Generates a self-signed Ed25519 X.509 v3 certificate + PKCS#8 v1 private key in DER

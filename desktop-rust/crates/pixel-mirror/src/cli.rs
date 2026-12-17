@@ -72,10 +72,10 @@ pub fn try_run_cli(args: &[String]) -> Option<i32> {
 
 fn print_help() {
     println!(
-        "Omni-Cute v7.0 (pixel-mirror v0.4.0 • Zero-Copy Metal/HEVC/AV1 + RS-FEC + GraphProtocol GAP + Tray)\n\
+        "Omni-Cute v7.0 (pixel-mirror v0.4.0 • Zero-Copy Metal/HEVC/AV1 + RS-FEC + GraphProtocol GAP v1.4.1 + Tray)\n\
          Usage:\n\
          \tpixel-mirror                             Launch GUI dashboard & mirror (wgpu)\n\
-         \tpixel-mirror --check                     Verify decoder, RS-FEC, Zero-Copy Metal, Tray, Gamepad, GAP & continuity\n\
+         \tpixel-mirror --check                     Verify decoder, RS-FEC, Zero-Copy Metal, Tray, Gamepad, GAP v1.4.1 & continuity\n\
          \tpixel-mirror gpu-info                    List onboard iGPU, discrete dGPU & video decoder\n\
          \tpixel-mirror scan                        Scan USB ADB + LAN :5555 + mDNS for Android devices\n\
          \tpixel-mirror ls <ip[:port]> [dir]        List files over ADB sync LIST\n\
@@ -85,7 +85,7 @@ fn print_help() {
          \tpixel-mirror shell <ip[:port]> <cmd...>  Run remote ADB shell command\n\
          \tpixel-mirror drop <peer-ip[:port]> <file> Send file via Continuity (OmniDrop)\n\
          \tpixel-mirror clip <peer-ip[:port]> <text> Send clipboard via Continuity\n\
-         \tpixel-mirror agent <serve|prompt|status|audit|help> [opts] Drive GraphProtocol GAP AI Agent\n\
+         \tpixel-mirror agent <serve|prompt|status|audit|help> [opts] Drive GraphProtocol GAP v1.4.1 AI Agent\n\
          \tpixel-mirror live-probe <ip[:port]|--usb [serial]> [--gpu auto|discrete|integrated|cpu] [--audio-mode 0|1|2]"
     );
 }
@@ -1522,8 +1522,8 @@ fn cmd_agent(args: &[String]) -> i32 {
     #[cfg(feature = "gap-agent")]
     {
         use pixel_gap::{
-            DeviceSnapshot, GapAgentConfig, GapAgentRuntime, GapSafetyProfile, MockDeviceBridge,
-            SharedDeviceBridge,
+            DeviceSnapshot, GapAgentConfig, GapAgentRuntime, GapRouterConfig, GapSafetyProfile,
+            MockDeviceBridge, SharedDeviceBridge,
         };
         use std::io::{Read, Write};
         use std::net::{SocketAddr, TcpStream};
@@ -1535,6 +1535,10 @@ fn cmd_agent(args: &[String]) -> i32 {
         let mut sock_override: Option<String> = None;
         let mut profile_str = prefs.gap_safety_profile.clone();
         let mut pqc_lan = prefs.gap_lan_pqc;
+        let mut s1_provider = prefs.gap_s1_provider.clone();
+        let mut s1_endpoint = prefs.gap_s1_endpoint.clone();
+        let mut s1_model = prefs.gap_s1_model.clone();
+        let mut s1_key_env = prefs.gap_s1_api_key_env.clone();
         let mut prompt_text = String::new();
 
         let mut i = 1usize;
@@ -1550,6 +1554,22 @@ fn cmd_agent(args: &[String]) -> i32 {
                 }
                 "--profile" if i + 1 < args.len() => {
                     profile_str = args[i + 1].clone();
+                    i += 2;
+                }
+                "--s1-provider" if i + 1 < args.len() => {
+                    s1_provider = args[i + 1].clone();
+                    i += 2;
+                }
+                "--s1-endpoint" if i + 1 < args.len() => {
+                    s1_endpoint = args[i + 1].clone();
+                    i += 2;
+                }
+                "--s1-model" if i + 1 < args.len() => {
+                    s1_model = args[i + 1].clone();
+                    i += 2;
+                }
+                "--s1-key-env" if i + 1 < args.len() => {
+                    s1_key_env = args[i + 1].clone();
                     i += 2;
                 }
                 "--pqc-lan" => {
@@ -1616,7 +1636,7 @@ fn cmd_agent(args: &[String]) -> i32 {
             "help" | "--help" | "-h" => {
                 println!(
                     "Usage: pixel-mirror agent <serve|prompt|status|audit> [options]\n\
-                     \tserve  [--http 127.0.0.1:5577] [--socket {}] [--profile strict|standard|allow-secure] [--pqc-lan]\n\
+                     \tserve  [--http 127.0.0.1:5577] [--socket {}] [--profile strict|standard|allow-secure] [--pqc-lan] [--s1-provider disabled|laya_candle|laya_serve|jev_lts|gemini_decisions] [--s1-endpoint <url>] [--s1-model <name>] [--s1-key-env <VAR>]\n\
                      \tprompt \"<text>\" [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
                      \tstatus [--http 127.0.0.1:5577]\n\
                      \taudit  [--profile strict|standard|allow-secure]",
@@ -1628,6 +1648,10 @@ fn cmd_agent(args: &[String]) -> i32 {
                 prefs.gap_http_addr = http_spec.clone();
                 prefs.gap_safety_profile = profile_str;
                 prefs.gap_lan_pqc = pqc_lan;
+                prefs.gap_s1_provider = s1_provider.clone();
+                prefs.gap_s1_endpoint = s1_endpoint.clone();
+                prefs.gap_s1_model = s1_model.clone();
+                prefs.gap_s1_api_key_env = s1_key_env.clone();
                 let http_addr: SocketAddr = match http_spec.parse() {
                     Ok(a) => a,
                     Err(e) => {
@@ -1640,11 +1664,30 @@ fn cmd_agent(args: &[String]) -> i32 {
                     Some(s) => Some(PathBuf::from(s.trim())),
                     None => Some(PathBuf::from(resolve_effective_gap_ipc_path(&prefs.gap_ipc_path))),
                 };
+                let s1_prov_trimmed = s1_provider.trim();
+                let router = if !s1_prov_trimmed.is_empty()
+                    && !s1_prov_trimmed.eq_ignore_ascii_case("disabled")
+                {
+                    let non_empty = |v: &str| {
+                        let t = v.trim();
+                        if t.is_empty() { None } else { Some(t.to_string()) }
+                    };
+                    Some(GapRouterConfig {
+                        provider: s1_prov_trimmed.to_string(),
+                        endpoint: non_empty(&s1_endpoint),
+                        model: non_empty(&s1_model),
+                        api_key_env: non_empty(&s1_key_env),
+                        ..GapRouterConfig::default()
+                    })
+                } else {
+                    None
+                };
                 let cfg = GapAgentConfig {
                     http_addr,
                     ipc_path,
                     enable_lan_pqc: pqc_lan,
                     safety_profile,
+                    router,
                     ..GapAgentConfig::default()
                 };
                 let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
@@ -1655,7 +1698,7 @@ fn cmd_agent(args: &[String]) -> i32 {
                     }
                 };
                 let st = rt.status();
-                println!("Omni-Cute GAP AI Agent listening:");
+                println!("Omni-Cute GAP v1.4.1 AI Agent listening:");
                 if let Some(ep) = &st.http_endpoint {
                     println!("  HTTP     : {ep} (/graphql, /a2a, /mcp, /.well-known/agent-card.json)");
                 }
@@ -1666,6 +1709,7 @@ fn cmd_agent(args: &[String]) -> i32 {
                     println!("  LAN+PQC  : {ep}");
                 }
                 println!("  Profile  : {}", st.safety_profile);
+                println!("  Router   : {} (s1={})", st.router_id, st.using_s1);
                 println!("Press Ctrl+C to stop.");
                 while rt.status().running {
                     std::thread::sleep(Duration::from_millis(250));

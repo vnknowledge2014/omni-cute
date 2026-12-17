@@ -4,7 +4,7 @@ mod imp {
     use pixel_core::{ControlClient, DeviceHealth, NotificationPayload, SavedDevice, SecureUiSnapshot};
     use pixel_gap::{
         AuditRecord, DeviceSnapshot, GapAgentConfig, GapAgentRuntime, GapAgentStatus,
-        GapSafetyProfile, MockDeviceBridge, SecureUiTree, SharedDeviceBridge,
+        GapRouterConfig, GapSafetyProfile, MockDeviceBridge, SecureUiTree, SharedDeviceBridge,
     };
     use std::net::SocketAddr;
     use std::path::PathBuf;
@@ -207,11 +207,44 @@ mod imp {
         };
         let safety_profile = GapSafetyProfile::parse(&prefs.gap_safety_profile)
             .unwrap_or(GapSafetyProfile::Standard);
+        let s1_prov = prefs.gap_s1_provider.trim();
+        let router = if !s1_prov.is_empty() && !s1_prov.eq_ignore_ascii_case("disabled") {
+            let opt_str = |s: &str| {
+                let t = s.trim();
+                if t.is_empty() { None } else { Some(t.to_string()) }
+            };
+            let min_confidence = if prefs.gap_s1_min_confidence > 0.0
+                && prefs.gap_s1_min_confidence <= 1.0
+            {
+                Some(prefs.gap_s1_min_confidence)
+            } else {
+                None
+            };
+            let max_len = if prefs.gap_s1_max_len >= 64 {
+                Some(prefs.gap_s1_max_len)
+            } else {
+                None
+            };
+            Some(GapRouterConfig {
+                provider: s1_prov.to_string(),
+                endpoint: opt_str(&prefs.gap_s1_endpoint),
+                model: opt_str(&prefs.gap_s1_model),
+                api_key_env: opt_str(&prefs.gap_s1_api_key_env),
+                pqc_tls_mode: opt_str(&prefs.gap_s1_pqc_tls_mode)
+                    .unwrap_or_else(|| "hybrid_preferred".to_string()),
+                min_confidence,
+                max_len,
+                timeout_ms: 400,
+            })
+        } else {
+            None
+        };
         Ok(GapAgentConfig {
             http_addr,
             ipc_path,
             enable_lan_pqc: prefs.gap_lan_pqc,
             safety_profile,
+            router,
             ..GapAgentConfig::default()
         })
     }
