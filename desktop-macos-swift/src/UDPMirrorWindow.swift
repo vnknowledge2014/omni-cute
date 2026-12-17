@@ -976,7 +976,10 @@ final class H264SampleAssembler {
             }
         }
 
-        onSampleBuffer?(sampleBuf, vidW, vidH)
+        let dims = CMVideoFormatDescriptionGetDimensions(desc)
+        let outW = vidW > 0 ? vidW : Int(dims.width)
+        let outH = vidH > 0 ? vidH : Int(dims.height)
+        onSampleBuffer?(sampleBuf, outW, outH)
         return true
     }
 }
@@ -5003,18 +5006,39 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         win.performNativeToggleFullScreen(nil)
     }
 
-    private func buildWindow() {
-        let vis = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    private func computeBalancedWindowSize(for aspect: CGFloat, in vis: NSRect) -> NSSize {
         let overheadW = bezelPad * 2
         let overheadH = topBarHeight + bezelPad
-        var initCanvasH = max(480.0, (vis.height - overheadH - 16.0).rounded())
-        var initCanvasW = (initCanvasH * currentVideoAspect).rounded()
-        if initCanvasW + overheadW > vis.width - 40.0 {
-            initCanvasW = (vis.width - 40.0 - overheadW).rounded()
-            initCanvasH = (initCanvasW / max(0.2, currentVideoAspect)).rounded()
+        let safeAspect = max(0.2, aspect)
+        let maxW = max(480.0, (vis.width * 0.86).rounded())
+        let maxH = max(400.0, vis.height - 20.0)
+
+        var canvasH: CGFloat
+        var canvasW: CGFloat
+        if safeAspect >= 1.0 {
+            canvasH = min(maxH - overheadH, max(440.0, (vis.height * 0.62).rounded()))
+        } else {
+            canvasH = min(maxH - overheadH, max(540.0, (vis.height * 0.88).rounded()))
         }
-        let winW = max(380.0, initCanvasW + overheadW)
-        let winH = max(380.0, initCanvasH + overheadH)
+        canvasW = (canvasH * safeAspect).rounded()
+        if canvasW + overheadW > maxW {
+            canvasW = (maxW - overheadW).rounded()
+            canvasH = (canvasW / safeAspect).rounded()
+        }
+        if canvasH + overheadH > maxH {
+            canvasH = (maxH - overheadH).rounded()
+            canvasW = (canvasH * safeAspect).rounded()
+        }
+        let winW = max(380.0, canvasW + overheadW)
+        let winH = max(380.0, canvasH + overheadH)
+        return NSSize(width: winW, height: winH)
+    }
+
+    private func buildWindow() {
+        let vis = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let initSize = computeBalancedWindowSize(for: currentVideoAspect, in: vis)
+        let winW = initSize.width
+        let winH = initSize.height
 
         window = MirrorWindow(
             contentRect: NSRect(x: 0, y: 0, width: winW, height: winH),
@@ -6453,11 +6477,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
 
     private func enqueueSample(_ sampleBuffer: CMSampleBuffer, width: Int, height: Int) {
         guard canvas != nil else { return }
-        let dimChanged = width > 0 && height > 0 && (width != lastEnqueuedW || height != lastEnqueuedH)
-        if width > 0 && height > 0 {
-            rawVideoAspect = CGFloat(width) / CGFloat(height)
-            updateAspectForCurrentRotation()
-        }
+        let dimChanged = width > 0 && height > 0 && lastEnqueuedW > 0 && (width != lastEnqueuedW || height != lastEnqueuedH)
 
         var isSync = true
         if let atts = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false),
@@ -6469,13 +6489,21 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             }
         }
 
+        if width > 0 && height > 0 {
+            rawVideoAspect = CGFloat(width) / CGFloat(height)
+            updateAspectForCurrentRotation()
+        }
+
         if #available(macOS 14.0, *) {
             let renderer = canvas.displayLayer.sampleBufferRenderer
-            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding || (dimChanged && lastEnqueuedW > 0) {
-                renderer.flush()
-                if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding || dimChanged {
+                renderer.flush(removingDisplayedImage: true, completionHandler: nil)
+                if renderer.status == .failed || renderer.requiresFlushToResumeDecoding || (dimChanged && !isSync) {
                     receiver?.invalidateSync()
                     ctrlClient?.sendRequestIDR()
+                    if dimChanged && !isSync {
+                        return
+                    }
                 }
             }
             if !renderer.isReadyForMoreMediaData && !isSync {
@@ -6485,11 +6513,14 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             }
             renderer.enqueue(sampleBuffer)
         } else {
-            if canvas.displayLayer.status == .failed || (dimChanged && lastEnqueuedW > 0) {
-                canvas.displayLayer.flush()
-                if canvas.displayLayer.status == .failed {
+            if canvas.displayLayer.status == .failed || dimChanged {
+                canvas.displayLayer.flushAndRemoveImage()
+                if canvas.displayLayer.status == .failed || (dimChanged && !isSync) {
                     receiver?.invalidateSync()
                     ctrlClient?.sendRequestIDR()
+                    if dimChanged && !isSync {
+                        return
+                    }
                 }
             }
             if !canvas.displayLayer.isReadyForMoreMediaData && !isSync {
@@ -6508,31 +6539,18 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     private func updateWindowAspectRatio(_ aspect: CGFloat) {
         guard let win = window, !isFullScreen, !win.styleMask.contains(.fullScreen) else { return }
         let vis = win.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let overheadW = bezelPad * 2
-        let overheadH = topBarHeight + bezelPad
-        let maxW = max(480.0, vis.width - 40.0)
-        let maxH = max(400.0, vis.height - 16.0)
-
-        let curH = win.frame.height
-        var canvasH = max(240.0, curH - overheadH)
-        var canvasW = (canvasH * aspect).rounded()
-        if canvasW + overheadW > maxW {
-            canvasW = (maxW - overheadW).rounded()
-            canvasH = (canvasW / max(0.2, aspect)).rounded()
-        }
-        if canvasH + overheadH > maxH {
-            canvasH = (maxH - overheadH).rounded()
-            canvasW = (canvasH * aspect).rounded()
-        }
-        let newW = max(380.0, canvasW + overheadW)
-        let newH = max(380.0, canvasH + overheadH)
+        let targetSize = computeBalancedWindowSize(for: aspect, in: vis)
+        let newW = targetSize.width
+        let newH = targetSize.height
 
         var nextFrame = win.frame
-        let dx = (newW - nextFrame.width) * 0.5
-        nextFrame.origin.x = max(vis.minX + 10, min(vis.maxX - newW - 10, nextFrame.origin.x - dx))
-        nextFrame.origin.y = max(vis.minY + 10, min(vis.maxY - newH - 10, nextFrame.origin.y))
-        nextFrame.size = NSSize(width: newW, height: newH)
-        win.setFrame(nextFrame, display: true, animate: true)
+        let centerX = nextFrame.midX
+        let centerY = nextFrame.midY
+        nextFrame.origin.x = max(vis.minX + 10, min(vis.maxX - newW - 10, (centerX - newW * 0.5).rounded()))
+        nextFrame.origin.y = max(vis.minY + 10, min(vis.maxY - newH - 10, (centerY - newH * 0.5).rounded()))
+        nextFrame.size = targetSize
+        win.setFrame(nextFrame, display: true, animate: false)
+        canvas?.applyRotationLayout()
     }
 
     private func resetWindowToDefaultSize() {
@@ -6542,21 +6560,15 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             return
         }
         let vis = win.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let overheadW = bezelPad * 2
-        let overheadH = topBarHeight + bezelPad
-        var canvasH = max(480.0, (vis.height - overheadH - 16.0).rounded())
-        var canvasW = (canvasH * currentVideoAspect).rounded()
-        if canvasW + overheadW > vis.width - 40.0 {
-            canvasW = (vis.width - 40.0 - overheadW).rounded()
-            canvasH = (canvasW / max(0.2, currentVideoAspect)).rounded()
-        }
-        let newW = max(380.0, canvasW + overheadW)
-        let newH = max(380.0, canvasH + overheadH)
+        let targetSize = computeBalancedWindowSize(for: currentVideoAspect, in: vis)
+        let newW = targetSize.width
+        let newH = targetSize.height
         var nextFrame = win.frame
-        nextFrame.size = NSSize(width: newW, height: newH)
+        nextFrame.size = targetSize
         nextFrame.origin.x = (vis.midX - newW * 0.5).rounded()
         nextFrame.origin.y = (vis.midY - newH * 0.5).rounded()
-        win.setFrame(nextFrame, display: true, animate: true)
+        win.setFrame(nextFrame, display: true, animate: false)
+        canvas?.applyRotationLayout()
         showToast("Đã đặt lại kích thước chuẩn", duration: 1.4)
     }
 

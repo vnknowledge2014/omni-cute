@@ -335,6 +335,8 @@ pub struct VideoToolboxDecoder {
     frame_pts: i64,
     verified_hw: bool,
     using_hw: bool,
+    awaiting_idr: bool,
+    needs_idr_flag: bool,
 }
 
 unsafe impl Send for VideoToolboxDecoder {}
@@ -361,7 +363,22 @@ impl VideoToolboxDecoder {
             frame_pts: 1,
             verified_hw: false,
             using_hw: true,
+            awaiting_idr: true,
+            needs_idr_flag: false,
         })
+    }
+
+    pub fn take_needs_idr(&mut self) -> bool {
+        std::mem::take(&mut self.needs_idr_flag)
+    }
+
+    pub fn seed_sps_pps(&mut self, sps: &[u8], pps: &[u8]) {
+        if !sps.is_empty() && !pps.is_empty() {
+            self.pending_sps = sps.to_vec();
+            self.pending_pps = pps.to_vec();
+            self.awaiting_idr = true;
+            self.needs_idr_flag = true;
+        }
     }
 
     pub fn did_verify_hw(&self) -> bool {
@@ -522,6 +539,7 @@ impl VideoToolboxDecoder {
             self.session = session;
             self.active_sps = self.pending_sps.clone();
             self.active_pps = self.pending_pps.clone();
+            self.awaiting_idr = true;
             Ok(())
         }
     }
@@ -534,6 +552,7 @@ impl VideoToolboxDecoder {
 
         self.avcc_scratch.clear();
         let mut params_changed = false;
+        let mut contains_idr = false;
 
         for nal in nals {
             if nal.is_empty() {
@@ -556,6 +575,9 @@ impl VideoToolboxDecoder {
                     }
                 }
                 _ => {
+                    if nal_type == 5 {
+                        contains_idr = true;
+                    }
                     let len_be = (nal.len() as u32).to_be_bytes();
                     self.avcc_scratch.extend_from_slice(&len_be);
                     self.avcc_scratch.extend_from_slice(nal);
@@ -572,6 +594,14 @@ impl VideoToolboxDecoder {
 
         if self.avcc_scratch.is_empty() || self.session.is_null() || self.format_desc.is_null() {
             return Ok(false);
+        }
+
+        if self.awaiting_idr {
+            if !contains_idr {
+                self.needs_idr_flag = true;
+                return Ok(false);
+            }
+            self.awaiting_idr = false;
         }
 
         unsafe {

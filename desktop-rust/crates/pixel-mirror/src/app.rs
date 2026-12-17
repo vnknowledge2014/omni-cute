@@ -1817,11 +1817,25 @@ impl PixelMirrorApp {
             ctrl_slot: Arc<Mutex<Option<Arc<ControlClient>>>>,
             rtt_ms: Arc<AtomicU32>,
             abr_enabled: Arc<AtomicBool>,
+            epoch: Instant,
+            last_idr_req_ms: AtomicU64,
         }
         impl VideoListener for VL {
             fn on_annexb_frame(&self, data: &[u8], _w: i32, _h: i32, _cfg: bool, _key: bool) {
                 if let Ok(true) = self.dec.decode_annexb(data) {
                     self.ctx.request_repaint();
+                }
+                if self.dec.take_needs_idr() {
+                    let now_ms = self.epoch.elapsed().as_millis() as u64;
+                    let prev_ms = self.last_idr_req_ms.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev_ms) >= 250
+                        && self
+                            .last_idr_req_ms
+                            .compare_exchange(prev_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        self.on_request_idr();
+                    }
                 }
             }
             fn on_request_idr(&self) {
@@ -1887,6 +1901,8 @@ impl PixelMirrorApp {
             ctrl_slot: Arc::clone(&ctrl_slot),
             rtt_ms: Arc::clone(rtt_ms_atomic),
             abr_enabled: Arc::clone(abr_enabled_atomic),
+            epoch: Instant::now(),
+            last_idr_req_ms: AtomicU64::new(0),
         });
         let al: Arc<dyn AudioListener> = Arc::new(AL {
             player_slot: Arc::clone(audio_player_slot),
@@ -2382,9 +2398,18 @@ impl PixelMirrorApp {
         let ip = dev.ip.clone();
         let port = dev.port;
         let prefs = self.prefs.clone();
-        let screen_rect = ctx.screen_rect();
-        let init_w = ((screen_rect.width() * ctx.pixels_per_point()).round() as i32).clamp(480, 2560) & !1;
-        let init_h = ((screen_rect.height() * ctx.pixels_per_point()).round() as i32).clamp(480, 2560) & !1;
+        let (mon_w, mon_h) = ctx
+            .input(|i| i.viewport().monitor_size.map(|s| (s.x, s.y)))
+            .unwrap_or((1512.0, 982.0));
+        let (target_win_w, target_win_h) = match prefs.orientation_mode as i32 {
+            ORIENT_FORCE_LANDSCAPE | ORIENT_FORCE_REV_LANDSCAPE => {
+                crate::ui_mirror::compute_mirror_target_inner_size(16.0 / 9.0, mon_w, mon_h)
+            }
+            _ => (456.0, 896.0),
+        };
+        let ppp = ctx.pixels_per_point();
+        let init_w = (((target_win_w - 4.0) * ppp).round() as i32).clamp(480, 2560) & !1;
+        let init_h = (((target_win_h - 36.0) * ppp).round() as i32).clamp(480, 2560) & !1;
 
         let mut init_stats = TransportStats::default();
         if mode == ConnectionMode::WifiSmooth {
@@ -2430,8 +2455,8 @@ impl PixelMirrorApp {
             mic_capture: None,
             shell_stream: None,
             decoder,
-            video_w: 928,
-            video_h: 1920,
+            video_w: init_w,
+            video_h: init_h,
             source_rotation: 0,
             telemetry: VideoTelemetry::default(),
             transport_stats: init_stats,
@@ -2476,13 +2501,24 @@ impl PixelMirrorApp {
             pinch_last_zoom_at: None,
             last_keepalive: Instant::now(),
             last_ping: Instant::now(),
-            last_sent_vm_dims: (0, 0),
+            last_sent_vm_dims: if prefs.fit_vm_display {
+                crate::ui_mirror::align_vm_display_dims_for_orient(
+                    init_w,
+                    init_h,
+                    prefs.orientation_mode as i32,
+                )
+            } else {
+                (0, 0)
+            },
             last_resize_check: Instant::now(),
             last_fitted_aspect: 0.0,
         });
 
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(380.0, 380.0)));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(456.0, 896.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            target_win_w,
+            target_win_h,
+        )));
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
             "Omni-Cute — {}",
             dev.name
@@ -2618,7 +2654,16 @@ impl PixelMirrorApp {
                 }
             };
             if prefs.fit_vm_display {
-                cmd.push_str(&format!(" {init_w}x{init_h} 420"));
+                let (vm_w, vm_h) = match prefs.orientation_mode as i32 {
+                    ORIENT_FORCE_LANDSCAPE | ORIENT_FORCE_REV_LANDSCAPE => {
+                        (init_w.max(init_h), init_w.min(init_h))
+                    }
+                    ORIENT_FORCE_PORTRAIT | ORIENT_FORCE_REV_PORTRAIT => {
+                        (init_w.min(init_h), init_w.max(init_h))
+                    }
+                    _ => (init_w, init_h),
+                };
+                cmd.push_str(&format!(" {vm_w}x{vm_h} 420"));
             }
             cmd.push(' ');
             cmd.push_str(&audio_mode_arg);
@@ -3310,7 +3355,10 @@ impl PixelMirrorApp {
                 }
                 UiEvent::Telemetry(t) => {
                     if let Some(m) = &mut self.active {
-                        if t.video_width > 0 && t.video_height > 0 {
+                        if t.video_width > 0
+                            && t.video_height > 0
+                            && m.decoder.current_video_dims() == (0, 0)
+                        {
                             m.video_w = t.video_width;
                             m.video_h = t.video_height;
                         }

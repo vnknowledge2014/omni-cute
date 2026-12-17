@@ -192,6 +192,7 @@ pub struct H264Decoder {
     backend_desc: Mutex<String>,
     hw_active: std::sync::atomic::AtomicBool,
     hw_consec_errors: AtomicU32,
+    needs_idr: std::sync::atomic::AtomicBool,
     cached_sps_pps: Mutex<(Vec<u8>, Vec<u8>)>,
     latest_format: Mutex<PixelFormat>,
 }
@@ -247,9 +248,14 @@ impl H264Decoder {
             backend_desc: Mutex::new(desc),
             hw_active: std::sync::atomic::AtomicBool::new(hw),
             hw_consec_errors: AtomicU32::new(0),
+            needs_idr: std::sync::atomic::AtomicBool::new(false),
             cached_sps_pps: Mutex::new((Vec::new(), Vec::new())),
             latest_format: Mutex::new(if hw { PixelFormat::Nv12 } else { PixelFormat::I420 }),
         })
+    }
+
+    pub fn take_needs_idr(&self) -> bool {
+        self.needs_idr.swap(false, Ordering::Relaxed)
     }
 
     pub fn session_id(&self) -> u64 {
@@ -321,6 +327,9 @@ impl H264Decoder {
             #[cfg(target_os = "macos")]
             BackendEngine::VideoToolbox(vt) => {
                 let r = vt.decode_annexb(annexb, &mut frame);
+                if vt.take_needs_idr() {
+                    self.needs_idr.store(true, Ordering::Relaxed);
+                }
                 if vt.did_verify_hw() {
                     self.hw_active.store(vt.is_hardware_accelerated(), Ordering::Relaxed);
                     *self.backend_desc.lock().unwrap() = vt.backend_label();
@@ -344,8 +353,11 @@ impl H264Decoder {
                 if err_streak < 5 {
                     #[cfg(target_os = "macos")]
                     if matches!(&*engine, BackendEngine::VideoToolbox(_)) {
-                        if let Ok(fresh_vt) = crate::decoder_vt::VideoToolboxDecoder::new(self.gpu_pref) {
+                        if let Ok(mut fresh_vt) = crate::decoder_vt::VideoToolboxDecoder::new(self.gpu_pref) {
+                            let (sps, pps) = self.cached_sps_pps.lock().unwrap().clone();
+                            fresh_vt.seed_sps_pps(&sps, &pps);
                             *engine = BackendEngine::VideoToolbox(fresh_vt);
+                            self.needs_idr.store(true, Ordering::Relaxed);
                         }
                     }
                     *self.recycled.lock().unwrap() = Some(frame);
@@ -499,5 +511,47 @@ mod tests {
             let res_full = dec.decode_annexb(&bs);
             assert!(res_full.is_ok(), "frame decode failed for {pref:?}: {res_full:?}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vt_reconfig_skips_pre_idr_pframe_without_fallback() {
+        use openh264::encoder::Encoder;
+        use openh264::formats::{RgbSliceU8, YUVBuffer};
+
+        let raw_p = vec![120u8; 64 * 96 * 3];
+        let yuv_p = YUVBuffer::from_rgb_source(RgbSliceU8::new(&raw_p, (64, 96)));
+        let mut enc_p = Encoder::new().expect("portrait encoder");
+        let bs_p_idr = enc_p.encode(&yuv_p).expect("portrait idr").to_vec();
+
+        let raw_l = vec![160u8; 128 * 64 * 3];
+        let yuv_l0 = YUVBuffer::from_rgb_source(RgbSliceU8::new(&raw_l, (128, 64)));
+        let mut enc_l = Encoder::new().expect("landscape encoder");
+        let bs_l_idr = enc_l.encode(&yuv_l0).expect("landscape idr").to_vec();
+        let yuv_l1 = YUVBuffer::from_rgb_source(RgbSliceU8::new(&raw_l, (128, 64)));
+        let bs_l_p = enc_l.encode(&yuv_l1).expect("landscape pframe").to_vec();
+
+        let mut cfg_land = Vec::new();
+        for nal in split_annexb_nals(&bs_l_idr) {
+            if !nal.is_empty() && matches!(nal[0] & 0x1F, 7 | 8) {
+                cfg_land.extend_from_slice(&[0, 0, 0, 1]);
+                cfg_land.extend_from_slice(nal);
+            }
+        }
+        assert!(!cfg_land.is_empty());
+
+        let dec = H264Decoder::new(GpuPreference::Auto).expect("vt decoder");
+        assert_eq!(dec.decode_annexb(&bs_p_idr), Ok(true));
+        assert_eq!(dec.current_video_dims(), (64, 96));
+
+        // Simulate new landscape SPS/PPS config followed by a pre-IDR P-frame, then landscape IDR.
+        assert_eq!(dec.decode_annexb(&cfg_land), Ok(false));
+        let pre_idr = dec.decode_annexb(&bs_l_p);
+        assert!(pre_idr.is_ok());
+        if matches!(pre_idr, Ok(false)) {
+            assert!(dec.take_needs_idr());
+        }
+        assert_eq!(dec.decode_annexb(&bs_l_idr), Ok(true));
+        assert_eq!(dec.current_video_dims(), (128, 64));
     }
 }

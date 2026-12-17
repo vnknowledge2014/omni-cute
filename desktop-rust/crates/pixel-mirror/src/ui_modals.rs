@@ -561,11 +561,12 @@ impl PixelMirrorApp {
                                                 ] {
                                                     let sel = self.prefs.orientation_mode as i32 == mode_i;
                                                     if icons::macos_text_button(ui, lbl, 24.0, 11.5, sel, ui.available_width()).clicked() {
+                                                        let prev_mode = self.prefs.orientation_mode as i32;
                                                         self.prefs.orientation_mode = mode_i as u8;
                                                         if mode_i != ORIENT_INDEPENDENT_REMOTE {
                                                             self.prefs.remote_local_rot = 0;
                                                         }
-                                                        if mode_i != ORIENT_FOLLOW_SOURCE && mode_i != ORIENT_INDEPENDENT_REMOTE {
+                                                        if mode_i >= 2 && prev_mode < 2 {
                                                             self.prefs.force_ignore_app_orient = true;
                                                         }
                                                         prefs_dirty = true;
@@ -760,6 +761,7 @@ impl PixelMirrorApp {
                                                         "Khớp độ phân giải VM theo cửa sổ này",
                                                     ) {
                                                         prefs_dirty = true;
+                                                        m.last_fitted_aspect = 0.0;
                                                         if !self.prefs.fit_vm_display {
                                                             m.last_sent_vm_dims = (0, 0);
                                                             reset_vm_dims_ctrl = true;
@@ -1251,7 +1253,9 @@ impl PixelMirrorApp {
                 self.sync_mic_capture();
             }
             if orient_dirty {
-                if let Some(m) = &self.active {
+                if let Some(m) = &mut self.active {
+                    m.last_fitted_aspect = 0.0;
+                    m.last_sent_vm_dims = (0, 0);
                     if let Some(cc) = &m.ctrl {
                         cc.send_orientation(
                             self.prefs.orientation_mode as i32,

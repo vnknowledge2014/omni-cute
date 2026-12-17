@@ -37,8 +37,20 @@ public final class SurfaceControlCompat {
     private static volatile boolean orientCaptured = false;
     private static volatile int origAccelRotation = 1;
     private static volatile int origUserRotation = 0;
+    private static volatile int origPhysW = 0;
+    private static volatile int origPhysH = 0;
+    private static volatile int origPhysDpi = 0;
     private static volatile boolean orientModified = false;
     private static volatile boolean forceIgnoreAppApplied = false;
+    private static volatile int activeOrientMode = ORIENT_FOLLOW_SOURCE;
+    private static volatile boolean activeForceIgnoreApp = false;
+    private static volatile boolean userVmActive = false;
+    private static volatile int userVmW = 0;
+    private static volatile int userVmH = 0;
+    private static volatile int userVmDpi = 420;
+    private static volatile boolean orientVmOverrideActive = false;
+    private static volatile boolean displaySizeModified = false;
+    private static volatile Runnable displayGeometryChangedCallback = null;
     private static volatile boolean lastPowerModeOff = false;
     private static volatile boolean virtualDisplaySecure = false;
     private static final ExecutorService orientExec = Executors.newSingleThreadExecutor(r -> {
@@ -46,6 +58,18 @@ public final class SurfaceControlCompat {
         t.setDaemon(true);
         return t;
     });
+
+    public static void setDisplayGeometryChangedCallback(Runnable cb) {
+        displayGeometryChangedCallback = cb;
+    }
+
+    public static boolean hasModifiedDisplayState() {
+        return orientModified
+                || orientVmOverrideActive
+                || userVmActive
+                || forceIgnoreAppApplied
+                || displaySizeModified;
+    }
 
     public static final class DisplayInfoData {
         public final int width;
@@ -831,22 +855,60 @@ public final class SurfaceControlCompat {
         if (execQuietExitCode("wm", "fixed-to-user-rotation", "-d", "0", fixedVal) != 0) {
             execQuiet("wm", "fixed-to-user-rotation", fixedVal);
         }
-        execQuiet("cmd", "window", "set-ignore-orientation-request", enable ? "true" : "false");
+        // Keep ignore-orientation-request disabled so Android 12+ portrait-locked apps
+        // expand edge-to-edge instead of collapsing into narrow size-compat letterboxes.
+        execQuiet("cmd", "window", "set-ignore-orientation-request", "false");
     }
 
-    public static void setVmDisplay(int rawW, int rawH, int rawDpi) {
-        int w = Math.max(480, Math.min(2560, rawW & ~1));
-        int h = Math.max(480, Math.min(2560, rawH & ~1));
-        int dpi = Math.max(240, Math.min(640, rawDpi));
+    private static boolean isLandscapeOrientMode(int mode) {
+        return mode == ORIENT_FORCE_LANDSCAPE || mode == ORIENT_FORCE_REVERSE_LANDSCAPE;
+    }
 
+    private static boolean isPortraitOrientMode(int mode) {
+        return mode == ORIENT_FORCE_PORTRAIT || mode == ORIENT_FORCE_REVERSE_PORTRAIT;
+    }
+
+    private static int clampEvenSize(int raw, int minVal, int maxVal) {
+        return Math.max(minVal, Math.min(maxVal, raw & ~1));
+    }
+
+    private static int clampDpi(int rawDpi) {
+        return Math.max(240, Math.min(640, rawDpi));
+    }
+
+    private static int[] computeLandscapeGeometry() {
+        int pw = origPhysW > 0 ? origPhysW : 1440;
+        int ph = origPhysH > 0 ? origPhysH : 2960;
+        int shortSide = Math.min(pw, ph);
+        int longSide = Math.max(pw, ph);
+        int landH = Math.max(720, Math.min(1440, shortSide)) & ~1;
+        int target16x9W = (int) Math.round(landH * (16.0 / 9.0));
+        int landW = Math.max(landH + 16, Math.min(2560, Math.min(longSide, target16x9W))) & ~1;
+        int baseDpi = origPhysDpi > 0 ? origPhysDpi : 420;
+        int landDpi = Math.max(280, Math.min(480, (int) Math.round(baseDpi * 0.75)));
+        return new int[]{landW, landH, landDpi};
+    }
+
+    private static void notifyGeometryChanged() {
+        Runnable cb = displayGeometryChangedCallback;
+        if (cb != null) {
+            try {
+                cb.run();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void applyDisplaySizeAndDensitySync(int rawW, int rawH, int rawDpi, boolean enableNoCutout) {
+        int w = clampEvenSize(rawW, 480, 2560);
+        int h = clampEvenSize(rawH, 480, 2560);
+        int dpi = clampDpi(rawDpi);
+
+        displaySizeModified = true;
         Object wm = getWindowManagerInterface();
         boolean sizedViaBinder = false;
         boolean densityViaBinder = false;
 
-        freezeDisplayRotationCompat(0);
-
         if (wm != null) {
-
             try {
                 wm.getClass().getMethod("setForcedDisplaySize", int.class, int.class, int.class).invoke(wm, 0, w, h);
                 sizedViaBinder = true;
@@ -864,7 +926,9 @@ public final class SurfaceControlCompat {
         if (!densityViaBinder) {
             execQuiet("wm", "density", String.valueOf(dpi));
         }
-        execQuiet("cmd", "overlay", "enable", "com.android.internal.display.cutout.emulation.noCutout");
+        if (enableNoCutout) {
+            execQuiet("cmd", "overlay", "enable", "com.android.internal.display.cutout.emulation.noCutout");
+        }
         for (int i = 0; i < 10; i++) {
             try {
                 Thread.sleep(40L);
@@ -874,18 +938,19 @@ public final class SurfaceControlCompat {
             }
             try {
                 DisplayInfoData info = getDisplayInfo();
-                if (info.width == w && info.height == h) {
+                if ((info.width == w && info.height == h)
+                        || (info.width == h && info.height == w)) {
                     break;
                 }
             } catch (Throwable ignored) {}
         }
     }
 
-    public static void resetVmDisplay() {
+    private static void clearDisplaySizeAndDensitySync() {
+        displaySizeModified = false;
         Object wm = getWindowManagerInterface();
         boolean clearedSize = false;
         boolean clearedDensity = false;
-        boolean thawedRot = false;
 
         if (wm != null) {
             try {
@@ -896,21 +961,246 @@ public final class SurfaceControlCompat {
                 wm.getClass().getMethod("clearForcedDisplayDensityForUser", int.class, int.class).invoke(wm, 0, -2);
                 clearedDensity = true;
             } catch (Throwable ignored) {}
-            try {
-                wm.getClass().getMethod("thawDisplayRotation", int.class).invoke(wm, 0);
-                thawedRot = true;
-            } catch (NoSuchMethodException ignored) {
-                try {
-                    wm.getClass().getMethod("thawRotation").invoke(wm);
-                    thawedRot = true;
-                } catch (Throwable ignored2) {}
-            } catch (Throwable ignored) {}
         }
 
         if (!clearedSize) execQuiet("wm", "size", "reset");
         if (!clearedDensity) execQuiet("wm", "density", "reset");
-        if (!thawedRot) execQuiet("wm", "user-rotation", "free");
         execQuiet("cmd", "overlay", "disable", "com.android.internal.display.cutout.emulation.noCutout");
+        for (int i = 0; i < 8; i++) {
+            try {
+                Thread.sleep(35L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            try {
+                if (origPhysW > 0 && origPhysH > 0) {
+                    DisplayInfoData info = getDisplayInfo();
+                    if ((info.width == origPhysW && info.height == origPhysH)
+                            || (info.width == origPhysH && info.height == origPhysW)
+                            || (info.width == origPhysW)) {
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void applyModeAndGeometrySync(int mode, boolean forceIgnoreApp, boolean isInitialStartup) {
+        activeOrientMode = mode;
+        activeForceIgnoreApp = forceIgnoreApp;
+
+        if (isInitialStartup && mode == ORIENT_FOLLOW_SOURCE && !forceIgnoreApp && !orientModified && !userVmActive) {
+            return;
+        }
+        if (mode == ORIENT_INDEPENDENT_REMOTE) {
+            if (orientVmOverrideActive) {
+                orientVmOverrideActive = false;
+                if (userVmActive) {
+                    applyDisplaySizeAndDensitySync(userVmW, userVmH, userVmDpi, true);
+                } else {
+                    clearDisplaySizeAndDensitySync();
+                }
+            } else if (userVmActive) {
+                applyDisplaySizeAndDensitySync(userVmW, userVmH, userVmDpi, true);
+            }
+            if (orientModified) {
+                orientModified = false;
+                if (forceIgnoreAppApplied) {
+                    setForceIgnoreAppSync(false);
+                }
+                if (origAccelRotation == 0) {
+                    freezeDisplayRotationCompat(origUserRotation);
+                } else {
+                    thawDisplayRotationCompat();
+                }
+            }
+            notifyGeometryChanged();
+            return;
+        }
+
+        orientModified = true;
+
+        if (mode == ORIENT_FOLLOW_SOURCE) {
+            if (orientVmOverrideActive) {
+                orientVmOverrideActive = false;
+                if (userVmActive) {
+                    applyDisplaySizeAndDensitySync(userVmW, userVmH, userVmDpi, true);
+                } else {
+                    clearDisplaySizeAndDensitySync();
+                }
+            } else if (userVmActive) {
+                applyDisplaySizeAndDensitySync(userVmW, userVmH, userVmDpi, true);
+            }
+            if (forceIgnoreAppApplied) {
+                setForceIgnoreAppSync(false);
+            }
+            thawDisplayRotationCompat();
+            notifyGeometryChanged();
+            return;
+        }
+
+        if (isLandscapeOrientMode(mode)) {
+            if (userVmActive) {
+                orientVmOverrideActive = false;
+                int lw = Math.max(userVmW, userVmH);
+                int lh = Math.min(userVmW, userVmH);
+                applyDisplaySizeAndDensitySync(lw, lh, userVmDpi, true);
+            } else if (origPhysW <= 0 || origPhysW < origPhysH) {
+                orientVmOverrideActive = true;
+                int[] land = computeLandscapeGeometry();
+                applyDisplaySizeAndDensitySync(land[0], land[1], land[2], true);
+            } else {
+                orientVmOverrideActive = false;
+            }
+            if (forceIgnoreApp || forceIgnoreAppApplied) {
+                setForceIgnoreAppSync(forceIgnoreApp);
+            }
+            freezeDisplayRotationCompat(mode == ORIENT_FORCE_REVERSE_LANDSCAPE ? 2 : 0);
+            pokeUserActivity();
+            notifyGeometryChanged();
+            return;
+        }
+
+        // Forced Portrait (2) or Forced Reverse Portrait (4)
+        if (orientVmOverrideActive) {
+            orientVmOverrideActive = false;
+            if (userVmActive) {
+                int pw = Math.min(userVmW, userVmH);
+                int ph = Math.max(userVmW, userVmH);
+                applyDisplaySizeAndDensitySync(pw, ph, userVmDpi, true);
+            } else {
+                clearDisplaySizeAndDensitySync();
+            }
+        } else if (userVmActive) {
+            int pw = Math.min(userVmW, userVmH);
+            int ph = Math.max(userVmW, userVmH);
+            applyDisplaySizeAndDensitySync(pw, ph, userVmDpi, true);
+        }
+
+        if (forceIgnoreApp || forceIgnoreAppApplied) {
+            setForceIgnoreAppSync(forceIgnoreApp);
+        }
+        int rot = (mode == ORIENT_FORCE_REVERSE_PORTRAIT) ? 2 : 0;
+        freezeDisplayRotationCompat(rot);
+        pokeUserActivity();
+        notifyGeometryChanged();
+    }
+
+    public static void configureInitialDisplayState(
+            int vmW,
+            int vmH,
+            int vmDpi,
+            int orientMode,
+            boolean forceIgnoreApp
+    ) {
+        captureOriginalOrientation();
+        final boolean hasUserVm = (vmW >= 480 && vmH >= 480);
+        final int effOrient = orientMode >= 0 ? orientMode : ORIENT_FOLLOW_SOURCE;
+        try {
+            Future<?> f = orientExec.submit(() -> {
+                if (hasUserVm) {
+                    userVmActive = true;
+                    userVmW = clampEvenSize(vmW, 480, 2560);
+                    userVmH = clampEvenSize(vmH, 480, 2560);
+                    userVmDpi = clampDpi(vmDpi);
+                }
+                if (orientMode >= 0) {
+                    applyModeAndGeometrySync(effOrient, forceIgnoreApp, true);
+                } else if (hasUserVm) {
+                    freezeDisplayRotationCompat(0);
+                    applyDisplaySizeAndDensitySync(userVmW, userVmH, userVmDpi, true);
+                }
+            });
+            f.get(2000L, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            if (hasUserVm) {
+                userVmActive = true;
+                userVmW = clampEvenSize(vmW, 480, 2560);
+                userVmH = clampEvenSize(vmH, 480, 2560);
+                userVmDpi = clampDpi(vmDpi);
+            }
+            if (orientMode >= 0) {
+                applyModeAndGeometrySync(effOrient, forceIgnoreApp, true);
+            } else if (hasUserVm) {
+                freezeDisplayRotationCompat(0);
+                applyDisplaySizeAndDensitySync(userVmW, userVmH, userVmDpi, true);
+            }
+        }
+    }
+
+    public static void setVmDisplay(int rawW, int rawH, int rawDpi) {
+        captureOriginalOrientation();
+        final int w = clampEvenSize(rawW, 480, 2560);
+        final int h = clampEvenSize(rawH, 480, 2560);
+        final int dpi = clampDpi(rawDpi);
+
+        Runnable task = () -> {
+            userVmActive = true;
+            userVmW = w;
+            userVmH = h;
+            userVmDpi = dpi;
+            orientVmOverrideActive = false;
+
+            if (isLandscapeOrientMode(activeOrientMode)) {
+                int lw = Math.max(w, h);
+                int lh = Math.min(w, h);
+                applyDisplaySizeAndDensitySync(lw, lh, dpi, true);
+                if (activeForceIgnoreApp || forceIgnoreAppApplied) {
+                    setForceIgnoreAppSync(activeForceIgnoreApp);
+                }
+                freezeDisplayRotationCompat(activeOrientMode == ORIENT_FORCE_REVERSE_LANDSCAPE ? 2 : 0);
+            } else if (isPortraitOrientMode(activeOrientMode)) {
+                int pw = Math.min(w, h);
+                int ph = Math.max(w, h);
+                applyDisplaySizeAndDensitySync(pw, ph, dpi, true);
+                if (activeForceIgnoreApp || forceIgnoreAppApplied) {
+                    setForceIgnoreAppSync(activeForceIgnoreApp);
+                }
+                freezeDisplayRotationCompat(activeOrientMode == ORIENT_FORCE_REVERSE_PORTRAIT ? 2 : 0);
+            } else {
+                freezeDisplayRotationCompat(0);
+                applyDisplaySizeAndDensitySync(w, h, dpi, true);
+            }
+            notifyGeometryChanged();
+        };
+
+        try {
+            Future<?> f = orientExec.submit(task);
+            f.get(1500L, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            task.run();
+        }
+    }
+
+    public static void resetVmDisplay() {
+        Runnable task = () -> {
+            userVmActive = false;
+            if (isLandscapeOrientMode(activeOrientMode) && (origPhysW <= 0 || origPhysW < origPhysH)) {
+                orientVmOverrideActive = true;
+                int[] land = computeLandscapeGeometry();
+                applyDisplaySizeAndDensitySync(land[0], land[1], land[2], true);
+                freezeDisplayRotationCompat(activeOrientMode == ORIENT_FORCE_REVERSE_LANDSCAPE ? 2 : 0);
+            } else {
+                orientVmOverrideActive = false;
+                clearDisplaySizeAndDensitySync();
+                if (activeOrientMode == ORIENT_FOLLOW_SOURCE || activeOrientMode == ORIENT_INDEPENDENT_REMOTE) {
+                    if (origAccelRotation == 0) {
+                        freezeDisplayRotationCompat(origUserRotation);
+                    } else {
+                        thawDisplayRotationCompat();
+                    }
+                }
+            }
+            notifyGeometryChanged();
+        };
+
+        try {
+            Future<?> f = orientExec.submit(task);
+            f.get(1500L, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            task.run();
+        }
     }
 
     public static void captureOriginalOrientation() {
@@ -931,6 +1221,36 @@ public final class SurfaceControlCompat {
                 );
             }
         } catch (Throwable ignored) {}
+        try {
+            if (displayManagerGlobal != null && getDisplayInfoMethod != null) {
+                Object info = getDisplayInfoMethod.invoke(displayManagerGlobal, 0);
+                if (info != null) {
+                    Class<?> cls = info.getClass();
+                    int w = 0;
+                    int h = 0;
+                    try {
+                        Field modesField = cls.getDeclaredField("supportedModes");
+                        modesField.setAccessible(true);
+                        Object modesObj = modesField.get(info);
+                        if (modesObj instanceof Display.Mode[]) {
+                            Display.Mode[] modes = (Display.Mode[]) modesObj;
+                            if (modes.length > 0 && modes[0] != null) {
+                                w = modes[0].getPhysicalWidth();
+                                h = modes[0].getPhysicalHeight();
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                    if (w <= 0 || h <= 0) {
+                        w = getIntField(cls, info, "logicalWidth", 1440);
+                        h = getIntField(cls, info, "logicalHeight", 2960);
+                    }
+                    origPhysW = w;
+                    origPhysH = h;
+                    int stableDpi = android.util.DisplayMetrics.DENSITY_DEVICE_STABLE;
+                    origPhysDpi = stableDpi > 0 ? stableDpi : getIntField(cls, info, "logicalDensityDpi", 420);
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     public static boolean applyOrientationMode(int mode, boolean forceIgnoreApp) {
@@ -939,50 +1259,9 @@ public final class SurfaceControlCompat {
 
     public static boolean applyOrientationMode(int mode, boolean forceIgnoreApp, boolean isInitialStartup) {
         captureOriginalOrientation();
-        if (isInitialStartup && mode == ORIENT_FOLLOW_SOURCE && !forceIgnoreApp && !orientModified) {
-            return true;
-        }
-        if (mode == ORIENT_INDEPENDENT_REMOTE) {
-            if (orientModified) {
-                orientExec.execute(SurfaceControlCompat::restoreOriginalOrientationSync);
-            }
-            return true;
-        }
-        orientModified = true;
         orientExec.execute(() -> {
             try {
-                if (mode == ORIENT_FOLLOW_SOURCE) {
-                    if (forceIgnoreAppApplied) {
-                        setForceIgnoreAppSync(false);
-                    }
-                    thawDisplayRotationCompat();
-                    return;
-                }
-
-                int rot;
-                switch (mode) {
-                    case ORIENT_FORCE_LANDSCAPE:
-                        rot = 1;
-                        break;
-                    case ORIENT_FORCE_REVERSE_PORTRAIT:
-                        rot = 2;
-                        break;
-                    case ORIENT_FORCE_REVERSE_LANDSCAPE:
-                        rot = 3;
-                        break;
-                    case ORIENT_FORCE_PORTRAIT:
-                    default:
-                        rot = 0;
-                        break;
-                }
-
-                // Apply fixed-to-user-rotation and ignore-orientation-request BEFORE locking rotation
-                // so Android 12+ portrait-locked apps and Launcher rotate cleanly.
-                if (forceIgnoreApp || forceIgnoreAppApplied) {
-                    setForceIgnoreAppSync(forceIgnoreApp);
-                }
-                freezeDisplayRotationCompat(rot);
-                pokeUserActivity();
+                applyModeAndGeometrySync(mode, forceIgnoreApp, isInitialStartup);
             } catch (Throwable t) {
                 System.err.println("applyOrientationMode error: " + t);
             }
@@ -991,11 +1270,21 @@ public final class SurfaceControlCompat {
     }
 
     private static void restoreOriginalOrientationSync() {
-        if (!orientModified) return;
+        boolean needRestore = hasModifiedDisplayState();
         orientModified = false;
+        orientVmOverrideActive = false;
+        userVmActive = false;
+        activeOrientMode = ORIENT_FOLLOW_SOURCE;
+        activeForceIgnoreApp = false;
+        if (!needRestore) return;
         try {
             if (forceIgnoreAppApplied) {
                 setForceIgnoreAppSync(false);
+            } else {
+                execQuiet("cmd", "window", "set-ignore-orientation-request", "false");
+            }
+            if (displaySizeModified) {
+                clearDisplaySizeAndDensitySync();
             }
             if (origAccelRotation == 0) {
                 freezeDisplayRotationCompat(origUserRotation);
@@ -1006,10 +1295,10 @@ public final class SurfaceControlCompat {
     }
 
     public static void restoreOriginalOrientation() {
-        if (!orientModified) return;
+        if (!hasModifiedDisplayState()) return;
         try {
             Future<?> f = orientExec.submit(SurfaceControlCompat::restoreOriginalOrientationSync);
-            f.get(1200L, TimeUnit.MILLISECONDS);
+            f.get(1500L, TimeUnit.MILLISECONDS);
         } catch (Throwable ignored) {
             restoreOriginalOrientationSync();
         }

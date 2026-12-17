@@ -593,8 +593,18 @@ impl ReceiverCore {
             return;
         }
         if vid_w > 0 && vid_h > 0 {
+            let dim_changed = self.last_vid_w > 0
+                && self.last_vid_h > 0
+                && (vid_w != self.last_vid_w || vid_h != self.last_vid_h);
             self.last_vid_w = vid_w;
             self.last_vid_h = vid_h;
+            if dim_changed && !is_key {
+                self.synced_first_idr = false;
+                if !is_config {
+                    self.request_idr_limited(now_ns);
+                    return;
+                }
+            }
         }
         if is_key {
             self.synced_first_idr = true;
@@ -1463,5 +1473,77 @@ mod tests {
             }
         }
         rx.stop();
+    }
+
+    #[test]
+    fn midstream_dimension_change_drops_pframe_until_new_idr() {
+        use std::sync::Mutex;
+        struct DimListener {
+            emitted: Mutex<Vec<(i32, i32, bool, bool)>>,
+            idr_reqs: std::sync::atomic::AtomicUsize,
+        }
+        impl VideoListener for DimListener {
+            fn on_annexb_frame(&self, _data: &[u8], vid_w: i32, vid_h: i32, is_config: bool, is_key: bool) {
+                self.emitted.lock().unwrap().push((vid_w, vid_h, is_config, is_key));
+            }
+            fn on_request_idr(&self) {
+                self.idr_reqs.fetch_add(1, Ordering::SeqCst);
+            }
+            fn on_telemetry(&self, _t: VideoTelemetry) {}
+        }
+
+        let dl = Arc::new(DimListener {
+            emitted: Mutex::new(Vec::new()),
+            idr_reqs: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut rx = UdpVideoReceiver::new_for_test(dl.clone());
+        let mut t = 1_000_000_000u64;
+
+        let make_sized_pkt = |seq: u32, flags: u8, w: u16, h: u16, body: &[u8]| -> Vec<u8> {
+            let mut pkt = Vec::with_capacity(HEADER_SIZE + body.len());
+            pkt.extend_from_slice(&MAGIC_VIDEO.to_be_bytes());
+            pkt.extend_from_slice(&seq.to_be_bytes());
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+            pkt.extend_from_slice(&1u16.to_be_bytes());
+            pkt.push(flags);
+            pkt.push((1 << 4) | 0);
+            pkt.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            pkt.extend_from_slice(&w.to_be_bytes());
+            pkt.extend_from_slice(&h.to_be_bytes());
+            pkt.extend_from_slice(body);
+            pkt
+        };
+
+        // 1. Portrait IDR + P-frame
+        let p_idr = [0u8, 0, 0, 1, 0x65, 1, 2];
+        let p_slice = [0u8, 0, 0, 1, 0x41, 3, 4];
+        rx.feed_raw_for_test(&make_sized_pkt(1, FLAG_CONFIG | FLAG_KEYFRAME, 1440, 2960, &p_idr), t);
+        t += 16_000_000;
+        rx.feed_raw_for_test(&make_sized_pkt(2, 0, 1440, 2960, &p_slice), t);
+
+        // 2. Landscape config arrives (2560x1440) -> forwarded to decoder, resets synced_first_idr
+        t += 300_000_000;
+        let l_cfg = [0u8, 0, 0, 1, 0x67, 5, 6];
+        rx.feed_raw_for_test(&make_sized_pkt(3, FLAG_CONFIG, 2560, 1440, &l_cfg), t);
+
+        // 3. Trailing P-frame before landscape IDR -> must be dropped and trigger IDR request
+        t += 16_000_000;
+        rx.feed_raw_for_test(&make_sized_pkt(4, 0, 2560, 1440, &p_slice), t);
+        assert!(dl.idr_reqs.load(Ordering::SeqCst) >= 1);
+
+        // 4. Landscape IDR arrives -> delivered cleanly
+        t += 16_000_000;
+        rx.feed_raw_for_test(&make_sized_pkt(5, FLAG_KEYFRAME, 2560, 1440, &p_idr), t);
+
+        let em = dl.emitted.lock().unwrap();
+        assert_eq!(
+            *em,
+            vec![
+                (1440, 2960, true, true),
+                (1440, 2960, false, false),
+                (2560, 1440, true, false),
+                (2560, 1440, false, true),
+            ]
+        );
     }
 }

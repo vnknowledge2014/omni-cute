@@ -151,6 +151,19 @@ public final class Server {
 
         SurfaceControlCompat.ensureMainLooper();
         SurfaceControlCompat.captureOriginalOrientation();
+        SurfaceControlCompat.setDisplayGeometryChangedCallback(() -> {
+            SurfaceControlCompat.DisplayInfoData info = SurfaceControlCompat.getDisplayInfo();
+            int oldW = dispW.getAndSet(info.width);
+            int oldH = dispH.getAndSet(info.height);
+            int oldRot = dispRot.getAndSet(info.rotation);
+            int oldStack = dispLayerStack.getAndSet(info.layerStack);
+            if (info.width != oldW || info.height != oldH || info.rotation != oldRot || info.layerStack != oldStack) {
+                reconfigNeeded.set(true);
+            }
+            if (info.rotation != oldRot) {
+                pushAudioStatusNow();
+            }
+        });
 
         final String macIp = args[0];
         final int macVideoPort = Integer.parseInt(args[1]);
@@ -180,6 +193,10 @@ public final class Server {
         int initMcastGroup = DEFAULT_MCAST_GROUP_BE;
         int initMcastVidPort = DEFAULT_MCAST_VIDEO_PORT;
         int initMcastAudPort = DEFAULT_MCAST_AUDIO_PORT;
+
+        int initVmW = 0;
+        int initVmH = 0;
+        int initVmDpi = 420;
 
         for (int i = 7; i < args.length; i++) {
             String a = args[i];
@@ -225,8 +242,9 @@ public final class Server {
                         int vmH = Integer.parseInt(wh[1]);
                         int vmDpi = Integer.parseInt(args[i + 1]);
                         if (vmW >= 480 && vmH >= 480) {
-                            SurfaceControlCompat.setVmDisplay(vmW, vmH, vmDpi);
-                            vmDisplayModified.set(true);
+                            initVmW = vmW;
+                            initVmH = vmH;
+                            initVmDpi = vmDpi;
                         }
                         i++;
                     } catch (Throwable ignored) {}
@@ -234,8 +252,11 @@ public final class Server {
             }
         }
 
-        if (initOrientMode >= 0) {
-            SurfaceControlCompat.applyOrientationMode(initOrientMode, initOrientIgnore, true);
+        if (initVmW >= 480 && initVmH >= 480) {
+            vmDisplayModified.set(true);
+        }
+        if ((initVmW >= 480 && initVmH >= 480) || initOrientMode >= 0) {
+            SurfaceControlCompat.configureInitialDisplayState(initVmW, initVmH, initVmDpi, initOrientMode, initOrientIgnore);
         }
 
         final InetAddress macAddr = (!localVideoStreamMode || audioUdpPort > 0) && !"local".equalsIgnoreCase(macIp)
@@ -414,10 +435,8 @@ public final class Server {
             try { pkt.clearMulticastTarget(); } catch (Throwable ignored) {}
         }
         if (cleanupRan.compareAndSet(false, true)) {
+            vmDisplayModified.set(false);
             try { SurfaceControlCompat.restoreOriginalOrientation(); } catch (Throwable ignored) {}
-            if (vmDisplayModified.getAndSet(false)) {
-                try { SurfaceControlCompat.resetVmDisplay(); } catch (Throwable ignored) {}
-            }
             if (restoreInitialScreenOff) {
                 try { SurfaceControlCompat.setDisplayPowerMode(SurfaceControlCompat.POWER_MODE_OFF); } catch (Throwable ignored) {}
             }

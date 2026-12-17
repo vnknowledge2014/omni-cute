@@ -8,13 +8,47 @@ use crate::icons::{
 use eframe::egui;
 use pixel_core::control::{
     CMD_DOWN, CMD_MOVE, CMD_PINCH_DOWN, CMD_PINCH_MOVE, CMD_PINCH_UP, CMD_UP,
-    ORIENT_INDEPENDENT_REMOTE,
+    ORIENT_FORCE_LANDSCAPE, ORIENT_FORCE_PORTRAIT, ORIENT_FORCE_REV_LANDSCAPE,
+    ORIENT_FORCE_REV_PORTRAIT, ORIENT_INDEPENDENT_REMOTE,
 };
 use pixel_core::coord::{
     compute_video_rect_rotated, map_touch_rotated, rotate_scroll_delta, DEFAULT_VM_SNAP_TOLERANCE,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub(crate) fn compute_mirror_target_inner_size(eff_aspect: f32, mon_w: f32, mon_h: f32) -> (f32, f32) {
+    let safe_aspect = eff_aspect.max(0.2);
+    let max_w = (mon_w * 0.86).round().max(480.0);
+    let max_h = (mon_h - 40.0).max(400.0);
+
+    let (mut canvas_w, mut canvas_h) = if safe_aspect >= 1.0 {
+        let h = (mon_h * 0.62).round().clamp(440.0, 720.0).min(max_h);
+        let w = (h * safe_aspect).round();
+        (w, h)
+    } else {
+        let h = (mon_h * 0.88).round().clamp(540.0, 960.0).min(max_h);
+        let w = (h * safe_aspect).round();
+        (w, h)
+    };
+    if canvas_w > max_w {
+        canvas_w = max_w;
+        canvas_h = (canvas_w / safe_aspect).round();
+    }
+    if canvas_h > max_h {
+        canvas_h = max_h;
+        canvas_w = (canvas_h * safe_aspect).round();
+    }
+    (canvas_w.max(376.0) + 4.0, canvas_h.max(344.0) + 36.0)
+}
+
+pub(crate) fn align_vm_display_dims_for_orient(vw: i32, vh: i32, orient_mode: i32) -> (i32, i32) {
+    match orient_mode {
+        ORIENT_FORCE_LANDSCAPE | ORIENT_FORCE_REV_LANDSCAPE => (vw.max(vh), vw.min(vh)),
+        ORIENT_FORCE_PORTRAIT | ORIENT_FORCE_REV_PORTRAIT => (vw.min(vh), vw.max(vh)),
+        _ => (vw, vh),
+    }
+}
 
 fn paint_rounded_video_frame_mask(
     painter: &egui::Painter,
@@ -640,29 +674,37 @@ impl PixelMirrorApp {
                     src_aspect
                 };
 
+                let orient_mode_i = self.prefs.orientation_mode as i32;
+                let is_force_landscape = matches!(
+                    orient_mode_i,
+                    ORIENT_FORCE_LANDSCAPE | ORIENT_FORCE_REV_LANDSCAPE
+                );
+                let is_force_portrait = matches!(
+                    orient_mode_i,
+                    ORIENT_FORCE_PORTRAIT | ORIENT_FORCE_REV_PORTRAIT
+                );
+                let orient_axis_flipped = m.last_fitted_aspect > 0.0
+                    && ((eff_aspect >= 1.0) != (m.last_fitted_aspect >= 1.0));
+                let allow_resize = !self.prefs.fit_vm_display
+                    || is_force_landscape
+                    || is_force_portrait
+                    || orient_axis_flipped
+                    || (m.last_fitted_aspect == 0.0 && eff_aspect >= 1.0);
+
                 if m.video_w > 0
                     && m.video_h > 0
+                    && m.decoder.total_decoded_frames() > 0
                     && !m.is_fullscreen
-                    && !self.prefs.fit_vm_display
+                    && allow_resize
                     && (eff_aspect - m.last_fitted_aspect).abs() > 0.015
                 {
                     m.last_fitted_aspect = eff_aspect;
-                    let mon_h = ctx
-                        .input(|i| i.viewport().monitor_size.map(|s| s.y))
-                        .unwrap_or(980.0);
-                    let target_h = if eff_aspect < 1.0 {
-                        (mon_h * 0.90).clamp(720.0, 990.0)
-                    } else {
-                        520.0
-                    };
-                    let target_w = if eff_aspect < 1.0 {
-                        (target_h * eff_aspect).round().clamp(380.0, 1280.0)
-                    } else {
-                        (target_h * eff_aspect).round().clamp(480.0, 1280.0)
-                    };
+                    let (mon_w, mon_h) = ctx
+                        .input(|i| i.viewport().monitor_size.map(|s| (s.x, s.y)))
+                        .unwrap_or((1512.0, 982.0));
+                    let (win_w, win_h) = compute_mirror_target_inner_size(eff_aspect, mon_w, mon_h);
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                        target_w + 4.0,
-                        target_h + 36.0,
+                        win_w, win_h,
                     )));
                 }
 
@@ -683,14 +725,19 @@ impl PixelMirrorApp {
                     egui::vec2(vr.width, vr.height),
                 );
 
+                let layout_matches_orient = !((is_force_landscape && avail.width() < avail.height())
+                    || (is_force_portrait && avail.width() > avail.height()));
                 if self.prefs.fit_vm_display
                     && m.connected
+                    && layout_matches_orient
                     && m.last_resize_check.elapsed() >= Duration::from_millis(450)
                 {
                     m.last_resize_check = Instant::now();
                     let ppp = ctx.pixels_per_point();
-                    let vw = ((avail.width() * ppp).round() as i32).clamp(480, 2560) & !1;
-                    let vh = ((avail.height() * ppp).round() as i32).clamp(480, 2560) & !1;
+                    let raw_vw = ((avail.width() * ppp).round() as i32).clamp(480, 2560) & !1;
+                    let raw_vh = ((avail.height() * ppp).round() as i32).clamp(480, 2560) & !1;
+                    let (vw, vh) =
+                        align_vm_display_dims_for_orient(raw_vw, raw_vh, orient_mode_i);
                     if (vw - m.last_sent_vm_dims.0).abs() > 24
                         || (vh - m.last_sent_vm_dims.1).abs() > 24
                     {
@@ -1673,5 +1720,47 @@ impl PixelMirrorApp {
         if exit_mirror {
             self.handle_exit_mirror(ctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_inner_size_balances_portrait_and_landscape() {
+        let (pw, ph) = compute_mirror_target_inner_size(1440.0 / 2960.0, 1512.0, 982.0);
+        assert!(ph > pw);
+        assert!(pw >= 380.0);
+        assert!(ph <= 982.0);
+
+        let (lw, lh) = compute_mirror_target_inner_size(2560.0 / 1440.0, 1512.0, 982.0);
+        assert!(lw > lh);
+        assert!(lw >= 900.0 && lw <= 1340.0);
+        assert!(lh >= 550.0 && lh <= 780.0);
+    }
+
+    #[test]
+    fn align_vm_dims_enforces_orientation_order() {
+        assert_eq!(
+            align_vm_display_dims_for_orient(904, 1720, ORIENT_FORCE_LANDSCAPE),
+            (1720, 904)
+        );
+        assert_eq!(
+            align_vm_display_dims_for_orient(904, 1720, ORIENT_FORCE_REV_LANDSCAPE),
+            (1720, 904)
+        );
+        assert_eq!(
+            align_vm_display_dims_for_orient(1720, 904, ORIENT_FORCE_PORTRAIT),
+            (904, 1720)
+        );
+        assert_eq!(
+            align_vm_display_dims_for_orient(1720, 904, ORIENT_FORCE_REV_PORTRAIT),
+            (904, 1720)
+        );
+        assert_eq!(
+            align_vm_display_dims_for_orient(904, 1720, ORIENT_INDEPENDENT_REMOTE),
+            (904, 1720)
+        );
     }
 }
