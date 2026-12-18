@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use futures_util::stream;
 use gap_core::error::{NgcErrorCode, NgcErrorInfo};
@@ -108,6 +108,17 @@ type WorkflowReceipt {
   steps: [WorkflowStepReceipt!]!
 }
 
+type AgentConfigInfo {
+  safetyProfile: String!
+  s1Provider: String!
+  s1RouterId: String!
+  usingS1: Boolean!
+  llmProvider: String!
+  llmModel: String!
+  llmEndpoint: String!
+  llmEnabled: Boolean!
+}
+
 input WorkflowStepInput {
   action: String!
   x: Int
@@ -133,6 +144,7 @@ type Query {
   installedApps(deviceId: String!): [String!]! @cost(weight: 1)
   clipboard(deviceId: String!, approved: Boolean): String! @cost(weight: 1)
   screenshot(deviceId: String!, approved: Boolean): ScreenshotResult! @cost(weight: 3)
+  agentConfig: AgentConfigInfo! @cost(weight: 1)
 }
 
 type Mutation {
@@ -151,6 +163,18 @@ type Mutation {
 
 const MAX_REPLAY_CACHE: usize = 256;
 
+/// Read-only runtime metadata snapshot exposed safely over GraphQL `agentConfig` (no secrets).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentConfigSnapshot {
+    pub s1_provider: String,
+    pub s1_router_id: String,
+    pub using_s1: bool,
+    pub llm_provider: String,
+    pub llm_model: String,
+    pub llm_endpoint: String,
+    pub llm_enabled: bool,
+}
+
 /// Native Graph Connector (`gap_ngc_sdk::connector::Connector`) exposing Omni-Cute Android
 /// device telemetry, Rule-of-Two tainted notifications, and guarded device mutations.
 #[derive(Clone, Debug)]
@@ -159,6 +183,7 @@ pub struct OmniCuteDeviceConnector {
     guard: SensitiveActionGuard,
     spec_hash: String,
     replay_cache: Arc<Mutex<ReplayCache>>,
+    config_snapshot: Arc<RwLock<AgentConfigSnapshot>>,
 }
 
 #[derive(Debug, Default)]
@@ -190,6 +215,20 @@ impl OmniCuteDeviceConnector {
     /// Creates a new [`OmniCuteDeviceConnector`] backed by `bridge` and protected by `guard`.
     #[must_use]
     pub fn new(bridge: SharedDeviceBridge, guard: SensitiveActionGuard) -> Self {
+        Self::with_config_snapshot(
+            bridge,
+            guard,
+            Arc::new(RwLock::new(AgentConfigSnapshot::default())),
+        )
+    }
+
+    /// Creates a new [`OmniCuteDeviceConnector`] sharing live model configuration metadata.
+    #[must_use]
+    pub fn with_config_snapshot(
+        bridge: SharedDeviceBridge,
+        guard: SensitiveActionGuard,
+        config_snapshot: Arc<RwLock<AgentConfigSnapshot>>,
+    ) -> Self {
         let spec_hash = blake3::hash(OMNI_CUTE_SCHEMA_SDL.as_bytes())
             .to_hex()
             .to_string();
@@ -198,6 +237,7 @@ impl OmniCuteDeviceConnector {
             guard,
             spec_hash,
             replay_cache: Arc::new(Mutex::new(ReplayCache::default())),
+            config_snapshot,
         }
     }
 
@@ -324,6 +364,47 @@ impl OmniCuteDeviceConnector {
                     .check_read("screenshot", device_id, "screenshot", secure, approved)
                     .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
                 Ok(vec![shot.to_graphql_map()])
+            }
+            "agentConfig" => {
+                let snap = self
+                    .config_snapshot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let mut m = Map::new();
+                m.insert(
+                    "safetyProfile".to_owned(),
+                    Value::String(self.guard.profile().as_str().to_owned()),
+                );
+                m.insert(
+                    "s1Provider".to_owned(),
+                    Value::String(if snap.s1_provider.is_empty() {
+                        "disabled".to_owned()
+                    } else {
+                        snap.s1_provider
+                    }),
+                );
+                m.insert(
+                    "s1RouterId".to_owned(),
+                    Value::String(if snap.s1_router_id.is_empty() {
+                        "baseline".to_owned()
+                    } else {
+                        snap.s1_router_id
+                    }),
+                );
+                m.insert("usingS1".to_owned(), Value::Bool(snap.using_s1));
+                m.insert(
+                    "llmProvider".to_owned(),
+                    Value::String(if snap.llm_provider.is_empty() {
+                        "disabled".to_owned()
+                    } else {
+                        snap.llm_provider
+                    }),
+                );
+                m.insert("llmModel".to_owned(), Value::String(snap.llm_model));
+                m.insert("llmEndpoint".to_owned(), Value::String(snap.llm_endpoint));
+                m.insert("llmEnabled".to_owned(), Value::Bool(snap.llm_enabled));
+                Ok(vec![m])
             }
             other => Err(NgcErrorInfo::new(
                 NgcErrorCode::NotFound,
@@ -1553,6 +1634,15 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             true,
             "take android screenshot",
             "{ screenshot(deviceId: \"pixel-demo-01\") { mimeType width height byteLen base64 } }",
+        ),
+        mk_op(
+            "agentConfig",
+            OpKind::Query,
+            "Inspect active S1 Decision Router and S2 LLM Planner configuration (redacted, zero secrets)",
+            1,
+            true,
+            "inspect agent model config",
+            "{ agentConfig { safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled } }",
         ),
         mk_op(
             "tap",

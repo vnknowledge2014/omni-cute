@@ -1537,8 +1537,8 @@ fn cmd_agent(args: &[String]) -> i32 {
     #[cfg(feature = "gap-agent")]
     {
         use pixel_gap::{
-            DeviceSnapshot, GapAgentConfig, GapAgentRuntime, GapRouterConfig, GapSafetyProfile,
-            MockDeviceBridge, SharedDeviceBridge,
+            DeviceSnapshot, GapAgentConfig, GapAgentRuntime, GapLlmConfig, GapRouterConfig,
+            GapSafetyProfile, MockDeviceBridge, SharedDeviceBridge,
         };
         use std::io::{Read, Write};
         use std::net::{SocketAddr, TcpStream};
@@ -1546,6 +1546,7 @@ fn cmd_agent(args: &[String]) -> i32 {
 
         let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
         let mut prefs = V7Prefs::load_default();
+        let secrets = crate::v7_prefs::GapSecrets::load_default();
         let mut http_spec = prefs.gap_http_addr.clone();
         let mut sock_override: Option<String> = None;
         let mut profile_str = prefs.gap_safety_profile.clone();
@@ -1554,6 +1555,10 @@ fn cmd_agent(args: &[String]) -> i32 {
         let mut s1_endpoint = prefs.gap_s1_endpoint.clone();
         let mut s1_model = prefs.gap_s1_model.clone();
         let mut s1_key_env = prefs.gap_s1_api_key_env.clone();
+        let mut llm_provider = prefs.gap_llm_provider.clone();
+        let mut llm_endpoint = prefs.gap_llm_endpoint.clone();
+        let mut llm_model = prefs.gap_llm_model.clone();
+        let mut llm_key_env = prefs.gap_llm_api_key_env.clone();
         let mut prompt_text = String::new();
 
         let mut i = 1usize;
@@ -1587,6 +1592,22 @@ fn cmd_agent(args: &[String]) -> i32 {
                     s1_key_env = args[i + 1].clone();
                     i += 2;
                 }
+                "--llm-provider" if i + 1 < args.len() => {
+                    llm_provider = args[i + 1].clone();
+                    i += 2;
+                }
+                "--llm-endpoint" if i + 1 < args.len() => {
+                    llm_endpoint = args[i + 1].clone();
+                    i += 2;
+                }
+                "--llm-model" if i + 1 < args.len() => {
+                    llm_model = args[i + 1].clone();
+                    i += 2;
+                }
+                "--llm-key-env" if i + 1 < args.len() => {
+                    llm_key_env = args[i + 1].clone();
+                    i += 2;
+                }
                 "--pqc-lan" => {
                     pqc_lan = true;
                     i += 1;
@@ -1608,6 +1629,33 @@ fn cmd_agent(args: &[String]) -> i32 {
             }
         };
 
+        let make_llm_cfg = |p_str: &str, ep_str: &str, mdl_str: &str, env_str: &str| -> Option<GapLlmConfig> {
+            let prov_trimmed = p_str.trim();
+            if prov_trimmed.is_empty() || prov_trimmed.eq_ignore_ascii_case("disabled") {
+                return None;
+            }
+            let non_empty = |v: &str| {
+                let t = v.trim();
+                if t.is_empty() { None } else { Some(t.to_string()) }
+            };
+            let env_direct_key = std::env::var("OMNI_CUTE_LLM_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let s = secrets.llm_api_key.trim();
+                    if s.is_empty() { None } else { Some(s.to_string()) }
+                });
+            Some(GapLlmConfig {
+                provider: prov_trimmed.to_string(),
+                endpoint: non_empty(ep_str),
+                model: non_empty(mdl_str),
+                api_key_env: non_empty(env_str),
+                api_key: env_direct_key,
+                ..GapLlmConfig::default()
+            })
+        };
+
         let make_bridge = || {
             let mock = MockDeviceBridge::new();
             let saved = DeviceStore::open_default().load_devices();
@@ -1624,7 +1672,7 @@ fn cmd_agent(args: &[String]) -> i32 {
                 .map_err(|e| format!("Invalid address `{host_port}`: {e}"))?;
             let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
                 .map_err(|e| format!("Connect failed: {e}"))?;
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(35)));
             let payload = body.unwrap_or("");
             let req = if body.is_some() {
                 format!(
@@ -1650,11 +1698,12 @@ fn cmd_agent(args: &[String]) -> i32 {
         match sub {
             "help" | "--help" | "-h" => {
                 println!(
-                    "Usage: pixel-mirror agent <serve|prompt|status|audit> [options]\n\
-                     \tserve  [--http 127.0.0.1:5577] [--socket {}] [--profile strict|standard|allow-secure] [--pqc-lan] [--s1-provider disabled|laya_candle|laya_serve|jev_lts|gemini_decisions] [--s1-endpoint <url>] [--s1-model <name>] [--s1-key-env <VAR>]\n\
-                     \tprompt \"<text>\" [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
-                     \tstatus [--http 127.0.0.1:5577]\n\
-                     \taudit  [--profile strict|standard|allow-secure]",
+                    "Usage: pixel-mirror agent <serve|prompt|status|test-llm|audit> [options]\n\
+                     \tserve    [--http 127.0.0.1:5577] [--socket {}] [--profile strict|standard|allow-secure] [--pqc-lan] [--s1-provider disabled|laya_candle|laya_serve|jev_lts|gemini_decisions] [--s1-endpoint <url>] [--s1-model <name>] [--s1-key-env <VAR>] [--llm-provider disabled|ollama_local|ollama_cloud|litellm|openrouter|9router|openai|anthropic|gemini] [--llm-endpoint <url>] [--llm-model <name>] [--llm-key-env <VAR>]\n\
+                     \tprompt   \"<text>\" [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
+                     \tstatus   [--http 127.0.0.1:5577]\n\
+                     \ttest-llm [--llm-provider <id>] [--llm-endpoint <url>] [--llm-model <name>] [--llm-key-env <VAR>]\n\
+                     \taudit    [--profile strict|standard|allow-secure]",
                     default_gap_ipc_path()
                 );
                 0
@@ -1667,6 +1716,18 @@ fn cmd_agent(args: &[String]) -> i32 {
                 prefs.gap_s1_endpoint = s1_endpoint.clone();
                 prefs.gap_s1_model = s1_model.clone();
                 prefs.gap_s1_api_key_env = s1_key_env.clone();
+                prefs.gap_llm_provider = llm_provider.clone();
+                prefs.gap_llm_endpoint = llm_endpoint.clone();
+                prefs.gap_llm_model = llm_model.clone();
+                prefs.gap_llm_api_key_env = llm_key_env.clone();
+                if !secrets.s1_api_key.trim().is_empty()
+                    && s1_key_env.trim().is_empty()
+                    && std::env::var("OMNI_CUTE_S1_API_KEY")
+                        .ok()
+                        .is_none_or(|v| v.trim().is_empty())
+                {
+                    std::env::set_var("OMNI_CUTE_S1_API_KEY", secrets.s1_api_key.trim());
+                }
                 let http_addr: SocketAddr = match http_spec.parse() {
                     Ok(a) => a,
                     Err(e) => {
@@ -1697,12 +1758,14 @@ fn cmd_agent(args: &[String]) -> i32 {
                 } else {
                     None
                 };
+                let llm = make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env);
                 let cfg = GapAgentConfig {
                     http_addr,
                     ipc_path,
                     enable_lan_pqc: pqc_lan,
                     safety_profile,
                     router,
+                    llm,
                     ..GapAgentConfig::default()
                 };
                 let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
@@ -1725,11 +1788,62 @@ fn cmd_agent(args: &[String]) -> i32 {
                 }
                 println!("  Profile  : {}", st.safety_profile);
                 println!("  Router   : {} (s1={})", st.router_id, st.using_s1);
+                if st.llm_enabled {
+                    println!(
+                        "  LLM      : {} (model={}, endpoint={})",
+                        st.llm_provider, st.llm_model, st.llm_endpoint
+                    );
+                } else {
+                    println!("  LLM      : disabled (rule-only)");
+                }
                 println!("Press Ctrl+C to stop.");
                 while rt.status().running {
                     std::thread::sleep(Duration::from_millis(250));
                 }
                 0
+            }
+            "test-llm" => {
+                let Some(llm_cfg) =
+                    make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env)
+                else {
+                    eprintln!("FAIL: LLM provider is disabled. Pass --llm-provider <id>.");
+                    return 1;
+                };
+                let rt = match pixel_gap::GapAgentConfig::default()
+                    .http_addr
+                    .port()
+                {
+                    _ => match GapAgentRuntime::spawn(
+                        GapAgentConfig {
+                            http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                            safety_profile,
+                            llm: Some(llm_cfg),
+                            ..GapAgentConfig::default()
+                        },
+                        make_bridge(),
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("FAIL starting temp GAP runtime for test-llm: {e}");
+                            return 1;
+                        }
+                    },
+                };
+                let code = match rt.test_llm() {
+                    Ok(chk) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&chk).unwrap_or_else(|_| chk.reply_preview)
+                        );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("LLM test failed: {e}");
+                        1
+                    }
+                };
+                rt.shutdown();
+                code
             }
             "prompt" => {
                 if prompt_text.is_empty() {
@@ -1755,9 +1869,11 @@ fn cmd_agent(args: &[String]) -> i32 {
                     return 0;
                 }
                 // Standalone fallback if daemon is not already running
+                let llm = make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env);
                 let cfg = GapAgentConfig {
                     http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
                     safety_profile,
+                    llm,
                     ..GapAgentConfig::default()
                 };
                 let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
@@ -1788,13 +1904,13 @@ fn cmd_agent(args: &[String]) -> i32 {
                     http_request(&http_spec, "GET", "/.well-known/agent-card.json", None)
                 {
                     let gql_body = serde_json::json!({
-                        "query": "{ devices { serial name online codec fps } }"
+                        "query": "{ devices { serial name online codec fps } agentConfig { safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled } }"
                     })
                     .to_string();
                     let gql = http_request(&http_spec, "POST", "/graphql", Some(&gql_body))
                         .map(|(_, b)| b)
                         .unwrap_or_default();
-                    println!("GAP Gateway ONLINE at http://{http_spec}\nAgent Card: {card}\nDevices: {gql}");
+                    println!("GAP Gateway ONLINE at http://{http_spec}\nAgent Card: {card}\nStatus/Config: {gql}");
                     return 0;
                 }
                 let saved = DeviceStore::open_default().load_devices();
@@ -1806,9 +1922,11 @@ fn cmd_agent(args: &[String]) -> i32 {
                 0
             }
             "audit" => {
+                let llm = make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env);
                 let cfg = GapAgentConfig {
                     http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
                     safety_profile,
+                    llm,
                     ..GapAgentConfig::default()
                 };
                 let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
@@ -1834,7 +1952,7 @@ fn cmd_agent(args: &[String]) -> i32 {
             }
             other => {
                 eprintln!(
-                    "Unknown agent subcommand `{other}`. Expected: serve | prompt | status | audit | help (default --socket {})",
+                    "Unknown agent subcommand `{other}`. Expected: serve | prompt | status | test-llm | audit | help (default --socket {})",
                     default_gap_ipc_path()
                 );
                 1

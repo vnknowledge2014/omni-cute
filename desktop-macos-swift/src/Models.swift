@@ -325,6 +325,15 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
     var fleetGridCols: Int
     var gapGatewayUrl: String
     var gapSafetyProfile: String
+    var gapAutoStart: Bool
+    var gapS1Provider: String
+    var gapS1Endpoint: String
+    var gapS1Model: String
+    var gapS1ApiKeyEnv: String
+    var gapLlmProvider: String
+    var gapLlmEndpoint: String
+    var gapLlmModel: String
+    var gapLlmApiKeyEnv: String
 
     static let `default` = MirrorPreferences(
         engine: "udp",
@@ -358,7 +367,16 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         relayTarget: "",
         fleetGridCols: 0,
         gapGatewayUrl: "http://127.0.0.1:5577",
-        gapSafetyProfile: GapSafetyProfile.standard.rawValue
+        gapSafetyProfile: GapSafetyProfile.standard.rawValue,
+        gapAutoStart: false,
+        gapS1Provider: "disabled",
+        gapS1Endpoint: "",
+        gapS1Model: "",
+        gapS1ApiKeyEnv: "",
+        gapLlmProvider: "disabled",
+        gapLlmEndpoint: "",
+        gapLlmModel: "",
+        gapLlmApiKeyEnv: ""
     )
 
     init(
@@ -393,7 +411,16 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         relayTarget: String = "",
         fleetGridCols: Int = 0,
         gapGatewayUrl: String = "http://127.0.0.1:5577",
-        gapSafetyProfile: String = GapSafetyProfile.standard.rawValue
+        gapSafetyProfile: String = GapSafetyProfile.standard.rawValue,
+        gapAutoStart: Bool = false,
+        gapS1Provider: String = "disabled",
+        gapS1Endpoint: String = "",
+        gapS1Model: String = "",
+        gapS1ApiKeyEnv: String = "",
+        gapLlmProvider: String = "disabled",
+        gapLlmEndpoint: String = "",
+        gapLlmModel: String = "",
+        gapLlmApiKeyEnv: String = ""
     ) {
         self.engine = engine
         self.turnScreenOff = turnScreenOff
@@ -429,6 +456,17 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         let trimmedGap = gapGatewayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         self.gapGatewayUrl = trimmedGap.isEmpty ? "http://127.0.0.1:5577" : trimmedGap
         self.gapSafetyProfile = (GapSafetyProfile(rawValue: gapSafetyProfile) ?? .standard).rawValue
+        self.gapAutoStart = gapAutoStart
+        let s1Trim = gapS1Provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapS1Provider = s1Trim.isEmpty ? "disabled" : s1Trim
+        self.gapS1Endpoint = gapS1Endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapS1Model = gapS1Model.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapS1ApiKeyEnv = gapS1ApiKeyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
+        let llmNorm = GapLlmProviderPreset.canonicalId(gapLlmProvider)
+        self.gapLlmProvider = llmNorm
+        self.gapLlmEndpoint = gapLlmEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapLlmModel = gapLlmModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapLlmApiKeyEnv = gapLlmApiKeyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     init(from decoder: Decoder) throws {
@@ -484,6 +522,17 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.gapGatewayUrl = rawGapUrl.isEmpty ? "http://127.0.0.1:5577" : rawGapUrl
         let rawProfile = try c.decodeIfPresent(String.self, forKey: .gapSafetyProfile) ?? GapSafetyProfile.standard.rawValue
         self.gapSafetyProfile = (GapSafetyProfile(rawValue: rawProfile) ?? .standard).rawValue
+        self.gapAutoStart = try c.decodeIfPresent(Bool.self, forKey: .gapAutoStart) ?? false
+        let rawS1 = (try c.decodeIfPresent(String.self, forKey: .gapS1Provider) ?? "disabled").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapS1Provider = rawS1.isEmpty ? "disabled" : rawS1
+        self.gapS1Endpoint = (try c.decodeIfPresent(String.self, forKey: .gapS1Endpoint) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapS1Model = (try c.decodeIfPresent(String.self, forKey: .gapS1Model) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapS1ApiKeyEnv = (try c.decodeIfPresent(String.self, forKey: .gapS1ApiKeyEnv) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLlm = try c.decodeIfPresent(String.self, forKey: .gapLlmProvider) ?? "disabled"
+        self.gapLlmProvider = GapLlmProviderPreset.canonicalId(rawLlm)
+        self.gapLlmEndpoint = (try c.decodeIfPresent(String.self, forKey: .gapLlmEndpoint) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapLlmModel = (try c.decodeIfPresent(String.self, forKey: .gapLlmModel) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapLlmApiKeyEnv = (try c.decodeIfPresent(String.self, forKey: .gapLlmApiKeyEnv) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var resolvedVideoCodec: VideoCodec {
@@ -1636,7 +1685,19 @@ enum GapGatewayClient {
         return String(data: data, encoding: .utf8) ?? "<binary \(data.count) bytes>"
     }
 
-    static func buildA2aSendMessagePayload(prompt: String, safetyProfile: GapSafetyProfile, messageId: String = UUID().uuidString) -> Data? {
+    static func buildA2aSendMessagePayload(
+        prompt: String,
+        safetyProfile: GapSafetyProfile,
+        extraMetadata: [String: Any] = [:],
+        messageId: String = UUID().uuidString
+    ) -> Data? {
+        var metadata: [String: Any] = [
+            "safetyProfile": safetyProfile.rawValue,
+            "client": "omni-cute-macos-swift-v7"
+        ]
+        for (k, v) in extraMetadata {
+            metadata[k] = v
+        }
         let payload: [String: Any] = [
             "jsonrpc": "2.0",
             "id": Int.random(in: 1...999999),
@@ -1648,10 +1709,7 @@ enum GapGatewayClient {
                     "parts": [
                         ["text": prompt]
                     ],
-                    "metadata": [
-                        "safetyProfile": safetyProfile.rawValue,
-                        "client": "omni-cute-macos-swift-v7"
-                    ]
+                    "metadata": metadata
                 ],
                 "configuration": [
                     "returnImmediately": false
@@ -1689,13 +1747,46 @@ enum GapGatewayClient {
             completion(.failure(NSError(domain: "GapGateway", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid A2A request"])))
             return
         }
-        var req = URLRequest(url: url, timeoutInterval: 8.0)
+        var req = URLRequest(url: url, timeoutInterval: 35.0)
         req.httpMethod = "POST"
         req.httpBody = body
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("1.0", forHTTPHeaderField: "a2a-version")
         performRequest(req, endpoint: "/a2a", safetyProfile: safetyProfile, completion: completion)
+    }
+
+    static func testLlmViaA2a(
+        baseURL: String,
+        safetyProfile: GapSafetyProfile,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        let base = normalizedBaseURL(baseURL)
+        guard let url = URL(string: "\(base)/a2a"),
+              let body = buildA2aSendMessagePayload(
+                  prompt: "test llm connectivity",
+                  safetyProfile: safetyProfile,
+                  extraMetadata: ["action": "testLlm"]
+              ) else {
+            completion(.failure(NSError(domain: "GapGateway", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid A2A LLM probe request"])))
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 35.0)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("1.0", forHTTPHeaderField: "a2a-version")
+        performRequest(req, endpoint: "/a2a (testLlm)", safetyProfile: safetyProfile, completion: completion)
+    }
+
+    static func fetchAgentConfig(
+        baseURL: String,
+        safetyProfile: GapSafetyProfile = .standard,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        let query = "{ agentConfig { safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled } }"
+        executeGraphQL(baseURL: baseURL, query: query, safetyProfile: safetyProfile, completion: completion)
     }
 
     static func executeGraphQL(

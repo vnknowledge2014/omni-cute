@@ -2,7 +2,7 @@ use std::fmt;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,8 @@ use serde_json::Value;
 
 use crate::a2a_agent::{A2aPromptResult, OmniCuteA2aAgent};
 use crate::bridge::SharedDeviceBridge;
-use crate::connector::OmniCuteDeviceConnector;
+use crate::connector::{AgentConfigSnapshot, OmniCuteDeviceConnector};
+use crate::llm::{GapLlmConfig, LlmHealthCheck};
 use crate::policy::{AuditRecord, GapSafetyProfile, SensitiveActionGuard};
 
 /// Errors produced while spawning or interacting with [`GapAgentRuntime`].
@@ -114,6 +115,8 @@ pub struct GapAgentConfig {
     pub lan_tls_material: Option<LanPqcServerMaterial>,
     /// Optional GAP `v1.4.1` System-1 Decision Router v2 configuration (`[router]`).
     pub router: Option<GapRouterConfig>,
+    /// Optional System-2 LLM Planner configuration (LiteLLM, OpenRouter, 9Router, Anthropic, OpenAI, Ollama, Gemini).
+    pub llm: Option<GapLlmConfig>,
 }
 
 impl fmt::Debug for GapAgentConfig {
@@ -130,6 +133,7 @@ impl fmt::Debug for GapAgentConfig {
             .field("has_api_key", &self.api_key.is_some())
             .field("has_lan_tls_material", &self.lan_tls_material.is_some())
             .field("router", &self.router)
+            .field("llm", &self.llm)
             .finish()
     }
 }
@@ -148,6 +152,7 @@ impl Default for GapAgentConfig {
             api_key: None,
             lan_tls_material: None,
             router: None,
+            llm: None,
         }
     }
 }
@@ -168,6 +173,10 @@ pub struct GapAgentStatus {
     pub snapshot_generation: u64,
     pub router_id: String,
     pub using_s1: bool,
+    pub llm_provider: String,
+    pub llm_model: String,
+    pub llm_endpoint: String,
+    pub llm_enabled: bool,
 }
 
 /// Isolated background Tokio runtime hosting an embedded GAP gateway for Omni-Cute.
@@ -178,6 +187,7 @@ pub struct GapAgentRuntime {
     guard: SensitiveActionGuard,
     policy_store: Arc<PolicyStore>,
     a2a_agent: OmniCuteA2aAgent,
+    llm_config: Option<GapLlmConfig>,
     warnings: Vec<String>,
     shutdown_tx: Mutex<Option<mpsc::Sender<()>>>,
     host_thread: Mutex<Option<JoinHandle<()>>>,
@@ -227,8 +237,77 @@ impl GapAgentRuntime {
         );
         guard.attach_policy_store(Arc::clone(&policy_store));
 
-        let connector = OmniCuteDeviceConnector::new(bridge.clone(), guard.clone());
-        let a2a_agent = OmniCuteA2aAgent::new(bridge.clone(), guard.clone());
+        let mut config = config;
+        if let Some(ref mut router) = config.router {
+            let needs_env = router
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            if needs_env
+                && std::env::var("OMNI_CUTE_S1_API_KEY")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+            {
+                router.api_key_env = Some("OMNI_CUTE_S1_API_KEY".to_owned());
+            }
+        }
+
+        let llm_enabled = config.llm.as_ref().is_some_and(GapLlmConfig::is_enabled);
+        let init_snapshot = AgentConfigSnapshot {
+            s1_provider: config
+                .router
+                .as_ref()
+                .map(|r| r.provider.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "disabled".to_owned()),
+            s1_router_id: "baseline".to_owned(),
+            using_s1: false,
+            llm_provider: if llm_enabled {
+                config
+                    .llm
+                    .as_ref()
+                    .map(|l| l.effective_provider_id().to_owned())
+                    .unwrap_or_else(|| "disabled".to_owned())
+            } else {
+                "disabled".to_owned()
+            },
+            llm_model: if llm_enabled {
+                config
+                    .llm
+                    .as_ref()
+                    .map(GapLlmConfig::effective_model)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
+            llm_endpoint: if llm_enabled {
+                config
+                    .llm
+                    .as_ref()
+                    .map(GapLlmConfig::effective_endpoint)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
+            llm_enabled,
+        };
+        let config_snapshot = Arc::new(RwLock::new(init_snapshot));
+
+        let connector = OmniCuteDeviceConnector::with_config_snapshot(
+            bridge.clone(),
+            guard.clone(),
+            Arc::clone(&config_snapshot),
+        );
+        let a2a_agent = OmniCuteA2aAgent::with_brains(
+            bridge.clone(),
+            guard.clone(),
+            config.llm.clone(),
+            config
+                .router
+                .as_ref()
+                .map_or("baseline", |r| r.provider.as_str()),
+        );
         let gap_cfg = build_gap_config(&config, &state_dir)?;
         let a2a_base_url = config
             .a2a_base_url
@@ -242,6 +321,7 @@ impl GapAgentRuntime {
         let a2a_clone = a2a_agent.clone();
         let cfg_clone = config.clone();
         let state_dir_clone = state_dir.clone();
+        let snap_clone = Arc::clone(&config_snapshot);
 
         let host_thread = std::thread::Builder::new()
             .name("pixel-gap-host".to_owned())
@@ -269,12 +349,23 @@ impl GapAgentRuntime {
                             .with_sqlite_path(state_dir_clone.join("context.db"))
                             .with_branch("omni_cute", TrustTier::T1, connector)
                             .map_err(|e| RuntimeError::Gateway(e.to_string()))?
-                            .with_a2a_text_agent(Arc::new(a2a_clone))
+                            .with_a2a_text_agent(Arc::new(a2a_clone.clone()))
                             .with_a2a_base_url(a2a_base_url)
                             .with_policy_store(ps_clone)
                             .build()
                             .await
                             .map_err(|e| RuntimeError::Gateway(e.to_string()))?;
+
+                        {
+                            let discovery = &gw.assembled().discovery;
+                            let live_rid = discovery.router_id().to_owned();
+                            a2a_clone.set_s1_router_label(live_rid.clone());
+                            let mut s = snap_clone
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            s.s1_router_id = live_rid;
+                            s.using_s1 = discovery.using_s1;
+                        }
 
                         let warnings: Vec<String> = gw
                             .warnings()
@@ -388,6 +479,7 @@ impl GapAgentRuntime {
             guard,
             policy_store,
             a2a_agent,
+            llm_config: config.llm,
             warnings: ready.warnings,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             host_thread: Mutex::new(Some(host_thread)),
@@ -403,6 +495,7 @@ impl GapAgentRuntime {
         let running = !self.stopped.load(std::sync::atomic::Ordering::Acquire);
         let t_status = self.gateway.transport_controller().status();
         let discovery = &self.gateway.assembled().discovery;
+        let llm_enabled = self.llm_config.as_ref().is_some_and(GapLlmConfig::is_enabled);
         GapAgentStatus {
             running,
             safety_profile: self.guard.profile(),
@@ -416,6 +509,31 @@ impl GapAgentRuntime {
             snapshot_generation: self.gateway.assembled().snapshot_handle.generation(),
             router_id: discovery.router_id().to_owned(),
             using_s1: discovery.using_s1,
+            llm_provider: if llm_enabled {
+                self.llm_config
+                    .as_ref()
+                    .map(|l| l.effective_provider_id().to_owned())
+                    .unwrap_or_else(|| "disabled".to_owned())
+            } else {
+                "disabled".to_owned()
+            },
+            llm_model: if llm_enabled {
+                self.llm_config
+                    .as_ref()
+                    .map(GapLlmConfig::effective_model)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
+            llm_endpoint: if llm_enabled {
+                self.llm_config
+                    .as_ref()
+                    .map(GapLlmConfig::effective_endpoint)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
+            llm_enabled,
         }
     }
 
@@ -510,8 +628,48 @@ impl GapAgentRuntime {
         })
     }
 
-    /// Executes a Vietnamese or English natural-language prompt through [`OmniCuteA2aAgent`].
+    /// Executes a Vietnamese or English natural-language prompt through [`OmniCuteA2aAgent`],
+    /// delegating to System-2 LLM planning when deterministic rules do not match and LLM is enabled.
     pub fn send_prompt(&self, prompt: &str) -> Result<A2aPromptResult, RuntimeError> {
+        self.send_prompt_with_options(prompt, false)
+    }
+
+    /// Executes a prompt synchronously, optionally bypassing deterministic rules with `force_llm`.
+    pub fn send_prompt_with_options(
+        &self,
+        prompt: &str,
+        force_llm: bool,
+    ) -> Result<A2aPromptResult, RuntimeError> {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeError::Stopped(
+                "cannot send prompt after shutdown".to_owned(),
+            ));
+        }
+        let agent = self.a2a_agent.clone();
+        let p = prompt.to_owned();
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.rt_handle.spawn(async move {
+            let res = agent.execute_prompt_async(&p, None, false, force_llm).await;
+            let _ = tx.send(res);
+        });
+        match rx.recv() {
+            Ok(Ok(Some(res))) => Ok(res),
+            Ok(Ok(None)) => Err(RuntimeError::Execution(format!(
+                "unrecognized automation prompt: `{prompt}`"
+            ))),
+            Ok(Err(e)) => Err(RuntimeError::Execution(e.to_string())),
+            Err(_) => Err(RuntimeError::Execution(
+                "background runtime dropped A2A prompt response".to_owned(),
+            )),
+        }
+    }
+
+    /// Async variant of [`Self::send_prompt_with_options`].
+    pub async fn send_prompt_async(
+        &self,
+        prompt: &str,
+        force_llm: bool,
+    ) -> Result<A2aPromptResult, RuntimeError> {
         if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
             return Err(RuntimeError::Stopped(
                 "cannot send prompt after shutdown".to_owned(),
@@ -519,13 +677,36 @@ impl GapAgentRuntime {
         }
         match self
             .a2a_agent
-            .execute_prompt(prompt, None, false)
+            .execute_prompt_async(prompt, None, false, force_llm)
+            .await
             .map_err(|e| RuntimeError::Execution(e.to_string()))?
         {
             Some(res) => Ok(res),
             None => Err(RuntimeError::Execution(format!(
                 "unrecognized automation prompt: `{prompt}`"
             ))),
+        }
+    }
+
+    /// Probes the configured System-2 LLM provider connection on the background Tokio runtime.
+    pub fn test_llm(&self) -> Result<LlmHealthCheck, RuntimeError> {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeError::Stopped(
+                "cannot test LLM after shutdown".to_owned(),
+            ));
+        }
+        let agent = self.a2a_agent.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.rt_handle.spawn(async move {
+            let res = agent.test_llm_connection().await;
+            let _ = tx.send(res);
+        });
+        match rx.recv() {
+            Ok(Ok(chk)) => Ok(chk),
+            Ok(Err(msg)) => Err(RuntimeError::Execution(msg)),
+            Err(_) => Err(RuntimeError::Execution(
+                "background runtime dropped LLM test response".to_owned(),
+            )),
         }
     }
 

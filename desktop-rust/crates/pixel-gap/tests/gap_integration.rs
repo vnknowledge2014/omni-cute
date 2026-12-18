@@ -527,6 +527,7 @@ async fn e_live_http_graphql_a2a_agent_card_mcp_uds_and_lan_pqc() {
         api_key: None,
         lan_tls_material: None,
         router: None,
+        llm: None,
     };
 
     let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::demo()).expect("spawn 3/3 runtime");
@@ -834,4 +835,256 @@ async fn f_gap_v141_s1_decision_router_and_noul_criteria() {
         });
         validate_gap_config(&rcfg).unwrap_or_else(|e| panic!("{prov} config invalid: {e}"));
     }
+}
+
+async fn spawn_mock_llm_server(
+    expected_path: &'static str,
+    required_header: Option<(&'static str, &'static str)>,
+    response_body: Value,
+) -> (String, tokio::sync::oneshot::Sender<()>) {
+    use axum::{Router, extract::Request, response::IntoResponse, routing::post};
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let resp_val = std::sync::Arc::new(response_body);
+    let app = Router::new().route(
+        expected_path,
+        post(move |req: Request| {
+            let resp_val = std::sync::Arc::clone(&resp_val);
+            async move {
+                if let Some((hname, expected_val)) = required_header {
+                    let got = req
+                        .headers()
+                        .get(hname)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if got != expected_val {
+                        return (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            format!("missing or wrong header {hname}: got `{got}`"),
+                        )
+                            .into_response();
+                    }
+                }
+                (axum::http::StatusCode::OK, axum::Json((*resp_val).clone())).into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock LLM HTTP server");
+    let addr = listener.local_addr().expect("mock LLM addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+    (format!("http://{addr}"), stop_tx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f_dual_brain_llm_providers_cedar_guard_and_agent_config_gql() {
+    use pixel_gap::GapLlmConfig;
+
+    // 1. OpenAI-compatible / OpenRouter gateway mock returning a safe step + sensitive Pay step -> Cedar blocks Pay!
+    let or_reply = json!({
+        "choices": [{
+            "message": {
+                "content": serde_json::to_string(&json!({
+                    "reply": "Đang mở ngân hàng rồi bấm thanh toán",
+                    "steps": [
+                        { "action": "launch_app", "pkg": "com.android.settings" },
+                        { "action": "tap_label", "label": "Thanh toán" }
+                    ]
+                })).unwrap()
+            }
+        }]
+    });
+    let (or_base, or_stop) = spawn_mock_llm_server(
+        "/api/v1/chat/completions",
+        Some(("authorization", "Bearer or-test-key")),
+        or_reply,
+    )
+    .await;
+
+    let mut cfg = ephemeral_http_config(GapSafetyProfile::Standard);
+    cfg.llm = Some(GapLlmConfig {
+        provider: "openrouter".to_owned(),
+        endpoint: Some(format!("{or_base}/api/v1")),
+        model: Some("anthropic/claude-3.5-sonnet".to_owned()),
+        api_key: Some("or-test-key".to_owned()),
+        ..GapLlmConfig::default()
+    });
+    let mock = MockDeviceBridge::with_demo_device();
+    let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::new(mock.clone()))
+        .expect("spawn GAP runtime with OpenRouter mock");
+    let st = rt.status();
+    assert_eq!(st.warnings_count, 0, "unexpected FED-013 warnings: {:?}", st.warnings);
+    assert!(st.llm_enabled);
+    assert_eq!(st.llm_provider, "openrouter");
+    assert_eq!(st.llm_model, "anthropic/claude-3.5-sonnet");
+
+    // Verify GraphQL `agentConfig` exposes redacted model info (zero secrets!)
+    let base_http = st.http_endpoint.clone().expect("http endpoint");
+    let client = loopback_http_client(&base_http);
+    let gql_req = HttpRequest::post(
+        format!("{base_http}/graphql"),
+        serde_json::to_vec(&json!({
+            "query": "{ agentConfig { safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled } }"
+        }))
+        .unwrap(),
+    )
+    .with_header_str("content-type", "application/json")
+    .unwrap();
+    let gql_resp = client.send(gql_req).await.expect("GET agentConfig GQL");
+    let gql_json: Value = serde_json::from_slice(&gql_resp.body).unwrap();
+    assert_eq!(gql_json["data"]["agentConfig"]["llmProvider"], "openrouter");
+    assert_eq!(
+        gql_json["data"]["agentConfig"]["llmModel"],
+        "anthropic/claude-3.5-sonnet"
+    );
+    assert_eq!(gql_json["data"]["agentConfig"]["llmEnabled"], true);
+    assert!(
+        !gql_resp.body.windows(b"or-test-key".len()).any(|w| w == b"or-test-key"),
+        "agentConfig must NEVER leak API keys"
+    );
+
+    // Free-form prompt should hit LLM and get precheck-rejected on sensitive `Thanh toán` under Standard profile!
+    let actions_before = mock.recorded_actions().len();
+    let blocked_res = rt
+        .send_prompt_async("giúp tôi xử lý hóa đơn trên màn hình", false)
+        .await
+        .expect("LLM plan result");
+    assert!(!blocked_res.allowed, "Standard profile must reject Pay step from LLM");
+    assert_eq!(blocked_res.state, "TASK_STATE_REJECTED");
+    assert_eq!(blocked_res.planner_mode.as_deref(), Some("llm"));
+    assert_eq!(
+        mock.recorded_actions().len(),
+        actions_before,
+        "precheck must block entire chain before launching app"
+    );
+
+    // Verify /a2a testLlm probe via HTTP metadata
+    let probe_body = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "SendMessage",
+        "params": {
+            "message": {
+                "messageId": "m-probe-1",
+                "role": "ROLE_USER",
+                "parts": [{ "text": "test llm" }],
+                "metadata": { "action": "testLlm" }
+            }
+        }
+    });
+    let probe_req = HttpRequest::post(
+        format!("{base_http}/a2a"),
+        serde_json::to_vec(&probe_body).unwrap(),
+    )
+    .with_header_str("content-type", "application/json")
+    .unwrap()
+    .with_header_str("a2a-version", "1.0")
+    .unwrap();
+    let probe_resp = client.send(probe_req).await.expect("POST /a2a testLlm");
+    assert_eq!(probe_resp.status.as_u16(), 200);
+    let probe_json: Value = serde_json::from_slice(&probe_resp.body).unwrap();
+    assert_eq!(
+        probe_json["result"]["task"]["status"]["state"],
+        "TASK_STATE_COMPLETED"
+    );
+
+    rt.shutdown();
+    let _ = or_stop.send(());
+
+    // 2. Anthropic mock
+    let ant_reply = json!({
+        "content": [{
+            "type": "text",
+            "text": "{\"reply\":\"Mở Cài đặt giúp bạn\",\"steps\":[{\"action\":\"launch_app\",\"pkg\":\"settings\"}]}"
+        }]
+    });
+    let (ant_base, ant_stop) = spawn_mock_llm_server(
+        "/v1/messages",
+        Some(("x-api-key", "ant-secret")),
+        ant_reply,
+    )
+    .await;
+    let mut ant_cfg = ephemeral_http_config(GapSafetyProfile::Standard);
+    ant_cfg.llm = Some(GapLlmConfig {
+        provider: "anthropic".to_owned(),
+        endpoint: Some(ant_base),
+        model: Some("claude-sonnet-4-20250514".to_owned()),
+        api_key: Some("ant-secret".to_owned()),
+        ..GapLlmConfig::default()
+    });
+    let ant_rt = GapAgentRuntime::spawn(ant_cfg, SharedDeviceBridge::demo()).expect("spawn Anthropic");
+    let ant_res = ant_rt
+        .send_prompt_async("mở giúp phần thiết lập hệ thống", true)
+        .await
+        .expect("Anthropic plan");
+    assert!(ant_res.allowed);
+    assert_eq!(ant_res.state, "TASK_STATE_COMPLETED");
+    assert_eq!(ant_res.llm_provider.as_deref(), Some("anthropic"));
+    ant_rt.shutdown();
+    let _ = ant_stop.send(());
+
+    // 3. Ollama local mock (zero API key required)
+    let ol_reply = json!({
+        "message": {
+            "content": "{\"reply\":\"Pin ổn định rồi nhé\",\"steps\":[{\"action\":\"check_health\"}]}"
+        }
+    });
+    let (ol_base, ol_stop) = spawn_mock_llm_server("/api/chat", None, ol_reply).await;
+    let mut ol_cfg = ephemeral_http_config(GapSafetyProfile::Standard);
+    ol_cfg.llm = Some(GapLlmConfig {
+        provider: "ollama_local".to_owned(),
+        endpoint: Some(ol_base),
+        model: Some("qwen2.5:7b".to_owned()),
+        ..GapLlmConfig::default()
+    });
+    let ol_rt = GapAgentRuntime::spawn(ol_cfg, SharedDeviceBridge::demo()).expect("spawn Ollama");
+    let ol_res = ol_rt
+        .send_prompt_async("máy có nóng không?", true)
+        .await
+        .expect("Ollama plan");
+    assert!(ol_res.allowed);
+    assert_eq!(ol_res.llm_provider.as_deref(), Some("ollama_local"));
+    ol_rt.shutdown();
+    let _ = ol_stop.send(());
+
+    // 4. Google Gemini mock (`x-goog-api-key`)
+    let gem_reply = json!({
+        "candidates": [{
+            "content": {
+                "parts": [{
+                    "text": "{\"reply\":\"Đã kiểm tra trạng thái cho bạn\",\"steps\":[]}"
+                }]
+            }
+        }]
+    });
+    let (gem_base, gem_stop) = spawn_mock_llm_server(
+        "/v1beta/models/gemini-2.5-flash:generateContent",
+        Some(("x-goog-api-key", "gem-secret")),
+        gem_reply,
+    )
+    .await;
+    let mut gem_cfg = ephemeral_http_config(GapSafetyProfile::Standard);
+    gem_cfg.llm = Some(GapLlmConfig {
+        provider: "gemini".to_owned(),
+        endpoint: Some(gem_base),
+        model: Some("gemini-2.5-flash".to_owned()),
+        api_key: Some("gem-secret".to_owned()),
+        ..GapLlmConfig::default()
+    });
+    let gem_rt = GapAgentRuntime::spawn(gem_cfg, SharedDeviceBridge::demo()).expect("spawn Gemini");
+    let gem_res = gem_rt
+        .send_prompt_async("tóm tắt tình trạng máy hiện tại", true)
+        .await
+        .expect("Gemini reply");
+    assert!(gem_res.allowed);
+    assert_eq!(gem_res.llm_provider.as_deref(), Some("gemini"));
+    gem_rt.shutdown();
+    let _ = gem_stop.send(());
 }

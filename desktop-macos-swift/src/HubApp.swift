@@ -506,19 +506,54 @@ private final class OEMGuidePopoverController: NSViewController {
 
 // MARK: - GraphProtocol AI Agent (GAP) Dark Graphite Panel
 
+private final class GapFlippedClipContentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
     var onProfileChanged: ((GapSafetyProfile) -> Void)?
     var onGatewayUrlChanged: ((String) -> Void)?
+    var onPrefsMutated: ((@escaping (inout MirrorPreferences) -> Void) -> Void)?
+    var onSecretsMutated: ((GapSecretStore.Secrets) -> Void)?
+    var onStartSidecar: (() -> Void)?
+    var onStopSidecar: (() -> Void)?
+    var onRestartSidecar: (() -> Void)?
+    var onTestLlmRequested: (() -> Void)?
     var onStatusFooter: ((String, Bool) -> Void)?
 
     private var gatewayField: NSTextField!
     private var statusBadgeLabel: NSTextField!
+    private var startStopBtn: NSButton!
+    private var applyRestartBtn: NSButton!
+    private var autoStartCheck: NSButton!
+
+    private var llmPopup: NSPopUpButton!
+    private var llmEndpointField: NSTextField!
+    private var llmModelField: NSTextField!
+    private var llmKeyEnvField: NSTextField!
+    private var llmSecretField: NSSecureTextField!
+    private var testLlmBtn: NSButton!
+    private var llmDetailRow1: NSStackView!
+    private var llmDetailRow2: NSStackView!
+
+    private var s1Popup: NSPopUpButton!
+    private var s1EndpointField: NSTextField!
+    private var s1ModelField: NSTextField!
+    private var s1KeyEnvField: NSTextField!
+    private var s1SecretField: NSSecureTextField!
+    private var s1DetailRow1: NSStackView!
+    private var s1DetailRow2: NSStackView!
+
     private var profileSegment: NSSegmentedControl!
     private var profileDescLabel: NSTextField!
     private var promptField: NSTextField!
     private var sendBtn: NSButton!
     private var outputTextView: NSTextView!
+
     private var currentProfile: GapSafetyProfile = .standard
+    private var sidecarState: GapSidecarManager.State = .stopped
+    private var currentPrefs: MirrorPreferences
+    private var currentSecrets: GapSecretStore.Secrets
 
     private let bgOuter = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 1.0)      // #14171C Dark Graphite
     private let bgCard = NSColor(srgbRed: 0.11, green: 0.125, blue: 0.15, alpha: 1.0)      // #1C2026
@@ -528,11 +563,13 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
     private let accentEmerald = NSColor(srgbRed: 0.20, green: 0.83, blue: 0.60, alpha: 1.0)
     private let accentAmber = NSColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
 
-    init(gatewayUrl: String, safetyProfile: GapSafetyProfile) {
-        self.currentProfile = safetyProfile
+    init(prefs: MirrorPreferences, secrets: GapSecretStore.Secrets) {
+        self.currentProfile = prefs.resolvedGapSafetyProfile
+        self.currentPrefs = prefs
+        self.currentSecrets = secrets
         super.init(frame: .zero)
         self.appearance = NSAppearance(named: .darkAqua)
-        buildUI(initialUrl: gatewayUrl, initialProfile: safetyProfile)
+        buildUI(initialPrefs: prefs, initialSecrets: secrets)
     }
 
     required init?(coder: NSCoder) {
@@ -550,7 +587,37 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         return v
     }
 
-    private func buildUI(initialUrl: String, initialProfile: GapSafetyProfile) {
+    private func makeMonoField(_ value: String, placeholder: String, action: Selector) -> NSTextField {
+        let f = NSTextField(string: value)
+        f.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        f.controlSize = .small
+        f.placeholderString = placeholder
+        f.target = self
+        f.action = action
+        f.delegate = self
+        return f
+    }
+
+    private func makeSecureMonoField(_ value: String, placeholder: String, action: Selector) -> NSSecureTextField {
+        let f = NSSecureTextField(string: value)
+        f.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        f.controlSize = .small
+        f.placeholderString = placeholder
+        f.target = self
+        f.action = action
+        f.delegate = self
+        return f
+    }
+
+    private func makeSmallLabel(_ text: String) -> NSTextField {
+        let l = NSTextField(labelWithString: text)
+        l.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        l.textColor = NSColor(srgbRed: 0.72, green: 0.76, blue: 0.82, alpha: 1.0)
+        l.setContentHuggingPriority(.required, for: .horizontal)
+        return l
+    }
+
+    private func buildUI(initialPrefs: MirrorPreferences, initialSecrets: GapSecretStore.Secrets) {
         wantsLayer = true
         layer?.backgroundColor = bgOuter.cgColor
         layer?.cornerRadius = 12
@@ -558,7 +625,19 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         layer?.borderColor = borderGraphite.cgColor
         translatesAutoresizingMaskIntoConstraints = false
 
-        // 1. Header Card
+        let panelScroll = NSScrollView()
+        panelScroll.hasVerticalScroller = true
+        panelScroll.scrollerStyle = .overlay
+        panelScroll.autohidesScrollers = true
+        panelScroll.drawsBackground = false
+        panelScroll.borderType = .noBorder
+        panelScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let docView = GapFlippedClipContentView()
+        docView.translatesAutoresizingMaskIntoConstraints = false
+        panelScroll.documentView = docView
+
+        // 1. Header + Sidecar Control Card
         let headerCard = makeGraphiteCard()
         let cpuIcon = NSImageView(image: SvgIcons.image("cpu", size: 20, tint: accentCyan))
         cpuIcon.translatesAutoresizingMaskIntoConstraints = false
@@ -569,7 +648,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         titleLbl.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
         titleLbl.textColor = .white
 
-        let subLbl = NSTextField(labelWithString: "A2A JSON-RPC • GraphQL / S1 Decide • Cedar Policy Guard • /.well-known/agent-card.json")
+        let subLbl = NSTextField(labelWithString: "Dual-Brain (S1 Decision + S2 LLM Planner) • A2A • GraphQL • Cedar Policy Guard")
         subLbl.font = NSFont.systemFont(ofSize: 10.5)
         subLbl.textColor = NSColor(srgbRed: 0.62, green: 0.67, blue: 0.74, alpha: 1.0)
 
@@ -580,27 +659,36 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
 
         statusBadgeLabel = NSTextField(labelWithAttributedString: SvgIcons.attributedDot(
             color: accentAmber,
-            text: "Standby :5577",
+            text: "Offline :5577",
             dotSize: 7.5,
             font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
             textColor: accentAmber
         ))
 
-        let topTitleRow = NSStackView(views: [cpuIcon, titleCol, NSView(), statusBadgeLabel])
+        startStopBtn = NSButton(title: "Khởi chạy GAP", target: self, action: #selector(onStartStopClicked))
+        startStopBtn.bezelStyle = .rounded
+        startStopBtn.controlSize = .small
+        startStopBtn.bezelColor = accentEmerald
+        SvgIcons.configureButton(startStopBtn, icon: "power", title: "Khởi chạy GAP", size: 11.5, tint: .white)
+
+        applyRestartBtn = NSButton(title: "Áp dụng", target: self, action: #selector(onRestartSidecarClicked))
+        applyRestartBtn.bezelStyle = .rounded
+        applyRestartBtn.controlSize = .small
+        applyRestartBtn.isHidden = true
+        SvgIcons.configureButton(applyRestartBtn, icon: "refresh-cw", title: "Áp dụng", size: 11, tint: accentCyan)
+
+        autoStartCheck = NSButton(checkboxWithTitle: "Tự mở", target: self, action: #selector(onAutoStartToggled))
+        autoStartCheck.controlSize = .small
+        autoStartCheck.font = NSFont.systemFont(ofSize: 10.5)
+        autoStartCheck.state = initialPrefs.gapAutoStart ? .on : .off
+
+        let topTitleRow = NSStackView(views: [cpuIcon, titleCol, NSView(), statusBadgeLabel, autoStartCheck, applyRestartBtn, startStopBtn])
         topTitleRow.orientation = .horizontal
         topTitleRow.alignment = .centerY
-        topTitleRow.spacing = 8
+        topTitleRow.spacing = 6
 
-        let urlLbl = NSTextField(labelWithString: "Gateway:")
-        urlLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        urlLbl.textColor = NSColor(srgbRed: 0.72, green: 0.76, blue: 0.82, alpha: 1.0)
-
-        gatewayField = NSTextField(string: initialUrl)
-        gatewayField.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        gatewayField.controlSize = .small
-        gatewayField.placeholderString = GapGatewayClient.defaultBaseURL
-        gatewayField.target = self
-        gatewayField.action = #selector(onGatewayEdited)
+        let urlLbl = makeSmallLabel("Gateway:")
+        gatewayField = makeMonoField(initialPrefs.gapGatewayUrl, placeholder: GapGatewayClient.defaultBaseURL, action: #selector(onGatewayEdited))
 
         let pingBtn = NSButton(title: "Agent Card", target: self, action: #selector(onCheckAgentCard))
         pingBtn.bezelStyle = .rounded
@@ -612,19 +700,118 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         gqlDevicesBtn.controlSize = .small
         SvgIcons.configureButton(gqlDevicesBtn, icon: "terminal", title: "GQL Devices", size: 11.5, tint: accentEmerald)
 
-        let urlRow = NSStackView(views: [urlLbl, gatewayField, pingBtn, gqlDevicesBtn])
+        let gqlConfigBtn = NSButton(title: "GQL Config", target: self, action: #selector(onQueryConfigGql))
+        gqlConfigBtn.bezelStyle = .rounded
+        gqlConfigBtn.controlSize = .small
+        SvgIcons.configureButton(gqlConfigBtn, icon: "sliders", title: "GQL Config", size: 11.5, tint: accentCyan)
+
+        let urlRow = NSStackView(views: [urlLbl, gatewayField, pingBtn, gqlDevicesBtn, gqlConfigBtn])
         urlRow.orientation = .horizontal
         urlRow.alignment = .centerY
-        urlRow.spacing = 6
+        urlRow.spacing = 5
 
         let headerStack = NSStackView(views: [topTitleRow, urlRow])
         headerStack.orientation = .vertical
         headerStack.alignment = .leading
-        headerStack.spacing = 8
+        headerStack.spacing = 7
         headerStack.translatesAutoresizingMaskIntoConstraints = false
         headerCard.addSubview(headerStack)
 
-        // 2. Cedar Safety Profile Card
+        // 2. Dual-Brain AI Models Card (System-2 LLM Planner + System-1 Decision Router)
+        let modelCard = makeGraphiteCard()
+        let modelHdr = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "zap",
+            text: "Dual-Brain AI Models (S2 LLM Planner + S1 Decision Model)",
+            size: 12,
+            font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            tint: accentCyan,
+            textColor: .white
+        ))
+
+        llmPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        llmPopup.controlSize = .small
+        for p in GapLlmProviderPreset.allPresets {
+            llmPopup.addItem(withTitle: p.label)
+        }
+        let llmPreset = GapLlmProviderPreset.preset(for: initialPrefs.gapLlmProvider)
+        if let idx = GapLlmProviderPreset.allPresets.firstIndex(of: llmPreset) {
+            llmPopup.selectItem(at: idx)
+        }
+        llmPopup.target = self
+        llmPopup.action = #selector(onLlmPresetChanged)
+
+        s1Popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        s1Popup.controlSize = .small
+        for p in GapS1ProviderPreset.allPresets {
+            s1Popup.addItem(withTitle: p.label)
+        }
+        let s1Preset = GapS1ProviderPreset.preset(for: initialPrefs.gapS1Provider)
+        if let idx = GapS1ProviderPreset.allPresets.firstIndex(of: s1Preset) {
+            s1Popup.selectItem(at: idx)
+        }
+        s1Popup.target = self
+        s1Popup.action = #selector(onS1PresetChanged)
+
+        let selectorRow = NSStackView(views: [
+            makeSmallLabel("LLM Planner:"), llmPopup,
+            NSView(),
+            makeSmallLabel("S1 Decision:"), s1Popup
+        ])
+        selectorRow.orientation = .horizontal
+        selectorRow.alignment = .centerY
+        selectorRow.spacing = 6
+
+        llmEndpointField = makeMonoField(initialPrefs.gapLlmEndpoint, placeholder: llmPreset.defaultEndpoint.isEmpty ? "http://127.0.0.1:4000/v1" : llmPreset.defaultEndpoint, action: #selector(onModelFieldCommitted))
+        testLlmBtn = NSButton(title: "Test LLM", target: self, action: #selector(onTestLlmClicked))
+        testLlmBtn.bezelStyle = .rounded
+        testLlmBtn.controlSize = .small
+        SvgIcons.configureButton(testLlmBtn, icon: "activity", title: "Test LLM", size: 11, tint: accentEmerald)
+
+        llmDetailRow1 = NSStackView(views: [makeSmallLabel("LLM Endpoint:"), llmEndpointField, testLlmBtn])
+        llmDetailRow1.orientation = .horizontal
+        llmDetailRow1.alignment = .centerY
+        llmDetailRow1.spacing = 5
+
+        llmModelField = makeMonoField(initialPrefs.gapLlmModel, placeholder: llmPreset.defaultModel.isEmpty ? "model-name" : llmPreset.defaultModel, action: #selector(onModelFieldCommitted))
+        llmKeyEnvField = makeMonoField(initialPrefs.gapLlmApiKeyEnv, placeholder: llmPreset.defaultApiKeyEnv.isEmpty ? "API_KEY_ENV" : llmPreset.defaultApiKeyEnv, action: #selector(onModelFieldCommitted))
+        llmSecretField = makeSecureMonoField(initialSecrets.llmApiKey, placeholder: "API Key (0o600)", action: #selector(onSecretFieldCommitted))
+
+        llmDetailRow2 = NSStackView(views: [
+            makeSmallLabel("Model:"), llmModelField,
+            makeSmallLabel("Env:"), llmKeyEnvField,
+            makeSmallLabel("Key:"), llmSecretField
+        ])
+        llmDetailRow2.orientation = .horizontal
+        llmDetailRow2.alignment = .centerY
+        llmDetailRow2.spacing = 5
+
+        s1EndpointField = makeMonoField(initialPrefs.gapS1Endpoint, placeholder: "https://router.example.com/v1/systemone", action: #selector(onModelFieldCommitted))
+        s1DetailRow1 = NSStackView(views: [makeSmallLabel("S1 Endpoint:"), s1EndpointField])
+        s1DetailRow1.orientation = .horizontal
+        s1DetailRow1.alignment = .centerY
+        s1DetailRow1.spacing = 5
+
+        s1ModelField = makeMonoField(initialPrefs.gapS1Model, placeholder: s1Preset.defaultModel.isEmpty ? "s1-model" : s1Preset.defaultModel, action: #selector(onModelFieldCommitted))
+        s1KeyEnvField = makeMonoField(initialPrefs.gapS1ApiKeyEnv, placeholder: s1Preset.defaultApiKeyEnv.isEmpty ? "S1_KEY_ENV" : s1Preset.defaultApiKeyEnv, action: #selector(onModelFieldCommitted))
+        s1SecretField = makeSecureMonoField(initialSecrets.s1ApiKey, placeholder: "S1 Key (0o600)", action: #selector(onSecretFieldCommitted))
+
+        s1DetailRow2 = NSStackView(views: [
+            makeSmallLabel("S1 Model:"), s1ModelField,
+            makeSmallLabel("Env:"), s1KeyEnvField,
+            makeSmallLabel("Key:"), s1SecretField
+        ])
+        s1DetailRow2.orientation = .horizontal
+        s1DetailRow2.alignment = .centerY
+        s1DetailRow2.spacing = 5
+
+        let modelStack = NSStackView(views: [modelHdr, selectorRow, llmDetailRow1, llmDetailRow2, s1DetailRow1, s1DetailRow2])
+        modelStack.orientation = .vertical
+        modelStack.alignment = .leading
+        modelStack.spacing = 6
+        modelStack.translatesAutoresizingMaskIntoConstraints = false
+        modelCard.addSubview(modelStack)
+
+        // 3. Cedar Safety Profile Card
         let policyCard = makeGraphiteCard()
         let policyHdr = NSTextField(labelWithAttributedString: SvgIcons.attributed(
             icon: "shield",
@@ -643,13 +830,13 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         )
         profileSegment.controlSize = .small
         profileSegment.segmentStyle = .rounded
-        switch initialProfile {
+        switch currentProfile {
         case .strict: profileSegment.selectedSegment = 0
         case .standard: profileSegment.selectedSegment = 1
         case .allowSecure: profileSegment.selectedSegment = 2
         }
 
-        profileDescLabel = NSTextField(wrappingLabelWithString: initialProfile.summaryText)
+        profileDescLabel = NSTextField(wrappingLabelWithString: currentProfile.summaryText)
         profileDescLabel.font = NSFont.systemFont(ofSize: 11)
         profileDescLabel.textColor = NSColor(srgbRed: 0.72, green: 0.78, blue: 0.85, alpha: 1.0)
 
@@ -661,14 +848,14 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         let policyStack = NSStackView(views: [policyTop, profileDescLabel])
         policyStack.orientation = .vertical
         policyStack.alignment = .leading
-        policyStack.spacing = 6
+        policyStack.spacing = 5
         policyStack.translatesAutoresizingMaskIntoConstraints = false
         policyCard.addSubview(policyStack)
 
-        // 3. Prompt & Quick Presets Card
+        // 4. Prompt & Quick Presets Card
         let promptCard = makeGraphiteCard()
         promptField = NSTextField(string: "")
-        promptField.placeholderString = "Nhập lệnh tiếng Việt hoặc English (vd: kiểm tra pin, đọc thông báo, mở com.android.settings)..."
+        promptField.placeholderString = "Nhập lệnh tự do (LLM) hoặc lệnh nhanh (vd: kiểm tra pin, mở cài đặt rồi bật Wi-Fi)..."
         promptField.font = NSFont.systemFont(ofSize: 12)
         promptField.delegate = self
 
@@ -694,17 +881,17 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         let promptStack = NSStackView(views: [promptRow, presetRow])
         promptStack.orientation = .vertical
         promptStack.alignment = .leading
-        promptStack.spacing = 7
+        promptStack.spacing = 6
         promptStack.translatesAutoresizingMaskIntoConstraints = false
         promptCard.addSubview(promptStack)
 
-        // 4. Live JSON / Audit Console
+        // 5. Live JSON / Audit Console
         let consoleCard = makeGraphiteCard()
         consoleCard.layer?.backgroundColor = bgConsole.cgColor
 
         let consoleHdr = NSTextField(labelWithAttributedString: SvgIcons.attributed(
             icon: "terminal",
-            text: "Live JSON & Cedar Audit Responses",
+            text: "Live JSON, LLM & Cedar Audit Responses",
             size: 12,
             font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
             tint: accentEmerald,
@@ -741,56 +928,79 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
 
         consoleCard.addSubview(consoleTop)
         consoleCard.addSubview(textScroll)
+        consoleCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 175).isActive = true
 
-        addSubview(headerCard)
-        addSubview(policyCard)
-        addSubview(promptCard)
-        addSubview(consoleCard)
+        docView.addSubview(headerCard)
+        docView.addSubview(modelCard)
+        docView.addSubview(policyCard)
+        docView.addSubview(promptCard)
+        docView.addSubview(consoleCard)
+        addSubview(panelScroll)
 
         NSLayoutConstraint.activate([
-            headerCard.topAnchor.constraint(equalTo: topAnchor, constant: 12),
-            headerCard.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            headerCard.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            panelScroll.topAnchor.constraint(equalTo: topAnchor),
+            panelScroll.leadingAnchor.constraint(equalTo: leadingAnchor),
+            panelScroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            panelScroll.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            headerStack.topAnchor.constraint(equalTo: headerCard.topAnchor, constant: 10),
-            headerStack.bottomAnchor.constraint(equalTo: headerCard.bottomAnchor, constant: -10),
-            headerStack.leadingAnchor.constraint(equalTo: headerCard.leadingAnchor, constant: 12),
-            headerStack.trailingAnchor.constraint(equalTo: headerCard.trailingAnchor, constant: -12),
+            docView.topAnchor.constraint(equalTo: panelScroll.contentView.topAnchor),
+            docView.leadingAnchor.constraint(equalTo: panelScroll.contentView.leadingAnchor),
+            docView.trailingAnchor.constraint(equalTo: panelScroll.contentView.trailingAnchor),
+            docView.widthAnchor.constraint(equalTo: panelScroll.contentView.widthAnchor),
+
+            headerCard.topAnchor.constraint(equalTo: docView.topAnchor, constant: 10),
+            headerCard.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 12),
+            headerCard.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -12),
+            headerStack.topAnchor.constraint(equalTo: headerCard.topAnchor, constant: 9),
+            headerStack.bottomAnchor.constraint(equalTo: headerCard.bottomAnchor, constant: -9),
+            headerStack.leadingAnchor.constraint(equalTo: headerCard.leadingAnchor, constant: 11),
+            headerStack.trailingAnchor.constraint(equalTo: headerCard.trailingAnchor, constant: -11),
             topTitleRow.widthAnchor.constraint(equalTo: headerStack.widthAnchor),
             urlRow.widthAnchor.constraint(equalTo: headerStack.widthAnchor),
 
-            policyCard.topAnchor.constraint(equalTo: headerCard.bottomAnchor, constant: 8),
-            policyCard.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            policyCard.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            modelCard.topAnchor.constraint(equalTo: headerCard.bottomAnchor, constant: 7),
+            modelCard.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 12),
+            modelCard.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -12),
+            modelStack.topAnchor.constraint(equalTo: modelCard.topAnchor, constant: 8),
+            modelStack.bottomAnchor.constraint(equalTo: modelCard.bottomAnchor, constant: -8),
+            modelStack.leadingAnchor.constraint(equalTo: modelCard.leadingAnchor, constant: 11),
+            modelStack.trailingAnchor.constraint(equalTo: modelCard.trailingAnchor, constant: -11),
+            selectorRow.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
+            llmDetailRow1.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
+            llmDetailRow2.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
+            s1DetailRow1.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
+            s1DetailRow2.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
 
-            policyStack.topAnchor.constraint(equalTo: policyCard.topAnchor, constant: 9),
-            policyStack.bottomAnchor.constraint(equalTo: policyCard.bottomAnchor, constant: -9),
-            policyStack.leadingAnchor.constraint(equalTo: policyCard.leadingAnchor, constant: 12),
-            policyStack.trailingAnchor.constraint(equalTo: policyCard.trailingAnchor, constant: -12),
+            policyCard.topAnchor.constraint(equalTo: modelCard.bottomAnchor, constant: 7),
+            policyCard.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 12),
+            policyCard.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -12),
+            policyStack.topAnchor.constraint(equalTo: policyCard.topAnchor, constant: 8),
+            policyStack.bottomAnchor.constraint(equalTo: policyCard.bottomAnchor, constant: -8),
+            policyStack.leadingAnchor.constraint(equalTo: policyCard.leadingAnchor, constant: 11),
+            policyStack.trailingAnchor.constraint(equalTo: policyCard.trailingAnchor, constant: -11),
             policyTop.widthAnchor.constraint(equalTo: policyStack.widthAnchor),
             profileDescLabel.widthAnchor.constraint(equalTo: policyStack.widthAnchor),
 
-            promptCard.topAnchor.constraint(equalTo: policyCard.bottomAnchor, constant: 8),
-            promptCard.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            promptCard.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-
-            promptStack.topAnchor.constraint(equalTo: promptCard.topAnchor, constant: 9),
-            promptStack.bottomAnchor.constraint(equalTo: promptCard.bottomAnchor, constant: -9),
-            promptStack.leadingAnchor.constraint(equalTo: promptCard.leadingAnchor, constant: 12),
-            promptStack.trailingAnchor.constraint(equalTo: promptCard.trailingAnchor, constant: -12),
+            promptCard.topAnchor.constraint(equalTo: policyCard.bottomAnchor, constant: 7),
+            promptCard.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 12),
+            promptCard.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -12),
+            promptStack.topAnchor.constraint(equalTo: promptCard.topAnchor, constant: 8),
+            promptStack.bottomAnchor.constraint(equalTo: promptCard.bottomAnchor, constant: -8),
+            promptStack.leadingAnchor.constraint(equalTo: promptCard.leadingAnchor, constant: 11),
+            promptStack.trailingAnchor.constraint(equalTo: promptCard.trailingAnchor, constant: -11),
             promptRow.widthAnchor.constraint(equalTo: promptStack.widthAnchor),
             presetRow.widthAnchor.constraint(equalTo: promptStack.widthAnchor),
 
-            consoleCard.topAnchor.constraint(equalTo: promptCard.bottomAnchor, constant: 8),
-            consoleCard.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            consoleCard.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            consoleCard.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+            consoleCard.topAnchor.constraint(equalTo: promptCard.bottomAnchor, constant: 7),
+            consoleCard.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 12),
+            consoleCard.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -12),
+            consoleCard.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: -10),
 
-            consoleTop.topAnchor.constraint(equalTo: consoleCard.topAnchor, constant: 8),
+            consoleTop.topAnchor.constraint(equalTo: consoleCard.topAnchor, constant: 7),
             consoleTop.leadingAnchor.constraint(equalTo: consoleCard.leadingAnchor, constant: 10),
             consoleTop.trailingAnchor.constraint(equalTo: consoleCard.trailingAnchor, constant: -10),
 
-            textScroll.topAnchor.constraint(equalTo: consoleTop.bottomAnchor, constant: 6),
+            textScroll.topAnchor.constraint(equalTo: consoleTop.bottomAnchor, constant: 5),
             textScroll.leadingAnchor.constraint(equalTo: consoleCard.leadingAnchor, constant: 8),
             textScroll.trailingAnchor.constraint(equalTo: consoleCard.trailingAnchor, constant: -8),
             textScroll.bottomAnchor.constraint(equalTo: consoleCard.bottomAnchor, constant: -8),
@@ -800,14 +1010,229 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
             title: "GAP Gateway Ready",
             body: """
             {
-              "gateway": "\(GapGatewayClient.normalizedBaseURL(initialUrl))",
-              "endpoints": ["/a2a", "/graphql", "/.well-known/agent-card.json"],
-              "cedarSafetyProfile": "\(initialProfile.rawValue)",
-              "status": "ready"
+              "gateway": "\(GapGatewayClient.normalizedBaseURL(initialPrefs.gapGatewayUrl))",
+              "endpoints": ["/a2a", "/graphql", "/mcp", "/.well-known/agent-card.json"],
+              "cedarSafetyProfile": "\(initialPrefs.resolvedGapSafetyProfile.rawValue)",
+              "llmProvider": "\(llmPreset.id)",
+              "s1Provider": "\(s1Preset.id)"
             }
             """
         )
         refreshPolicyUI()
+        refreshModelVisibility()
+        updateSidecarState(.stopped)
+    }
+
+    func updateSidecarState(_ newState: GapSidecarManager.State) {
+        sidecarState = newState
+        let port = URL(string: currentBaseUrl)?.port ?? 5577
+        switch newState {
+        case .stopped:
+            setGatewayBadge(connected: false, label: "Offline :\(port)")
+            startStopBtn.isEnabled = true
+            startStopBtn.bezelColor = accentEmerald
+            SvgIcons.configureButton(startStopBtn, icon: "power", title: "Khởi chạy GAP", size: 11.5, tint: .white)
+            applyRestartBtn.isHidden = true
+        case .starting:
+            setGatewayBadge(connected: false, label: "Starting :\(port)...")
+            startStopBtn.isEnabled = false
+            SvgIcons.configureButton(startStopBtn, icon: "refresh-cw", title: "Đang bật...", size: 11.5, tint: .white)
+            applyRestartBtn.isHidden = true
+        case .runningManaged:
+            setGatewayBadge(connected: true, label: "Online :\(port)")
+            startStopBtn.isEnabled = true
+            startStopBtn.bezelColor = nil
+            SvgIcons.configureButton(startStopBtn, icon: "square", title: "Dừng Agent", size: 11.5, tint: accentAmber)
+            applyRestartBtn.isHidden = false
+        case .runningExternal:
+            setGatewayBadge(connected: true, label: "External :\(port)")
+            startStopBtn.isEnabled = true
+            startStopBtn.bezelColor = nil
+            SvgIcons.configureButton(startStopBtn, icon: "refresh-cw", title: "Kiểm tra lại", size: 11.5, tint: accentCyan)
+            applyRestartBtn.isHidden = true
+        }
+    }
+
+    func appendExternalLog(title: String, body: String) {
+        appendLogEntry(title: title, body: body)
+    }
+
+    private func refreshModelVisibility() {
+        let llmPreset = GapLlmProviderPreset.preset(for: currentPrefs.gapLlmProvider)
+        let showLlm = llmPreset.id != "disabled"
+        llmDetailRow1.isHidden = !showLlm
+        llmDetailRow2.isHidden = !showLlm
+        let s1Preset = GapS1ProviderPreset.preset(for: currentPrefs.gapS1Provider)
+        let showS1Details = s1Preset.needsEndpoint
+        s1DetailRow1.isHidden = !showS1Details
+        s1DetailRow2.isHidden = !showS1Details
+    }
+
+    private func commitModelFieldsToStore() {
+        let llmEp = llmEndpointField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let llmMdl = llmModelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let llmEnv = llmKeyEnvField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let s1Ep = s1EndpointField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let s1Mdl = s1ModelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let s1Env = s1KeyEnvField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        currentPrefs.gapLlmEndpoint = llmEp
+        currentPrefs.gapLlmModel = llmMdl
+        currentPrefs.gapLlmApiKeyEnv = llmEnv
+        currentPrefs.gapS1Endpoint = s1Ep
+        currentPrefs.gapS1Model = s1Mdl
+        currentPrefs.gapS1ApiKeyEnv = s1Env
+        onPrefsMutated? { p in
+            p.gapLlmEndpoint = llmEp
+            p.gapLlmModel = llmMdl
+            p.gapLlmApiKeyEnv = llmEnv
+            p.gapS1Endpoint = s1Ep
+            p.gapS1Model = s1Mdl
+            p.gapS1ApiKeyEnv = s1Env
+        }
+    }
+
+    private func commitSecretsToStore() {
+        currentSecrets.llmApiKey = llmSecretField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        currentSecrets.s1ApiKey = s1SecretField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        onSecretsMutated?(currentSecrets)
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard let tf = obj.object as? NSTextField else { return }
+        if tf === gatewayField {
+            onGatewayEdited()
+        } else if tf === llmSecretField || tf === s1SecretField {
+            commitSecretsToStore()
+        } else if tf === llmEndpointField || tf === llmModelField || tf === llmKeyEnvField
+               || tf === s1EndpointField || tf === s1ModelField || tf === s1KeyEnvField {
+            commitModelFieldsToStore()
+        }
+    }
+
+    @objc private func onStartStopClicked() {
+        commitModelFieldsToStore()
+        commitSecretsToStore()
+        if sidecarState == .runningManaged {
+            onStopSidecar?()
+        } else if sidecarState == .runningExternal {
+            probeGateway()
+        } else {
+            onStartSidecar?()
+        }
+    }
+
+    @objc private func onRestartSidecarClicked() {
+        commitModelFieldsToStore()
+        commitSecretsToStore()
+        onRestartSidecar?()
+    }
+
+    @objc private func onAutoStartToggled() {
+        let on = (autoStartCheck.state == .on)
+        currentPrefs.gapAutoStart = on
+        onPrefsMutated? { p in
+            p.gapAutoStart = on
+        }
+    }
+
+    @objc private func onLlmPresetChanged() {
+        let idx = max(0, min(GapLlmProviderPreset.allPresets.count - 1, llmPopup.indexOfSelectedItem))
+        let preset = GapLlmProviderPreset.allPresets[idx]
+        currentPrefs.gapLlmProvider = preset.id
+        currentPrefs.gapLlmEndpoint = preset.defaultEndpoint
+        currentPrefs.gapLlmModel = preset.defaultModel
+        currentPrefs.gapLlmApiKeyEnv = preset.defaultApiKeyEnv
+
+        llmEndpointField.stringValue = preset.defaultEndpoint
+        llmEndpointField.placeholderString = preset.defaultEndpoint.isEmpty ? "http://127.0.0.1:4000/v1" : preset.defaultEndpoint
+        llmModelField.stringValue = preset.defaultModel
+        llmModelField.placeholderString = preset.defaultModel.isEmpty ? "model-name" : preset.defaultModel
+        llmKeyEnvField.stringValue = preset.defaultApiKeyEnv
+        llmKeyEnvField.placeholderString = preset.defaultApiKeyEnv.isEmpty ? "API_KEY_ENV" : preset.defaultApiKeyEnv
+
+        onPrefsMutated? { p in
+            p.gapLlmProvider = preset.id
+            p.gapLlmEndpoint = preset.defaultEndpoint
+            p.gapLlmModel = preset.defaultModel
+            p.gapLlmApiKeyEnv = preset.defaultApiKeyEnv
+        }
+        refreshModelVisibility()
+        if sidecarState == .runningManaged {
+            onStatusFooter?("Đã đổi LLM -> \(preset.label). Bấm 'Áp dụng' để khởi động lại GAP.", false)
+        }
+    }
+
+    @objc private func onS1PresetChanged() {
+        let idx = max(0, min(GapS1ProviderPreset.allPresets.count - 1, s1Popup.indexOfSelectedItem))
+        let preset = GapS1ProviderPreset.allPresets[idx]
+        currentPrefs.gapS1Provider = preset.id
+        if preset.needsEndpoint {
+            if s1EndpointField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || s1EndpointField.stringValue == "https://" {
+                currentPrefs.gapS1Endpoint = preset.defaultEndpoint
+                s1EndpointField.stringValue = preset.defaultEndpoint
+            }
+            if s1ModelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                currentPrefs.gapS1Model = preset.defaultModel
+                s1ModelField.stringValue = preset.defaultModel
+            }
+            if s1KeyEnvField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                currentPrefs.gapS1ApiKeyEnv = preset.defaultApiKeyEnv
+                s1KeyEnvField.stringValue = preset.defaultApiKeyEnv
+            }
+        }
+        let epSnap = currentPrefs.gapS1Endpoint
+        let mdlSnap = currentPrefs.gapS1Model
+        let envSnap = currentPrefs.gapS1ApiKeyEnv
+        onPrefsMutated? { p in
+            p.gapS1Provider = preset.id
+            p.gapS1Endpoint = epSnap
+            p.gapS1Model = mdlSnap
+            p.gapS1ApiKeyEnv = envSnap
+        }
+        refreshModelVisibility()
+        if sidecarState == .runningManaged {
+            onStatusFooter?("Đã đổi S1 -> \(preset.label). Bấm 'Áp dụng' để khởi động lại GAP.", false)
+        }
+    }
+
+    @objc private func onModelFieldCommitted() {
+        commitModelFieldsToStore()
+    }
+
+    @objc private func onSecretFieldCommitted() {
+        commitSecretsToStore()
+    }
+
+    @objc private func onTestLlmClicked() {
+        commitModelFieldsToStore()
+        commitSecretsToStore()
+        appendLogEntry(
+            title: "Probing LLM Connection",
+            body: "{\"provider\":\"\(currentPrefs.gapLlmProvider)\",\"model\":\"\(currentPrefs.gapLlmModel)\",\"endpoint\":\"\(currentPrefs.gapLlmEndpoint)\"}"
+        )
+        onTestLlmRequested?()
+    }
+
+    @objc private func onQueryConfigGql() {
+        let base = currentBaseUrl
+        GapGatewayClient.fetchAgentConfig(baseURL: base, safetyProfile: currentProfile) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                let ok = (200...299).contains(snap.httpStatus)
+                if !self.isManagedOrExternal(ok: ok) {
+                    self.setGatewayBadge(connected: ok, label: ok ? "Connected" : "HTTP \(snap.httpStatus)")
+                }
+                self.appendLogEntry(title: "POST /graphql agentConfig", body: snap.bodyPrettyJson)
+            case .failure(let err):
+                self.setGatewayBadge(connected: false, label: "Offline")
+                self.appendLogEntry(title: "POST /graphql agentConfig error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+            }
+        }
+    }
+
+    private func isManagedOrExternal(ok: Bool) -> Bool {
+        ok && (sidecarState == .runningManaged || sidecarState == .runningExternal)
     }
 
     private func makePresetBtn(icon: String, title: String, action: Selector) -> NSButton {
@@ -1024,6 +1449,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var qrController: QRPairingWindowController?
     private var continuity: ContinuityPeer?
     private var lanRelay: LanRelayServer?
+    private let gapSidecar = GapSidecarManager()
+    private var gapSecrets = GapSecretStore.load()
     private var continuityPeers: [ContinuityPeerInfo] = []
     private var recentNotifications: [MirroredNotification] = []
     private var recentTransfers: [OmniDropTransferRecord] = []
@@ -1098,6 +1525,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             self?.refreshDevicesAsync()
         }
 
+        if !qrOnlyMode && !pairOnlyMode && qaPanel == nil && store.load().preferences.gapAutoStart {
+            startGapSidecarFromDashboard()
+        }
+
         if qrOnlyMode {
             openQRWindow(exitOnFinish: false)
         } else if let qa = qaPanel {
@@ -1151,6 +1582,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         continuity?.stop()
         lanRelay?.stop()
         lanRelay = nil
+        gapSidecar.stop()
         procLock.lock()
         let udpCtrls = Array(activeUDP.values)
         let scrcpyProcs = Array(activeScrcpy.values.map(\.proc))
@@ -1443,10 +1875,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         devicesContainer.translatesAutoresizingMaskIntoConstraints = false
 
         let initPrefs = store.load().preferences
-        gapAgentPanel = GapAgentPanelView(
-            gatewayUrl: initPrefs.gapGatewayUrl,
-            safetyProfile: initPrefs.resolvedGapSafetyProfile
-        )
+        gapSecrets = GapSecretStore.load()
+        gapAgentPanel = GapAgentPanelView(prefs: initPrefs, secrets: gapSecrets)
         gapAgentPanel.isHidden = true
         gapAgentPanel.onProfileChanged = { [weak self] profile in
             _ = self?.store.updatePreferences { p in
@@ -1457,6 +1887,25 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             _ = self?.store.updatePreferences { p in
                 p.gapGatewayUrl = url
             }
+        }
+        gapAgentPanel.onPrefsMutated = { [weak self] mutate in
+            _ = self?.store.updatePreferences(mutate)
+        }
+        gapAgentPanel.onSecretsMutated = { [weak self] sec in
+            self?.gapSecrets = sec
+            _ = GapSecretStore.save(sec)
+        }
+        gapAgentPanel.onStartSidecar = { [weak self] in
+            self?.startGapSidecarFromDashboard()
+        }
+        gapAgentPanel.onStopSidecar = { [weak self] in
+            self?.stopGapSidecarFromDashboard()
+        }
+        gapAgentPanel.onRestartSidecar = { [weak self] in
+            self?.restartGapSidecarFromDashboard()
+        }
+        gapAgentPanel.onTestLlmRequested = { [weak self] in
+            self?.testGapLlmFromDashboard()
         }
         gapAgentPanel.onStatusFooter = { [weak self] text, isErr in
             self?.setFooterStatus(text, isError: isErr)
@@ -2661,6 +3110,110 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         if visible && probeGateway {
             gapAgentPanel?.probeGateway()
+        }
+    }
+
+    private func startGapSidecarFromDashboard() {
+        let p = store.load().preferences
+        gapSecrets = GapSecretStore.load()
+        gapAgentPanel?.updateSidecarState(.starting)
+        setFooterStatus("Đang khởi chạy GAP AI Agent...", isError: false)
+        gapSidecar.start(
+            prefs: p,
+            secrets: gapSecrets,
+            onLog: { [weak self] logLine in
+                self?.gapAgentPanel?.appendExternalLog(title: "GAP Sidecar", body: logLine)
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let st):
+                    self.gapAgentPanel?.updateSidecarState(st)
+                    self.gapAgentPanel?.probeGateway()
+                    let msg = (st == .runningExternal)
+                        ? "GAP Gateway đang chạy sẵn ngoài app trên \(p.gapGatewayUrl)"
+                        : "Đã khởi chạy GAP AI Agent thành công (\(p.gapGatewayUrl))"
+                    self.setFooterStatus(msg, isError: false)
+                case .failure(let err):
+                    self.gapAgentPanel?.updateSidecarState(.stopped)
+                    self.gapAgentPanel?.appendExternalLog(
+                        title: "GAP Sidecar Start Failed",
+                        body: "{\"error\":\"\(err.localizedDescription)\"}"
+                    )
+                    self.setFooterStatus("Lỗi khởi chạy GAP: \(err.localizedDescription)", isError: true)
+                }
+            }
+        )
+    }
+
+    private func stopGapSidecarFromDashboard() {
+        gapSidecar.stop()
+        gapAgentPanel?.updateSidecarState(.stopped)
+        gapAgentPanel?.appendExternalLog(title: "GAP Sidecar Stopped", body: "{\"status\":\"stopped\"}")
+        setFooterStatus("Đã dừng GAP AI Agent.", isError: false)
+    }
+
+    private func restartGapSidecarFromDashboard() {
+        let p = store.load().preferences
+        gapSecrets = GapSecretStore.load()
+        gapAgentPanel?.updateSidecarState(.starting)
+        setFooterStatus("Đang áp dụng cấu hình Model & khởi động lại GAP...", isError: false)
+        gapSidecar.restart(
+            prefs: p,
+            secrets: gapSecrets,
+            onLog: { [weak self] logLine in
+                self?.gapAgentPanel?.appendExternalLog(title: "GAP Sidecar", body: logLine)
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let st):
+                    self.gapAgentPanel?.updateSidecarState(st)
+                    self.gapAgentPanel?.probeGateway()
+                    self.setFooterStatus("Đã áp dụng Model mới cho GAP AI Agent.", isError: false)
+                case .failure(let err):
+                    self.gapAgentPanel?.updateSidecarState(.stopped)
+                    self.gapAgentPanel?.appendExternalLog(
+                        title: "GAP Restart Failed",
+                        body: "{\"error\":\"\(err.localizedDescription)\"}"
+                    )
+                    self.setFooterStatus("Lỗi khởi động lại GAP: \(err.localizedDescription)", isError: true)
+                }
+            }
+        )
+    }
+
+    private func testGapLlmFromDashboard() {
+        let p = store.load().preferences
+        gapSecrets = GapSecretStore.load()
+        if GapSidecarManager.resolveBinaryPath() != nil {
+            setFooterStatus("Đang test kết nối LLM (\(p.gapLlmProvider))...", isError: false)
+            GapSidecarManager.testLlmDirect(prefs: p, secrets: gapSecrets) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let jsonOut):
+                    self.gapAgentPanel?.appendExternalLog(title: "Test LLM OK", body: jsonOut)
+                    self.setFooterStatus("LLM kết nối thành công (\(p.gapLlmProvider)).", isError: false)
+                case .failure(let err):
+                    self.gapAgentPanel?.appendExternalLog(
+                        title: "Test LLM Failed",
+                        body: "{\"error\":\"\(err.localizedDescription)\"}"
+                    )
+                    self.setFooterStatus("Test LLM thất bại: \(err.localizedDescription)", isError: true)
+                }
+            }
+            return
+        }
+        GapGatewayClient.testLlmViaA2a(baseURL: p.gapGatewayUrl, safetyProfile: p.resolvedGapSafetyProfile) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                self.gapAgentPanel?.appendExternalLog(title: snap.summary, body: snap.bodyPrettyJson)
+                self.setFooterStatus(snap.summary, isError: !(200...299).contains(snap.httpStatus))
+            case .failure(let err):
+                self.gapAgentPanel?.appendExternalLog(title: "Test LLM Error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                self.setFooterStatus("Test LLM lỗi: \(err.localizedDescription)", isError: true)
+            }
         }
     }
 
@@ -4033,13 +4586,27 @@ struct MirrorHubEntry {
                 fputs("ERROR: v7.0 wire protocol (HEVC/RS-FEC/Gamepad/Prefs) check failed\n", stderr)
                 exit(1)
             }
-            guard let a2aTestBody = GapGatewayClient.buildA2aSendMessagePayload(prompt: "kiểm tra pin", safetyProfile: .strict),
+            guard GapLlmProviderPreset.allPresets.count == 9,
+                  GapS1ProviderPreset.allPresets.count == 5,
+                  GapLlmProviderPreset.canonicalId("llmlite") == "litellm",
+                  GapLlmProviderPreset.canonicalId("9routers") == "9router",
+                  let a2aTestBody = GapGatewayClient.buildA2aSendMessagePayload(prompt: "kiểm tra pin", safetyProfile: .strict),
                   let a2aStr = String(data: a2aTestBody, encoding: .utf8),
                   a2aStr.contains("SendMessage"),
                   a2aStr.contains("Strict") else {
-                fputs("ERROR: GAP A2A payload check failed\n", stderr)
+                fputs("ERROR: GAP A2A / Dual-Brain presets check failed\n", stderr)
                 exit(1)
             }
+            let tmpSecUrl = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("omni-cute-swift-gap-sec-\(ProcessInfo.processInfo.processIdentifier).json")
+            let testSec = GapSecretStore.Secrets(llmApiKey: "test-llm-sec", s1ApiKey: "test-s1-sec")
+            guard !testSec.description.contains("test-llm-sec"),
+                  GapSecretStore.save(testSec, to: tmpSecUrl),
+                  GapSecretStore.load(from: tmpSecUrl) == testSec else {
+                try? FileManager.default.removeItem(at: tmpSecUrl)
+                fputs("ERROR: GapSecretStore round-trip check failed\n", stderr)
+                exit(1)
+            }
+            try? FileManager.default.removeItem(at: tmpSecUrl)
             guard runContinuityLoopbackCheck() else {
                 fputs("ERROR: Continuity PXDR v2 loopback check failed\n", stderr)
                 exit(1)

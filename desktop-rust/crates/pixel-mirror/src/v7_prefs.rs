@@ -32,6 +32,10 @@ pub struct V7Prefs {
     pub gap_s1_pqc_tls_mode: String,
     pub gap_s1_min_confidence: f64,
     pub gap_s1_max_len: usize,
+    pub gap_llm_provider: String,
+    pub gap_llm_endpoint: String,
+    pub gap_llm_model: String,
+    pub gap_llm_api_key_env: String,
     pub tray_enabled: bool,
 }
 
@@ -60,8 +64,104 @@ impl Default for V7Prefs {
             gap_s1_pqc_tls_mode: "hybrid_preferred".to_string(),
             gap_s1_min_confidence: 0.0,
             gap_s1_max_len: 0,
+            gap_llm_provider: "disabled".to_string(),
+            gap_llm_endpoint: String::new(),
+            gap_llm_model: String::new(),
+            gap_llm_api_key_env: String::new(),
             tray_enabled: true,
         }
+    }
+}
+
+/// Optional direct API keys shared with macOS Swift in POSIX `0o600` `~/.config/omni-cute/gap_secrets.json`.
+/// Never stored in `prefs_v7.json` or `Debug`-printed.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GapSecrets {
+    pub llm_api_key: String,
+    pub s1_api_key: String,
+}
+
+impl std::fmt::Debug for GapSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GapSecrets")
+            .field("has_llm_api_key", &!self.llm_api_key.trim().is_empty())
+            .field("has_s1_api_key", &!self.s1_api_key.trim().is_empty())
+            .finish()
+    }
+}
+
+pub fn shared_omni_config_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|p| PathBuf::from(p).join("AppData").join("Roaming").into())
+            })
+            .map(|p| PathBuf::from(p).join("omni-cute"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("omni-cute"))
+    }
+}
+
+impl GapSecrets {
+    pub fn secrets_path() -> Option<PathBuf> {
+        shared_omni_config_dir().map(|d| d.join("gap_secrets.json"))
+    }
+
+    pub fn load_default() -> Self {
+        let Some(path) = Self::secrets_path() else {
+            return Self::default();
+        };
+        Self::load_from_path(&path)
+    }
+
+    pub fn load_from_path(path: &std::path::Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save_default(&self) {
+        let Some(path) = Self::secrets_path() else {
+            return;
+        };
+        let _ = self.save_to_path(&path);
+    }
+
+    pub fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)?;
+            file.write_all(json.as_bytes())?;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, json)?;
+        }
+        Ok(())
     }
 }
 
@@ -356,5 +456,33 @@ mod tests {
         #[cfg(not(windows))]
         assert!(!legacy.gap_ipc_path.starts_with("/tmp/"));
         assert_eq!(resolve_effective_gap_ipc_path(""), default_gap_ipc_path());
+    }
+
+    #[test]
+    fn gap_secrets_redacted_debug_and_round_trip() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "omni-cute-secrets-test-{}",
+            std::process::id()
+        ));
+        let path = temp_dir.join("gap_secrets.json");
+        let secrets = GapSecrets {
+            llm_api_key: "sk-secret-llm-123".to_string(),
+            s1_api_key: "sk-secret-s1-456".to_string(),
+        };
+        let dbg = format!("{secrets:?}");
+        assert!(dbg.contains("has_llm_api_key: true"));
+        assert!(!dbg.contains("sk-secret-llm-123"));
+        assert!(!dbg.contains("sk-secret-s1-456"));
+
+        secrets.save_to_path(&path).expect("save secrets");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(&path).expect("secrets metadata");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+        let loaded = GapSecrets::load_from_path(&path);
+        assert_eq!(loaded, secrets);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

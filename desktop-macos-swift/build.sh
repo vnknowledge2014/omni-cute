@@ -35,6 +35,7 @@ SRC_FILES=(
   "$PROJECT_DIR/src/ContinuityPeer.swift"
   "$PROJECT_DIR/src/EcosystemOverlay.swift"
   "$PROJECT_DIR/src/VMFileExplorer.swift"
+  "$PROJECT_DIR/src/GapSidecar.swift"
   "$PROJECT_DIR/src/UDPMirrorWindow.swift"
   "$PROJECT_DIR/src/HubApp.swift"
 )
@@ -80,6 +81,27 @@ case "$ARCH_MODE" in
 esac
 
 plutil -lint "$APP_DIR/Contents/Info.plist"
+
+# Bundle embedded GAP AI Agent sidecar (`pixel-mirror` daemon) inside Contents/Helpers/pixel-mirror-gap
+RESOLVED_GAP_SIDECAR=""
+for cand in \
+  "${GAP_SIDECAR_BIN:-}" \
+  "$REPO_ROOT/dist/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror" \
+  "/Applications/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror" \
+  "$HOME/Applications/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror"
+do
+  if [ -n "$cand" ] && [ -x "$cand" ]; then
+    RESOLVED_GAP_SIDECAR="$cand"
+    break
+  fi
+done
+if [ -n "$RESOLVED_GAP_SIDECAR" ]; then
+  mkdir -p "$APP_DIR/Contents/Helpers"
+  cp "$RESOLVED_GAP_SIDECAR" "$APP_DIR/Contents/Helpers/pixel-mirror-gap"
+  chmod +x "$APP_DIR/Contents/Helpers/pixel-mirror-gap"
+  echo "Bundled GAP sidecar ($RESOLVED_GAP_SIDECAR) -> $APP_DIR/Contents/Helpers/pixel-mirror-gap"
+fi
+
 codesign --force --deep --sign - "$APP_DIR"
 codesign --verify --verbose "$APP_DIR"
 "$OUT_BIN" --check

@@ -57,14 +57,6 @@ jobs:
         working-directory: desktop-rust
         run: cargo test --locked
 
-      - name: Build Swift Universal2 (.app + .zip)
-        run: |
-          mkdir -p dist
-          SKIP_LEGACY_SYNC=1 ARCH_MODE=universal2 APP_DIR="$PWD/dist/Omni-Cute.app" bash desktop-macos-swift/build.sh
-          lipo -info "$PWD/dist/Omni-Cute.app/Contents/MacOS/mirror-hub"
-          ditto -c -k --sequesterRsrc --keepParent "$PWD/dist/Omni-Cute.app" "dist/Omni-Cute-macOS-universal2.zip"
-          cp "$PWD/dist/Omni-Cute.app/Contents/MacOS/mirror-hub" "dist/mirror-hub-macos-universal2"
-
       - name: Build Rust Universal2 (.app + .zip)
         run: |
           mkdir -p dist
@@ -72,6 +64,16 @@ jobs:
           lipo -info "$PWD/dist/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror"
           ditto -c -k --sequesterRsrc --keepParent "$PWD/dist/Omni-Cute Rust.app" "dist/Omni-Cute-Rust-macOS-universal2.zip"
           cp "$PWD/dist/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror" "dist/pixel-mirror-macos-universal2"
+          ls -lh dist/
+
+      - name: Build Swift Universal2 (.app + .zip)
+        run: |
+          mkdir -p dist
+          SKIP_LEGACY_SYNC=1 ARCH_MODE=universal2 GAP_SIDECAR_BIN="$PWD/dist/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror" APP_DIR="$PWD/dist/Omni-Cute.app" bash desktop-macos-swift/build.sh
+          lipo -info "$PWD/dist/Omni-Cute.app/Contents/MacOS/mirror-hub"
+          lipo -info "$PWD/dist/Omni-Cute.app/Contents/Helpers/pixel-mirror-gap"
+          ditto -c -k --sequesterRsrc --keepParent "$PWD/dist/Omni-Cute.app" "dist/Omni-Cute-macOS-universal2.zip"
+          cp "$PWD/dist/Omni-Cute.app/Contents/MacOS/mirror-hub" "dist/mirror-hub-macos-universal2"
           ls -lh dist/
 
       - name: Upload macOS Universal2 artifacts to GitHub Release

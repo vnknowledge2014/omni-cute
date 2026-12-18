@@ -11,17 +11,22 @@ pixel-core = { path = "../pixel-core" }
 gap-core = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "01fd2e6" }
 gap-sec = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "01fd2e6" }
 gap-ngc-sdk = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "01fd2e6" }
+gap-net = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "01fd2e6" }
 gap-proto = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "01fd2e6" }
 gap-transport = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "01fd2e6", default-features = false, features = ["embed-ipc"] }
 gap-server = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "01fd2e6", default-features = false, features = ["embed-minimal", "embed-ipc", "s1"] }
 
 axum = "0.8.9"
 blake3 = "1.8.9"
+bytes = "1"
 futures-util = "0.3.34"
+http = "1"
 prost-types = "0.14.6"
+rustls = "0.23"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 tempfile = "3.27"

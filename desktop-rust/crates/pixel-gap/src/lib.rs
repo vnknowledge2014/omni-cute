@@ -4,6 +4,7 @@
 pub mod a2a_agent;
 pub mod bridge;
 pub mod connector;
+pub mod llm;
 pub mod policy;
 pub mod runtime;
 
@@ -13,7 +14,12 @@ pub use bridge::{
     MockDeviceBridge, OrientationMode, ScreenshotData, SecureUiTree, SharedDeviceBridge,
     TaintedNotification, UiNodeInfo, escape_untrusted_tags, wrap_untrusted_text,
 };
-pub use connector::{OMNI_CUTE_SCHEMA_SDL, OmniCuteDeviceConnector};
+pub use connector::{AgentConfigSnapshot, OMNI_CUTE_SCHEMA_SDL, OmniCuteDeviceConnector};
+pub use llm::{
+    GapLlmConfig, LLM_PROVIDER_PRESETS, LlmClient, LlmHealthCheck, LlmPlanOutput, LlmPlannedAction,
+    LlmProviderPreset, LlmWireProtocol, build_llm_http_client, canonical_provider_id,
+    extract_assistant_text, parse_llm_plan_output,
+};
 pub use policy::{
     AuditRecord, GapSafetyProfile, GuardDecision, GuardDenial, SENSITIVE_UI_KEYWORDS,
     SensitiveActionGuard, audit_genesis_hash, detect_sensitive_ui_label, verify_audit_chain,

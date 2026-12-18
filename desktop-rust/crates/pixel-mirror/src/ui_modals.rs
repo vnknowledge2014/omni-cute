@@ -24,6 +24,8 @@ use pixel_core::discovery::{split_host_port, DeviceStore};
 use pixel_core::tunnel::RelayEndpoint;
 #[cfg(feature = "gap-agent")]
 use pixel_gap::policy::GuardDecision;
+#[cfg(feature = "gap-agent")]
+use pixel_gap::LLM_PROVIDER_PRESETS;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2607,15 +2609,18 @@ impl PixelMirrorApp {
             let mut copy_toast: Option<String> = None;
             let mut action_toast: Option<String> = None;
             let mut v7_changed = false;
+            let mut secrets_changed = false;
             let _modal_rect = render_gap_agent_modal(
                 ctx,
                 &mut self.v7_prefs,
+                &mut self.gap_secrets,
                 &mut self.gap_host,
                 &mut self.gap_prompt_draft,
                 &mut close,
                 &mut copy_toast,
                 &mut action_toast,
                 &mut v7_changed,
+                &mut secrets_changed,
             );
             if let Some(msg) = action_toast {
                 self.set_toast(msg);
@@ -2628,6 +2633,9 @@ impl PixelMirrorApp {
             }
             if v7_changed {
                 self.v7_prefs.save_default();
+            }
+            if secrets_changed {
+                self.gap_secrets.save_default();
             }
             if close {
                 self.show_gap_modal = false;
@@ -2674,12 +2682,14 @@ fn gap_well_frame() -> egui::Frame {
 fn render_gap_agent_modal(
     ctx: &egui::Context,
     v7_prefs: &mut crate::v7_prefs::V7Prefs,
+    gap_secrets: &mut crate::v7_prefs::GapSecrets,
     gap_host: &mut crate::gap_host::GapHost,
     prompt_draft: &mut String,
     close: &mut bool,
     copy_toast: &mut Option<String>,
     action_toast: &mut Option<String>,
     v7_changed: &mut bool,
+    secrets_changed: &mut bool,
 ) -> (egui::Rect, Option<egui::Rect>, Option<egui::Rect>) {
     let mut modal_rect = egui::Rect::NOTHING;
     let mut send_btn_rect: Option<egui::Rect> = None;
@@ -2741,7 +2751,15 @@ fn render_gap_agent_modal(
                                                 .as_ref()
                                                 .map(|s| s.router_id.as_str())
                                                 .unwrap_or("baseline");
-                                            (ACCENT_GREEN, format!("GAP v1.4.1 • {r_tag}"))
+                                            let llm_tag = status_snap
+                                                .as_ref()
+                                                .filter(|s| s.llm_enabled)
+                                                .map(|s| s.llm_provider.as_str())
+                                                .unwrap_or("rule");
+                                            (
+                                                ACCENT_GREEN,
+                                                format!("GAP v1.4.1 • S1:{r_tag} • LLM:{llm_tag}"),
+                                            )
                                         } else {
                                             (TEXT_SECONDARY, "GAP Gateway đang dừng".to_string())
                                         };
@@ -2750,7 +2768,7 @@ fn render_gap_agent_modal(
                                             Icon::Terminal,
                                             st_col,
                                             egui::RichText::new(st_txt)
-                                                .font(font_semibold(12.0))
+                                                .font(font_semibold(11.5))
                                                 .color(st_col),
                                         );
                                     },
@@ -2780,7 +2798,7 @@ fn render_gap_agent_modal(
                                         )
                                         .clicked()
                                         {
-                                            if let Err(e) = gap_host.start(v7_prefs) {
+                                            if let Err(e) = gap_host.start_with_secrets(v7_prefs, gap_secrets) {
                                                 *action_toast = Some(format!("Lỗi mở GAP: {e}"));
                                             }
                                         }
@@ -2814,41 +2832,195 @@ fn render_gap_agent_modal(
                                         }
                                     }
                                 });
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                                // Compact 1-row Dual-Brain selectors (Decision S1 + LLM Planner S2)
+                                let s1_options: [(&str, &str); 5] = [
+                                    ("disabled", "Off"),
+                                    ("laya_candle", "LayaCandle"),
+                                    ("laya_serve", "Laya 0.6"),
+                                    ("jev_lts", "Jev LTS"),
+                                    ("gemini_decisions", "Gemini 2"),
+                                ];
+                                let s1_curr_lbl = s1_options
+                                    .iter()
+                                    .find(|(id, _)| *id == v7_prefs.gap_s1_provider)
+                                    .map(|(_, l)| *l)
+                                    .unwrap_or("Off");
+                                let llm_preset_curr =
+                                    pixel_gap::LlmProviderPreset::for_id(&v7_prefs.gap_llm_provider);
+
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
                                     ui.label(
-                                        egui::RichText::new("S1 Router:")
-                                            .size(11.0)
+                                        egui::RichText::new("S1 Decision:")
+                                            .size(10.5)
                                             .color(TEXT_SECONDARY),
                                     );
-                                    for (sp_id, sp_lbl, bw) in [
-                                        ("disabled", "Off", 30.0),
-                                        ("laya_candle", "LayaCandle", 68.0),
-                                        ("laya_serve", "Laya 0.6", 54.0),
-                                        ("jev_lts", "Jev LTS", 52.0),
-                                        ("gemini_decisions", "Gemini 2", 58.0),
-                                    ] {
+                                    egui::ComboBox::from_id_salt("gap_s1_combo")
+                                        .width(104.0)
+                                        .selected_text(s1_curr_lbl)
+                                        .show_ui(ui, |ui| {
+                                            for (sp_id, sp_lbl) in s1_options {
+                                                if ui
+                                                    .selectable_label(
+                                                        v7_prefs.gap_s1_provider == sp_id,
+                                                        sp_lbl,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    v7_prefs.gap_s1_provider = sp_id.to_string();
+                                                    *v7_changed = true;
+                                                    if running {
+                                                        *action_toast = Some(
+                                                            "Bấm Áp dụng hoặc khởi động lại GAP cho S1 mới"
+                                                                .to_string(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    ui.label(
+                                        egui::RichText::new("LLM Model:")
+                                            .size(10.5)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    egui::ComboBox::from_id_salt("gap_llm_combo")
+                                        .width(142.0)
+                                        .selected_text(llm_preset_curr.label)
+                                        .show_ui(ui, |ui| {
+                                            for preset in LLM_PROVIDER_PRESETS {
+                                                let sel = llm_preset_curr.id == preset.id;
+                                                if ui.selectable_label(sel, preset.label).clicked() {
+                                                    v7_prefs.gap_llm_provider = preset.id.to_string();
+                                                    v7_prefs.gap_llm_endpoint =
+                                                        preset.default_endpoint.to_string();
+                                                    v7_prefs.gap_llm_model =
+                                                        preset.default_model.to_string();
+                                                    v7_prefs.gap_llm_api_key_env =
+                                                        preset.default_api_key_env.to_string();
+                                                    *v7_changed = true;
+                                                    if running {
+                                                        *action_toast = Some(
+                                                            "Bấm Áp dụng hoặc khởi động lại GAP cho LLM mới"
+                                                                .to_string(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    if running {
                                         if icons::macos_text_button(
                                             ui,
-                                            sp_lbl,
+                                            "Áp dụng",
                                             19.0,
                                             10.0,
-                                            v7_prefs.gap_s1_provider == sp_id,
-                                            bw,
+                                            false,
+                                            52.0,
                                         )
                                         .clicked()
                                         {
-                                            v7_prefs.gap_s1_provider = sp_id.to_string();
-                                            *v7_changed = true;
-                                            if running {
-                                                *action_toast = Some(
-                                                    "Khởi động lại GAP để áp dụng S1 Router mới"
-                                                        .to_string(),
-                                                );
+                                            gap_host.stop();
+                                            if let Err(e) =
+                                                gap_host.start_with_secrets(v7_prefs, gap_secrets)
+                                            {
+                                                *action_toast = Some(format!("Lỗi restart GAP: {e}"));
+                                            } else {
+                                                *action_toast =
+                                                    Some("Đã khởi động lại GAP với cấu hình mới".to_string());
                                             }
                                         }
                                     }
                                 });
+                                if !v7_prefs.gap_llm_provider.trim().is_empty()
+                                    && !v7_prefs.gap_llm_provider.eq_ignore_ascii_case("disabled")
+                                {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(
+                                            egui::RichText::new("LLM Endpoint:")
+                                                .size(10.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut v7_prefs.gap_llm_endpoint,
+                                                )
+                                                .hint_text(llm_preset_curr.default_endpoint)
+                                                .desired_width((frame_inner_w - 166.0).max(120.0)),
+                                            )
+                                            .changed()
+                                        {
+                                            *v7_changed = true;
+                                        }
+                                        let test_resp = icons::macos_text_button(
+                                            ui,
+                                            if gap_host.prompt_in_flight { "..." } else { "Test LLM" },
+                                            20.0,
+                                            10.0,
+                                            false,
+                                            68.0,
+                                        );
+                                        if test_resp.clicked() && !gap_host.prompt_in_flight {
+                                            gap_host.test_llm_async(v7_prefs, gap_secrets);
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label(
+                                            egui::RichText::new("Model:")
+                                                .size(10.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        let third_w = ((frame_inner_w - 154.0) / 3.0).max(66.0);
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut v7_prefs.gap_llm_model,
+                                                )
+                                                .hint_text(llm_preset_curr.default_model)
+                                                .desired_width(third_w),
+                                            )
+                                            .changed()
+                                        {
+                                            *v7_changed = true;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new("Env:")
+                                                .size(10.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut v7_prefs.gap_llm_api_key_env,
+                                                )
+                                                .hint_text(llm_preset_curr.default_api_key_env)
+                                                .desired_width(third_w),
+                                            )
+                                            .changed()
+                                        {
+                                            *v7_changed = true;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new("Key:")
+                                                .size(10.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut gap_secrets.llm_api_key,
+                                                )
+                                                .password(true)
+                                                .hint_text("sk-...")
+                                                .desired_width(third_w),
+                                            )
+                                            .changed()
+                                        {
+                                            *secrets_changed = true;
+                                        }
+                                    });
+                                }
                                 if matches!(
                                     v7_prefs.gap_s1_provider.as_str(),
                                     "laya_serve" | "jev_lts" | "gemini_decisions" | "http_sidecar"
@@ -2856,7 +3028,7 @@ fn render_gap_agent_modal(
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
                                         ui.label(
-                                            egui::RichText::new("Endpoint:")
+                                            egui::RichText::new("S1 Endpoint:")
                                                 .size(10.5)
                                                 .color(TEXT_SECONDARY),
                                         );
@@ -2866,7 +3038,7 @@ fn render_gap_agent_modal(
                                                     &mut v7_prefs.gap_s1_endpoint,
                                                 )
                                                 .hint_text("https://... (PQC HTTPS)")
-                                                .desired_width((frame_inner_w - 64.0).max(160.0)),
+                                                .desired_width((frame_inner_w - 84.0).max(150.0)),
                                             )
                                             .changed()
                                         {
@@ -2874,13 +3046,13 @@ fn render_gap_agent_modal(
                                         }
                                     });
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.spacing_mut().item_spacing.x = 4.0;
                                         ui.label(
-                                            egui::RichText::new("Model:")
+                                            egui::RichText::new("S1 Model:")
                                                 .size(10.5)
                                                 .color(TEXT_SECONDARY),
                                         );
-                                        let m_w = ((frame_inner_w - 132.0) * 0.5).max(80.0);
+                                        let m_w = ((frame_inner_w - 170.0) / 3.0).max(64.0);
                                         if ui
                                             .add(
                                                 egui::TextEdit::singleline(
@@ -2894,7 +3066,7 @@ fn render_gap_agent_modal(
                                             *v7_changed = true;
                                         }
                                         ui.label(
-                                            egui::RichText::new("Key Env:")
+                                            egui::RichText::new("Env:")
                                                 .size(10.5)
                                                 .color(TEXT_SECONDARY),
                                         );
@@ -2909,6 +3081,24 @@ fn render_gap_agent_modal(
                                             .changed()
                                         {
                                             *v7_changed = true;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new("Key:")
+                                                .size(10.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut gap_secrets.s1_api_key,
+                                                )
+                                                .password(true)
+                                                .hint_text("s1-key")
+                                                .desired_width(m_w),
+                                            )
+                                            .changed()
+                                        {
+                                            *secrets_changed = true;
                                         }
                                     });
                                 }
@@ -3041,7 +3231,11 @@ fn render_gap_agent_modal(
                                         ui,
                                         Icon::Send,
                                         egui::Color32::WHITE,
-                                        "Gửi A2A",
+                                        if gap_host.prompt_in_flight {
+                                            "Đang hỏi AI..."
+                                        } else {
+                                            "Gửi A2A"
+                                        },
                                         23.0,
                                         11.0,
                                         Some(ACCENT_BLUE),
@@ -3050,9 +3244,10 @@ fn render_gap_agent_modal(
                                     send_btn_rect = Some(send_resp.rect);
                                     if (enter || send_resp.clicked())
                                         && !prompt_draft.trim().is_empty()
+                                        && !gap_host.prompt_in_flight
                                     {
                                         let p = prompt_draft.clone();
-                                        let _ = gap_host.send_prompt(&p);
+                                        gap_host.send_prompt_async(&p);
                                     }
                                 });
                                 ui.horizontal_wrapped(|ui| {
@@ -3072,12 +3267,20 @@ fn render_gap_agent_modal(
                                             0.0,
                                         )
                                         .clicked()
+                                            && !gap_host.prompt_in_flight
                                         {
                                             *prompt_draft = chip_cmd.to_string();
-                                            let _ = gap_host.send_prompt(chip_cmd);
+                                            gap_host.send_prompt_async(chip_cmd);
                                         }
                                     }
                                 });
+                                if gap_host.prompt_in_flight {
+                                    ui.label(
+                                        egui::RichText::new("Đang hỏi AI Model (S1/S2)...")
+                                            .size(10.5)
+                                            .color(ACCENT_ORANGE),
+                                    );
+                                }
                                 if !gap_host.last_prompt_output.is_empty() {
                                     let out_col = match gap_host.last_prompt_allowed {
                                         Some(true) => ACCENT_GREEN,
@@ -3214,12 +3417,14 @@ mod tests {
             ctx.set_fonts(defs);
         }
         let mut v7_prefs = crate::v7_prefs::V7Prefs::default();
+        let mut gap_secrets = crate::v7_prefs::GapSecrets::default();
         let mut gap_host = crate::gap_host::GapHost::new();
         let mut draft = String::new();
         let mut close = false;
         let mut copy_toast = None;
         let mut action_toast = None;
         let mut v7_changed = false;
+        let mut secrets_changed = false;
 
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(709.0, 635.0));
         let mut out = (egui::Rect::NOTHING, None, None);
@@ -3234,12 +3439,14 @@ mod tests {
                     out = render_gap_agent_modal(
                         ctx,
                         &mut v7_prefs,
+                        &mut gap_secrets,
                         &mut gap_host,
                         &mut draft,
                         &mut close,
                         &mut copy_toast,
                         &mut action_toast,
                         &mut v7_changed,
+                        &mut secrets_changed,
                     );
                 },
             );

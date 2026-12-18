@@ -9,7 +9,7 @@ use crate::icons::{self, ACCENT_BLUE, BG_CANVAS, BG_CARD, BG_WELL, BORDER_BTN, B
 use crate::macos_native;
 use crate::notifications;
 use crate::tray::{SystemTray, TrayAction, TrayDeviceEntry, TraySnapshot};
-use crate::v7_prefs::V7Prefs;
+use crate::v7_prefs::{GapSecrets, V7Prefs};
 use crate::{GuiLaunchArgs, EMBEDDED_SERVER_JAR};
 use eframe::egui;
 use pixel_core::adb::RemoteFile;
@@ -873,6 +873,7 @@ pub struct PixelMirrorApp {
     pub(crate) gap_prompt_draft: String,
     #[cfg(feature = "gap-agent")]
     pub(crate) gap_host: GapHost,
+    pub(crate) gap_secrets: GapSecrets,
 }
 
 impl PixelMirrorApp {
@@ -1115,6 +1116,7 @@ impl PixelMirrorApp {
         let mcast_vid_port_edit = prefs.multicast_video_port.to_string();
         let mcast_aud_port_edit = prefs.multicast_audio_port.to_string();
         let v7_prefs = V7Prefs::load_default();
+        let gap_secrets = GapSecrets::load_default();
         let usb_direct_ips = detect_usb_direct_iface_ips();
         let pending_auto_connect = launch_args.connect.clone();
         let mut qa_panel_pending = launch_args.qa_panel.clone();
@@ -1161,7 +1163,7 @@ impl PixelMirrorApp {
         {
             gap_host.sync_devices(&devices);
             if v7_prefs.gap_auto_start && launch_args.qa_panel.is_none() {
-                let _ = gap_host.start(&v7_prefs);
+                let _ = gap_host.start_with_secrets(&v7_prefs, &gap_secrets);
             }
         }
 
@@ -1240,6 +1242,7 @@ impl PixelMirrorApp {
             gap_prompt_draft: String::new(),
             #[cfg(feature = "gap-agent")]
             gap_host,
+            gap_secrets,
         };
         if app.pending_auto_connect.is_none() && app.qa_panel_pending.as_deref() == Some("qr") {
             app.qa_panel_pending = None;
@@ -4598,7 +4601,7 @@ impl PixelMirrorApp {
                             self.gap_host.stop();
                             self.set_toast("Đã tắt GAP AI Agent");
                         } else {
-                            match self.gap_host.start(&self.v7_prefs) {
+                            match self.gap_host.start_with_secrets(&self.v7_prefs, &self.gap_secrets) {
                                 Ok(_) => self.set_toast("Đã khởi động GAP AI Agent"),
                                 Err(e) => self.set_toast(format!("Lỗi GAP AI Agent: {e}")),
                             }
@@ -4685,6 +4688,13 @@ fn yuv_frame_to_scaled_png(
 impl eframe::App for PixelMirrorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        #[cfg(feature = "gap-agent")]
+        {
+            let completed = self.gap_host.poll_async_result();
+            if completed || self.gap_host.prompt_in_flight {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+        }
         self.process_tray_actions_and_sync(ctx);
         self.sync_active_frame_to_gap();
 

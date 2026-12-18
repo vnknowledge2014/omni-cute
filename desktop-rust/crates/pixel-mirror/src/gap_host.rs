@@ -1,22 +1,33 @@
 #[cfg(feature = "gap-agent")]
 mod imp {
-    use crate::v7_prefs::{resolve_effective_gap_ipc_path, V7Prefs};
+    use crate::v7_prefs::{resolve_effective_gap_ipc_path, GapSecrets, V7Prefs};
     use pixel_core::{ControlClient, DeviceHealth, NotificationPayload, SavedDevice, SecureUiSnapshot};
     use pixel_gap::{
         AuditRecord, DeviceSnapshot, GapAgentConfig, GapAgentRuntime, GapAgentStatus,
-        GapRouterConfig, GapSafetyProfile, MockDeviceBridge, SecureUiTree, SharedDeviceBridge,
+        GapLlmConfig, GapRouterConfig, GapSafetyProfile, LlmClient, LlmHealthCheck,
+        MockDeviceBridge, SecureUiTree, SharedDeviceBridge,
     };
     use std::net::SocketAddr;
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc};
+
+    pub struct AsyncPromptOutcome {
+        pub output: String,
+        pub allowed: Option<bool>,
+        pub error: Option<String>,
+        pub health: Option<LlmHealthCheck>,
+    }
 
     pub struct GapHost {
         mock_bridge: MockDeviceBridge,
         shared_bridge: SharedDeviceBridge,
-        runtime: Option<GapAgentRuntime>,
+        runtime: Option<Arc<GapAgentRuntime>>,
+        async_rx: Option<mpsc::Receiver<AsyncPromptOutcome>>,
+        pub prompt_in_flight: bool,
         pub last_error: Option<String>,
         pub last_prompt_output: String,
         pub last_prompt_allowed: Option<bool>,
+        pub last_llm_health: Option<LlmHealthCheck>,
     }
 
     impl GapHost {
@@ -27,9 +38,12 @@ mod imp {
                 mock_bridge,
                 shared_bridge,
                 runtime: None,
+                async_rx: None,
+                prompt_in_flight: false,
                 last_error: None,
                 last_prompt_output: String::new(),
                 last_prompt_allowed: None,
+                last_llm_health: None,
             }
         }
 
@@ -38,22 +52,40 @@ mod imp {
         }
 
         pub fn status(&self) -> Option<GapAgentStatus> {
-            self.runtime.as_ref().map(GapAgentRuntime::status)
+            self.runtime.as_ref().map(|rt| rt.status())
         }
 
+        #[allow(dead_code)]
         pub fn start(&mut self, prefs: &V7Prefs) -> Result<GapAgentStatus, String> {
+            let secrets = GapSecrets::load_default();
+            self.start_with_secrets(prefs, &secrets)
+        }
+
+        pub fn start_with_secrets(
+            &mut self,
+            prefs: &V7Prefs,
+            secrets: &GapSecrets,
+        ) -> Result<GapAgentStatus, String> {
             if let Some(rt) = &self.runtime {
                 let st = rt.status();
                 if st.running {
                     return Ok(st);
                 }
             }
-            let cfg = build_config_from_prefs(prefs)?;
+            if !secrets.s1_api_key.trim().is_empty()
+                && prefs.gap_s1_api_key_env.trim().is_empty()
+                && std::env::var("OMNI_CUTE_S1_API_KEY")
+                    .ok()
+                    .is_none_or(|v| v.trim().is_empty())
+            {
+                std::env::set_var("OMNI_CUTE_S1_API_KEY", secrets.s1_api_key.trim());
+            }
+            let cfg = build_config_from_prefs_with_secrets(prefs, secrets)?;
             match GapAgentRuntime::spawn(cfg, self.shared_bridge.clone()) {
                 Ok(rt) => {
                     let st = rt.status();
                     self.last_error = None;
-                    self.runtime = Some(rt);
+                    self.runtime = Some(Arc::new(rt));
                     Ok(st)
                 }
                 Err(e) => {
@@ -80,6 +112,7 @@ mod imp {
             }
         }
 
+        #[allow(dead_code)]
         pub fn send_prompt(&mut self, prompt: &str) -> Result<String, String> {
             let Some(rt) = &self.runtime else {
                 return Err("GAP AI Agent is not running. Start the runtime first.".to_string());
@@ -120,10 +153,143 @@ mod imp {
             }
         }
 
+        pub fn send_prompt_async(&mut self, prompt: &str) {
+            if self.prompt_in_flight {
+                return;
+            }
+            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
+                self.last_prompt_allowed = Some(false);
+                self.last_error =
+                    Some("GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string());
+                return;
+            };
+            let prompt_owned = prompt.to_string();
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.async_rx = Some(rx);
+            self.prompt_in_flight = true;
+            self.last_error = None;
+            std::thread::Builder::new()
+                .name("gap-ui-prompt".to_string())
+                .spawn(move || {
+                    let outcome = match rt.send_prompt(&prompt_owned) {
+                        Ok(res) => {
+                            let mode_tag = res
+                                .planner_mode
+                                .as_deref()
+                                .map(|m| match res.llm_model.as_deref() {
+                                    Some(mdl) if !mdl.is_empty() => format!(" ({m}: {mdl})"),
+                                    _ => format!(" ({m})"),
+                                })
+                                .unwrap_or_default();
+                            let mut out = format!("[{}]{} {}", res.state, mode_tag, res.summary);
+                            for st in &res.steps {
+                                out.push_str(&format!(
+                                    "\n  #{} {} ({}) -> {} [hash:{}]",
+                                    st.step_index + 1,
+                                    st.action,
+                                    st.target,
+                                    if st.blocked {
+                                        "BLOCKED"
+                                    } else if st.ok {
+                                        "OK"
+                                    } else {
+                                        "ERR"
+                                    },
+                                    &st.audit_hash[..st.audit_hash.len().min(12)]
+                                ));
+                            }
+                            AsyncPromptOutcome {
+                                output: out,
+                                allowed: Some(res.allowed),
+                                error: None,
+                                health: None,
+                            }
+                        }
+                        Err(e) => AsyncPromptOutcome {
+                            output: e.to_string(),
+                            allowed: Some(false),
+                            error: Some(e.to_string()),
+                            health: None,
+                        },
+                    };
+                    let _ = tx.send(outcome);
+                })
+                .ok();
+        }
+
+        pub fn test_llm_async(&mut self, prefs: &V7Prefs, secrets: &GapSecrets) {
+            if self.prompt_in_flight {
+                return;
+            }
+            let Some(llm_cfg) = build_llm_config_from_prefs(prefs, secrets) else {
+                self.last_prompt_allowed = Some(false);
+                self.last_error = Some("Chọn LLM Provider khác Off trước khi Test LLM.".to_string());
+                return;
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.async_rx = Some(rx);
+            self.prompt_in_flight = true;
+            self.last_error = None;
+            std::thread::Builder::new()
+                .name("gap-ui-test-llm".to_string())
+                .spawn(move || {
+                    let outcome = match LlmClient.test_connection_blocking(&llm_cfg) {
+                        Ok(chk) => {
+                            let msg = format!(
+                                "[LLM OK] {} ({}) {}ms -> {}",
+                                chk.provider, chk.model, chk.latency_ms, chk.reply_preview
+                            );
+                            AsyncPromptOutcome {
+                                output: msg,
+                                allowed: Some(true),
+                                error: None,
+                                health: Some(chk),
+                            }
+                        }
+                        Err(err) => AsyncPromptOutcome {
+                            output: err.clone(),
+                            allowed: Some(false),
+                            error: Some(err),
+                            health: None,
+                        },
+                    };
+                    let _ = tx.send(outcome);
+                })
+                .ok();
+        }
+
+        pub fn poll_async_result(&mut self) -> bool {
+            let Some(rx) = &self.async_rx else {
+                return false;
+            };
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.prompt_in_flight = false;
+                    self.async_rx = None;
+                    if let Some(health) = outcome.health {
+                        self.last_llm_health = Some(health);
+                    }
+                    self.last_prompt_allowed = outcome.allowed;
+                    if !outcome.output.is_empty() {
+                        self.last_prompt_output = outcome.output;
+                    }
+                    self.last_error = outcome.error;
+                    true
+                }
+                Err(mpsc::TryRecvError::Empty) => false,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.prompt_in_flight = false;
+                    self.async_rx = None;
+                    self.last_error = Some("Background AI worker exited unexpectedly".to_string());
+                    true
+                }
+            }
+        }
+
         pub fn audit_log(&self) -> Vec<AuditRecord> {
             self.runtime
                 .as_ref()
-                .map(GapAgentRuntime::audit_log)
+                .map(|rt| rt.audit_log())
                 .unwrap_or_default()
         }
 
@@ -193,7 +359,34 @@ mod imp {
         }
     }
 
+    pub fn build_llm_config_from_prefs(prefs: &V7Prefs, secrets: &GapSecrets) -> Option<GapLlmConfig> {
+        let prov = prefs.gap_llm_provider.trim();
+        if prov.is_empty() || prov.eq_ignore_ascii_case("disabled") {
+            return None;
+        }
+        let opt_str = |s: &str| {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        };
+        let direct_key = opt_str(&secrets.llm_api_key);
+        Some(GapLlmConfig {
+            provider: prov.to_string(),
+            endpoint: opt_str(&prefs.gap_llm_endpoint),
+            model: opt_str(&prefs.gap_llm_model),
+            api_key_env: opt_str(&prefs.gap_llm_api_key_env),
+            api_key: direct_key,
+            ..GapLlmConfig::default()
+        })
+    }
+
     pub fn build_config_from_prefs(prefs: &V7Prefs) -> Result<GapAgentConfig, String> {
+        build_config_from_prefs_with_secrets(prefs, &GapSecrets::default())
+    }
+
+    pub fn build_config_from_prefs_with_secrets(
+        prefs: &V7Prefs,
+        secrets: &GapSecrets,
+    ) -> Result<GapAgentConfig, String> {
         let http_addr: SocketAddr = prefs
             .gap_http_addr
             .trim()
@@ -239,12 +432,14 @@ mod imp {
         } else {
             None
         };
+        let llm = build_llm_config_from_prefs(prefs, secrets);
         Ok(GapAgentConfig {
             http_addr,
             ipc_path,
             enable_lan_pqc: prefs.gap_lan_pqc,
             safety_profile,
             router,
+            llm,
             ..GapAgentConfig::default()
         })
     }
