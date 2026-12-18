@@ -2082,7 +2082,7 @@ public final class ControllerSelfTest {
             public void bindDatagramSocket(DatagramSocket socket) {}
         };
         try (Socket boundSock = testBinder.createBoundSocketForTarget("127.0.0.1")) {
-            assertTrue(boundSock != null && binderCalled.get(),
+            assertTrue(boundSock != null && binderCalled.get() && !testBinder.lastCreateUsedUnboundFallback(),
                     "createBoundSocketForTarget did not invoke bindSocket");
         }
 

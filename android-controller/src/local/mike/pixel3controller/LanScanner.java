@@ -186,8 +186,10 @@ public final class LanScanner {
     public static ProbeResult probeTcpPortDetailed(String ip, int port, int timeoutMs, NetworkSocketBinder binder) {
         String lastErr = "";
         boolean vpnBlocked = false;
+        boolean usedUnboundFallback = false;
 
         try (Socket sock = (binder != null) ? binder.createBoundSocketForTarget(ip) : new Socket()) {
+            usedUnboundFallback = (binder != null && binder.lastCreateUsedUnboundFallback());
             sock.connect(new InetSocketAddress(ip, port), timeoutMs);
             return new ProbeResult(true, false, "");
         } catch (Throwable t) {
@@ -199,7 +201,7 @@ public final class LanScanner {
             }
         }
 
-        if (binder != null) {
+        if (binder != null && !usedUnboundFallback) {
             try (Socket sock = new Socket()) {
                 sock.connect(new InetSocketAddress(ip, port), Math.min(timeoutMs, 1200));
                 return new ProbeResult(true, false, "");
@@ -210,6 +212,20 @@ public final class LanScanner {
             }
         }
         return new ProbeResult(false, vpnBlocked, lastErr);
+    }
+
+    public static boolean probeGatewayReachable(String localIp, NetworkSocketBinder binder) {
+        String p24 = prefix24(localIp);
+        if (p24.isEmpty()) return false;
+        String gw = p24 + "1";
+        int[] ports = new int[]{80, 443, 53};
+        for (int p : ports) {
+            try (Socket sock = (binder != null) ? binder.createBoundSocketForTarget(gw) : new Socket()) {
+                sock.connect(new InetSocketAddress(gw, p), 700);
+                return true;
+            } catch (Throwable ignored) {}
+        }
+        return false;
     }
 
     public static List<String> scanLocalSubnet5555(String localIp, NetworkSocketBinder binder) {

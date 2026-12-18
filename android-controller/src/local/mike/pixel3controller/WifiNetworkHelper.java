@@ -41,6 +41,7 @@ public final class WifiNetworkHelper implements NetworkSocketBinder {
     private ConnectivityManager.NetworkCallback requestedCallback;
     private volatile boolean lastBindBlockedByVpn = false;
     private volatile String lastBindError = "";
+    private volatile boolean lastCreateFallbackUnbound = false;
 
     public WifiNetworkHelper(Context ctx) {
         this.appCtx = ctx.getApplicationContext();
@@ -256,6 +257,11 @@ public final class WifiNetworkHelper implements NetworkSocketBinder {
     }
 
     @Override
+    public boolean lastCreateUsedUnboundFallback() {
+        return lastCreateFallbackUnbound;
+    }
+
+    @Override
     public Socket createBoundSocketForTarget(String targetIp) throws IOException {
         Network net = selectWifiNetwork(targetIp);
         if (net != null) {
@@ -264,6 +270,7 @@ public final class WifiNetworkHelper implements NetworkSocketBinder {
                 if (factorySock != null) {
                     lastBindBlockedByVpn = false;
                     lastBindError = "";
+                    lastCreateFallbackUnbound = false;
                     return factorySock;
                 }
             } catch (Throwable factoryErr) {
@@ -274,12 +281,15 @@ public final class WifiNetworkHelper implements NetworkSocketBinder {
                 net.bindSocket(directSock);
                 lastBindBlockedByVpn = false;
                 lastBindError = "";
+                lastCreateFallbackUnbound = false;
                 return directSock;
             } catch (Throwable bindErr) {
                 recordBindFailure(bindErr);
+                lastCreateFallbackUnbound = true;
                 return directSock;
             }
         }
+        lastCreateFallbackUnbound = true;
         return new Socket();
     }
 

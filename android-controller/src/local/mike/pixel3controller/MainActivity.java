@@ -43,6 +43,8 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -149,6 +151,22 @@ public final class MainActivity extends Activity {
             refreshAllDevices(false);
         }
     };
+
+    private static final class CachedProbeState {
+        final boolean online;
+        final boolean vpnBlockedLan;
+        final boolean meshReturnBlocked;
+
+        CachedProbeState(boolean online, boolean vpnBlockedLan, boolean meshReturnBlocked) {
+            this.online = online;
+            this.vpnBlockedLan = vpnBlockedLan;
+            this.meshReturnBlocked = meshReturnBlocked;
+        }
+    }
+
+    private final ConcurrentHashMap<String, Integer> consecutiveProbeFails = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> nextProbeAllowedMs = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CachedProbeState> cachedProbeStates = new ConcurrentHashMap<>();
 
     private volatile boolean isProbing = false;
     private volatile boolean isSubnetScanning = false;
@@ -699,6 +717,12 @@ public final class MainActivity extends Activity {
             wifiHelper.refreshCachedNetwork();
             boolean vpnOn = wifiHelper.isVpnActive();
 
+            if (scanSubnet) {
+                consecutiveProbeFails.clear();
+                nextProbeAllowedMs.clear();
+                cachedProbeStates.clear();
+            }
+
             List<ContinuityPeer.PeerInfo> livePeers = Collections.emptyList();
             if (continuity != null) {
                 livePeers = continuity.getPeers();
@@ -722,31 +746,89 @@ public final class MainActivity extends Activity {
             }
 
             VmSessionService activeSvc = VmSessionService.getActiveInstance();
+            long nowMs = System.currentTimeMillis();
+            Boolean gatewayReachableCached = null;
             int onlineCount = 0;
             boolean anyVpnBlocked = false;
             boolean anyAgentAlive = false;
+            boolean anyMeshBlocked = false;
+
             for (DeviceStore.SavedDevice d : list) {
+                int agentTcpPort = ContinuityPeer.DEFAULT_PORT;
                 boolean beaconAlive = false;
                 for (ContinuityPeer.PeerInfo p : livePeers) {
                     if (p.isAgent() && d.ip.equals(p.ip)) {
                         beaconAlive = true;
+                        if (p.tcpPort > 0 && p.tcpPort <= 65535) {
+                            agentTcpPort = p.tcpPort;
+                        }
                         break;
                     }
                 }
                 d.agentBeaconAlive = beaconAlive;
                 if (beaconAlive) anyAgentAlive = true;
 
+                String key = DeviceStore.deviceKey(d.ip, d.port);
                 if (activeSvc != null
                         && activeSvc.matchesTarget(d.ip, d.port)
                         && activeSvc.getCurrentState() == VmSessionService.State.STREAMING) {
                     d.online = true;
                     d.vpnBlockedLan = false;
+                    d.meshReturnBlocked = false;
+                    consecutiveProbeFails.remove(key);
+                    nextProbeAllowedMs.remove(key);
+                    cachedProbeStates.put(key, new CachedProbeState(true, false, false));
                 } else {
-                    LanScanner.ProbeResult res = LanScanner.probeTcpPortDetailed(d.ip, d.port, 2000, wifiHelper);
-                    d.online = res.reachable;
-                    d.vpnBlockedLan = res.vpnBlocked;
-                    if (res.vpnBlocked) anyVpnBlocked = true;
+                    Long nextAllowed = nextProbeAllowedMs.get(key);
+                    CachedProbeState prevState = cachedProbeStates.get(key);
+                    if (!scanSubnet && nextAllowed != null && nowMs < nextAllowed && prevState != null) {
+                        d.online = prevState.online;
+                        d.vpnBlockedLan = prevState.vpnBlockedLan;
+                        d.meshReturnBlocked = prevState.meshReturnBlocked;
+                    } else {
+                        boolean skipped5555ForUnreachableAgent = false;
+                        LanScanner.ProbeResult res;
+                        if (beaconAlive && agentTcpPort > 0 && agentTcpPort != d.port) {
+                            // Probe OmniAgent (:5567, 50-slot backlog) first so offline/dropped Mesh doesn't flood adbd :5555 SYN-RECV
+                            LanScanner.ProbeResult agentRes = LanScanner.probeTcpPortDetailed(d.ip, agentTcpPort, 1800, wifiHelper);
+                            if (agentRes.reachable) {
+                                res = LanScanner.probeTcpPortDetailed(d.ip, d.port, 2000, wifiHelper);
+                            } else {
+                                res = agentRes;
+                                skipped5555ForUnreachableAgent = true;
+                            }
+                        } else {
+                            res = LanScanner.probeTcpPortDetailed(d.ip, d.port, 2000, wifiHelper);
+                        }
+
+                        d.online = res.reachable;
+                        d.vpnBlockedLan = res.vpnBlocked;
+                        d.meshReturnBlocked = false;
+
+                        if (!res.reachable && beaconAlive) {
+                            if (gatewayReachableCached == null) {
+                                gatewayReachableCached = LanScanner.probeGatewayReachable(localIp, wifiHelper);
+                            }
+                            if (gatewayReachableCached) {
+                                d.meshReturnBlocked = true;
+                            }
+                        }
+
+                        if (d.online) {
+                            consecutiveProbeFails.remove(key);
+                            nextProbeAllowedMs.remove(key);
+                        } else {
+                            int prevFails = consecutiveProbeFails.containsKey(key) ? consecutiveProbeFails.get(key) : 0;
+                            int nextFails = prevFails + 1;
+                            consecutiveProbeFails.put(key, nextFails);
+                            long backoffMs = nextFails == 1 ? 8_000L : (nextFails == 2 ? 16_000L : 28_000L);
+                            nextProbeAllowedMs.put(key, nowMs + backoffMs);
+                        }
+                        cachedProbeStates.put(key, new CachedProbeState(d.online, d.vpnBlockedLan, d.meshReturnBlocked));
+                    }
                 }
+                if (d.vpnBlockedLan) anyVpnBlocked = true;
+                if (d.meshReturnBlocked) anyMeshBlocked = true;
                 if (d.online) onlineCount++;
             }
 
@@ -755,10 +837,11 @@ public final class MainActivity extends Activity {
             final int finalOffline = Math.max(0, list.size() - onlineCount);
             final boolean finalAnyVpnBlocked = anyVpnBlocked;
             final boolean finalAnyAgentAlive = anyAgentAlive;
+            final boolean finalAnyMeshBlocked = anyMeshBlocked;
             final String ts = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
             mainHandler.post(() -> {
                 subtitleLabel.setText(finalOnline + " Online • " + finalOffline + " Offline • Wi-Fi: " + localIp);
-                updateVpnBanner(vpnOn, finalOnline, finalAnyVpnBlocked, finalAnyAgentAlive);
+                updateVpnBanner(vpnOn, finalOnline, finalAnyVpnBlocked, finalAnyAgentAlive, finalAnyMeshBlocked);
                 updateActiveVmBanner();
                 renderDevices(finalList);
                 if (continuity != null) {
@@ -893,15 +976,28 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void updateVpnBanner(boolean vpnOn, int onlineCount, boolean anyVpnBlocked, boolean anyAgentAlive) {
+    private void updateVpnBanner(
+            boolean vpnOn,
+            int onlineCount,
+            boolean anyVpnBlocked,
+            boolean anyAgentAlive,
+            boolean anyMeshReturnBlocked
+    ) {
         if (vpnBadgeLabel == null) return;
-        if (!vpnOn && !(onlineCount == 0 && anyAgentAlive)) {
+        if (!vpnOn && !(onlineCount == 0 && (anyAgentAlive || anyMeshReturnBlocked))) {
             vpnBadgeLabel.setVisibility(View.GONE);
             return;
         }
         GradientDrawable vpnBg = new GradientDrawable();
         vpnBg.setCornerRadius(dp(10));
-        if (vpnOn && anyVpnBlocked) {
+        if (anyMeshReturnBlocked) {
+            String vpnNote = vpnOn ? " (và bật 'Bypass LAN' nếu dùng VPN)" : "";
+            vpnBadgeLabel.setText("Thấy OmniAgent qua UDP nhưng Router/Mesh Wi-Fi đang chặn gói phản hồi từ máy nguồn — hãy tắt Wi-Fi trên modem FPT để dùng chung 1 hệ Mesh, hoặc tắt/bật lại Wi-Fi máy này" + vpnNote);
+            vpnBadgeLabel.setTextColor(COLOR_WARN);
+            UiIcons.applyStartIcon(vpnBadgeLabel, R.drawable.ic_ui_alert_triangle, 15, COLOR_WARN);
+            vpnBg.setColor(0x1AF59E0B);
+            vpnBg.setStroke(dp(1), 0x44F59E0B);
+        } else if (vpnOn && anyVpnBlocked) {
             vpnBadgeLabel.setText("VPN đang chặn kết nối LAN (EPERM) — hãy tắt VPN hoặc thêm Omni-Cute vào 'Bypass LAN / Split Tunnel' trong app VPN");
             vpnBadgeLabel.setTextColor(COLOR_WARN);
             UiIcons.applyStartIcon(vpnBadgeLabel, R.drawable.ic_ui_alert_triangle, 15, COLOR_WARN);
@@ -926,7 +1022,7 @@ public final class MainActivity extends Activity {
             vpnBg.setColor(0x1AF59E0B);
             vpnBg.setStroke(dp(1), 0x44F59E0B);
         } else {
-            vpnBadgeLabel.setText("Thấy OmniAgent (:5567) nhưng TCP :5555 chưa vào được — kiểm tra mạng Wi-Fi (tránh 2 băng tần/AP Isolation) hoặc bấm Quét lại");
+            vpnBadgeLabel.setText("Thấy OmniAgent (:5567) nhưng TCP chưa vào được — kiểm tra Wi-Fi (tránh AP Isolation / 2 modem cùng SSID) hoặc bấm Quét lại");
             vpnBadgeLabel.setTextColor(COLOR_WARN);
             UiIcons.applyStartIcon(vpnBadgeLabel, R.drawable.ic_ui_alert_triangle, 15, COLOR_WARN);
             vpnBg.setColor(0x1AF59E0B);
@@ -984,7 +1080,7 @@ public final class MainActivity extends Activity {
             LinearLayout infoCol = new LinearLayout(this);
             infoCol.setOrientation(LinearLayout.VERTICAL);
 
-            // Line 1: Title + Online pill + Wi-Fi badge (just like Mac dashboard)
+            // Line 1: Title + compact Status pill (never clips on Fold narrow cover screen)
             LinearLayout titleRow = new LinearLayout(this);
             titleRow.setOrientation(LinearLayout.HORIZONTAL);
             titleRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -997,42 +1093,32 @@ public final class MainActivity extends Activity {
             nameView.setEllipsize(TextUtils.TruncateAt.END);
             nameView.setTypeface(Typeface.DEFAULT_BOLD);
             titleRow.addView(nameView, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
 
             TextView statusBadge = new TextView(this);
             String badgeText = d.online
-                    ? (d.isDiscoveredAgent() ? "  ● Ready  " : "  ● Online  ")
-                    : (warnBeacon ? "  ● Agent sống (chặn :5555)  " : "  ● Offline  ");
+                    ? (d.isDiscoveredAgent() ? "  ● Ready" : "  ● Online")
+                    : (warnBeacon ? "  ● Chặn TCP" : "  ● Offline");
             statusBadge.setText(badgeText);
             statusBadge.setTextColor(statusColor);
             statusBadge.setTextSize(12);
             statusBadge.setSingleLine(true);
             statusBadge.setTypeface(Typeface.DEFAULT_BOLD);
-            titleRow.addView(statusBadge);
-
-            TextView wifiPill = new TextView(this);
-            wifiPill.setText(d.isDiscoveredAgent() ? "OmniAgent" : "Wi-Fi");
-            wifiPill.setTextColor(TEXT_SECONDARY);
-            wifiPill.setTextSize(11);
-            wifiPill.setSingleLine(true);
-            wifiPill.setPadding(dp(7), dp(2), dp(7), dp(2));
-            GradientDrawable pillBg = new GradientDrawable();
-            pillBg.setColor(0x22FFFFFF);
-            pillBg.setCornerRadius(dp(6));
-            wifiPill.setBackground(pillBg);
-            titleRow.addView(wifiPill);
+            titleRow.addView(statusBadge, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             infoCol.addView(titleRow);
 
-            // Line 2: Android 12 • 192.168.1.100 (append :port only when non-5555)
+            // Line 2: Android 12 • 192.168.1.196 • OmniAgent
             String addr = (d.port == 5555) ? d.ip : (d.ip + ":" + d.port);
+            String svcTag = d.isDiscoveredAgent() ? "OmniAgent" : "Wi-Fi";
             String metaLine = (d.androidVersion != null && !d.androidVersion.isEmpty())
-                    ? (d.androidVersion + " • " + addr)
-                    : addr;
+                    ? (d.androidVersion + " • " + addr + " • " + svcTag)
+                    : (addr + " • " + svcTag);
             TextView ipView = new TextView(this);
             ipView.setText(metaLine);
             ipView.setTextColor(TEXT_SECONDARY);
-            ipView.setTextSize(12.5f);
+            ipView.setTextSize(12.0f);
             ipView.setSingleLine(true);
             ipView.setEllipsize(TextUtils.TruncateAt.END);
             ipView.setPadding(0, dp(4), 0, 0);

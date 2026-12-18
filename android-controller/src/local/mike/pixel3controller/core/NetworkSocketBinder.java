@@ -29,4 +29,8 @@ public interface NetworkSocketBinder {
     default String getLastBindError() {
         return "";
     }
+
+    default boolean lastCreateUsedUnboundFallback() {
+        return false;
+    }
 }
