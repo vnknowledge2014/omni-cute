@@ -1,5 +1,6 @@
 package local.mike.udpmirror;
 
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Rect;
@@ -9,8 +10,10 @@ import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.view.Surface;
 
 import java.io.BufferedInputStream;
@@ -24,6 +27,7 @@ import java.io.InputStreamReader;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -122,6 +126,10 @@ public final class Server {
     private static volatile VibratorBridge activeVibratorBridge = null;
     private static volatile DeviceHealthMonitor activeHealthMonitor = null;
     private static volatile DatagramSocket activeAgentRelaySocket = null;
+    private static volatile LocalSocket activeLocalCtrlClient = null;
+    private static volatile LocalServerSocket activeLocalServerSock = null;
+    private static volatile PowerManager.WakeLock activeWakeLock = null;
+    private static volatile WifiManager.WifiLock activeWifiLock = null;
     private static volatile InetAddress loopbackAddr = null;
     private static final AtomicBoolean cleanupRan = new AtomicBoolean(false);
     private static final AtomicBoolean desiredPanelOff = new AtomicBoolean(false);
@@ -164,6 +172,67 @@ public final class Server {
     private static void stopServer() {
         running.set(false);
         frameRing.close();
+        LocalSocket lc = activeLocalCtrlClient;
+        activeLocalCtrlClient = null;
+        if (lc != null) {
+            try { lc.shutdownInput(); } catch (Throwable ignored) {}
+            try { lc.close(); } catch (Throwable ignored) {}
+        }
+        LocalServerSocket lss = activeLocalServerSock;
+        activeLocalServerSock = null;
+        if (lss != null) {
+            try { lss.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void acquirePowerAndWifiLocks() {
+        try {
+            Context fc = FakeContext.get();
+            if (fc == null) return;
+            try {
+                PowerManager pm = (PowerManager) fc.getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    PowerManager.WakeLock wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "udpmirror:stream");
+                    wl.setReferenceCounted(false);
+                    wl.acquire();
+                    activeWakeLock = wl;
+                }
+            } catch (Throwable ignored) {}
+            try {
+                WifiManager wm = (WifiManager) fc.getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    int mode = (Build.VERSION.SDK_INT >= 29)
+                            ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                            : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    WifiManager.WifiLock wifiLock;
+                    try {
+                        wifiLock = wm.createWifiLock(mode, "udpmirror:wifi");
+                    } catch (Throwable t) {
+                        wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "udpmirror:wifi");
+                    }
+                    wifiLock.setReferenceCounted(false);
+                    wifiLock.acquire();
+                    activeWifiLock = wifiLock;
+                }
+            } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
+    }
+
+    private static void releasePowerAndWifiLocks() {
+        PowerManager.WakeLock wl = activeWakeLock;
+        activeWakeLock = null;
+        if (wl != null) {
+            try {
+                if (wl.isHeld()) wl.release();
+            } catch (Throwable ignored) {}
+        }
+        WifiManager.WifiLock wifiLock = activeWifiLock;
+        activeWifiLock = null;
+        if (wifiLock != null) {
+            try {
+                if (wifiLock.isHeld()) wifiLock.release();
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static void requestSyncFrameNow() {
@@ -461,6 +530,7 @@ public final class Server {
         } catch (Throwable ignored) {}
 
         activeHealthMonitor = new DeviceHealthMonitor();
+        acquirePowerAndWifiLocks();
         VibratorBridge vibratorBridge = new VibratorBridge(Server::pushHapticEvent);
         activeVibratorBridge = vibratorBridge;
         vibratorBridge.start();
@@ -611,6 +681,7 @@ public final class Server {
         if (agentSock != null) {
             try { agentSock.close(); } catch (Throwable ignored) {}
         }
+        releasePowerAndWifiLocks();
     }
 
     private static int parseIntSafe(String s, int fallback) {
@@ -752,6 +823,11 @@ public final class Server {
                     stopServer();
                     break;
                 }
+                if (ctrlConnected.get() && now - lastHeartbeatMs.get() > 15000L) {
+                    System.err.println("UDPMirror local watchdog timeout (no heartbeat for 15s), exiting.");
+                    stopServer();
+                    break;
+                }
                 if ((tickCount & 1) == 0 && ctrlConnected.get()) {
                     DataOutputStream cout = activeCtrlOut;
                     InputInjector inj = activeInputInjector;
@@ -834,9 +910,14 @@ public final class Server {
     }
 
     private static void runLocalControlLoop(LocalServerSocket serverSock, InputInjector inputInjector) {
+        activeLocalServerSock = serverSock;
         LocalSocket client = null;
         try {
             client = serverSock.accept();
+            activeLocalCtrlClient = client;
+            try {
+                client.setSoTimeout(16_000);
+            } catch (Throwable ignored) {}
             ctrlConnected.set(true);
             lastHeartbeatMs.set(System.currentTimeMillis());
 
@@ -853,7 +934,15 @@ public final class Server {
             pushDeviceHealthNow();
 
             while (running.get()) {
-                int magic = in.readInt();
+                int magic;
+                try {
+                    magic = in.readInt();
+                } catch (SocketTimeoutException ste) {
+                    if (!running.get() || System.currentTimeMillis() - lastHeartbeatMs.get() > 15_000L) {
+                        break;
+                    }
+                    continue;
+                }
                 if (magic != CTRL_MAGIC) {
                     break;
                 }
@@ -889,6 +978,8 @@ public final class Server {
             }
         } finally {
             activeCtrlOut = null;
+            activeLocalCtrlClient = null;
+            activeLocalServerSock = null;
             stopServer();
             if (client != null) {
                 try { client.close(); } catch (Throwable ignored) {}

@@ -42,6 +42,7 @@ public final class UdpPacketizer {
     public static final int CODEC_AV1 = 2;
     public static final int CODEC_AUTO = 3;
 
+    public static final int DSCP_BEST_EFFORT = 0x00;
     public static final int DSCP_EF = 0xB8;
     public static final int DSCP_CS4 = 0x80;
 
@@ -106,13 +107,12 @@ public final class UdpPacketizer {
 
     public static void applyDscpTrafficClass(DatagramSocket socket) {
         if (socket == null) return;
+        // Keep bulk UDP video in WMM AC_BE (0x00) instead of AC_VO (0xB8 EF) so high-rate
+        // bursts never starve AC_BE TCP :5555 ADB control, keepalives, or reconnect SYN/ACK
+        // on mobile/mesh Wi-Fi routers (e.g. Netgear M1, Qualcomm WMM firmware).
         try {
-            socket.setTrafficClass(DSCP_EF);
-        } catch (Throwable t1) {
-            try {
-                socket.setTrafficClass(DSCP_CS4);
-            } catch (Throwable ignored) {}
-        }
+            socket.setTrafficClass(DSCP_BEST_EFFORT);
+        } catch (Throwable ignored) {}
     }
 
     public synchronized void setUnicastPort(int port) {

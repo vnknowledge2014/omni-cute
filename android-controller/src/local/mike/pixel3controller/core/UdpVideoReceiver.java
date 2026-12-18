@@ -15,8 +15,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Zero-alloc 16-slot UDP video receiver & zero-corruption sequence gate
- * upgraded for Omni-Cute v7.0 (Cauchy GF(2^8) RS-FEC, HEVC/AV1/Camera flags,
- * DSCP QoS 0xB8/0x80, Burst UDP Drain, Selective IDR NAK, 200ms Status Reports, Multicast).
+ * upgraded for Omni-Cute v7.1 (Cauchy GF(2^8) RS-FEC, HEVC/AV1/Camera flags,
+ * AC_BE 0x00 Wi-Fi-friendly QoS, Burst UDP Drain, Selective IDR NAK, 200ms Status Reports, Multicast).
  */
 public final class UdpVideoReceiver {
     public static final int MAGIC_VIDEO = 0x5544504D; // "UDPM"
@@ -35,6 +35,7 @@ public final class UdpVideoReceiver {
     public static final int CODEC_AV1 = 2;
     public static final int CODEC_AUTO = 3;
 
+    public static final int DSCP_BEST_EFFORT = 0x00;
     public static final int DSCP_EF = 0xB8;
     public static final int DSCP_CS4 = 0x80;
 
@@ -262,16 +263,13 @@ public final class UdpVideoReceiver {
 
     public static int applyDscpTrafficClass(DatagramSocket sock) {
         if (sock == null) return 0;
+        // Use WMM AC_BE (0x00) instead of AC_VO (0xB8 EF) so bulk UDP traffic does not
+        // starve TCP :5555 ADB control, keepalives, or reconnect handshakes on shared Wi-Fi.
         try {
-            sock.setTrafficClass(DSCP_EF);
-            return DSCP_EF;
-        } catch (Throwable t1) {
-            try {
-                sock.setTrafficClass(DSCP_CS4);
-                return DSCP_CS4;
-            } catch (Throwable ignored) {
-                return 0;
-            }
+            sock.setTrafficClass(DSCP_BEST_EFFORT);
+            return DSCP_BEST_EFFORT;
+        } catch (Throwable ignored) {
+            return 0;
         }
     }
 

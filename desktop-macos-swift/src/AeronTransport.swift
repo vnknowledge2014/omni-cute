@@ -188,19 +188,17 @@ struct AeronTransportStats: Equatable, Sendable {
 // MARK: - DSCP QoS Helper & Relay Endpoint Parser
 
 enum DscpSocketHelper {
+    static let dscpBestEffort: Int32 = 0x00
     static let dscpEF: Int32 = 0xB8
     static let dscpCS4: Int32 = 0x80
 
-    /// Configures DSCP EF (0xB8) with fallback to CS4 (0x80) via IP_TOS on AF_INET sockets.
+    /// Configures WMM AC_BE Best Effort (0x00) via IP_TOS on AF_INET bulk UDP video sockets
+    /// so video bursts do not starve AC_BE TCP :5555 ADB control or keepalives over Wi-Fi.
     @discardableResult
     static func applyVideoQoS(fd: Int32) -> Bool {
         guard fd >= 0 else { return false }
-        var ef = dscpEF
-        if setsockopt(fd, IPPROTO_IP, IP_TOS, &ef, socklen_t(MemoryLayout<Int32>.size)) == 0 {
-            return true
-        }
-        var cs4 = dscpCS4
-        return setsockopt(fd, IPPROTO_IP, IP_TOS, &cs4, socklen_t(MemoryLayout<Int32>.size)) == 0
+        var be = dscpBestEffort
+        return setsockopt(fd, IPPROTO_IP, IP_TOS, &be, socklen_t(MemoryLayout<Int32>.size)) == 0
     }
 }
 

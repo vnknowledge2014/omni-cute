@@ -486,6 +486,7 @@ public final class VmSessionService extends Service {
     private volatile AdbTcpClient adbClient;
     private volatile AdbTcpClient.AdbStream serverShellStream;
     private volatile ControlClient controlClient;
+    private volatile Thread lastTeardownThread;
     private volatile String relayHost = "";
     private volatile int relayPort = 0;
     private volatile String relayName = "";
@@ -1611,6 +1612,10 @@ public final class VmSessionService extends Service {
             if (!connectionGenerationBusy.compareAndSet(false, true)) {
                 try { Thread.sleep(150L); } catch (InterruptedException ignored) {}
             }
+            Thread prevTd = this.lastTeardownThread;
+            if (prevTd != null && prevTd.isAlive()) {
+                try { prevTd.join(500L); } catch (InterruptedException ignored) {}
+            }
             try {
                 if (gen != connectGen || !sessionDesired.get() || !watchOnlyMulticast) return;
                 wifi.refreshCachedNetwork();
@@ -1670,6 +1675,10 @@ public final class VmSessionService extends Service {
         bgPool.execute(() -> {
             if (!connectionGenerationBusy.compareAndSet(false, true)) {
                 try { Thread.sleep(150L); } catch (InterruptedException ignored) {}
+            }
+            Thread prevTd = this.lastTeardownThread;
+            if (prevTd != null && prevTd.isAlive()) {
+                try { prevTd.join(500L); } catch (InterruptedException ignored) {}
             }
             try {
                 if (gen != connectGen || !sessionDesired.get() || watchOnlyMulticast) return;
@@ -2147,6 +2156,7 @@ public final class VmSessionService extends Service {
             if (adb != null) adb.close();
         }, "vm-svc-teardown");
         bye.setDaemon(true);
+        this.lastTeardownThread = bye;
         bye.start();
     }
 

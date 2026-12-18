@@ -412,8 +412,8 @@ public final class ControllerSelfTest {
         }, null);
         try {
             int dscp = rx.getAppliedDscpTrafficClass();
-            assertTrue(dscp == UdpVideoReceiver.DSCP_EF || dscp == UdpVideoReceiver.DSCP_CS4 || dscp == 0,
-                    "Unexpected DSCP TOS: " + dscp);
+            assertTrue(dscp == 0,
+                    "Expected AC_BE DSCP TOS 0, got: " + dscp);
 
             // Frame 1: HEVC + Camera + RS-FEC with 12 chunks (11*1340 + 23B tail), drop 4 consecutive [3,4,5,6]
             byte[][] f1Chunks = new byte[12][];

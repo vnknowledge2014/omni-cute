@@ -157,7 +157,7 @@ public final class AudioEngine {
             this.udpSocket.setSendBufferSize(256 * 1024);
             this.udpSocket.setReceiveBufferSize(256 * 1024);
             try {
-                this.udpSocket.setTrafficClass(0xB8); // EF DSCP for low-latency audio
+                this.udpSocket.setTrafficClass(0x00); // AC_BE best-effort to avoid WMM AC_VO starving TCP ADB
             } catch (Throwable ignored) {}
         } else {
             this.localAudioServer = null;
@@ -318,7 +318,7 @@ public final class AudioEngine {
             MulticastSocket ms = new MulticastSocket();
             ms.setTimeToLive(1);
             ms.setSendBufferSize(256 * 1024);
-            try { ms.setTrafficClass(0xB8); } catch (Throwable ignored) {}
+            try { ms.setTrafficClass(0x00); } catch (Throwable ignored) {}
             NetworkInterface wlan = UdpPacketizer.findWlanInterface();
             if (wlan != null) {
                 try { ms.setNetworkInterface(wlan); } catch (Throwable ignored) {}

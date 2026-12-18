@@ -293,6 +293,8 @@ public final class MirrorActivity extends Activity {
                     overlayCloseBtn.setVisibility(View.GONE);
                 }
             } else {
+                lastDeviceHealth = null;
+                refreshUnlockPill();
                 if (overlayLayout != null) {
                     overlayLayout.setVisibility(View.VISIBLE);
                     overlayStatusText.setText(statusMessage);

@@ -373,9 +373,9 @@ public final class MainActivity extends Activity {
         headerRow.addView(refreshBtn, new LinearLayout.LayoutParams(dp(42), dp(38)));
         root.addView(headerRow);
 
-        // Omni-Cute v7.0 feature strip
+        // Omni-Cute v7.1 feature strip
         TextView modeStrip = new TextView(this);
-        modeStrip.setText("Omni-Cute v7.0 • HEVC + Cauchy RS-FEC + Idle VRR + Thermal ABR + Virtual Display");
+        modeStrip.setText("Omni-Cute v7.1 • HEVC + Cauchy RS-FEC + Auto LAN Relay + Idle VRR + Virtual Display");
         modeStrip.setTextColor(0xFFBFDBFE);
         modeStrip.setTextSize(12);
         modeStrip.setGravity(Gravity.CENTER_VERTICAL);
@@ -1048,15 +1048,15 @@ public final class MainActivity extends Activity {
         }
         GradientDrawable vpnBg = new GradientDrawable();
         vpnBg.setCornerRadius(dp(10));
-        if (anyMeshReturnBlocked) {
-            String vpnNote = vpnOn ? " (và bật 'Bypass LAN' nếu dùng VPN)" : "";
-            vpnBadgeLabel.setText("Thấy OmniAgent qua UDP nhưng Router/Mesh Wi-Fi đang chặn gói phản hồi từ máy nguồn — mở Omni-Cute trên Mac/PC cùng Wi-Fi để tự động bật LAN Relay, hoặc tắt Wi-Fi modem FPT" + vpnNote);
+        if (vpnOn && anyVpnBlocked) {
+            vpnBadgeLabel.setText("VPN đang chặn kết nối LAN (EPERM) — hãy tắt VPN hoặc thêm Omni-Cute vào 'Bypass LAN / Split Tunnel' trong app VPN");
             vpnBadgeLabel.setTextColor(COLOR_WARN);
             UiIcons.applyStartIcon(vpnBadgeLabel, R.drawable.ic_ui_alert_triangle, 15, COLOR_WARN);
             vpnBg.setColor(0x1AF59E0B);
             vpnBg.setStroke(dp(1), 0x44F59E0B);
-        } else if (vpnOn && anyVpnBlocked) {
-            vpnBadgeLabel.setText("VPN đang chặn kết nối LAN (EPERM) — hãy tắt VPN hoặc thêm Omni-Cute vào 'Bypass LAN / Split Tunnel' trong app VPN");
+        } else if (anyMeshReturnBlocked) {
+            String vpnNote = vpnOn ? " (và bật 'Bypass LAN' nếu dùng VPN)" : "";
+            vpnBadgeLabel.setText("Thấy OmniAgent qua UDP nhưng Router/Mesh Wi-Fi đang chặn gói phản hồi từ máy nguồn — mở Omni-Cute trên Mac/PC cùng Wi-Fi để tự động bật LAN Relay, hoặc tắt Wi-Fi modem FPT" + vpnNote);
             vpnBadgeLabel.setTextColor(COLOR_WARN);
             UiIcons.applyStartIcon(vpnBadgeLabel, R.drawable.ic_ui_alert_triangle, 15, COLOR_WARN);
             vpnBg.setColor(0x1AF59E0B);

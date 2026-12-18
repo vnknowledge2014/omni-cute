@@ -25,17 +25,15 @@ pub const FLAG_CAMERA_STREAM: u8 = 0x80;
 const FRAME_FLAGS_MASK: u8 =
     FLAG_CONFIG | FLAG_KEYFRAME | FLAG_CODEC_HEVC | FLAG_CODEC_AV1 | FLAG_RS_FEC | FLAG_CAMERA_STREAM;
 
+pub const DSCP_BEST_EFFORT_TOS: u32 = 0x00;
 pub const DSCP_EF_TOS: u32 = 0xB8;
 pub const DSCP_CS4_TOS: u32 = 0x80;
 
 pub(crate) fn apply_udp_dscp_tos(sock: &socket2::Socket) -> u32 {
-    if sock.set_tos(DSCP_EF_TOS).is_ok() {
-        DSCP_EF_TOS
-    } else if sock.set_tos(DSCP_CS4_TOS).is_ok() {
-        DSCP_CS4_TOS
-    } else {
-        0
-    }
+    // Keep bulk UDP video in WMM AC_BE (0x00) instead of AC_VO (0xB8 EF) so high-rate
+    // bursts never starve AC_BE TCP :5555 ADB control or reconnect handshakes on shared Wi-Fi.
+    let _ = sock.set_tos(DSCP_BEST_EFFORT_TOS);
+    DSCP_BEST_EFFORT_TOS
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1881,13 +1879,13 @@ mod tests {
         assert_eq!(last_t.fec_recovered, 3);
         assert_eq!(last_t.active_codec, VideoCodec::Av1);
 
-        // Verify DSCP IP_TOS on bound UDP video socket (0xB8 or fallback 0x80)
+        // Verify bulk UDP video socket uses AC_BE (0x00), never WMM AC_VO (0xB8)
         let bound_rx = UdpVideoReceiver::bind(l.clone()).unwrap();
         let tos = socket2::SockRef::from(bound_rx.socket.as_ref().unwrap())
             .tos()
             .unwrap();
-        assert!(
-            tos == DSCP_EF_TOS || tos == DSCP_CS4_TOS,
+        assert_eq!(
+            tos, DSCP_BEST_EFFORT_TOS,
             "unexpected UDP video IP_TOS: 0x{tos:02x}"
         );
 

@@ -177,6 +177,9 @@ public final class ServerV7SelfTest {
             pkt.setFecProfile(AeronRateController.FEC_NORMAL);
             pkt.setRsFecEnabled(true);
 
+            // 0. Verify bulk UDP socket uses AC_BE (0x00), never WMM AC_VO (0xB8)
+            assertTrue(tx.getTrafficClass() == 0, "Expected bulk UDP trafficClass 0 (AC_BE), got " + tx.getTrafficClass());
+
             // 1. Send 10 * 1340 + 37 = 13437 bytes (dataCount=11, short tail=37) with HEVC + CAMERA flags
             int totalLen = 10 * UdpPacketizer.MAX_CHUNK_SIZE + 37;
             byte[] frame = new byte[totalLen];

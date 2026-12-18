@@ -824,6 +824,11 @@ public final class AdbTcpClient implements Closeable {
             s.onRemoteClosed();
         }
         streams.clear();
+        // Send immediate TCP RST rather than TIME_WAIT/FIN_WAIT so single-client adbd :5555
+        // releases the previous session slot immediately when reconnecting.
+        try {
+            socket.setSoLinger(true, 0);
+        } catch (Throwable ignored) {}
         try {
             socket.close();
         } catch (IOException ignored) {}
