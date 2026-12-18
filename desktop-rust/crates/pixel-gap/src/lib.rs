@@ -7,6 +7,7 @@ pub mod connector;
 pub mod llm;
 pub mod policy;
 pub mod runtime;
+pub mod s1_bridge;
 
 pub use a2a_agent::{A2aPromptResult, A2aStepReport, OmniCuteA2aAgent};
 pub use bridge::{
@@ -27,4 +28,8 @@ pub use policy::{
 pub use runtime::{
     GapAgentConfig, GapAgentRuntime, GapAgentStatus, GapRouterConfig, RuntimeError,
     validate_gap_config,
+};
+pub use s1_bridge::{
+    OllamaS1Bridge, S1_PROVIDER_PRESETS, S1HealthCheck, S1ProviderPreset,
+    canonical_s1_provider_id, resolve_s1_api_key, test_s1_connection, test_s1_connection_blocking,
 };

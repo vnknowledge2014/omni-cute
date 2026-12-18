@@ -62,6 +62,7 @@ pub fn try_run_cli(args: &[String]) -> Option<i32> {
         "drop" => Some(cmd_drop(&args[2..])),
         "clip" => Some(cmd_clip(&args[2..])),
         "live-probe" => Some(cmd_live_probe(&args[2..])),
+        "relay" => Some(cmd_relay(&args[2..])),
         "agent" => Some(cmd_agent(&args[2..])),
         "--help" | "-h" | "help" => {
             print_help();
@@ -86,7 +87,8 @@ fn print_help() {
          \tpixel-mirror shell <ip[:port]> <cmd...>  Run remote ADB shell command\n\
          \tpixel-mirror drop <peer-ip[:port]> <file> Send file via Continuity (OmniDrop)\n\
          \tpixel-mirror clip <peer-ip[:port]> <text> Send clipboard via Continuity\n\
-         \tpixel-mirror agent <serve|prompt|status|audit|help> [opts] Drive GraphProtocol GAP v1.4.1 AI Agent\n\
+         \tpixel-mirror relay <serve|list> [opts]   Run or inspect ORLY v2 Outbound Reverse Relay server\n\
+         \tpixel-mirror agent <serve|prompt|status|test-llm|test-s1|audit|help> [opts] Drive GraphProtocol GAP v1.4.1 AI Agent\n\
          \tpixel-mirror live-probe <ip[:port]|--usb [serial]> [--gpu auto|discrete|integrated|cpu] [--audio-mode 0|1|2]"
     );
 }
@@ -1526,6 +1528,86 @@ fn cmd_live_probe(args: &[String]) -> i32 {
     0
 }
 
+fn cmd_relay(args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
+    let mut bind_spec = format!("0.0.0.0:{}", pixel_core::CLOUD_RELAY_DEFAULT_PORT);
+    let mut relay_spec = format!("127.0.0.1:{}", pixel_core::LAN_RELAY_DEFAULT_PORT);
+    let mut token = std::env::var("OMNI_CUTE_RELAY_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bind" if i + 1 < args.len() => {
+                bind_spec = args[i + 1].clone();
+                i += 2;
+            }
+            "--relay" if i + 1 < args.len() => {
+                relay_spec = args[i + 1].clone();
+                i += 2;
+            }
+            "--token" if i + 1 < args.len() => {
+                let t = args[i + 1].trim().to_string();
+                token = if t.is_empty() { None } else { Some(t) };
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    match sub {
+        "serve" => {
+            let srv = match LanRelayServer::start_public(&bind_spec, token.as_deref()) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("FAIL starting ORLY v2 public relay on `{bind_spec}`: {e}");
+                    return 1;
+                }
+            };
+            println!(
+                "Omni-Cute ORLY v2 Reverse Relay listening on {} (port={}, auth={}). Press Ctrl+C to stop.",
+                bind_spec,
+                srv.bound_port(),
+                if token.is_some() { "token-sha256" } else { "open" }
+            );
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
+        "list" => {
+            let (host, port) = split_host_port(&relay_spec, pixel_core::LAN_RELAY_DEFAULT_PORT);
+            match pixel_core::list_relay_agents(
+                &host,
+                port,
+                token.as_deref(),
+                Duration::from_secs(3),
+            ) {
+                Ok(agents) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&agents).unwrap_or_else(|_| "[]".to_string())
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("FAIL listing ORLY v2 agents from {host}:{port}: {e}");
+                    1
+                }
+            }
+        }
+        _ => {
+            println!(
+                "Usage: pixel-mirror relay <serve|list> [options]\n\
+                 \tserve [--bind 0.0.0.0:{}] [--token <secret>]\n\
+                 \tlist  --relay <host:port> [--token <secret>]",
+                pixel_core::CLOUD_RELAY_DEFAULT_PORT
+            );
+            if matches!(sub, "help" | "--help" | "-h") { 0 } else { 1 }
+        }
+    }
+}
+
 fn cmd_agent(args: &[String]) -> i32 {
     #[cfg(not(feature = "gap-agent"))]
     {
@@ -1629,6 +1711,50 @@ fn cmd_agent(args: &[String]) -> i32 {
             }
         };
 
+        let make_router_cfg = |p_str: &str, ep_str: &str, mdl_str: &str, env_str: &str| -> Option<GapRouterConfig> {
+            let canon = pixel_gap::canonical_s1_provider_id(p_str);
+            if canon == "disabled" {
+                return None;
+            }
+            let preset = pixel_gap::S1ProviderPreset::for_id(canon);
+            let non_empty = |v: &str| {
+                let t = v.trim();
+                if t.is_empty() { None } else { Some(t.to_string()) }
+            };
+            let ep = if preset.needs_endpoint {
+                non_empty(ep_str).or_else(|| {
+                    if preset.default_endpoint.is_empty() {
+                        None
+                    } else {
+                        Some(preset.default_endpoint.to_string())
+                    }
+                })
+            } else {
+                None
+            };
+            let mdl = non_empty(mdl_str).filter(|m| {
+                canon != "laya_candle"
+                    || (!m.eq_ignore_ascii_case("f16") && !m.eq_ignore_ascii_case("f32"))
+            });
+            let kenv = if !preset.needs_endpoint || canon == "ollama_local" {
+                None
+            } else {
+                non_empty(env_str)
+            };
+            Some(GapRouterConfig {
+                provider: canon.to_string(),
+                endpoint: ep,
+                model: mdl,
+                api_key_env: kenv,
+                timeout_ms: if matches!(canon, "ollama_local" | "ollama_cloud") {
+                    4_000
+                } else {
+                    400
+                },
+                ..GapRouterConfig::default()
+            })
+        };
+
         let make_llm_cfg = |p_str: &str, ep_str: &str, mdl_str: &str, env_str: &str| -> Option<GapLlmConfig> {
             let prov_trimmed = p_str.trim();
             if prov_trimmed.is_empty() || prov_trimmed.eq_ignore_ascii_case("disabled") {
@@ -1698,11 +1824,12 @@ fn cmd_agent(args: &[String]) -> i32 {
         match sub {
             "help" | "--help" | "-h" => {
                 println!(
-                    "Usage: pixel-mirror agent <serve|prompt|status|test-llm|audit> [options]\n\
-                     \tserve    [--http 127.0.0.1:5577] [--socket {}] [--profile strict|standard|allow-secure] [--pqc-lan] [--s1-provider disabled|laya_candle|laya_serve|jev_lts|gemini_decisions] [--s1-endpoint <url>] [--s1-model <name>] [--s1-key-env <VAR>] [--llm-provider disabled|ollama_local|ollama_cloud|litellm|openrouter|9router|openai|anthropic|gemini] [--llm-endpoint <url>] [--llm-model <name>] [--llm-key-env <VAR>]\n\
+                    "Usage: pixel-mirror agent <serve|prompt|status|test-llm|test-s1|audit> [options]\n\
+                     \tserve    [--http 127.0.0.1:5577] [--socket {}] [--profile strict|standard|allow-secure] [--pqc-lan] [--s1-provider disabled|laya_candle|ollama_local|ollama_cloud|laya_serve|jev_lts|gemini_decisions] [--s1-endpoint <url>] [--s1-model <name>] [--s1-key-env <VAR>] [--llm-provider disabled|ollama_local|ollama_cloud|litellm|openrouter|9router|openai|anthropic|gemini] [--llm-endpoint <url>] [--llm-model <name>] [--llm-key-env <VAR>]\n\
                      \tprompt   \"<text>\" [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
                      \tstatus   [--http 127.0.0.1:5577]\n\
                      \ttest-llm [--llm-provider <id>] [--llm-endpoint <url>] [--llm-model <name>] [--llm-key-env <VAR>]\n\
+                     \ttest-s1  [--s1-provider <id>] [--s1-endpoint <url>] [--s1-model <name>] [--s1-key-env <VAR>]\n\
                      \taudit    [--profile strict|standard|allow-secure]",
                     default_gap_ipc_path()
                 );
@@ -1721,7 +1848,6 @@ fn cmd_agent(args: &[String]) -> i32 {
                 prefs.gap_llm_model = llm_model.clone();
                 prefs.gap_llm_api_key_env = llm_key_env.clone();
                 if !secrets.s1_api_key.trim().is_empty()
-                    && s1_key_env.trim().is_empty()
                     && std::env::var("OMNI_CUTE_S1_API_KEY")
                         .ok()
                         .is_none_or(|v| v.trim().is_empty())
@@ -1740,24 +1866,7 @@ fn cmd_agent(args: &[String]) -> i32 {
                     Some(s) => Some(PathBuf::from(s.trim())),
                     None => Some(PathBuf::from(resolve_effective_gap_ipc_path(&prefs.gap_ipc_path))),
                 };
-                let s1_prov_trimmed = s1_provider.trim();
-                let router = if !s1_prov_trimmed.is_empty()
-                    && !s1_prov_trimmed.eq_ignore_ascii_case("disabled")
-                {
-                    let non_empty = |v: &str| {
-                        let t = v.trim();
-                        if t.is_empty() { None } else { Some(t.to_string()) }
-                    };
-                    Some(GapRouterConfig {
-                        provider: s1_prov_trimmed.to_string(),
-                        endpoint: non_empty(&s1_endpoint),
-                        model: non_empty(&s1_model),
-                        api_key_env: non_empty(&s1_key_env),
-                        ..GapRouterConfig::default()
-                    })
-                } else {
-                    None
-                };
+                let router = make_router_cfg(&s1_provider, &s1_endpoint, &s1_model, &s1_key_env);
                 let llm = make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env);
                 let cfg = GapAgentConfig {
                     http_addr,
@@ -1844,6 +1953,31 @@ fn cmd_agent(args: &[String]) -> i32 {
                 };
                 rt.shutdown();
                 code
+            }
+            "test-s1" => {
+                if !secrets.s1_api_key.trim().is_empty()
+                    && std::env::var("OMNI_CUTE_S1_API_KEY")
+                        .ok()
+                        .is_none_or(|v| v.trim().is_empty())
+                {
+                    std::env::set_var("OMNI_CUTE_S1_API_KEY", secrets.s1_api_key.trim());
+                }
+                let router_cfg =
+                    make_router_cfg(&s1_provider, &s1_endpoint, &s1_model, &s1_key_env)
+                        .unwrap_or_default();
+                match pixel_gap::test_s1_connection_blocking(&router_cfg) {
+                    Ok(chk) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&chk).unwrap_or_else(|_| chk.message)
+                        );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("S1 test failed: {e}");
+                        1
+                    }
+                }
             }
             "prompt" => {
                 if prompt_text.is_empty() {
@@ -1952,7 +2086,7 @@ fn cmd_agent(args: &[String]) -> i32 {
             }
             other => {
                 eprintln!(
-                    "Unknown agent subcommand `{other}`. Expected: serve | prompt | status | test-llm | audit | help (default --socket {})",
+                    "Unknown agent subcommand `{other}`. Expected: serve | prompt | status | test-llm | test-s1 | audit | help (default --socket {})",
                     default_gap_ipc_path()
                 );
                 1

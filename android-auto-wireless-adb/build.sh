@@ -40,6 +40,7 @@ if [ -d test ] && ls test/*.java >/dev/null 2>&1; then
     -classpath "$ANDROID_JAR" \
     -d build/test \
     src/local/mike/autowirelessadb/PxdrProtocol.java \
+    src/local/mike/autowirelessadb/OrlyV2Protocol.java \
     test/*.java
   java -cp build/test AgentProtocolTest
 fi

@@ -1088,3 +1088,115 @@ async fn f_dual_brain_llm_providers_cedar_guard_and_agent_config_gql() {
     gem_rt.shutdown();
     let _ = gem_stop.send(());
 }
+
+#[tokio::test]
+async fn g_s1_laya_candle_no_env_crash_and_ollama_s1_bridge() {
+    // 1. LayaCandle with stale unset api_key_env ("LAYA_API_KEY") and model ("f16") must boot cleanly!
+    let mut candle_cfg = ephemeral_http_config(GapSafetyProfile::Standard);
+    candle_cfg.router = Some(GapRouterConfig {
+        provider: "laya_candle".to_owned(),
+        endpoint: Some("https://stale-should-be-ignored".to_owned()),
+        model: Some("f16".to_owned()),
+        api_key_env: Some("UNSET_LAYA_API_KEY_TEST_VAR".to_owned()),
+        ..GapRouterConfig::default()
+    });
+    let candle_rt = GapAgentRuntime::spawn(candle_cfg, SharedDeviceBridge::demo())
+        .expect("laya_candle with stale api_key_env must not crash");
+    let st = candle_rt.status();
+    assert!(st.using_s1, "expected using_s1=true for laya_candle");
+    let chk = candle_rt.test_s1().expect("test_s1 for laya_candle");
+    assert!(chk.ok, "expected ok=true, got {chk:?}");
+    candle_rt.shutdown();
+
+    // 2. laya_serve with unset api_key_env must also boot cleanly without failing resolve_secret
+    let mut serve_cfg = ephemeral_http_config(GapSafetyProfile::Standard);
+    serve_cfg.router = Some(GapRouterConfig {
+        provider: "laya_serve".to_owned(),
+        endpoint: Some("http://127.0.0.1:18080".to_owned()),
+        model: Some("vega".to_owned()),
+        api_key_env: Some("UNSET_LAYA_API_KEY_TEST_VAR".to_owned()),
+        ..GapRouterConfig::default()
+    });
+    let serve_rt = GapAgentRuntime::spawn(serve_cfg, SharedDeviceBridge::demo())
+        .expect("laya_serve with unset api_key_env must omit dead secret ref");
+    serve_rt.shutdown();
+
+    // 3. Ollama Laya (Local) S1 bridge against loopback mock /api/chat server
+    let s1_ollama_reply = json!({
+        "message": {
+            "content": "{\"logits\":[3.2,-1.5],\"choice\":0}"
+        }
+    });
+    let (ol_base, ol_stop) = spawn_mock_llm_server("/api/chat", None, s1_ollama_reply).await;
+    let mut ol_s1_cfg = ephemeral_http_config(GapSafetyProfile::Standard);
+    ol_s1_cfg.router = Some(GapRouterConfig {
+        provider: "ollama_local".to_owned(),
+        endpoint: Some(ol_base),
+        model: Some("laya".to_owned()),
+        timeout_ms: 4_000,
+        ..GapRouterConfig::default()
+    });
+    let ol_rt = GapAgentRuntime::spawn(ol_s1_cfg, SharedDeviceBridge::demo())
+        .expect("spawn ollama_local S1 bridge");
+    let ol_status = ol_rt.status();
+    assert!(ol_status.using_s1, "expected using_s1=true, got {ol_status:?}");
+    assert_eq!(ol_status.router_id, "s1:ollama_local:laya");
+
+    let base_http = ol_status.http_endpoint.clone().expect("http endpoint");
+    let client = loopback_http_client(&base_http);
+
+    // GraphQL agentConfig reports s1Provider = ollama_local & usingS1 = true
+    let gql_url = format!("{base_http}/graphql");
+    let cfg_req = HttpRequest::post(
+        gql_url.clone(),
+        serde_json::to_vec(&json!({
+            "query": "{ agentConfig { s1Provider s1RouterId usingS1 } }"
+        }))
+        .unwrap(),
+    )
+    .with_header_str("content-type", "application/json")
+    .unwrap();
+    let cfg_resp = client.send(cfg_req).await.expect("POST /graphql agentConfig");
+    assert_eq!(cfg_resp.status.as_u16(), 200);
+    let cfg_json: Value = serde_json::from_slice(&cfg_resp.body).unwrap();
+    assert_eq!(cfg_json["data"]["agentConfig"]["s1Provider"], "ollama_local");
+    assert_eq!(cfg_json["data"]["agentConfig"]["usingS1"], true);
+
+    // POST /a2a with metadata.action == "testS1"
+    let probe_rpc = json!({
+        "jsonrpc": "2.0",
+        "id": 91,
+        "method": "SendMessage",
+        "params": {
+            "message": {
+                "messageId": "m-s1-probe",
+                "role": "ROLE_USER",
+                "parts": [{ "text": "test s1" }],
+                "metadata": { "action": "testS1" }
+            }
+        }
+    });
+    let probe_req = HttpRequest::post(
+        format!("{base_http}/a2a"),
+        serde_json::to_vec(&probe_rpc).unwrap(),
+    )
+    .with_header_str("content-type", "application/json")
+    .unwrap()
+    .with_header_str("a2a-version", "1.0")
+    .unwrap();
+    let probe_resp = client.send(probe_req).await.expect("POST /a2a testS1");
+    assert_eq!(probe_resp.status.as_u16(), 200);
+    let probe_json: Value = serde_json::from_slice(&probe_resp.body).unwrap();
+    assert_eq!(
+        probe_json["result"]["task"]["status"]["state"],
+        "TASK_STATE_COMPLETED",
+        "unexpected testS1 probe result: {probe_json}"
+    );
+    let probe_data = &probe_json["result"]["task"]["artifacts"][0]["parts"][1]["data"];
+    assert_eq!(probe_data["ok"], true);
+    assert_eq!(probe_data["provider"], "ollama_local");
+    assert_eq!(probe_data["chosenOption"], "video");
+
+    ol_rt.shutdown();
+    let _ = ol_stop.send(());
+}

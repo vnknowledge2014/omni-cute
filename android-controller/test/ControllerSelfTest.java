@@ -8,6 +8,7 @@ import local.mike.pixel3controller.core.CoordinateMapper;
 import local.mike.pixel3controller.core.LanRelayClient;
 import local.mike.pixel3controller.core.NetworkSocketBinder;
 import local.mike.pixel3controller.core.ReedSolomonGf256;
+import local.mike.pixel3controller.core.StreamVideoReader;
 import local.mike.pixel3controller.core.UdpVideoReceiver;
 import local.mike.pixel3controller.core.VideoBitstreamParser;
 import local.mike.pixel3controller.core.VideoReassemblySlot;
@@ -28,6 +29,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.MessageDigest;
 import java.security.interfaces.RSAPublicKey;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -56,7 +58,10 @@ public final class ControllerSelfTest {
         testNetworkBinderAndReconnectResilience();
         testContinuityPeerLoopback();
         testLanRelayClientAndAdbViaRelay();
-        System.out.println("OK: Omni-Cute v7.1 Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Ctrl v7.0 opcodes 34..39 & UDPT w1+ORLY Relay, Cauchy GF(2^8) RS-FEC 1..4 burst+tail & >250 XOR fallback, HEVC/H.264 parser, DSCP 0xB8/0x80, Aeron IDR-NAK+StatusReport+Multicast, AudioStreamClient+IMA-ADPCM+Jitter, ContinuityPeer PXDR v2 + relayPort, LanRelayClient ORLY v1, LMAX ControlEventRing, Sequence-Gap Gate, CoordinateMapper+4Rot)");
+        testStreamVideoReaderLocal0();
+        testAudioStreamClientAdbStream();
+        testLanRelayClientOrlyV2AndHandshake();
+        System.out.println("OK: Omni-Cute v7.2 Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Ctrl v7.2 opcodes & ORLY v1/v2+P2P Handshake, StreamVideoReader local 0, AudioStreamClient UDP+AdbStream+IMA-ADPCM+Jitter, Cauchy GF(2^8) RS-FEC, HEVC/H.264/AV1 parser, Aeron IDR-NAK+Multicast, ContinuityPeer PXDR v2, LMAX ControlEventRing, CoordinateMapper)");
     }
 
     private static void assertTrue(boolean cond, String msg) {
@@ -2340,6 +2345,357 @@ public final class ControllerSelfTest {
                 Thread.sleep(20L);
             }
             assertTrue(udpBridgeClosedCheck.get() == 1, "Closing UdpBridgeSession did not close control socket");
+        }
+    }
+
+    private static void testStreamVideoReaderLocal0() throws Exception {
+        File tmpDir = Files.createTempDirectory("stream-vid-test").toFile();
+        AdbCrypto crypto = AdbCrypto.loadOrCreate(tmpDir);
+
+        final byte[] h264Cfg = new byte[]{0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1F, 0, 0, 0, 1, 0x68, (byte) 0xEE};
+        final byte[] hevcKey = new byte[]{0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x26, 0x01, (byte) 0xAF, 0x11, 0x22};
+
+        try (ServerSocket adbSrv = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            Thread srvThread = new Thread(() -> {
+                try (Socket s = adbSrv.accept()) {
+                    InputStream in = s.getInputStream();
+                    OutputStream out = s.getOutputStream();
+                    readAdbPkt(in); // A_CNXN
+                    writeAdbPkt(out, AdbTcpClient.A_AUTH, AdbTcpClient.AUTH_TOKEN, 0, new byte[20]);
+                    readAdbPktWithData(in); // AUTH_SIGNATURE
+                    writeAdbPkt(out, AdbTcpClient.A_CNXN, AdbTcpClient.CONNECT_VERSION, 65536,
+                            "device::ro.product.model=Test;\0".getBytes(StandardCharsets.UTF_8));
+                    byte[][] openPkt = readAdbPktWithData(in);
+                    int lid = readIntLE(openPkt[0], 4);
+                    writeAdbPkt(out, AdbTcpClient.A_OKAY, 777, lid, null);
+
+                    ByteArrayOutputStream vidStreamBytes = new ByteArrayOutputStream();
+                    byte[] h1 = new byte[18];
+                    putIntBE(h1, 0, StreamVideoReader.VIDEO_STREAM_MAGIC);
+                    putIntBE(h1, 4, 1);
+                    h1[8] = (byte) UdpVideoReceiver.FLAG_CONFIG;
+                    h1[9] = 0;
+                    h1[10] = (byte) (1080 >>> 8); h1[11] = (byte) (1080 & 0xFF);
+                    h1[12] = (byte) (2160 >>> 8); h1[13] = (byte) (2160 & 0xFF);
+                    putIntBE(h1, 14, h264Cfg.length);
+                    vidStreamBytes.write(h1);
+                    vidStreamBytes.write(h264Cfg);
+
+                    byte[] h2 = new byte[18];
+                    putIntBE(h2, 0, StreamVideoReader.VIDEO_STREAM_MAGIC);
+                    putIntBE(h2, 4, 2);
+                    h2[8] = (byte) (UdpVideoReceiver.FLAG_KEYFRAME | UdpVideoReceiver.FLAG_CODEC_HEVC | UdpVideoReceiver.FLAG_CAMERA_STREAM);
+                    h2[9] = 1;
+                    h2[10] = (byte) (1440 >>> 8); h2[11] = (byte) (1440 & 0xFF);
+                    h2[12] = (byte) (2960 >>> 8); h2[13] = (byte) (2960 & 0xFF);
+                    putIntBE(h2, 14, hevcKey.length);
+                    vidStreamBytes.write(h2);
+                    vidStreamBytes.write(hevcKey);
+
+                    writeAdbPkt(out, AdbTcpClient.A_WRTE, 777, lid, vidStreamBytes.toByteArray());
+                    writeAdbPkt(out, AdbTcpClient.A_CLSE, 777, lid, null);
+                } catch (Throwable ignored) {}
+            }, "mock-adb-vid-srv");
+            srvThread.setDaemon(true);
+            srvThread.start();
+
+            CountDownLatch gotTwo = new CountDownLatch(2);
+            List<byte[]> frames = new ArrayList<>();
+            List<Integer> codecs = new ArrayList<>();
+            List<Boolean> keys = new ArrayList<>();
+            List<Boolean> cams = new ArrayList<>();
+            List<int[]> dims = new ArrayList<>();
+
+            try (AdbTcpClient adb = AdbTcpClient.connect("127.0.0.1", adbSrv.getLocalPort(), crypto, 3000, null)) {
+                AdbTcpClient.AdbStream vidStream = adb.openRawLocalAbstractWithRetry("udpmirror_test_vid", 3000L);
+                StreamVideoReader reader = new StreamVideoReader(vidStream, new UdpVideoReceiver.Listener() {
+                    @Override
+                    public void onAnnexBFrame(byte[] data, int length, int vidW, int vidH, boolean isConfig, boolean isKey) {}
+
+                    @Override
+                    public void onVideoFrame(byte[] data, int length, int vidW, int vidH, boolean isConfig, boolean isKey, int codecId, boolean isCameraStream) {
+                        frames.add(Arrays.copyOf(data, length));
+                        codecs.add(codecId);
+                        keys.add(isKey);
+                        cams.add(isCameraStream);
+                        dims.add(new int[]{vidW, vidH});
+                        gotTwo.countDown();
+                    }
+
+                    @Override
+                    public void onRequestIDR() {}
+
+                    @Override
+                    public void onTelemetry(UdpVideoReceiver.Telemetry telemetry) {}
+                });
+                reader.start();
+                assertTrue(gotTwo.await(3, TimeUnit.SECONDS), "Timed out reading StreamVideoReader local 0 frames");
+                reader.stop();
+            }
+
+            assertTrue(Arrays.equals(h264Cfg, frames.get(0)), "StreamVideoReader frame 0 payload mismatch");
+            assertTrue(codecs.get(0) == UdpVideoReceiver.CODEC_H264 && !keys.get(0), "Frame 0 codec/key mismatch");
+            assertTrue(Arrays.equals(hevcKey, frames.get(1)), "StreamVideoReader frame 1 payload mismatch");
+            assertTrue(codecs.get(1) == UdpVideoReceiver.CODEC_HEVC && keys.get(1) && cams.get(1), "Frame 1 HEVC/key/cam mismatch");
+            assertTrue(dims.get(1)[0] == 1440 && dims.get(1)[1] == 2960, "Frame 1 dimension mismatch");
+        }
+    }
+
+    private static void testAudioStreamClientAdbStream() throws Exception {
+        File tmpDir = Files.createTempDirectory("stream-aud-test").toFile();
+        AdbCrypto crypto = AdbCrypto.loadOrCreate(tmpDir);
+        final CountDownLatch gotAudu = new CountDownLatch(1);
+        final AtomicReference<byte[]> receivedAudu = new AtomicReference<>();
+
+        short[] srcPcm = new short[160];
+        for (int i = 0; i < srcPcm.length; i++) srcPcm[i] = (short) ((i % 20 - 10) * 800);
+        byte[] adpcmOut = new byte[AudioStreamClient.HEADER_SIZE + 512];
+        int encLen = AudioStreamClient.ImaAdpcmDecoder.encodeBlock(srcPcm, 160, 1, adpcmOut, AudioStreamClient.HEADER_SIZE);
+        AudioStreamClient.writeHeader(
+                adpcmOut, 0, AudioStreamClient.MAGIC_AUDS, 1, 10,
+                AudioStreamClient.CODEC_IMA_ADPCM, 1, 160, encLen, AudioStreamClient.STREAM_MEDIA, 0);
+        final byte[] audsFrame = Arrays.copyOf(adpcmOut, AudioStreamClient.HEADER_SIZE + encLen);
+
+        try (ServerSocket adbSrv = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            Thread srvThread = new Thread(() -> {
+                try (Socket s = adbSrv.accept()) {
+                    InputStream in = s.getInputStream();
+                    OutputStream out = s.getOutputStream();
+                    readAdbPkt(in);
+                    writeAdbPkt(out, AdbTcpClient.A_AUTH, AdbTcpClient.AUTH_TOKEN, 0, new byte[20]);
+                    readAdbPktWithData(in);
+                    writeAdbPkt(out, AdbTcpClient.A_CNXN, AdbTcpClient.CONNECT_VERSION, 65536, "device::test\0".getBytes(StandardCharsets.UTF_8));
+                    byte[][] openPkt = readAdbPktWithData(in);
+                    int lid = readIntLE(openPkt[0], 4);
+                    writeAdbPkt(out, AdbTcpClient.A_OKAY, 888, lid, null);
+                    for (int seq = 1; seq <= 3; seq++) {
+                        byte[] pktSeq = Arrays.copyOf(audsFrame, audsFrame.length);
+                        AudioStreamClient.writeHeader(
+                                pktSeq, 0, AudioStreamClient.MAGIC_AUDS, seq, seq * 10,
+                                AudioStreamClient.CODEC_IMA_ADPCM, 1, 160, encLen, AudioStreamClient.STREAM_MEDIA, 0);
+                        writeAdbPkt(out, AdbTcpClient.A_WRTE, 888, lid, pktSeq);
+                    }
+
+                    while (true) {
+                        byte[][] pkt = readAdbPktWithData(in);
+                        int cmd = readIntLE(pkt[0], 0);
+                        if (cmd == AdbTcpClient.A_WRTE && pkt[1].length >= AudioStreamClient.HEADER_SIZE) {
+                            receivedAudu.set(pkt[1]);
+                            gotAudu.countDown();
+                            writeAdbPkt(out, AdbTcpClient.A_OKAY, 888, lid, null);
+                            break;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }, "mock-adb-aud-srv");
+            srvThread.setDaemon(true);
+            srvThread.start();
+
+            CountDownLatch playedAudio = new CountDownLatch(1);
+            try (AdbTcpClient adb = AdbTcpClient.connect("127.0.0.1", adbSrv.getLocalPort(), crypto, 3000, null)) {
+                AdbTcpClient.AdbStream audStream = adb.openRawLocalAbstractWithRetry("udpmirror_test_aud", 3000L);
+                AudioStreamClient ac = AudioStreamClient.forAdbStream(audStream, new AudioStreamClient.AudioOutputSink() {
+                    @Override
+                    public void onFormatChanged(int sampleRateHz, int channels, int streamKind) {}
+
+                    @Override
+                    public void writePcm16(short[] pcm, int sampleCount, int sampleRateHz, int channels, int streamKind) {
+                        if (sampleCount > 0 && sampleRateHz == 16000) playedAudio.countDown();
+                    }
+
+                    @Override
+                    public void onIdle() {}
+
+                    @Override
+                    public void close() {}
+                });
+                ac.start();
+                assertTrue(playedAudio.await(3, TimeUnit.SECONDS), "AudioStreamClient.forAdbStream did not decode AUDS");
+                assertTrue(ac.sendUplinkPcm16(srcPcm, 160, 1, 16000, true), "sendUplinkPcm16 over AdbStream failed");
+                assertTrue(gotAudu.await(3, TimeUnit.SECONDS), "Did not receive AUDU uplink frame on mock ADB server");
+                byte[] audu = receivedAudu.get();
+                AudioStreamClient.AudioHeader h = AudioStreamClient.parseHeader(audu, 0, audu.length);
+                assertTrue(h != null && h.magic == AudioStreamClient.MAGIC_AUDU && h.payloadLen > 0, "AUDU header mismatch");
+                ac.stop();
+            }
+        }
+    }
+
+    private static void testLanRelayClientOrlyV2AndHandshake() throws Exception {
+        byte[] z = LanRelayClient.sha256TokenHash("  ");
+        assertTrue(z.length == 32 && Arrays.equals(new byte[32], z), "Blank ORLY v2 tokenHash must be 32 zero bytes");
+        byte[] h = LanRelayClient.sha256TokenHash("top-secret-42");
+        byte[] expH = MessageDigest.getInstance("SHA-256").digest("orly-v2-auth:top-secret-42".getBytes(StandardCharsets.UTF_8));
+        assertTrue(Arrays.equals(expH, h), "ORLY v2 SHA-256 mismatch");
+
+        String[] hp1 = LanRelayClient.parseHostPort("relay.omni.test:7788", 5579);
+        assertTrue("relay.omni.test".equals(hp1[0]) && "7788".equals(hp1[1]), "parseHostPort host:port mismatch");
+        String[] hp2 = LanRelayClient.parseHostPort("relay.omni.test", 5579);
+        assertTrue("relay.omni.test".equals(hp2[0]) && "5579".equals(hp2[1]), "parseHostPort bare host mismatch");
+
+        File tmpDir = Files.createTempDirectory("orly-v2-test").toFile();
+        AdbCrypto crypto = AdbCrypto.loadOrCreate(tmpDir);
+
+        try (ServerSocket adbSrv = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+             ServerSocket relaySrv = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
+            final int adbPort = adbSrv.getLocalPort();
+            final int relayPort = relaySrv.getLocalPort();
+
+            Thread adbThread = new Thread(() -> {
+                try {
+                    while (!adbSrv.isClosed()) {
+                        Socket s = adbSrv.accept();
+                        Thread c = new Thread(() -> {
+                            try (Socket cs = s) {
+                                InputStream in = cs.getInputStream();
+                                OutputStream out = cs.getOutputStream();
+                                readAdbPkt(in);
+                                writeAdbPkt(out, AdbTcpClient.A_AUTH, AdbTcpClient.AUTH_TOKEN, 0, new byte[20]);
+                                readAdbPktWithData(in);
+                                writeAdbPkt(out, AdbTcpClient.A_CNXN, AdbTcpClient.CONNECT_VERSION, 65536,
+                                        "device::ro.product.model=Pixel_3_XL;\0".getBytes(StandardCharsets.UTF_8));
+                                byte[][] openPkt = readAdbPktWithData(in);
+                                int lid = readIntLE(openPkt[0], 4);
+                                writeAdbPkt(out, AdbTcpClient.A_OKAY, 901, lid, null);
+                                writeAdbPkt(out, AdbTcpClient.A_WRTE, 901, lid, "ORLY_V2_ADB_OK\n".getBytes(StandardCharsets.UTF_8));
+                                writeAdbPkt(out, AdbTcpClient.A_CLSE, 901, lid, null);
+                            } catch (Throwable ignored) {}
+                        });
+                        c.setDaemon(true);
+                        c.start();
+                    }
+                } catch (Throwable ignored) {}
+            }, "mock-adb-v2");
+            adbThread.setDaemon(true);
+            adbThread.start();
+
+            Thread relayThread = new Thread(() -> {
+                try {
+                    while (!relaySrv.isClosed()) {
+                        Socket cs = relaySrv.accept();
+                        Thread hThread = new Thread(() -> {
+                            try (Socket clientSock = cs) {
+                                java.io.DataInputStream dis = new java.io.DataInputStream(clientSock.getInputStream());
+                                OutputStream cos = clientSock.getOutputStream();
+                                int magic = dis.readInt();
+                                int ver = dis.readUnsignedByte();
+                                int cmd = dis.readUnsignedByte();
+                                if (magic != 0x4F524C59) return;
+                                if (ver == 1 && cmd == 2) {
+                                    int ipLen = dis.readUnsignedByte();
+                                    byte[] ipb = new byte[ipLen];
+                                    dis.readFully(ipb);
+                                    int tPort = dis.readUnsignedShort();
+                                    try (Socket t = new Socket(new String(ipb, StandardCharsets.UTF_8), tPort)) {
+                                        cos.write(new byte[]{0x52, 0x4F, 0x4B, 0x31});
+                                        cos.flush();
+                                        t.getOutputStream().write("P2P_V1_OK".getBytes(StandardCharsets.UTF_8));
+                                        t.getOutputStream().flush();
+                                    }
+                                    return;
+                                }
+                                if (ver != 2) return;
+                                byte[] tok = new byte[32];
+                                dis.readFully(tok);
+                                if (!Arrays.equals(tok, h)) {
+                                    cos.write(new byte[]{0x52, 0x45, 0x52, 0x52});
+                                    cos.flush();
+                                    return;
+                                }
+                                if (cmd == 5) { // CMD_LIST_AGENTS
+                                    byte[] idb = "agent-p3xl".getBytes(StandardCharsets.UTF_8);
+                                    byte[] nmb = "Pixel 3 XL".getBytes(StandardCharsets.UTF_8);
+                                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                                    bos.write(new byte[]{0x52, 0x4F, 0x4B, 0x31});
+                                    bos.write(0); bos.write(1);
+                                    bos.write(idb.length); bos.write(idb);
+                                    bos.write(nmb.length); bos.write(nmb);
+                                    bos.write((adbPort >>> 8) & 0xFF); bos.write(adbPort & 0xFF);
+                                    bos.write((5567 >>> 8) & 0xFF); bos.write(5567 & 0xFF);
+                                    cos.write(bos.toByteArray());
+                                    cos.flush();
+                                } else if (cmd == 6) { // CMD_DIAL_AGENT
+                                    int idLen = dis.readUnsignedByte();
+                                    byte[] idb = new byte[idLen];
+                                    dis.readFully(idb);
+                                    int tPort = dis.readUnsignedShort();
+                                    if (!"agent-p3xl".equals(new String(idb, StandardCharsets.UTF_8))) {
+                                        cos.write(new byte[]{0x52, 0x45, 0x52, 0x52});
+                                        cos.flush();
+                                        return;
+                                    }
+                                    try (Socket target = new Socket("127.0.0.1", tPort)) {
+                                        cos.write(new byte[]{0x52, 0x4F, 0x4B, 0x31});
+                                        cos.flush();
+                                        InputStream cIn = clientSock.getInputStream();
+                                        OutputStream tOut = target.getOutputStream();
+                                        Thread pump = new Thread(() -> {
+                                            try {
+                                                byte[] b = new byte[8192];
+                                                int n;
+                                                while ((n = cIn.read(b)) != -1) {
+                                                    tOut.write(b, 0, n);
+                                                    tOut.flush();
+                                                }
+                                            } catch (Throwable ignored) {}
+                                        });
+                                        pump.setDaemon(true);
+                                        pump.start();
+                                        InputStream tIn = target.getInputStream();
+                                        byte[] b = new byte[8192];
+                                        int n;
+                                        while ((n = tIn.read(b)) != -1) {
+                                            cos.write(b, 0, n);
+                                            cos.flush();
+                                        }
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                        });
+                        hThread.setDaemon(true);
+                        hThread.start();
+                    }
+                } catch (Throwable ignored) {}
+            }, "mock-orly-v2-srv");
+            relayThread.setDaemon(true);
+            relayThread.start();
+
+            boolean rejectedBadTok = false;
+            try {
+                LanRelayClient.listAgents("127.0.0.1", relayPort, "wrong", 1500, null);
+            } catch (IOException expected) {
+                rejectedBadTok = true;
+            }
+            assertTrue(rejectedBadTok, "Wrong ORLY v2 token must fail listAgents");
+
+            List<LanRelayClient.RelayAgentInfo> listed = LanRelayClient.listAgents(
+                    "127.0.0.1", relayPort, "top-secret-42", 2000, null);
+            assertTrue(listed.size() == 1 && "agent-p3xl".equals(listed.get(0).deviceId)
+                    && "Pixel 3 XL".equals(listed.get(0).name) && listed.get(0).adbPort == adbPort,
+                    "ORLY v2 LIST_AGENTS parsed data mismatch");
+
+            try (AdbTcpClient viaV2 = AdbTcpClient.connectViaRelayAgent(
+                    "127.0.0.1", relayPort, "top-secret-42", "agent-p3xl", adbPort, crypto, 4000, null, null)) {
+                assertTrue(viaV2.getDeviceBanner().contains("Pixel_3_XL"), "ORLY v2 ADB banner mismatch");
+                String out = viaV2.execShellCommand("echo ORLY_V2_ADB_OK", 3000L);
+                assertTrue(out.contains("ORLY_V2_ADB_OK"), "ORLY v2 ADB shell mismatch");
+            }
+
+            try (ServerSocket rawEcho = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"));
+                 Socket preConn = new Socket("127.0.0.1", relayPort)) {
+                Thread accEcho = new Thread(() -> {
+                    try (Socket s = rawEcho.accept()) {
+                        byte[] b = new byte[9];
+                        new java.io.DataInputStream(s.getInputStream()).readFully(b);
+                        assertTrue("P2P_V1_OK".equals(new String(b, StandardCharsets.UTF_8)), "rawEcho P2P_V1_OK mismatch");
+                    } catch (Throwable ignored) {}
+                });
+                accEcho.setDaemon(true);
+                accEcho.start();
+                Socket tun = LanRelayClient.handshakeTcpTunnelOnSocket(preConn, "127.0.0.1", rawEcho.getLocalPort(), 2000);
+                assertTrue(tun == preConn, "handshakeTcpTunnelOnSocket must return socket on ROK1");
+                accEcho.join(1500);
+            }
         }
     }
 

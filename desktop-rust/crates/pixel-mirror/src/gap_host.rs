@@ -5,7 +5,8 @@ mod imp {
     use pixel_gap::{
         AuditRecord, DeviceSnapshot, GapAgentConfig, GapAgentRuntime, GapAgentStatus,
         GapLlmConfig, GapRouterConfig, GapSafetyProfile, LlmClient, LlmHealthCheck,
-        MockDeviceBridge, SecureUiTree, SharedDeviceBridge,
+        MockDeviceBridge, S1ProviderPreset, SecureUiTree, SharedDeviceBridge,
+        canonical_s1_provider_id, test_s1_connection_blocking,
     };
     use std::net::SocketAddr;
     use std::path::PathBuf;
@@ -72,12 +73,8 @@ mod imp {
                     return Ok(st);
                 }
             }
-            if !secrets.s1_api_key.trim().is_empty()
-                && prefs.gap_s1_api_key_env.trim().is_empty()
-                && std::env::var("OMNI_CUTE_S1_API_KEY")
-                    .ok()
-                    .is_none_or(|v| v.trim().is_empty())
-            {
+            if !secrets.s1_api_key.trim().is_empty() {
+                // SAFETY: called on UI thread before background spawn reads OMNI_CUTE_S1_API_KEY.
                 std::env::set_var("OMNI_CUTE_S1_API_KEY", secrets.s1_api_key.trim());
             }
             let cfg = build_config_from_prefs_with_secrets(prefs, secrets)?;
@@ -258,6 +255,47 @@ mod imp {
                 .ok();
         }
 
+        pub fn test_s1_async(&mut self, prefs: &V7Prefs, secrets: &GapSecrets) {
+            if self.prompt_in_flight {
+                return;
+            }
+            if !secrets.s1_api_key.trim().is_empty() {
+                // SAFETY: set before spawning worker thread below.
+                std::env::set_var("OMNI_CUTE_S1_API_KEY", secrets.s1_api_key.trim());
+            }
+            let router_cfg = build_router_config_from_prefs(prefs).unwrap_or_default();
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.async_rx = Some(rx);
+            self.prompt_in_flight = true;
+            self.last_error = None;
+            std::thread::Builder::new()
+                .name("gap-ui-test-s1".to_string())
+                .spawn(move || {
+                    let outcome = match test_s1_connection_blocking(&router_cfg) {
+                        Ok(chk) => {
+                            let msg = format!(
+                                "[S1 OK] {} ({}) {}ms -> {}",
+                                chk.provider, chk.model, chk.latency_ms, chk.message
+                            );
+                            AsyncPromptOutcome {
+                                output: msg,
+                                allowed: Some(true),
+                                error: None,
+                                health: None,
+                            }
+                        }
+                        Err(err) => AsyncPromptOutcome {
+                            output: err.clone(),
+                            allowed: Some(false),
+                            error: Some(err),
+                            health: None,
+                        },
+                    };
+                    let _ = tx.send(outcome);
+                })
+                .ok();
+        }
+
         pub fn poll_async_result(&mut self) -> bool {
             let Some(rx) = &self.async_rx else {
                 return false;
@@ -400,38 +438,7 @@ mod imp {
         };
         let safety_profile = GapSafetyProfile::parse(&prefs.gap_safety_profile)
             .unwrap_or(GapSafetyProfile::Standard);
-        let s1_prov = prefs.gap_s1_provider.trim();
-        let router = if !s1_prov.is_empty() && !s1_prov.eq_ignore_ascii_case("disabled") {
-            let opt_str = |s: &str| {
-                let t = s.trim();
-                if t.is_empty() { None } else { Some(t.to_string()) }
-            };
-            let min_confidence = if prefs.gap_s1_min_confidence > 0.0
-                && prefs.gap_s1_min_confidence <= 1.0
-            {
-                Some(prefs.gap_s1_min_confidence)
-            } else {
-                None
-            };
-            let max_len = if prefs.gap_s1_max_len >= 64 {
-                Some(prefs.gap_s1_max_len)
-            } else {
-                None
-            };
-            Some(GapRouterConfig {
-                provider: s1_prov.to_string(),
-                endpoint: opt_str(&prefs.gap_s1_endpoint),
-                model: opt_str(&prefs.gap_s1_model),
-                api_key_env: opt_str(&prefs.gap_s1_api_key_env),
-                pqc_tls_mode: opt_str(&prefs.gap_s1_pqc_tls_mode)
-                    .unwrap_or_else(|| "hybrid_preferred".to_string()),
-                min_confidence,
-                max_len,
-                timeout_ms: 400,
-            })
-        } else {
-            None
-        };
+        let router = build_router_config_from_prefs(prefs);
         let llm = build_llm_config_from_prefs(prefs, secrets);
         Ok(GapAgentConfig {
             http_addr,
@@ -441,6 +448,65 @@ mod imp {
             router,
             llm,
             ..GapAgentConfig::default()
+        })
+    }
+
+    pub fn build_router_config_from_prefs(prefs: &V7Prefs) -> Option<GapRouterConfig> {
+        let canon = canonical_s1_provider_id(&prefs.gap_s1_provider);
+        if canon == "disabled" {
+            return None;
+        }
+        let preset = S1ProviderPreset::for_id(canon);
+        let opt_str = |s: &str| {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        };
+        let min_confidence = if prefs.gap_s1_min_confidence > 0.0
+            && prefs.gap_s1_min_confidence <= 1.0
+        {
+            Some(prefs.gap_s1_min_confidence)
+        } else {
+            None
+        };
+        let max_len = if prefs.gap_s1_max_len >= 64 {
+            Some(prefs.gap_s1_max_len)
+        } else {
+            None
+        };
+        let endpoint = if preset.needs_endpoint {
+            opt_str(&prefs.gap_s1_endpoint).or_else(|| {
+                if preset.default_endpoint.is_empty() {
+                    None
+                } else {
+                    Some(preset.default_endpoint.to_string())
+                }
+            })
+        } else {
+            None
+        };
+        let model = opt_str(&prefs.gap_s1_model).filter(|m| {
+            canon != "laya_candle"
+                || (!m.eq_ignore_ascii_case("f16") && !m.eq_ignore_ascii_case("f32"))
+        });
+        let api_key_env = if !preset.needs_endpoint || canon == "ollama_local" {
+            None
+        } else {
+            opt_str(&prefs.gap_s1_api_key_env)
+        };
+        Some(GapRouterConfig {
+            provider: canon.to_string(),
+            endpoint,
+            model,
+            api_key_env,
+            pqc_tls_mode: opt_str(&prefs.gap_s1_pqc_tls_mode)
+                .unwrap_or_else(|| "hybrid_preferred".to_string()),
+            min_confidence,
+            max_len,
+            timeout_ms: if matches!(canon, "ollama_local" | "ollama_cloud") {
+                4_000
+            } else {
+                400
+            },
         })
     }
 

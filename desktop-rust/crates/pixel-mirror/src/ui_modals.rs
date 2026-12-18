@@ -25,7 +25,7 @@ use pixel_core::tunnel::RelayEndpoint;
 #[cfg(feature = "gap-agent")]
 use pixel_gap::policy::GuardDecision;
 #[cfg(feature = "gap-agent")]
-use pixel_gap::LLM_PROVIDER_PRESETS;
+use pixel_gap::{LLM_PROVIDER_PRESETS, S1ProviderPreset, S1_PROVIDER_PRESETS};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2833,18 +2833,8 @@ fn render_gap_agent_modal(
                                     }
                                 });
                                 // Compact 1-row Dual-Brain selectors (Decision S1 + LLM Planner S2)
-                                let s1_options: [(&str, &str); 5] = [
-                                    ("disabled", "Off"),
-                                    ("laya_candle", "LayaCandle"),
-                                    ("laya_serve", "Laya 0.6"),
-                                    ("jev_lts", "Jev LTS"),
-                                    ("gemini_decisions", "Gemini 2"),
-                                ];
-                                let s1_curr_lbl = s1_options
-                                    .iter()
-                                    .find(|(id, _)| *id == v7_prefs.gap_s1_provider)
-                                    .map(|(_, l)| *l)
-                                    .unwrap_or("Off");
+                                let s1_preset_curr =
+                                    S1ProviderPreset::for_id(&v7_prefs.gap_s1_provider);
                                 let llm_preset_curr =
                                     pixel_gap::LlmProviderPreset::for_id(&v7_prefs.gap_llm_provider);
 
@@ -2856,18 +2846,24 @@ fn render_gap_agent_modal(
                                             .color(TEXT_SECONDARY),
                                     );
                                     egui::ComboBox::from_id_salt("gap_s1_combo")
-                                        .width(104.0)
-                                        .selected_text(s1_curr_lbl)
+                                        .width(126.0)
+                                        .selected_text(s1_preset_curr.label)
                                         .show_ui(ui, |ui| {
-                                            for (sp_id, sp_lbl) in s1_options {
+                                            for sp in S1_PROVIDER_PRESETS {
                                                 if ui
                                                     .selectable_label(
-                                                        v7_prefs.gap_s1_provider == sp_id,
-                                                        sp_lbl,
+                                                        s1_preset_curr.id == sp.id,
+                                                        sp.label,
                                                     )
                                                     .clicked()
                                                 {
-                                                    v7_prefs.gap_s1_provider = sp_id.to_string();
+                                                    v7_prefs.gap_s1_provider = sp.id.to_string();
+                                                    v7_prefs.gap_s1_endpoint =
+                                                        sp.default_endpoint.to_string();
+                                                    v7_prefs.gap_s1_model =
+                                                        sp.default_model.to_string();
+                                                    v7_prefs.gap_s1_api_key_env =
+                                                        sp.default_api_key_env.to_string();
                                                     *v7_changed = true;
                                                     if running {
                                                         *action_toast = Some(
@@ -2879,12 +2875,12 @@ fn render_gap_agent_modal(
                                             }
                                         });
                                     ui.label(
-                                        egui::RichText::new("LLM Model:")
+                                        egui::RichText::new("LLM:")
                                             .size(10.5)
                                             .color(TEXT_SECONDARY),
                                     );
                                     egui::ComboBox::from_id_salt("gap_llm_combo")
-                                        .width(142.0)
+                                        .width(136.0)
                                         .selected_text(llm_preset_curr.label)
                                         .show_ui(ui, |ui| {
                                             for preset in LLM_PROVIDER_PRESETS {
@@ -3021,86 +3017,135 @@ fn render_gap_agent_modal(
                                         }
                                     });
                                 }
-                                if matches!(
-                                    v7_prefs.gap_s1_provider.as_str(),
-                                    "laya_serve" | "jev_lts" | "gemini_decisions" | "http_sidecar"
-                                ) {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        ui.label(
-                                            egui::RichText::new("S1 Endpoint:")
-                                                .size(10.5)
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut v7_prefs.gap_s1_endpoint,
+                                if s1_preset_curr.id != "disabled" {
+                                    if s1_preset_curr.needs_endpoint {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            ui.label(
+                                                egui::RichText::new("S1 Endpoint:")
+                                                    .size(10.5)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut v7_prefs.gap_s1_endpoint,
+                                                    )
+                                                    .hint_text(s1_preset_curr.default_endpoint)
+                                                    .desired_width((frame_inner_w - 166.0).max(120.0)),
                                                 )
-                                                .hint_text("https://... (PQC HTTPS)")
-                                                .desired_width((frame_inner_w - 84.0).max(150.0)),
-                                            )
-                                            .changed()
-                                        {
-                                            *v7_changed = true;
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        ui.label(
-                                            egui::RichText::new("S1 Model:")
-                                                .size(10.5)
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                        let m_w = ((frame_inner_w - 170.0) / 3.0).max(64.0);
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut v7_prefs.gap_s1_model,
+                                                .changed()
+                                            {
+                                                *v7_changed = true;
+                                            }
+                                            let test_s1_resp = icons::macos_text_button(
+                                                ui,
+                                                if gap_host.prompt_in_flight { "..." } else { "Test S1" },
+                                                20.0,
+                                                10.0,
+                                                false,
+                                                68.0,
+                                            );
+                                            if test_s1_resp.clicked() && !gap_host.prompt_in_flight {
+                                                gap_host.test_s1_async(v7_prefs, gap_secrets);
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.label(
+                                                egui::RichText::new("S1 Model:")
+                                                    .size(10.5)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                            let need_auth = s1_preset_curr.id != "ollama_local";
+                                            let m_w = if need_auth {
+                                                ((frame_inner_w - 170.0) / 3.0).max(64.0)
+                                            } else {
+                                                (frame_inner_w - 72.0).max(140.0)
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut v7_prefs.gap_s1_model,
+                                                    )
+                                                    .hint_text(s1_preset_curr.default_model)
+                                                    .desired_width(m_w),
                                                 )
-                                                .hint_text("auto")
-                                                .desired_width(m_w),
-                                            )
-                                            .changed()
-                                        {
-                                            *v7_changed = true;
-                                        }
-                                        ui.label(
-                                            egui::RichText::new("Env:")
-                                                .size(10.5)
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut v7_prefs.gap_s1_api_key_env,
+                                                .changed()
+                                            {
+                                                *v7_changed = true;
+                                            }
+                                            if need_auth {
+                                                ui.label(
+                                                    egui::RichText::new("Env:")
+                                                        .size(10.5)
+                                                        .color(TEXT_SECONDARY),
+                                                );
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut v7_prefs.gap_s1_api_key_env,
+                                                        )
+                                                        .hint_text(s1_preset_curr.default_api_key_env)
+                                                        .desired_width(m_w),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    *v7_changed = true;
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new("Key:")
+                                                        .size(10.5)
+                                                        .color(TEXT_SECONDARY),
+                                                );
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut gap_secrets.s1_api_key,
+                                                        )
+                                                        .password(true)
+                                                        .hint_text("s1-key")
+                                                        .desired_width(m_w),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    *secrets_changed = true;
+                                                }
+                                            }
+                                        });
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            ui.label(
+                                                egui::RichText::new("S1 Model:")
+                                                    .size(10.5)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut v7_prefs.gap_s1_model,
+                                                    )
+                                                    .hint_text("trống = Built-in F16 (hoặc .safetensors)")
+                                                    .desired_width((frame_inner_w - 156.0).max(120.0)),
                                                 )
-                                                .hint_text("GEMINI_API_KEY")
-                                                .desired_width(m_w),
-                                            )
-                                            .changed()
-                                        {
-                                            *v7_changed = true;
-                                        }
-                                        ui.label(
-                                            egui::RichText::new("Key:")
-                                                .size(10.5)
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut gap_secrets.s1_api_key,
-                                                )
-                                                .password(true)
-                                                .hint_text("s1-key")
-                                                .desired_width(m_w),
-                                            )
-                                            .changed()
-                                        {
-                                            *secrets_changed = true;
-                                        }
-                                    });
+                                                .changed()
+                                            {
+                                                *v7_changed = true;
+                                            }
+                                            let test_s1_resp = icons::macos_text_button(
+                                                ui,
+                                                if gap_host.prompt_in_flight { "..." } else { "Test S1" },
+                                                20.0,
+                                                10.0,
+                                                false,
+                                                68.0,
+                                            );
+                                            if test_s1_resp.clicked() && !gap_host.prompt_in_flight {
+                                                gap_host.test_s1_async(v7_prefs, gap_secrets);
+                                            }
+                                        });
+                                    }
                                 }
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 3.0);

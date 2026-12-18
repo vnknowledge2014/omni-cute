@@ -8,12 +8,26 @@ import android.util.Log;
 public class BootReceiver extends BroadcastReceiver {
     public static final String ACTION_ENABLE = "local.mike.autowirelessadb.ACTION_ENABLE";
     public static final String ACTION_TEST_SELF_HEAL = "local.mike.autowirelessadb.ACTION_TEST_SELF_HEAL";
+    public static final String ACTION_SET_RELAY = "local.mike.autowirelessadb.ACTION_SET_RELAY";
 
     @Override
     public void onReceive(Context context, Intent intent) {
         String action = intent != null ? intent.getAction() : null;
         Log.i(AdbAutoEnabler.TAG, "BootReceiver.onReceive action=" + action);
         if (action == null) {
+            return;
+        }
+
+        if (ACTION_SET_RELAY.equals(action)) {
+            String host = intent.getStringExtra("host");
+            int port = intent.getIntExtra("port", OutboundRelayClient.DEFAULT_CLOUD_PORT);
+            String token = intent.getStringExtra("token");
+            OutboundRelayClient.saveCloudConfig(context, host, port, token);
+            OutboundRelayClient rc = AgentDaemonService.getOutboundRelayClient();
+            if (rc != null) {
+                rc.reloadCloudConfig();
+            }
+            Log.i(AdbAutoEnabler.TAG, "Updated Cloud Relay config host=" + (host != null ? host : "") + " port=" + port);
             return;
         }
 

@@ -558,6 +558,30 @@ pub fn connect_wifi_preferred(
     Err(format!("Không kết nối được ADB tới {target}"))
 }
 
+/// Connects an [`AdbSession`] through an `ORLY v2` Outbound Reverse Relay registered agent.
+pub fn connect_via_relay_agent(
+    relay_host: &str,
+    relay_port: u16,
+    token: Option<&str>,
+    device_id: &str,
+    target_port: u16,
+    timeout: Duration,
+    on_waiting_auth: Option<&dyn Fn()>,
+) -> Result<AdbSession, String> {
+    let sock = crate::lan_relay::dial_relay_agent(
+        relay_host,
+        relay_port,
+        token,
+        device_id,
+        target_port,
+        timeout,
+    )
+    .map_err(|e| format!("Relay v2 dial failed: {e}"))?;
+    let (crypto, _) = crate::adb_crypto::AdbCrypto::load_default_or_create()?;
+    let c = AdbTcpClient::connect_stream(sock, &crypto, timeout, on_waiting_auth)?;
+    Ok(AdbSession::Tcp(Arc::new(c)))
+}
+
 pub fn list_usb_devices() -> io::Result<Vec<UsbAdbDevice>> {
     list_usb_devices_at(default_adb_host_addr(), true)
 }

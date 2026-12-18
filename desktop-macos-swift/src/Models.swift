@@ -322,6 +322,7 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
     var thermalCapTenthsC: Int
     var virtualDisplayPkg: String
     var relayTarget: String
+    var cloudRelayUrl: String
     var fleetGridCols: Int
     var gapGatewayUrl: String
     var gapSafetyProfile: String
@@ -365,6 +366,7 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         thermalCapTenthsC: 400,
         virtualDisplayPkg: "",
         relayTarget: "",
+        cloudRelayUrl: "",
         fleetGridCols: 0,
         gapGatewayUrl: "http://127.0.0.1:5577",
         gapSafetyProfile: GapSafetyProfile.standard.rawValue,
@@ -409,6 +411,7 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         thermalCapTenthsC: Int = 400,
         virtualDisplayPkg: String = "",
         relayTarget: String = "",
+        cloudRelayUrl: String = "",
         fleetGridCols: Int = 0,
         gapGatewayUrl: String = "http://127.0.0.1:5577",
         gapSafetyProfile: String = GapSafetyProfile.standard.rawValue,
@@ -452,6 +455,7 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.thermalCapTenthsC = max(0, min(1000, thermalCapTenthsC))
         self.virtualDisplayPkg = virtualDisplayPkg.trimmingCharacters(in: .whitespacesAndNewlines)
         self.relayTarget = relayTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.cloudRelayUrl = cloudRelayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         self.fleetGridCols = max(0, min(4, fleetGridCols))
         let trimmedGap = gapGatewayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         self.gapGatewayUrl = trimmedGap.isEmpty ? "http://127.0.0.1:5577" : trimmedGap
@@ -516,6 +520,7 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.thermalCapTenthsC = max(0, min(1000, rawThermal))
         self.virtualDisplayPkg = (try c.decodeIfPresent(String.self, forKey: .virtualDisplayPkg) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         self.relayTarget = (try c.decodeIfPresent(String.self, forKey: .relayTarget) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.cloudRelayUrl = (try c.decodeIfPresent(String.self, forKey: .cloudRelayUrl) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let rawCols = try c.decodeIfPresent(Int.self, forKey: .fleetGridCols) ?? 0
         self.fleetGridCols = max(0, min(4, rawCols))
         let rawGapUrl = (try c.decodeIfPresent(String.self, forKey: .gapGatewayUrl) ?? "http://127.0.0.1:5577").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1761,14 +1766,44 @@ enum GapGatewayClient {
         safetyProfile: GapSafetyProfile,
         completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
     ) {
+        sendA2aProbeAction(
+            baseURL: baseURL,
+            prompt: "test llm connectivity",
+            actionName: "testLlm",
+            safetyProfile: safetyProfile,
+            completion: completion
+        )
+    }
+
+    static func testS1ViaA2a(
+        baseURL: String,
+        safetyProfile: GapSafetyProfile,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        sendA2aProbeAction(
+            baseURL: baseURL,
+            prompt: "test s1 connectivity",
+            actionName: "testS1",
+            safetyProfile: safetyProfile,
+            completion: completion
+        )
+    }
+
+    private static func sendA2aProbeAction(
+        baseURL: String,
+        prompt: String,
+        actionName: String,
+        safetyProfile: GapSafetyProfile,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
         let base = normalizedBaseURL(baseURL)
         guard let url = URL(string: "\(base)/a2a"),
               let body = buildA2aSendMessagePayload(
-                  prompt: "test llm connectivity",
+                  prompt: prompt,
                   safetyProfile: safetyProfile,
-                  extraMetadata: ["action": "testLlm"]
+                  extraMetadata: ["action": actionName]
               ) else {
-            completion(.failure(NSError(domain: "GapGateway", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid A2A LLM probe request"])))
+            completion(.failure(NSError(domain: "GapGateway", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid A2A probe request (\(actionName))"])))
             return
         }
         var req = URLRequest(url: url, timeoutInterval: 35.0)
@@ -1777,7 +1812,7 @@ enum GapGatewayClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("1.0", forHTTPHeaderField: "a2a-version")
-        performRequest(req, endpoint: "/a2a (testLlm)", safetyProfile: safetyProfile, completion: completion)
+        performRequest(req, endpoint: "/a2a (\(actionName))", safetyProfile: safetyProfile, completion: completion)
     }
 
     static func fetchAgentConfig(

@@ -443,6 +443,7 @@ public final class AudioStreamClient {
     }
 
     private final DatagramSocket socket;
+    private final AdbTcpClient.AdbStream adbStream;
     public final int localPort;
     public final boolean isMulticast;
     private final boolean allowUplink;
@@ -468,6 +469,7 @@ public final class AudioStreamClient {
 
     public AudioStreamClient(int bindPort, AudioOutputSink sink, NetworkSocketBinder binder) throws IOException {
         this.sink = sink;
+        this.adbStream = null;
         this.isMulticast = false;
         this.allowUplink = true;
         if (bindPort >= 0) {
@@ -498,10 +500,27 @@ public final class AudioStreamClient {
 
     private AudioStreamClient(MulticastSocket sock, AudioOutputSink sink) {
         this.sink = sink;
+        this.adbStream = null;
         this.isMulticast = true;
         this.allowUplink = false;
         this.socket = sock;
         this.localPort = sock.getLocalPort();
+    }
+
+    private AudioStreamClient(AdbTcpClient.AdbStream stream, AudioOutputSink sink) {
+        this.sink = sink;
+        this.adbStream = stream;
+        this.socket = null;
+        this.localPort = 0;
+        this.isMulticast = false;
+        this.allowUplink = true;
+    }
+
+    public static AudioStreamClient forAdbStream(AdbTcpClient.AdbStream stream, AudioOutputSink sink) {
+        if (stream == null) {
+            throw new IllegalArgumentException("ADB audio stream must not be null");
+        }
+        return new AudioStreamClient(stream, sink);
     }
 
     public static AudioStreamClient forMulticast(
@@ -554,6 +573,11 @@ public final class AudioStreamClient {
             rxThread.setPriority(Thread.MAX_PRIORITY);
             rxThread.setDaemon(true);
             rxThread.start();
+        } else if (adbStream != null) {
+            rxThread = new Thread(this::adbStreamReceiveLoop, "aud-adb-rx");
+            rxThread.setPriority(Thread.MAX_PRIORITY);
+            rxThread.setDaemon(true);
+            rxThread.start();
         }
         playThread = new Thread(this::playLoop, "aud-play");
         playThread.setPriority(Thread.MAX_PRIORITY);
@@ -566,6 +590,9 @@ public final class AudioStreamClient {
         jitterBuffer.close();
         if (socket != null) {
             socket.close();
+        }
+        if (adbStream != null) {
+            adbStream.close();
         }
         if (sink != null) {
             sink.close();
@@ -596,9 +623,13 @@ public final class AudioStreamClient {
      * Sends symmetric AUDU mic uplink frames back to the server's UDP audio socket when known.
      */
     public boolean sendUplinkPcm16(short[] pcm, int sampleFrames, int channels, int sampleRateHz, boolean useAdpcm) {
+        AdbTcpClient.AdbStream tcp = adbStream;
         DatagramSocket sock = socket;
         SocketAddress peer = peerAudioAddress;
-        if (!allowUplink || sock == null || peer == null || !running.get() || pcm == null || sampleFrames <= 0) {
+        if (!allowUplink || !running.get() || pcm == null || sampleFrames <= 0) {
+            return false;
+        }
+        if (tcp == null && (sock == null || peer == null)) {
             return false;
         }
         int ch = (channels == 2) ? 2 : 1;
@@ -633,12 +664,33 @@ public final class AudioStreamClient {
                     0
             );
             try {
-                sock.send(new DatagramPacket(uplinkScratch, HEADER_SIZE + payloadLen, peer));
+                if (tcp != null) {
+                    tcp.write(uplinkScratch, 0, HEADER_SIZE + payloadLen);
+                } else {
+                    sock.send(new DatagramPacket(uplinkScratch, HEADER_SIZE + payloadLen, peer));
+                }
                 return true;
             } catch (IOException ignored) {
                 return false;
             }
         }
+    }
+
+    private void adbStreamReceiveLoop() {
+        byte[] pkt = new byte[HEADER_SIZE + 16384];
+        try {
+            while (running.get() && adbStream != null) {
+                adbStream.readFully(pkt, 0, HEADER_SIZE);
+                int magic = readIntBE(pkt, 0);
+                if (magic != MAGIC_AUDS) break;
+                int payloadLen = ((pkt[16] & 0xFF) << 8) | (pkt[17] & 0xFF);
+                if (payloadLen < 0 || HEADER_SIZE + payloadLen > pkt.length) break;
+                if (payloadLen > 0) {
+                    adbStream.readFully(pkt, HEADER_SIZE, payloadLen);
+                }
+                handleRawPacket(pkt, HEADER_SIZE + payloadLen, null);
+            }
+        } catch (IOException ignored) {}
     }
 
     private void receiveLoop() {

@@ -42,9 +42,21 @@ public final class DeviceStore {
         public transient String relayHost = "";
         public transient int relayPort = 0;
         public transient String relayName = "";
+        public transient String transportMode = "";
+        public transient String relayAgentId = "";
+        public transient String relayToken = "";
+        public transient boolean awareAvailable = false;
 
         public boolean isViaRelay() {
             return relayPort > 0 && relayHost != null && !relayHost.isEmpty();
+        }
+
+        public boolean isViaAware() {
+            return "aware".equals(transportMode);
+        }
+
+        public boolean isViaCloudRelay() {
+            return "cloud_v2".equals(transportMode);
         }
 
         public SavedDevice(String id, String name, String ip, int port, long lastSeenMs) {
@@ -115,6 +127,14 @@ public final class DeviceStore {
         public boolean intraRefreshEnabled = true;
         public int thermalCapTenthsC = 400;
         public String virtualDisplayPkg = "";
+        public String cloudRelayHost = "";
+        public int cloudRelayPort = 5579;
+        public String cloudRelayToken = "";
+        public boolean wifiAwareEnabled = true;
+    }
+
+    public static boolean isSyntheticAgentIp(String ip) {
+        return ip != null && ip.startsWith("agent:");
     }
 
     private final SharedPreferences prefs;
@@ -230,6 +250,53 @@ public final class DeviceStore {
             list.add(0, new SavedDevice(
                     id, safeName, peer.ip, adbPort, now, "",
                     peer.id, peer.role, peer.os, peer.tcpPort
+            ));
+        }
+        saveDevices(list);
+    }
+
+    public synchronized void upsertDiscoveredRemoteAgent(
+            String agentId,
+            String name,
+            String fallbackIp,
+            int adbPort,
+            int pxdrPort
+    ) {
+        if (agentId == null || agentId.trim().isEmpty() || adbPort <= 0 || adbPort > 65535) return;
+        String cleanId = agentId.trim();
+        String cleanFallback = fallbackIp != null ? fallbackIp.trim() : "";
+        String cleanName = (name != null && !name.trim().isEmpty()) ? name.trim() : cleanId;
+        int effPxdr = (pxdrPort > 0 && pxdrPort <= 65535) ? pxdrPort : ContinuityPeer.DEFAULT_PORT;
+
+        List<SavedDevice> list = loadDevices();
+        long now = System.currentTimeMillis();
+        boolean found = false;
+        for (SavedDevice d : list) {
+            boolean matchPeer = cleanId.equals(d.peerId);
+            boolean matchIp = !cleanFallback.isEmpty() && cleanFallback.equals(d.ip) && d.port == adbPort;
+            if (matchPeer || matchIp) {
+                d.peerId = cleanId;
+                d.role = "agent";
+                d.os = "android";
+                if (!cleanFallback.isEmpty() && (d.ip == null || d.ip.isEmpty() || isSyntheticAgentIp(d.ip))) {
+                    d.ip = cleanFallback;
+                }
+                d.port = adbPort;
+                d.continuityPort = effPxdr;
+                if (d.name == null || d.name.isEmpty() || d.name.startsWith("Android (") || d.name.startsWith("agent-")) {
+                    d.name = cleanName;
+                }
+                d.lastSeenMs = now;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            String ip = !cleanFallback.isEmpty() ? cleanFallback : ("agent:" + cleanId);
+            String devId = !cleanFallback.isEmpty() ? (cleanFallback + ":" + adbPort) : ("agent:" + cleanId);
+            list.add(0, new SavedDevice(
+                    devId, cleanName, ip, adbPort, now, "",
+                    cleanId, "agent", "android", effPxdr
             ));
         }
         saveDevices(list);
@@ -357,6 +424,10 @@ public final class DeviceStore {
             p.intraRefreshEnabled = o.optBoolean("intraRefreshEnabled", p.intraRefreshEnabled);
             p.thermalCapTenthsC = clampRange(o.optInt("thermalCapTenthsC", p.thermalCapTenthsC), 0, 600);
             p.virtualDisplayPkg = o.optString("virtualDisplayPkg", p.virtualDisplayPkg);
+            p.cloudRelayHost = o.optString("cloudRelayHost", p.cloudRelayHost);
+            p.cloudRelayPort = clampRange(o.optInt("cloudRelayPort", p.cloudRelayPort), 1, 65535);
+            p.cloudRelayToken = o.optString("cloudRelayToken", p.cloudRelayToken);
+            p.wifiAwareEnabled = o.optBoolean("wifiAwareEnabled", p.wifiAwareEnabled);
         } catch (Throwable ignored) {}
         return p;
     }
@@ -403,6 +474,10 @@ public final class DeviceStore {
             o.put("intraRefreshEnabled", p.intraRefreshEnabled);
             o.put("thermalCapTenthsC", clampRange(p.thermalCapTenthsC, 0, 600));
             o.put("virtualDisplayPkg", p.virtualDisplayPkg != null ? p.virtualDisplayPkg : "");
+            o.put("cloudRelayHost", p.cloudRelayHost != null ? p.cloudRelayHost : "");
+            o.put("cloudRelayPort", clampRange(p.cloudRelayPort, 1, 65535));
+            o.put("cloudRelayToken", p.cloudRelayToken != null ? p.cloudRelayToken : "");
+            o.put("wifiAwareEnabled", p.wifiAwareEnabled);
         } catch (Throwable ignored) {}
         return o;
     }
@@ -440,6 +515,10 @@ public final class DeviceStore {
         p.intraRefreshEnabled = src.intraRefreshEnabled;
         p.thermalCapTenthsC = src.thermalCapTenthsC;
         p.virtualDisplayPkg = src.virtualDisplayPkg;
+        p.cloudRelayHost = src.cloudRelayHost;
+        p.cloudRelayPort = src.cloudRelayPort;
+        p.cloudRelayToken = src.cloudRelayToken;
+        p.wifiAwareEnabled = src.wifiAwareEnabled;
         return p;
     }
 

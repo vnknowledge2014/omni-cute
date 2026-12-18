@@ -1,36 +1,103 @@
 package local.mike.pixel3controller.core;
 
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 /**
- * Pure-Java client for the Desktop ORLY v1 LAN Relay Bridge (default TCP :5571).
- *
- * Allows Android controllers behind asymmetric AP/Mesh isolation (where AP drops
- * STA-to-STA return traffic, e.g., Pixel 3 XL -> Pixel Fold, while Desktop <-> Phone works)
- * to probe devices, tunnel ADB/Continuity TCP streams, and receive UDP video/audio+mic
- * streams transparently through a discovered Desktop peer.
+ * Pure-Java client for the Desktop ORLY v1 & v2 LAN / Cloud Relay Bridge (TCP :5571 / :5579)
+ * and ORLY v1 handshake over Wi-Fi Aware P2P sockets.
  *
  * No android.* imports allowed in core/.
  */
 public final class LanRelayClient {
     public static final int DEFAULT_RELAY_PORT = 5571;
+    public static final int DEFAULT_CLOUD_RELAY_PORT = 5579;
 
     private static final int MAGIC_ORLY = 0x4F524C59; // "ORLY"
     private static final int VERSION = 1;
+    private static final int VERSION_V2 = 2;
     private static final int CMD_PING_TARGET = 1;
     private static final int CMD_TCP_TUNNEL = 2;
     private static final int CMD_UDP_BRIDGE = 3;
+    private static final int CMD_LIST_AGENTS = 5;
+    private static final int CMD_DIAL_AGENT = 6;
 
     private static final int REPLY_OK = 0x524F4B31;   // "ROK1"
 
+    public static final class RelayAgentInfo {
+        public final String deviceId;
+        public final String name;
+        public final int adbPort;
+        public final int pxdrPort;
+
+        public RelayAgentInfo(String deviceId, String name, int adbPort, int pxdrPort) {
+            this.deviceId = deviceId != null ? deviceId : "";
+            this.name = (name != null && !name.isEmpty()) ? name : this.deviceId;
+            this.adbPort = Math.max(0, Math.min(65535, adbPort));
+            this.pxdrPort = Math.max(0, Math.min(65535, pxdrPort));
+        }
+    }
+
     private LanRelayClient() {}
+
+    public static byte[] sha256TokenHash(String token) {
+        String trimmed = token == null ? "" : token.trim();
+        if (trimmed.isEmpty()) {
+            return new byte[32];
+        }
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update("orly-v2-auth:".getBytes(StandardCharsets.UTF_8));
+            md.update(trimmed.getBytes(StandardCharsets.UTF_8));
+            return md.digest();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    public static String[] parseHostPort(String raw, int defaultPort) {
+        String s = raw == null ? "" : raw.trim();
+        if (s.isEmpty()) {
+            return new String[]{"", String.valueOf(defaultPort)};
+        }
+        if (s.startsWith("[")) {
+            int close = s.indexOf(']');
+            if (close > 0) {
+                String h = s.substring(1, close).trim();
+                int p = defaultPort;
+                if (close + 1 < s.length() && s.charAt(close + 1) == ':') {
+                    try {
+                        int parsed = Integer.parseInt(s.substring(close + 2).trim());
+                        if (parsed > 0 && parsed <= 65535) p = parsed;
+                    } catch (NumberFormatException ignored) {}
+                }
+                return new String[]{h, String.valueOf(p)};
+            }
+        }
+        int lastColon = s.lastIndexOf(':');
+        if (lastColon > 0 && s.indexOf(':') == lastColon) {
+            String h = s.substring(0, lastColon).trim();
+            String ps = s.substring(lastColon + 1).trim();
+            try {
+                int parsed = Integer.parseInt(ps);
+                if (parsed > 0 && parsed <= 65535) {
+                    return new String[]{h, String.valueOf(parsed)};
+                }
+            } catch (NumberFormatException ignored) {}
+        }
+        return new String[]{s, String.valueOf(defaultPort)};
+    }
 
     public static final class UdpBridgeSession implements Closeable {
         public final String relayIp;
@@ -129,9 +196,37 @@ public final class LanRelayClient {
         Socket sock = openBoundTcp(relayHost, relayPort, Math.max(1500, connectTimeoutMs), binder);
         boolean ok = false;
         try {
+            handshakeTcpTunnelOnSocket(sock, targetIp, targetPort, connectTimeoutMs);
+            ok = true;
+            return sock;
+        } finally {
+            if (!ok) {
+                try { sock.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /**
+     * Performs the ORLY v1 CMD_TCP_TUNNEL handshake over an already-connected Socket
+     * (used by Wi-Fi Aware P2P and ORLY v1 direct relay connections).
+     */
+    public static Socket handshakeTcpTunnelOnSocket(
+            Socket sock,
+            String targetIp,
+            int targetPort,
+            int timeoutMs
+    ) throws IOException {
+        if (sock == null) {
+            throw new IOException("Null tunnel socket");
+        }
+        if (targetIp == null || targetIp.isEmpty() || targetPort < 1024 || targetPort > 65535) {
+            throw new IOException("Target IP/port không hợp lệ cho tunnel: " + targetIp + ":" + targetPort);
+        }
+        boolean ok = false;
+        try {
             sock.setTcpNoDelay(true);
             sock.setKeepAlive(true);
-            sock.setSoTimeout(Math.max(4000, connectTimeoutMs + 2000));
+            sock.setSoTimeout(Math.max(4000, timeoutMs + 2000));
             OutputStream out = sock.getOutputStream();
             DataInputStream in = new DataInputStream(sock.getInputStream());
 
@@ -153,7 +248,132 @@ public final class LanRelayClient {
 
             int reply = in.readInt();
             if (reply != REPLY_OK) {
-                throw new IOException("Desktop Relay từ chối kết nối tới " + targetIp + ":" + targetPort);
+                throw new IOException("Relay/P2P bridge từ chối kết nối tới " + targetIp + ":" + targetPort);
+            }
+            sock.setSoTimeout(0);
+            ok = true;
+            return sock;
+        } finally {
+            if (!ok) {
+                try { sock.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /**
+     * Queries an ORLY v2 Relay (LAN :5571 or Cloud :5579) for outbound-registered agents.
+     */
+    public static List<RelayAgentInfo> listAgents(
+            String relayHost,
+            int relayPort,
+            String token,
+            int timeoutMs,
+            NetworkSocketBinder binder
+    ) throws IOException {
+        if (relayHost == null || relayHost.trim().isEmpty() || relayPort <= 0 || relayPort > 65535) {
+            throw new IOException("Relay host/port không hợp lệ");
+        }
+        String cleanHost = relayHost.trim();
+        int effTimeout = Math.max(800, Math.min(timeoutMs, 10_000));
+        try (Socket sock = openBoundTcp(cleanHost, relayPort, effTimeout, binder)) {
+            sock.setTcpNoDelay(true);
+            sock.setSoTimeout(effTimeout + 1000);
+            OutputStream out = sock.getOutputStream();
+            DataInputStream in = new DataInputStream(sock.getInputStream());
+
+            byte[] req = new byte[38];
+            writeBe32(req, 0, MAGIC_ORLY);
+            req[4] = (byte) VERSION_V2;
+            req[5] = (byte) CMD_LIST_AGENTS;
+            System.arraycopy(sha256TokenHash(token), 0, req, 6, 32);
+            out.write(req);
+            out.flush();
+
+            int reply = in.readInt();
+            if (reply != REPLY_OK) {
+                throw new IOException("Relay v2 từ chối LIST_AGENTS (sai token hoặc chưa hỗ trợ)");
+            }
+            int count = in.readUnsignedShort();
+            List<RelayAgentInfo> outList = new ArrayList<>(Math.min(count, 64));
+            for (int i = 0; i < count; i++) {
+                int idLen = in.readUnsignedByte();
+                if (idLen == 0 || idLen > 64) {
+                    throw new IOException("ORLY v2 agent id len không hợp lệ: " + idLen);
+                }
+                byte[] idBytes = new byte[idLen];
+                in.readFully(idBytes);
+                int nameLen = in.readUnsignedByte();
+                if (nameLen > 64) {
+                    throw new IOException("ORLY v2 agent name len không hợp lệ: " + nameLen);
+                }
+                byte[] nameBytes = new byte[nameLen];
+                if (nameLen > 0) {
+                    in.readFully(nameBytes);
+                }
+                int adbPort = in.readUnsignedShort();
+                int pxdrPort = in.readUnsignedShort();
+                outList.add(new RelayAgentInfo(
+                        new String(idBytes, StandardCharsets.UTF_8),
+                        new String(nameBytes, StandardCharsets.UTF_8),
+                        adbPort,
+                        pxdrPort
+                ));
+            }
+            return outList;
+        }
+    }
+
+    /**
+     * Dials an outbound-registered agent via ORLY v2 Relay (CMD_DIAL_AGENT) to targetPort on the agent.
+     */
+    public static Socket openAgentTcpTunnel(
+            String relayHost,
+            int relayPort,
+            String token,
+            String agentId,
+            int targetPort,
+            int connectTimeoutMs,
+            NetworkSocketBinder binder
+    ) throws IOException {
+        if (relayHost == null || relayHost.trim().isEmpty() || relayPort <= 0 || relayPort > 65535) {
+            throw new IOException("Relay v2 host/port không hợp lệ");
+        }
+        if (agentId == null || agentId.trim().isEmpty()) {
+            throw new IOException("Thiếu agentId cho ORLY v2 tunnel");
+        }
+        if (targetPort < 1024 || targetPort > 65535) {
+            throw new IOException("targetPort không hợp lệ cho ORLY v2 tunnel: " + targetPort);
+        }
+        byte[] idBytes = agentId.trim().getBytes(StandardCharsets.UTF_8);
+        if (idBytes.length > 64) {
+            idBytes = Arrays.copyOf(idBytes, 64);
+        }
+        Socket sock = openBoundTcp(relayHost.trim(), relayPort, Math.max(1500, connectTimeoutMs), binder);
+        boolean ok = false;
+        try {
+            sock.setTcpNoDelay(true);
+            sock.setKeepAlive(true);
+            sock.setSoTimeout(Math.max(8000, connectTimeoutMs + 4000));
+            OutputStream out = sock.getOutputStream();
+            DataInputStream in = new DataInputStream(sock.getInputStream());
+
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(41 + idBytes.length);
+            byte[] hdr = new byte[6];
+            writeBe32(hdr, 0, MAGIC_ORLY);
+            hdr[4] = (byte) VERSION_V2;
+            hdr[5] = (byte) CMD_DIAL_AGENT;
+            bos.write(hdr);
+            bos.write(sha256TokenHash(token));
+            bos.write(idBytes.length & 0xFF);
+            bos.write(idBytes);
+            bos.write((targetPort >>> 8) & 0xFF);
+            bos.write(targetPort & 0xFF);
+            out.write(bos.toByteArray());
+            out.flush();
+
+            int reply = in.readInt();
+            if (reply != REPLY_OK) {
+                throw new IOException("Relay v2 không nối được agent " + agentId + ":" + targetPort);
             }
             sock.setSoTimeout(0);
             ok = true;

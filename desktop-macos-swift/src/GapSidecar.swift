@@ -134,6 +134,9 @@ struct GapS1ProviderPreset: Equatable, Sendable {
     let defaultModel: String
     let defaultApiKeyEnv: String
     let needsEndpoint: Bool
+    let showsModelField: Bool
+    let showsAuthFields: Bool
+    let hintText: String
 
     static let allPresets: [GapS1ProviderPreset] = [
         GapS1ProviderPreset(
@@ -142,7 +145,10 @@ struct GapS1ProviderPreset: Equatable, Sendable {
             defaultEndpoint: "",
             defaultModel: "",
             defaultApiKeyEnv: "",
-            needsEndpoint: false
+            needsEndpoint: false,
+            showsModelField: false,
+            showsAuthFields: false,
+            hintText: "Dùng BaselineRouter BM25 + quy tắc (nhẹ nhất, không gọi model S1)."
         ),
         GapS1ProviderPreset(
             id: "laya_candle",
@@ -150,23 +156,54 @@ struct GapS1ProviderPreset: Equatable, Sendable {
             defaultEndpoint: "",
             defaultModel: "",
             defaultApiKeyEnv: "",
-            needsEndpoint: false
+            needsEndpoint: false,
+            showsModelField: true,
+            showsAuthFields: false,
+            hintText: "Built-in Candle F16 — không cần Endpoint/API Key (để trống Model để dùng built-in hoặc trỏ file .safetensors)."
+        ),
+        GapS1ProviderPreset(
+            id: "ollama_local",
+            label: "Ollama Laya (Local)",
+            defaultEndpoint: "http://127.0.0.1:11434",
+            defaultModel: "laya",
+            defaultApiKeyEnv: "",
+            needsEndpoint: true,
+            showsModelField: true,
+            showsAuthFields: false,
+            hintText: "Chạy Laya qua Ollama local (hỗ trợ cả model local như laya lẫn tag :cloud như laya:cloud)."
+        ),
+        GapS1ProviderPreset(
+            id: "ollama_cloud",
+            label: "Ollama Laya (Cloud)",
+            defaultEndpoint: "https://ollama.com",
+            defaultModel: "laya:cloud",
+            defaultApiKeyEnv: "OLLAMA_API_KEY",
+            needsEndpoint: true,
+            showsModelField: true,
+            showsAuthFields: true,
+            hintText: "Chạy Laya qua Ollama Cloud API (cần OLLAMA_API_KEY ở ô Key hoặc biến môi trường)."
         ),
         GapS1ProviderPreset(
             id: "laya_serve",
             label: "Laya 0.6 / Vega (HTTP)",
-            defaultEndpoint: "https://",
+            defaultEndpoint: "http://127.0.0.1:8080",
             defaultModel: "vega",
             defaultApiKeyEnv: "LAYA_API_KEY",
-            needsEndpoint: true
+            needsEndpoint: true,
+            showsModelField: true,
+            showsAuthFields: true,
+            hintText: "Kết nối server laya-serve /v1/systemone (bỏ trống Key nếu chạy LAN không auth)."
         ),
         GapS1ProviderPreset(
             id: "jev_lts",
             label: "Jev LTS (HTTP)",
-            defaultEndpoint: "https://",
+            defaultEndpoint: "http://127.0.0.1:4000",
             defaultModel: "jev-1.16.0",
             defaultApiKeyEnv: "JEV_API_KEY",
-            needsEndpoint: true
+            needsEndpoint: true,
+            showsModelField: true,
+            showsAuthFields: true,
+            hintText: "Kết nối TypeSafe AI Jev 1.16 LTS (/v1/systemone)."
         ),
         GapS1ProviderPreset(
             id: "gemini_decisions",
@@ -174,13 +211,37 @@ struct GapS1ProviderPreset: Equatable, Sendable {
             defaultEndpoint: "https://generativelanguage.googleapis.com/v1beta/decisions",
             defaultModel: "gemini-decision-2",
             defaultApiKeyEnv: "GEMINI_API_KEY",
-            needsEndpoint: true
+            needsEndpoint: true,
+            showsModelField: true,
+            showsAuthFields: true,
+            hintText: "Google Gemini Decisions v2 (/v1beta/decisions, cần GEMINI_API_KEY)."
         )
     ]
 
+    static func canonicalId(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "", "disabled", "off", "none", "baseline":
+            return "disabled"
+        case "laya_candle", "laya-candle", "layacandle", "candle", "laya_ort":
+            return "laya_candle"
+        case "ollama_local", "ollama-local", "ollama", "ollama_laya", "ollama-laya", "laya_ollama":
+            return "ollama_local"
+        case "ollama_cloud", "ollama-cloud", "ollama_laya_cloud", "ollama-laya-cloud":
+            return "ollama_cloud"
+        case "laya_serve", "laya-serve", "laya", "laya_v06", "laya-v06", "laya_vega", "vega", "receptron_laya", "http_sidecar":
+            return "laya_serve"
+        case "jev_lts", "jev-lts", "jev_1_16", "jev_ltsafe", "jev":
+            return "jev_lts"
+        case "gemini_decisions", "gemini-decisions", "gemini_decision_2", "gemini-decision-2", "gemini2", "gemini", "gemini_decision_1":
+            return "gemini_decisions"
+        default:
+            return "disabled"
+        }
+    }
+
     static func preset(for raw: String) -> GapS1ProviderPreset {
-        let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return allPresets.first(where: { $0.id == norm }) ?? allPresets[0]
+        let cid = canonicalId(raw)
+        return allPresets.first(where: { $0.id == cid }) ?? allPresets[0]
     }
 }
 
@@ -190,20 +251,23 @@ enum GapSecretStore {
     struct Secrets: Codable, Equatable, Sendable, CustomStringConvertible {
         var llmApiKey: String
         var s1ApiKey: String
+        var cloudRelayToken: String
 
-        init(llmApiKey: String = "", s1ApiKey: String = "") {
+        init(llmApiKey: String = "", s1ApiKey: String = "", cloudRelayToken: String = "") {
             self.llmApiKey = llmApiKey
             self.s1ApiKey = s1ApiKey
+            self.cloudRelayToken = cloudRelayToken
         }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             self.llmApiKey = (try c.decodeIfPresent(String.self, forKey: .llmApiKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             self.s1ApiKey = (try c.decodeIfPresent(String.self, forKey: .s1ApiKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            self.cloudRelayToken = (try c.decodeIfPresent(String.self, forKey: .cloudRelayToken) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         var description: String {
-            "Secrets(hasLlmKey=\(!llmApiKey.isEmpty), hasS1Key=\(!s1ApiKey.isEmpty))"
+            "Secrets(hasLlmKey=\(!llmApiKey.isEmpty), hasS1Key=\(!s1ApiKey.isEmpty), hasRelayToken=\(!cloudRelayToken.isEmpty))"
         }
     }
 
@@ -345,6 +409,64 @@ final class GapSidecarManager {
         return ok
     }
 
+    static func buildServeArgs(prefs: MirrorPreferences) -> [String] {
+        let baseUrl = GapGatewayClient.normalizedBaseURL(prefs.gapGatewayUrl)
+        let hostPort = parseHostPort(fromGatewayUrl: baseUrl)
+        var args: [String] = [
+            "agent", "serve",
+            "--http", hostPort,
+            "--profile", cliProfileFlag(for: prefs.resolvedGapSafetyProfile)
+        ]
+
+        let s1Preset = GapS1ProviderPreset.preset(for: prefs.gapS1Provider)
+        if s1Preset.id != "disabled" {
+            args += ["--s1-provider", s1Preset.id]
+            let ep = prefs.gapS1Endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s1Preset.needsEndpoint {
+                let effectiveEp = (!ep.isEmpty && ep != "https://") ? ep : s1Preset.defaultEndpoint
+                if !effectiveEp.isEmpty { args += ["--s1-endpoint", effectiveEp] }
+            }
+            let mdl = prefs.gapS1Model.trimmingCharacters(in: .whitespacesAndNewlines)
+            let skipBuiltinMarker = s1Preset.id == "laya_candle" && (mdl.lowercased() == "f16" || mdl.lowercased() == "f32")
+            if !mdl.isEmpty && !skipBuiltinMarker {
+                args += ["--s1-model", mdl]
+            }
+            let kenv = prefs.gapS1ApiKeyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s1Preset.showsAuthFields && !kenv.isEmpty {
+                args += ["--s1-key-env", kenv]
+            }
+        }
+
+        let llmProv = GapLlmProviderPreset.canonicalId(prefs.gapLlmProvider)
+        if llmProv != "disabled" {
+            args += ["--llm-provider", llmProv]
+            let ep = prefs.gapLlmEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ep.isEmpty { args += ["--llm-endpoint", ep] }
+            let mdl = prefs.gapLlmModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !mdl.isEmpty { args += ["--llm-model", mdl] }
+            let kenv = prefs.gapLlmApiKeyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !kenv.isEmpty { args += ["--llm-key-env", kenv] }
+        }
+        return args
+    }
+
+    private static func childEnvironment(secrets: GapSecretStore.Secrets) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        let cleanLlmKey = secrets.llmApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanLlmKey.isEmpty {
+            env["OMNI_CUTE_LLM_API_KEY"] = cleanLlmKey
+        } else {
+            env.removeValue(forKey: "OMNI_CUTE_LLM_API_KEY")
+        }
+        let cleanS1Key = secrets.s1ApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanS1Key.isEmpty {
+            env["OMNI_CUTE_S1_API_KEY"] = cleanS1Key
+        } else {
+            env.removeValue(forKey: "OMNI_CUTE_S1_API_KEY")
+        }
+        return env
+    }
+
     func start(
         prefs: MirrorPreferences,
         secrets: GapSecretStore.Secrets,
@@ -352,7 +474,6 @@ final class GapSidecarManager {
         completion: @escaping (Result<State, Error>) -> Void
     ) {
         let baseUrl = GapGatewayClient.normalizedBaseURL(prefs.gapGatewayUrl)
-        let hostPort = Self.parseHostPort(fromGatewayUrl: baseUrl)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -381,53 +502,11 @@ final class GapSidecarManager {
                 return
             }
 
-            var args: [String] = [
-                "agent", "serve",
-                "--http", hostPort,
-                "--profile", Self.cliProfileFlag(for: prefs.resolvedGapSafetyProfile)
-            ]
-
-            let s1 = prefs.gapS1Provider.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !s1.isEmpty && s1.lowercased() != "disabled" {
-                args += ["--s1-provider", s1]
-                let ep = prefs.gapS1Endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !ep.isEmpty && ep != "https://" { args += ["--s1-endpoint", ep] }
-                let mdl = prefs.gapS1Model.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !mdl.isEmpty { args += ["--s1-model", mdl] }
-                let kenv = prefs.gapS1ApiKeyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !kenv.isEmpty { args += ["--s1-key-env", kenv] }
-            }
-
-            let llmProv = GapLlmProviderPreset.canonicalId(prefs.gapLlmProvider)
-            if llmProv != "disabled" {
-                args += ["--llm-provider", llmProv]
-                let ep = prefs.gapLlmEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !ep.isEmpty { args += ["--llm-endpoint", ep] }
-                let mdl = prefs.gapLlmModel.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !mdl.isEmpty { args += ["--llm-model", mdl] }
-                let kenv = prefs.gapLlmApiKeyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !kenv.isEmpty { args += ["--llm-key-env", kenv] }
-            }
-
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: binPath)
-            proc.arguments = args
-
+            proc.arguments = Self.buildServeArgs(prefs: prefs)
             // Pass secrets ONLY via child process environment — never on CLI argv.
-            var env = ProcessInfo.processInfo.environment
-            let cleanLlmKey = secrets.llmApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanLlmKey.isEmpty {
-                env["OMNI_CUTE_LLM_API_KEY"] = cleanLlmKey
-            } else {
-                env.removeValue(forKey: "OMNI_CUTE_LLM_API_KEY")
-            }
-            let cleanS1Key = secrets.s1ApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanS1Key.isEmpty {
-                env["OMNI_CUTE_S1_API_KEY"] = cleanS1Key
-            } else {
-                env.removeValue(forKey: "OMNI_CUTE_S1_API_KEY")
-            }
-            proc.environment = env
+            proc.environment = Self.childEnvironment(secrets: secrets)
 
             let outP = Pipe()
             let errP = Pipe()
@@ -563,8 +642,8 @@ final class GapSidecarManager {
         }
     }
 
-    static func testLlmDirect(
-        prefs: MirrorPreferences,
+    private static func runCliProbe(
+        args: [String],
         secrets: GapSecretStore.Secrets,
         completion: @escaping (Result<String, Error>) -> Void
     ) {
@@ -575,32 +654,10 @@ final class GapSidecarManager {
                 }
                 return
             }
-            let llmProv = GapLlmProviderPreset.canonicalId(prefs.gapLlmProvider)
-            guard llmProv != "disabled" else {
-                DispatchQueue.main.async {
-                    completion(.failure(SidecarError.launchFailed("Hãy chọn LLM Provider khác Off.")))
-                }
-                return
-            }
-            var args = ["agent", "test-llm", "--llm-provider", llmProv]
-            let ep = prefs.gapLlmEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !ep.isEmpty { args += ["--llm-endpoint", ep] }
-            let mdl = prefs.gapLlmModel.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !mdl.isEmpty { args += ["--llm-model", mdl] }
-            let kenv = prefs.gapLlmApiKeyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !kenv.isEmpty { args += ["--llm-key-env", kenv] }
-
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: binPath)
             proc.arguments = args
-            var env = ProcessInfo.processInfo.environment
-            let cleanLlmKey = secrets.llmApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanLlmKey.isEmpty {
-                env["OMNI_CUTE_LLM_API_KEY"] = cleanLlmKey
-            } else {
-                env.removeValue(forKey: "OMNI_CUTE_LLM_API_KEY")
-            }
-            proc.environment = env
+            proc.environment = childEnvironment(secrets: secrets)
             let outPipe = Pipe()
             let errPipe = Pipe()
             proc.standardOutput = outPipe
@@ -628,5 +685,46 @@ final class GapSidecarManager {
                 }
             }
         }
+    }
+
+    static func testLlmDirect(
+        prefs: MirrorPreferences,
+        secrets: GapSecretStore.Secrets,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        let llmProv = GapLlmProviderPreset.canonicalId(prefs.gapLlmProvider)
+        guard llmProv != "disabled" else {
+            DispatchQueue.main.async {
+                completion(.failure(SidecarError.launchFailed("Hãy chọn LLM Provider khác Off.")))
+            }
+            return
+        }
+        var args = ["agent", "test-llm", "--llm-provider", llmProv]
+        let ep = prefs.gapLlmEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ep.isEmpty { args += ["--llm-endpoint", ep] }
+        let mdl = prefs.gapLlmModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !mdl.isEmpty { args += ["--llm-model", mdl] }
+        let kenv = prefs.gapLlmApiKeyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !kenv.isEmpty { args += ["--llm-key-env", kenv] }
+        runCliProbe(args: args, secrets: secrets, completion: completion)
+    }
+
+    static func testS1Direct(
+        prefs: MirrorPreferences,
+        secrets: GapSecretStore.Secrets,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        let s1Preset = GapS1ProviderPreset.preset(for: prefs.gapS1Provider)
+        var args = ["agent", "test-s1", "--s1-provider", s1Preset.id]
+        let ep = prefs.gapS1Endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s1Preset.needsEndpoint {
+            let effEp = (!ep.isEmpty && ep != "https://") ? ep : s1Preset.defaultEndpoint
+            if !effEp.isEmpty { args += ["--s1-endpoint", effEp] }
+        }
+        let mdl = prefs.gapS1Model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !mdl.isEmpty { args += ["--s1-model", mdl] }
+        let kenv = prefs.gapS1ApiKeyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s1Preset.showsAuthFields && !kenv.isEmpty { args += ["--s1-key-env", kenv] }
+        runCliProbe(args: args, secrets: secrets, completion: completion)
     }
 }

@@ -52,6 +52,7 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
     private TextView gpsStatusView;
     private TextView pxdrStatusView;
     private TextView peersListView;
+    private TextView p2pRelayStatusView;
     private volatile String selfHealMessage = "";
 
     private final Runnable uiTicker = new Runnable() {
@@ -77,7 +78,7 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
 
         // Header
         TextView title = new TextView(this);
-        title.setText("Omni Agent  v6.1");
+        title.setText("Omni Agent  v7.2");
         title.setTextColor(0xFFE6EDF3);
         title.setTextSize(24);
         title.setTypeface(null, Typeface.BOLD);
@@ -167,6 +168,14 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
         pxdrCard.addView(makeActionButton("Clear Hint IPs", 0xFF334155, v -> clearHintIps()));
         pxdrCard.addView(makeActionButton("Open App Info Settings", 0xFF1E293B, v -> openAppInfoSettings()));
         root.addView(pxdrCard);
+
+        // Card 5: Wi-Fi Aware P2P & Outbound Relay (ORLY v2)
+        LinearLayout p2pCard = makeCard();
+        p2pCard.addView(makeSectionTitle("Wi-Fi Aware P2P & Outbound Relay (ORLY v2)"));
+        p2pRelayStatusView = makeBodyText();
+        p2pCard.addView(p2pRelayStatusView);
+        p2pCard.addView(makeActionButton("Configure Cloud Relay (ORLY v2)", 0xFF2563EB, v -> promptConfigureCloudRelay()));
+        root.addView(p2pCard);
 
         scroll.addView(root);
         setContentView(scroll);
@@ -334,6 +343,23 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
             }
             peersListView.setText(pb.toString().trim());
         }
+
+        if (p2pRelayStatusView != null) {
+            AwareP2pBridge ab = AgentDaemonService.getAwareBridge();
+            OutboundRelayClient rc = AgentDaemonService.getOutboundRelayClient();
+            OutboundRelayClient.CloudRelayConfig cfg = OutboundRelayClient.loadCloudConfig(this);
+            String selfId = peer != null ? peer.getSelfId() : "-";
+            String awareStr = ab != null ? ab.getStatusSummary() : "Stopped";
+            String lanStr = rc != null ? rc.getLanStatus() : "Stopped";
+            String cloudStr = rc != null ? rc.getCloudStatus()
+                    : (cfg.isConfigured() ? (cfg.host + ":" + cfg.port) : "Not configured");
+            p2pRelayStatusView.setText(
+                    "Agent ID: " + selfId + "\n"
+                            + "Wi-Fi Aware P2P: " + awareStr + "\n"
+                            + "LAN ORLY v2: " + lanStr + "\n"
+                            + "Cloud ORLY v2: " + cloudStr
+            );
+        }
     }
 
     private void openNotificationAccessSettings() {
@@ -373,8 +399,12 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS);
         }
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.NEARBY_WIFI_DEVICES") != PackageManager.PERMISSION_GRANTED) {
+            needed.add("android.permission.NEARBY_WIFI_DEVICES");
+        }
         if (needed.isEmpty()) {
-            Toast.makeText(this, "Location & Notification permissions already granted", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Location, Nearby Wi-Fi & Notification permissions already granted", Toast.LENGTH_SHORT).show();
         } else {
             requestPermissions(needed.toArray(new String[0]), REQ_PERMS);
         }
@@ -394,6 +424,53 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
             intent.setData(Uri.parse("package:" + getPackageName()));
             startActivity(intent);
         } catch (Throwable ignored) {}
+    }
+
+    private void promptConfigureCloudRelay() {
+        OutboundRelayClient.CloudRelayConfig cur = OutboundRelayClient.loadCloudConfig(this);
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(18), dp(10), dp(18), dp(4));
+
+        EditText hostInput = new EditText(this);
+        hostInput.setHint("Cloud Relay Host (blank to disable)");
+        hostInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        hostInput.setText(cur.host);
+        form.addView(hostInput);
+
+        EditText portInput = new EditText(this);
+        portInput.setHint("Port (default 5579)");
+        portInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        portInput.setText(String.valueOf(cur.port));
+        form.addView(portInput);
+
+        EditText tokenInput = new EditText(this);
+        tokenInput.setHint("ORLY v2 Auth Token (optional)");
+        tokenInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        tokenInput.setText(cur.token);
+        form.addView(tokenInput);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Configure Cloud Relay (ORLY v2)")
+                .setMessage("Agent registers outbound TCP so Mac / Fold can reach this device across routers or 4G:")
+                .setView(form)
+                .setPositiveButton("Save", (d, w) -> {
+                    String host = hostInput.getText().toString().trim();
+                    int port = OutboundRelayClient.DEFAULT_CLOUD_PORT;
+                    try {
+                        port = Integer.parseInt(portInput.getText().toString().trim());
+                    } catch (NumberFormatException ignored) {}
+                    if (port <= 0 || port > 65535) port = OutboundRelayClient.DEFAULT_CLOUD_PORT;
+                    String token = tokenInput.getText().toString().trim();
+                    OutboundRelayClient.saveCloudConfig(this, host, port, token);
+                    OutboundRelayClient rc = AgentDaemonService.getOutboundRelayClient();
+                    if (rc != null) {
+                        rc.reloadCloudConfig();
+                    }
+                    refreshStatusText();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private void promptAddHintIp() {

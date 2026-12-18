@@ -79,6 +79,7 @@ public final class AgentContinuityPeer {
         public final int tcpPort;
         public final String role;
         public final int adbPort;
+        public final int relayPort;
         public final long lastSeenMs;
 
         public PeerInfo(
@@ -91,6 +92,20 @@ public final class AgentContinuityPeer {
                 int adbPort,
                 long lastSeenMs
         ) {
+            this(id, name, os, ip, tcpPort, role, adbPort, lastSeenMs, 0);
+        }
+
+        public PeerInfo(
+                String id,
+                String name,
+                String os,
+                String ip,
+                int tcpPort,
+                String role,
+                int adbPort,
+                long lastSeenMs,
+                int relayPort
+        ) {
             this.id = id;
             this.name = name;
             this.os = os;
@@ -99,6 +114,11 @@ public final class AgentContinuityPeer {
             this.role = role != null ? role : "";
             this.adbPort = adbPort;
             this.lastSeenMs = lastSeenMs;
+            this.relayPort = Math.max(0, Math.min(65535, relayPort));
+        }
+
+        public boolean isRelayCapable() {
+            return relayPort > 0 && ip != null && !ip.isEmpty();
         }
     }
 
@@ -336,6 +356,22 @@ public final class AgentContinuityPeer {
         List<PeerInfo> out = new ArrayList<>(peers.values());
         Collections.sort(out, (a, b) -> a.name.compareToIgnoreCase(b.name));
         return out;
+    }
+
+    public List<PeerInfo> getRelayPeers() {
+        pruneExpired(false);
+        List<PeerInfo> out = new ArrayList<>();
+        for (PeerInfo p : peers.values()) {
+            if (p.isRelayCapable()) {
+                out.add(p);
+            }
+        }
+        Collections.sort(out, (a, b) -> a.name.compareToIgnoreCase(b.name));
+        return out;
+    }
+
+    public Network getWifiNetwork() {
+        return selectBestWifiNetwork();
     }
 
     public void addOrUpdateManualPeer(String id, String name, String os, String ip, int tcpPort, String role, int peerAdbPort) {
@@ -1012,6 +1048,7 @@ public final class AgentContinuityPeer {
                 String os = PxdrProtocol.jsonStr(obj, "os", "");
                 String role = PxdrProtocol.jsonStr(obj, "role", "");
                 int peerAdbPort = PxdrProtocol.jsonInt(obj, "adbPort", 0);
+                int peerRelayPort = PxdrProtocol.jsonInt(obj, "relayPort", 0);
 
                 PeerInfo prev = peers.get(id);
                 PeerInfo next = new PeerInfo(
@@ -1022,7 +1059,8 @@ public final class AgentContinuityPeer {
                         port,
                         role,
                         peerAdbPort,
-                        System.currentTimeMillis()
+                        System.currentTimeMillis(),
+                        peerRelayPort
                 );
                 peers.put(id, next);
                 boolean structuralChange = (prev == null)
@@ -1030,7 +1068,8 @@ public final class AgentContinuityPeer {
                         || prev.tcpPort != next.tcpPort
                         || !prev.name.equals(next.name)
                         || !prev.role.equals(next.role)
-                        || prev.adbPort != next.adbPort;
+                        || prev.adbPort != next.adbPort
+                        || prev.relayPort != next.relayPort;
                 if (structuralChange) {
                     notifyPeersChanged();
                 }
@@ -1048,6 +1087,7 @@ public final class AgentContinuityPeer {
             return;
         }
         PeerInfo prev = peers.get(id);
+        int parsedRelayPort = PxdrProtocol.jsonInt(meta, "relayPort", 0);
         if (prev != null) {
             peers.put(id, new PeerInfo(
                     prev.id,
@@ -1057,7 +1097,8 @@ public final class AgentContinuityPeer {
                     prev.tcpPort,
                     prev.role,
                     prev.adbPort,
-                    System.currentTimeMillis()
+                    System.currentTimeMillis(),
+                    parsedRelayPort > 0 ? parsedRelayPort : prev.relayPort
             ));
         } else {
             int tcpPort = PxdrProtocol.jsonInt(meta, "tcpPort", PxdrProtocol.DEFAULT_PORT);
@@ -1074,7 +1115,8 @@ public final class AgentContinuityPeer {
                     tcpPort,
                     role,
                     peerAdbPort,
-                    System.currentTimeMillis()
+                    System.currentTimeMillis(),
+                    parsedRelayPort
             ));
             notifyPeersChanged();
         }

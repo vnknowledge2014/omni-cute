@@ -19,6 +19,7 @@ pub struct V7Prefs {
     pub virtual_camera_mode: u8,
     pub gamepad_enabled: bool,
     pub relay_target: String,
+    pub cloud_relay_url: String,
     pub fleet_grid_cols: u8,
     pub gap_safety_profile: String,
     pub gap_http_addr: String,
@@ -51,6 +52,7 @@ impl Default for V7Prefs {
             virtual_camera_mode: 0,
             gamepad_enabled: false,
             relay_target: String::new(),
+            cloud_relay_url: String::new(),
             fleet_grid_cols: 2,
             gap_safety_profile: "standard".to_string(),
             gap_http_addr: "127.0.0.1:5577".to_string(),
@@ -80,6 +82,7 @@ impl Default for V7Prefs {
 pub struct GapSecrets {
     pub llm_api_key: String,
     pub s1_api_key: String,
+    pub cloud_relay_token: String,
 }
 
 impl std::fmt::Debug for GapSecrets {
@@ -87,6 +90,10 @@ impl std::fmt::Debug for GapSecrets {
         f.debug_struct("GapSecrets")
             .field("has_llm_api_key", &!self.llm_api_key.trim().is_empty())
             .field("has_s1_api_key", &!self.s1_api_key.trim().is_empty())
+            .field(
+                "has_cloud_relay_token",
+                &!self.cloud_relay_token.trim().is_empty(),
+            )
             .finish()
     }
 }
@@ -468,11 +475,13 @@ mod tests {
         let secrets = GapSecrets {
             llm_api_key: "sk-secret-llm-123".to_string(),
             s1_api_key: "sk-secret-s1-456".to_string(),
+            cloud_relay_token: "relay-tok-789".to_string(),
         };
         let dbg = format!("{secrets:?}");
         assert!(dbg.contains("has_llm_api_key: true"));
         assert!(!dbg.contains("sk-secret-llm-123"));
         assert!(!dbg.contains("sk-secret-s1-456"));
+        assert!(!dbg.contains("relay-tok-789"));
 
         secrets.save_to_path(&path).expect("save secrets");
         #[cfg(unix)]

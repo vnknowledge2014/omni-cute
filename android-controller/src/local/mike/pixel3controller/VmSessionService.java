@@ -69,6 +69,7 @@ import local.mike.pixel3controller.core.AudioStreamClient;
 import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.LanRelayClient;
+import local.mike.pixel3controller.core.StreamVideoReader;
 import local.mike.pixel3controller.core.UdpVideoReceiver;
 
 /**
@@ -97,6 +98,9 @@ public final class VmSessionService extends Service {
     public static final String EXTRA_RELAY_HOST = "relay_host";
     public static final String EXTRA_RELAY_PORT = "relay_port";
     public static final String EXTRA_RELAY_NAME = "relay_name";
+    public static final String EXTRA_AGENT_ID = "agent_id";
+    public static final String EXTRA_TRANSPORT_MODE = "transport_mode";
+    public static final String EXTRA_RELAY_TOKEN = "relay_token";
 
     private static final String CHANNEL_ID = "pixel_vm_session";
     public static final String MIRRORED_NOTIF_CHANNEL_ID = "omni_mirrored_notifs";
@@ -224,6 +228,7 @@ public final class VmSessionService extends Service {
     // Process-wide shared Continuity hub so Dashboard, MirrorActivity & ShareReceiveActivity never clash on :5567
     private static final Object sharedLock = new Object();
     private static volatile ContinuityPeer sharedContinuity;
+    private static volatile OmniAwareClient sharedAwareClient;
     private static volatile WifiNetworkHelper sharedWifiHelper;
     private static volatile VmSessionService activeService;
     private static volatile String lastSyncedClipboard = "";
@@ -420,6 +425,46 @@ public final class VmSessionService extends Service {
         return sharedWifiHelper;
     }
 
+    public static OmniAwareClient ensureAwareClientStarted(Context ctx) {
+        final Context appCtx = ctx.getApplicationContext();
+        synchronized (sharedLock) {
+            DeviceStore ds = new DeviceStore(appCtx);
+            if (!ds.loadPrefs().wifiAwareEnabled) {
+                if (sharedAwareClient != null) {
+                    sharedAwareClient.stop();
+                    sharedAwareClient = null;
+                }
+                return null;
+            }
+            if (sharedAwareClient == null) {
+                OmniAwareClient client = new OmniAwareClient(appCtx);
+                client.start();
+                sharedAwareClient = client;
+            }
+            return sharedAwareClient;
+        }
+    }
+
+    public static void setAwareEnabled(Context ctx, boolean enabled) {
+        final Context appCtx = ctx.getApplicationContext();
+        synchronized (sharedLock) {
+            if (enabled) {
+                if (sharedAwareClient == null) {
+                    OmniAwareClient client = new OmniAwareClient(appCtx);
+                    client.start();
+                    sharedAwareClient = client;
+                }
+            } else if (sharedAwareClient != null) {
+                sharedAwareClient.stop();
+                sharedAwareClient = null;
+            }
+        }
+    }
+
+    public static OmniAwareClient getSharedAwareClient() {
+        return sharedAwareClient;
+    }
+
     private final LocalBinder binder = new LocalBinder();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService bgPool = Executors.newCachedThreadPool();
@@ -481,6 +526,7 @@ public final class VmSessionService extends Service {
 
     private volatile H264SurfaceDecoder decoder;
     private volatile UdpVideoReceiver videoReceiver;
+    private volatile StreamVideoReader streamVideoReader;
     private volatile AudioStreamClient audioClient;
     private volatile ControlClient.AudioStatus lastAudioStatus;
     private volatile AdbTcpClient adbClient;
@@ -490,19 +536,24 @@ public final class VmSessionService extends Service {
     private volatile String relayHost = "";
     private volatile int relayPort = 0;
     private volatile String relayName = "";
+    private volatile String targetAgentId = "";
+    private volatile String hintedTransportMode = "";
+    private volatile String relayToken = "";
+    private volatile String activeTransportMode = "";
+    private volatile String lastFailedTransportMode = "";
     private volatile LanRelayClient.UdpBridgeSession activeUdpRelay;
     private ScheduledExecutorService keepaliveScheduler;
     private volatile boolean micUplinkRunning = false;
     private volatile Thread micUplinkThread;
 
     private final Runnable reconnectRunnable = () -> {
-        if (sessionDesired.get() && !targetIp.isEmpty()) {
+        if (sessionDesired.get() && (!targetIp.isEmpty() || !targetAgentId.isEmpty())) {
             startOrReconnectInternal(true);
         }
     };
 
     private final Runnable wifiRecoveryRunnable = () -> {
-        if (!sessionDesired.get() || watchOnlyMulticast || targetIp.isEmpty()) return;
+        if (!sessionDesired.get() || watchOnlyMulticast || (targetIp.isEmpty() && targetAgentId.isEmpty())) return;
         State st = currentState;
         if (st == State.RECONNECTING || st == State.ERROR) {
             reconnectAttempt = 0;
@@ -518,10 +569,11 @@ public final class VmSessionService extends Service {
         prefs = store.loadPrefs();
         ensureChannelsStatic(this);
         ensureContinuityStarted(this);
+        ensureAwareClientStarted(this);
 
         final WifiNetworkHelper wifi = getSharedWifiHelper(this);
         wifiRecoveryListener = network -> {
-            if (!sessionDesired.get() || watchOnlyMulticast || targetIp.isEmpty()) return;
+            if (!sessionDesired.get() || watchOnlyMulticast || (targetIp.isEmpty() && targetAgentId.isEmpty())) return;
             State st = currentState;
             if (st == State.RECONNECTING || st == State.ERROR) {
                 mainHandler.removeCallbacks(wifiRecoveryRunnable);
@@ -598,40 +650,49 @@ public final class VmSessionService extends Service {
             return START_NOT_STICKY;
         }
 
-        if (intent != null && intent.hasExtra(EXTRA_IP)) {
+        if (intent != null && (intent.hasExtra(EXTRA_IP) || intent.hasExtra(EXTRA_AGENT_ID))) {
             String newIp = intent.getStringExtra(EXTRA_IP);
             int newPort = intent.getIntExtra(EXTRA_PORT, 5555);
             String newName = intent.getStringExtra(EXTRA_NAME);
             String newRelayHost = intent.getStringExtra(EXTRA_RELAY_HOST);
             int newRelayPort = Math.max(0, intent.getIntExtra(EXTRA_RELAY_PORT, 0));
             String newRelayName = intent.getStringExtra(EXTRA_RELAY_NAME);
+            String newAgentId = intent.getStringExtra(EXTRA_AGENT_ID);
+            String newTransportMode = intent.getStringExtra(EXTRA_TRANSPORT_MODE);
+            String newRelayToken = intent.getStringExtra(EXTRA_RELAY_TOKEN);
             int w = intent.getIntExtra(EXTRA_VM_W, 1080);
             int h = intent.getIntExtra(EXTRA_VM_H, 2092);
             int dpi = intent.getIntExtra(EXTRA_VM_DPI, 420);
             boolean af = intent.getBooleanExtra(EXTRA_AUTO_FIT, true);
             boolean soff = intent.getBooleanExtra(EXTRA_SCREEN_OFF, true);
 
+            String cleanNewIp = newIp != null ? newIp : "";
+            String cleanNewAgentId = newAgentId != null ? newAgentId : "";
             boolean sameTarget = !watchOnlyMulticast
                     && sessionDesired.get()
-                    && targetIp.equals(newIp)
-                    && targetPort == newPort
+                    && ((targetIp.equals(cleanNewIp) && targetPort == newPort && !cleanNewIp.isEmpty())
+                    || (!cleanNewAgentId.isEmpty() && cleanNewAgentId.equals(targetAgentId)))
                     && currentState != State.ERROR;
 
             this.watchOnlyMulticast = false;
-            this.targetIp = newIp != null ? newIp : "";
+            this.targetIp = cleanNewIp;
             this.targetPort = newPort;
             this.targetName = (newName != null && !newName.isEmpty()) ? newName : "Thiết bị";
             if (!sameTarget) {
                 this.relayHost = (newRelayHost != null) ? newRelayHost : "";
                 this.relayPort = newRelayPort;
                 this.relayName = (newRelayName != null) ? newRelayName : "";
+                this.targetAgentId = cleanNewAgentId;
+                this.hintedTransportMode = (newTransportMode != null) ? newTransportMode : "";
+                this.relayToken = (newRelayToken != null) ? newRelayToken : "";
+                this.lastFailedTransportMode = "";
             }
             this.vmWidth = w;
             this.vmHeight = h;
             this.vmDpi = dpi;
             this.autoFitVm = af;
             this.pixelScreenOn = !soff;
-            this.prefs = store.loadPrefsForDevice(DeviceStore.deviceKey(this.targetIp, this.targetPort));
+            this.prefs = loadActivePrefs();
             this.mcastGroup = prefs.multicastGroup;
             this.mcastVideoPort = prefs.multicastVideoPort;
             this.mcastAudioPort = prefs.multicastAudioPort;
@@ -644,7 +705,7 @@ public final class VmSessionService extends Service {
             } else {
                 releaseMulticastLock();
             }
-            if (!sameTarget && !this.targetIp.isEmpty()) {
+            if (!sameTarget && (!this.targetIp.isEmpty() || !this.targetAgentId.isEmpty())) {
                 sessionDesired.set(true);
                 reconnectAttempt = 0;
                 startOrReconnectInternal(false);
@@ -681,6 +742,12 @@ public final class VmSessionService extends Service {
         return !watchOnlyMulticast && sessionDesired.get() && targetIp.equals(ip) && targetPort == port;
     }
 
+    public boolean matchesTargetOrAgent(String ip, int port, String agentId) {
+        if (watchOnlyMulticast || !sessionDesired.get()) return false;
+        if (agentId != null && !agentId.isEmpty() && agentId.equals(targetAgentId)) return true;
+        return !targetIp.isEmpty() && targetIp.equals(ip) && targetPort == port;
+    }
+
     public boolean isWatchOnlyMulticast() { return watchOnlyMulticast; }
     public String getMcastGroup() { return mcastGroup; }
     public int getMcastVideoPort() { return mcastVideoPort; }
@@ -688,6 +755,9 @@ public final class VmSessionService extends Service {
     public String getTargetName() { return targetName; }
     public String getTargetIp() { return targetIp; }
     public int getTargetPort() { return targetPort; }
+    public String getTargetAgentId() { return targetAgentId; }
+    public String getActiveTransportMode() { return activeTransportMode; }
+    public boolean isUsingSingleTcpStream() { return streamVideoReader != null; }
     public State getCurrentState() { return currentState; }
     public int getLastFps() { return lastFps; }
     public long getLastFec() { return lastFec; }
@@ -703,12 +773,17 @@ public final class VmSessionService extends Service {
     public String getActiveRelayHost() { return relayHost; }
     public int getActiveRelayPort() { return relayPort; }
     public String getActiveRelayName() { return relayName; }
-    public boolean isUsingLanRelay() { return relayPort > 0 && activeUdpRelay != null; }
+    public boolean isUsingLanRelay() { return relayPort > 0 && (activeUdpRelay != null || "lan_v2".equals(activeTransportMode)); }
+
+    private String prefsDeviceKey() {
+        String idPart = !targetIp.isEmpty() ? targetIp : ("agent:" + targetAgentId);
+        return DeviceStore.deviceKey(idPart, targetPort);
+    }
 
     private DeviceStore.Prefs loadActivePrefs() {
         if (store == null) return new DeviceStore.Prefs();
-        if (!watchOnlyMulticast && !targetIp.isEmpty()) {
-            return store.loadPrefsForDevice(DeviceStore.deviceKey(targetIp, targetPort));
+        if (!watchOnlyMulticast && (!targetIp.isEmpty() || !targetAgentId.isEmpty())) {
+            return store.loadPrefsForDevice(prefsDeviceKey());
         }
         return store.loadPrefs();
     }
@@ -716,8 +791,8 @@ public final class VmSessionService extends Service {
     private void saveActivePrefs(DeviceStore.Prefs p) {
         this.prefs = p;
         if (store == null) return;
-        if (!watchOnlyMulticast && !targetIp.isEmpty()) {
-            store.savePrefsForDevice(DeviceStore.deviceKey(targetIp, targetPort), p);
+        if (!watchOnlyMulticast && (!targetIp.isEmpty() || !targetAgentId.isEmpty())) {
+            store.savePrefsForDevice(prefsDeviceKey(), p);
         } else {
             store.savePrefs(p);
         }
@@ -790,7 +865,7 @@ public final class VmSessionService extends Service {
             startMulticastWatchInternal();
             return;
         }
-        if (targetIp.isEmpty()) return;
+        if (targetIp.isEmpty() && targetAgentId.isEmpty()) return;
         mainHandler.removeCallbacks(reconnectRunnable);
         sessionDesired.set(true);
         reconnectAttempt = 0;
@@ -888,6 +963,10 @@ public final class VmSessionService extends Service {
 
     public void setMulticastEnabled(boolean enable) {
         if (watchOnlyMulticast) return;
+        if (enable && streamVideoReader != null) {
+            notifyUser("Đang truyền kênh đơn TCP (Aware / Relay v2) — cần Wi-Fi trực tiếp để phát Multicast");
+            return;
+        }
         DeviceStore.Prefs p = loadActivePrefs();
         p.multicastEnabled = enable;
         saveActivePrefs(p);
@@ -1648,6 +1727,163 @@ public final class VmSessionService extends Service {
         });
     }
 
+    private static final class RouteCandidate {
+        final String mode;
+        final OmniAwareClient.AwarePeer awarePeer;
+        final String rHost;
+        final int rPort;
+        final String rName;
+        final String rToken;
+        final String agentId;
+        final int adbPort;
+
+        RouteCandidate(
+                String mode,
+                OmniAwareClient.AwarePeer awarePeer,
+                String rHost,
+                int rPort,
+                String rName,
+                String rToken,
+                String agentId,
+                int adbPort
+        ) {
+            this.mode = mode;
+            this.awarePeer = awarePeer;
+            this.rHost = rHost != null ? rHost : "";
+            this.rPort = rPort;
+            this.rName = rName != null ? rName : "";
+            this.rToken = rToken != null ? rToken : "";
+            this.agentId = agentId != null ? agentId : "";
+            this.adbPort = adbPort;
+        }
+
+        boolean isSingleTcp() {
+            return "aware".equals(mode) || "lan_v2".equals(mode) || "cloud_v2".equals(mode);
+        }
+
+        String displayLabel() {
+            if ("aware".equals(mode)) return "Wi-Fi Aware P2P";
+            if ("lan_v2".equals(mode)) return "ORLY v2 (" + (rName.isEmpty() ? rHost : rName) + ")";
+            if ("cloud_v2".equals(mode)) return "Cloud ORLY v2 (" + rHost + ")";
+            if ("lan_v1".equals(mode)) return "LAN Relay (" + (rName.isEmpty() ? rHost : rName) + ")";
+            return "Wi-Fi trực tiếp";
+        }
+    }
+
+    private List<RouteCandidate> buildRouteCandidates(
+            boolean isAutoRetry,
+            WifiNetworkHelper wifi,
+            DeviceStore.Prefs curPrefs
+    ) {
+        List<RouteCandidate> out = new ArrayList<>();
+        boolean hasRealIp = !targetIp.isEmpty() && !DeviceStore.isSyntheticAgentIp(targetIp);
+        int basePort = targetPort > 0 ? targetPort : 5555;
+
+        OmniAwareClient aware = ensureAwareClientStarted(this);
+        OmniAwareClient.AwarePeer awarePeer = (aware != null && curPrefs.wifiAwareEnabled)
+                ? aware.findPeer(targetAgentId, targetName)
+                : null;
+        if (awarePeer != null) {
+            int p = awarePeer.adbPort > 0 ? awarePeer.adbPort : basePort;
+            out.add(new RouteCandidate("aware", awarePeer, "", 0, "Wi-Fi Aware P2P", "", awarePeer.deviceId, p));
+        }
+
+        if (hasRealIp) {
+            out.add(new RouteCandidate("direct", null, "", 0, "", "", targetAgentId, basePort));
+        }
+
+        List<ContinuityPeer.PeerInfo> relayPeers = new ArrayList<>();
+        if (this.relayPort > 0 && !this.relayHost.isEmpty() && !this.relayHost.equals(targetIp)) {
+            String rLabel = !this.relayName.isEmpty() ? this.relayName : this.relayHost;
+            relayPeers.add(new ContinuityPeer.PeerInfo(
+                    "pref", rLabel, "", this.relayHost, ContinuityPeer.DEFAULT_PORT,
+                    System.currentTimeMillis(), "", 0, this.relayPort));
+        }
+        ContinuityPeer cpDiscovery = sharedContinuity;
+        if (cpDiscovery != null) {
+            for (ContinuityPeer.PeerInfo rp : cpDiscovery.getRelayPeers()) {
+                if (targetIp.equals(rp.ip)) continue;
+                boolean dup = false;
+                for (ContinuityPeer.PeerInfo ex : relayPeers) {
+                    if (ex.ip.equals(rp.ip) && ex.relayPort == rp.relayPort) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) relayPeers.add(rp);
+            }
+        }
+
+        for (ContinuityPeer.PeerInfo rp : relayPeers) {
+            String matchedId = targetAgentId;
+            int matchedPort = basePort;
+            if (matchedId.isEmpty() || isAutoRetry) {
+                try {
+                    List<LanRelayClient.RelayAgentInfo> ags = LanRelayClient.listAgents(
+                            rp.ip, rp.relayPort, "", 1200, wifi);
+                    for (LanRelayClient.RelayAgentInfo ag : ags) {
+                        if ((!targetAgentId.isEmpty() && targetAgentId.equals(ag.deviceId))
+                                || (targetAgentId.isEmpty() && targetName.equalsIgnoreCase(ag.name))) {
+                            matchedId = ag.deviceId;
+                            if (ag.adbPort > 0) matchedPort = ag.adbPort;
+                            break;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (!matchedId.isEmpty()) {
+                out.add(new RouteCandidate("lan_v2", null, rp.ip, rp.relayPort, rp.name, "", matchedId, matchedPort));
+            }
+            if (hasRealIp) {
+                out.add(new RouteCandidate("lan_v1", null, rp.ip, rp.relayPort, rp.name, "", targetAgentId, basePort));
+            }
+        }
+
+        String cHost = curPrefs.cloudRelayHost != null ? curPrefs.cloudRelayHost.trim() : "";
+        int cPort = curPrefs.cloudRelayPort > 0 ? curPrefs.cloudRelayPort : LanRelayClient.DEFAULT_CLOUD_RELAY_PORT;
+        String cTok = !this.relayToken.isEmpty() ? this.relayToken : (curPrefs.cloudRelayToken != null ? curPrefs.cloudRelayToken : "");
+        if (!cHost.isEmpty()) {
+            String matchedId = targetAgentId;
+            int matchedPort = basePort;
+            if (matchedId.isEmpty() || isAutoRetry) {
+                try {
+                    List<LanRelayClient.RelayAgentInfo> cAgs = LanRelayClient.listAgents(
+                            cHost, cPort, cTok, 1800, wifi);
+                    for (LanRelayClient.RelayAgentInfo ag : cAgs) {
+                        if ((!targetAgentId.isEmpty() && targetAgentId.equals(ag.deviceId))
+                                || (targetAgentId.isEmpty() && targetName.equalsIgnoreCase(ag.name))) {
+                            matchedId = ag.deviceId;
+                            if (ag.adbPort > 0) matchedPort = ag.adbPort;
+                            break;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (!matchedId.isEmpty()) {
+                out.add(new RouteCandidate("cloud_v2", null, cHost, cPort, "Cloud Relay", cTok, matchedId, matchedPort));
+            }
+        } else if ("cloud_v2".equals(hintedTransportMode) && this.relayPort > 0 && !this.relayHost.isEmpty() && !targetAgentId.isEmpty()) {
+            out.add(new RouteCandidate("cloud_v2", null, this.relayHost, this.relayPort, "Cloud Relay", cTok, targetAgentId, basePort));
+        }
+
+        if (out.size() > 1) {
+            if (!isAutoRetry && !hintedTransportMode.isEmpty()) {
+                out.sort((a, b) -> {
+                    boolean ha = hintedTransportMode.equals(a.mode);
+                    boolean hb = hintedTransportMode.equals(b.mode);
+                    return Boolean.compare(hb, ha);
+                });
+            } else if (isAutoRetry && !lastFailedTransportMode.isEmpty()) {
+                out.sort((a, b) -> {
+                    boolean fa = lastFailedTransportMode.equals(a.mode);
+                    boolean fb = lastFailedTransportMode.equals(b.mode);
+                    return Boolean.compare(fa, fb);
+                });
+            }
+        }
+        return out;
+    }
+
     private void startOrReconnectInternal(boolean isAutoRetry) {
         final int gen = ++connectGen;
         teardownTransportOnly();
@@ -1658,15 +1894,18 @@ public final class VmSessionService extends Service {
         this.mcastAudioPort = prefs.multicastAudioPort;
 
         final WifiNetworkHelper wifi = getSharedWifiHelper(this);
-        if (sharedContinuity != null && !targetIp.isEmpty()) {
+        if (sharedContinuity != null && !targetIp.isEmpty() && !DeviceStore.isSyntheticAgentIp(targetIp)) {
             sharedContinuity.addHintIp(targetIp);
         }
 
+        String addrText = DeviceStore.isSyntheticAgentIp(targetIp) || targetIp.isEmpty()
+                ? (!targetAgentId.isEmpty() ? targetAgentId : "P2P/Relay")
+                : (targetIp + ":" + targetPort);
         updateState(
                 isAutoRetry ? State.RECONNECTING : State.CONNECTING,
                 isAutoRetry
                         ? ("Đang tự kết nối lại " + targetName + " (lần " + reconnectAttempt + ")...")
-                        : ("Đang kết nối " + targetName + " (" + targetIp + ":" + targetPort + ")..."),
+                        : ("Đang kết nối " + targetName + " (" + addrText + ")..."),
                 false
         );
 
@@ -1685,47 +1924,7 @@ public final class VmSessionService extends Service {
                 wifi.refreshCachedNetwork();
                 byte[] jarBytes = loadServerJarAsset();
                 AdbCrypto crypto = AdbCrypto.loadOrCreate(getFilesDir());
-
-                UdpVideoReceiver rx = new UdpVideoReceiver(0, makeVideoListener(gen), wifi);
-                if (gen != connectGen || !sessionDesired.get()) {
-                    rx.stop();
-                    return;
-                }
-                int udpPort = rx.localPort;
-                this.unicastVideoPort = udpPort;
-
-                AudioStreamClient ac = new AudioStreamClient(0, new AndroidAudioSink(), wifi);
-                if (gen != connectGen || !sessionDesired.get()) {
-                    ac.stop();
-                    rx.stop();
-                    return;
-                }
-                int audioPort = ac.localPort;
-                this.unicastAudioPort = audioPort;
-
-                List<ContinuityPeer.PeerInfo> relayCandidates = new ArrayList<>();
-                String prefRelayHost = this.relayHost;
-                int prefRelayPort = this.relayPort;
-                String prefRelayName = this.relayName;
-                if (prefRelayPort > 0 && prefRelayHost != null && !prefRelayHost.isEmpty() && !prefRelayHost.equals(targetIp)) {
-                    String rLabel = (prefRelayName != null && !prefRelayName.isEmpty()) ? prefRelayName : prefRelayHost;
-                    relayCandidates.add(new ContinuityPeer.PeerInfo(
-                            "pref", rLabel, "", prefRelayHost, ContinuityPeer.DEFAULT_PORT, System.currentTimeMillis(), "", 0, prefRelayPort));
-                }
-                ContinuityPeer cpDiscovery = sharedContinuity;
-                if (cpDiscovery != null) {
-                    for (ContinuityPeer.PeerInfo rp : cpDiscovery.getRelayPeers()) {
-                        if (targetIp.equals(rp.ip)) continue;
-                        boolean dup = false;
-                        for (ContinuityPeer.PeerInfo ex : relayCandidates) {
-                            if (ex.ip.equals(rp.ip) && ex.relayPort == rp.relayPort) {
-                                dup = true;
-                                break;
-                            }
-                        }
-                        if (!dup) relayCandidates.add(rp);
-                    }
-                }
+                OmniAwareClient awareClient = getSharedAwareClient();
 
                 AdbTcpClient.AuthStatusListener authListener = () -> updateState(
                         currentState,
@@ -1733,54 +1932,72 @@ public final class VmSessionService extends Service {
                         false
                 );
 
+                List<RouteCandidate> candidates = buildRouteCandidates(isAutoRetry, wifi, prefs);
+                if (candidates.isEmpty()) {
+                    throw new IOException("Không có tuyến kết nối khả dụng tới " + targetName);
+                }
+
                 AdbTcpClient client = null;
-                String usedRelayHost = "";
-                int usedRelayPort = 0;
-                String usedRelayName = "";
-                if (prefRelayPort > 0 && !relayCandidates.isEmpty()) {
-                    ContinuityPeer.PeerInfo firstRelay = relayCandidates.get(0);
-                    updateState(currentState, "Đang xác thực ADB tới " + targetName + " qua Relay " + firstRelay.name + "...", false);
+                RouteCandidate chosen = null;
+                Throwable lastErr = null;
+                for (RouteCandidate cand : candidates) {
+                    if (gen != connectGen || !sessionDesired.get()) return;
+                    updateState(currentState, "Đang nối " + targetName + " qua " + cand.displayLabel() + "...", false);
                     try {
-                        client = AdbTcpClient.connectViaRelay(
-                                firstRelay.ip, firstRelay.relayPort, targetIp, targetPort, crypto, 45_000, authListener, wifi);
-                        usedRelayHost = firstRelay.ip;
-                        usedRelayPort = firstRelay.relayPort;
-                        usedRelayName = firstRelay.name;
-                    } catch (IOException ignored) {
+                        switch (cand.mode) {
+                            case "aware":
+                                if (awareClient == null || cand.awarePeer == null) {
+                                    throw new IOException("Wi-Fi Aware peer unavailable");
+                                }
+                                client = AdbTcpClient.connectWithSocketConnector(
+                                        () -> awareClient.openTunnel(cand.awarePeer, cand.adbPort, 7_000),
+                                        crypto, 45_000, authListener);
+                                break;
+                            case "lan_v2":
+                            case "cloud_v2":
+                                client = AdbTcpClient.connectViaRelayAgent(
+                                        cand.rHost, cand.rPort, cand.rToken, cand.agentId,
+                                        cand.adbPort, crypto, 45_000, authListener, wifi);
+                                break;
+                            case "lan_v1":
+                                client = AdbTcpClient.connectViaRelay(
+                                        cand.rHost, cand.rPort, targetIp, cand.adbPort,
+                                        crypto, 45_000, authListener, wifi);
+                                break;
+                            case "direct":
+                            default:
+                                client = AdbTcpClient.connect(
+                                        targetIp, cand.adbPort, crypto, 45_000, authListener, wifi);
+                                break;
+                        }
+                        if (client != null) {
+                            chosen = cand;
+                            break;
+                        }
+                    } catch (Throwable err) {
+                        lastErr = err;
                         client = null;
                     }
                 }
-                if (client == null) {
-                    updateState(currentState, "Đang xác thực ADB tới " + targetName + " (" + targetIp + ":" + targetPort + ")...", false);
-                    try {
-                        client = AdbTcpClient.connect(targetIp, targetPort, crypto, 45_000, authListener, wifi);
-                    } catch (IOException directErr) {
-                        for (ContinuityPeer.PeerInfo rp : relayCandidates) {
-                            updateState(currentState, "Đang chuyển hướng ADB qua Desktop Relay " + rp.name + "...", false);
-                            try {
-                                client = AdbTcpClient.connectViaRelay(
-                                        rp.ip, rp.relayPort, targetIp, targetPort, crypto, 45_000, authListener, wifi);
-                                usedRelayHost = rp.ip;
-                                usedRelayPort = rp.relayPort;
-                                usedRelayName = rp.name;
-                                break;
-                            } catch (IOException ignored) {}
-                        }
-                        if (client == null) {
-                            rx.stop();
-                            ac.stop();
-                            throw directErr;
-                        }
+
+                if (client == null || chosen == null) {
+                    if (lastErr != null) {
+                        if (lastErr instanceof IOException) throw (IOException) lastErr;
+                        throw new IOException(lastErr.getMessage(), lastErr);
                     }
+                    throw new IOException("Không kết nối được tới " + targetName);
                 }
 
-                this.relayHost = usedRelayHost;
-                this.relayPort = usedRelayPort;
-                this.relayName = usedRelayName;
+                boolean singleTcpMode = chosen.isSingleTcp();
+                this.activeTransportMode = chosen.mode;
+                this.relayHost = chosen.rHost;
+                this.relayPort = chosen.rPort;
+                this.relayName = chosen.rName;
+                if (!chosen.agentId.isEmpty()) {
+                    this.targetAgentId = chosen.agentId;
+                }
 
                 if (gen != connectGen || !sessionDesired.get()) {
-                    rx.stop();
-                    ac.stop();
                     client.close();
                     return;
                 }
@@ -1788,36 +2005,66 @@ public final class VmSessionService extends Service {
                 final AdbTcpClient connectedClient = client;
                 bgPool.execute(() -> queryDeviceMetadata(connectedClient));
 
-                boolean launchMulticast = (usedRelayPort == 0) && prefs.multicastEnabled;
-                if (launchMulticast) {
-                    try {
-                        rx.stop();
-                        ac.stop();
-                        acquireMulticastLock();
-                        rx = UdpVideoReceiver.forMulticast(
-                                mcastGroup, mcastVideoPort, wifi, makeVideoListener(gen));
-                        ac = AudioStreamClient.forMulticast(
-                                mcastGroup, mcastAudioPort, wifi, new AndroidAudioSink());
-                    } catch (Throwable mcastErr) {
+                UdpVideoReceiver rx = null;
+                AudioStreamClient ac = null;
+                boolean launchMulticast = false;
+                int udpPort = 0;
+                int audioPort = 0;
+
+                if (!singleTcpMode) {
+                    rx = new UdpVideoReceiver(0, makeVideoListener(gen), wifi);
+                    udpPort = rx.localPort;
+                    this.unicastVideoPort = udpPort;
+
+                    ac = new AudioStreamClient(0, new AndroidAudioSink(), wifi);
+                    audioPort = ac.localPort;
+                    this.unicastAudioPort = audioPort;
+
+                    launchMulticast = ("direct".equals(chosen.mode)) && prefs.multicastEnabled;
+                    if (launchMulticast) {
+                        try {
+                            rx.stop();
+                            ac.stop();
+                            acquireMulticastLock();
+                            rx = UdpVideoReceiver.forMulticast(
+                                    mcastGroup, mcastVideoPort, wifi, makeVideoListener(gen));
+                            ac = AudioStreamClient.forMulticast(
+                                    mcastGroup, mcastAudioPort, wifi, new AndroidAudioSink());
+                        } catch (Throwable mcastErr) {
+                            releaseMulticastLock();
+                            launchMulticast = false;
+                            prefs.multicastEnabled = false;
+                            saveActivePrefs(prefs);
+                            rx = new UdpVideoReceiver(udpPort, makeVideoListener(gen), wifi);
+                            ac = new AudioStreamClient(audioPort, new AndroidAudioSink(), wifi);
+                        }
+                    } else {
                         releaseMulticastLock();
-                        launchMulticast = false;
-                        prefs.multicastEnabled = false;
-                        saveActivePrefs(prefs);
-                        rx = new UdpVideoReceiver(udpPort, makeVideoListener(gen), wifi);
-                        ac = new AudioStreamClient(audioPort, new AndroidAudioSink(), wifi);
                     }
+                    this.videoReceiver = rx;
+                    this.audioClient = ac;
+                    ac.start();
                 } else {
                     releaseMulticastLock();
+                    this.activeUdpRelay = null;
                 }
 
-                this.videoReceiver = rx;
-                this.audioClient = ac;
-                ac.start();
+                String relaySuffix;
+                if ("aware".equals(chosen.mode)) {
+                    relaySuffix = " (P2P Aware)";
+                } else if ("cloud_v2".equals(chosen.mode)) {
+                    relaySuffix = " (Cloud Relay)";
+                } else if ("lan_v2".equals(chosen.mode)) {
+                    String rl = !chosen.rName.isEmpty() ? chosen.rName : chosen.rHost;
+                    relaySuffix = " (Relay v2 " + rl + ")";
+                } else if ("lan_v1".equals(chosen.mode)) {
+                    String rl = !chosen.rName.isEmpty() ? chosen.rName : chosen.rHost;
+                    relaySuffix = " (qua Relay " + rl + ")";
+                } else {
+                    relaySuffix = "";
+                }
 
-                String relayLabel = (!usedRelayName.isEmpty()) ? usedRelayName : usedRelayHost;
-                String relaySuffix = (usedRelayPort > 0) ? (" (qua Relay " + relayLabel + ")") : "";
-
-                updateState(currentState, "Đang kiểm tra / nạp engine Omni-Cute v7.1" + relaySuffix + "...", false);
+                updateState(currentState, "Đang kiểm tra / nạp engine Omni-Cute v7.2" + relaySuffix + "...", false);
                 try {
                     client.execShellCommand("pkill -f '[u]dp-mirror-server-android\\.jar' || true", 2000L);
                 } catch (Throwable ignored) {}
@@ -1844,10 +2091,14 @@ public final class VmSessionService extends Service {
 
                 String serverDestIp;
                 int serverVideoPort;
-                int serverAudioPort;
-                if (usedRelayPort > 0) {
+                int serverAudioPort = 0;
+                if (singleTcpMode) {
+                    this.activeUdpRelay = null;
+                    serverDestIp = "local";
+                    serverVideoPort = 0;
+                } else if ("lan_v1".equals(chosen.mode)) {
                     LanRelayClient.UdpBridgeSession bridge = LanRelayClient.openUdpBridge(
-                            usedRelayHost, usedRelayPort, targetIp, udpPort, audioPort, 4000, wifi);
+                            chosen.rHost, chosen.rPort, targetIp, udpPort, audioPort, 4000, wifi);
                     this.activeUdpRelay = bridge;
                     serverDestIp = bridge.relayIp;
                     serverVideoPort = bridge.relayVideoPort;
@@ -1877,16 +2128,18 @@ public final class VmSessionService extends Service {
                 if (autoFitVm && vmWidth >= 480 && vmHeight >= 480) {
                     cmd.append(" ").append(vmWidth).append("x").append(vmHeight).append(" ").append(vmDpi);
                 }
-                cmd.append(" audio_port=").append(serverAudioPort)
-                        .append(" audio_mode=").append(prefs.mediaAudioMode)
+                if (!singleTcpMode && serverAudioPort > 0) {
+                    cmd.append(" audio_port=").append(serverAudioPort);
+                }
+                cmd.append(" audio_mode=").append(prefs.mediaAudioMode)
                         .append(",").append(prefs.callAudioMode)
                         .append(",").append(prefs.audioSyncDelayMs)
                         .append(",").append(audioFlags)
                         .append(" orient=").append(prefs.orientationMode)
                         .append(",").append(prefs.forceIgnoreAppOrient ? "1" : "0")
-                        .append(" abr=").append(prefs.adaptiveBitrate ? "1" : "0")
+                        .append(" abr=").append(!singleTcpMode && prefs.adaptiveBitrate ? "1" : "0")
                         .append(" codec=").append(codecArg)
-                        .append(" fec_mode=").append(prefs.rsFecEnabled ? "rs" : "xor")
+                        .append(" fec_mode=").append(!singleTcpMode && prefs.rsFecEnabled ? "rs" : "xor")
                         .append(" vrr=").append(prefs.vrrIdleEnabled ? "1" : "0")
                         .append(" intra_refresh=").append(prefs.intraRefreshEnabled ? "1" : "0")
                         .append(" thermal_cap=").append(Math.max(0, prefs.thermalCapTenthsC));
@@ -1911,6 +2164,25 @@ public final class VmSessionService extends Service {
                 if (gen != connectGen || !sessionDesired.get()) {
                     ctrlStream.close();
                     return;
+                }
+
+                StreamVideoReader svr = null;
+                if (singleTcpMode) {
+                    AdbTcpClient.AdbStream vidStream = client.openRawLocalAbstractWithRetry(sockName + "_vid", 6000L);
+                    if (gen != connectGen || !sessionDesired.get()) {
+                        vidStream.close();
+                        ctrlStream.close();
+                        return;
+                    }
+                    svr = new StreamVideoReader(vidStream, makeVideoListener(gen));
+                    this.streamVideoReader = svr;
+
+                    try {
+                        AdbTcpClient.AdbStream audStream = client.openRawLocalAbstractWithRetry(sockName + "_aud", 3500L);
+                        AudioStreamClient acTcp = AudioStreamClient.forAdbStream(audStream, new AndroidAudioSink());
+                        this.audioClient = acTcp;
+                        acTcp.start();
+                    } catch (Throwable ignored) {}
                 }
 
                 ControlClient cc = new ControlClient(ctrlStream, new ControlClient.Listener() {
@@ -2008,7 +2280,11 @@ public final class VmSessionService extends Service {
                 cc.sendSetThermalPolicy(Math.max(0, prefs.thermalCapTenthsC), prefs.vrrIdleEnabled ? 1 : 0);
                 reconnectAttempt = 0;
 
-                rx.start();
+                if (svr != null) {
+                    svr.start();
+                } else if (rx != null) {
+                    rx.start();
+                }
                 cc.sendRequestIDR();
                 if (!pendingLaunchPkg.isEmpty() || !pendingLaunchNotifKey.isEmpty()) {
                     String lp = pendingLaunchPkg;
@@ -2057,6 +2333,10 @@ public final class VmSessionService extends Service {
     }
 
     private void handleUnexpectedDrop(String reason) {
+        if (!activeTransportMode.isEmpty()) {
+            lastFailedTransportMode = activeTransportMode;
+        }
+        activeTransportMode = "";
         stopGpsForwarding(false);
         teardownTransportOnly();
         if (!sessionDesired.get()) return;
@@ -2136,6 +2416,9 @@ public final class VmSessionService extends Service {
         final UdpVideoReceiver rx = videoReceiver;
         videoReceiver = null;
         if (rx != null) rx.stop();
+        final StreamVideoReader svr = streamVideoReader;
+        streamVideoReader = null;
+        if (svr != null) svr.stop();
         final AudioStreamClient ac = audioClient;
         audioClient = null;
         final AdbTcpClient.AdbStream shell = serverShellStream;
@@ -2272,9 +2555,13 @@ public final class VmSessionService extends Service {
         if (nm != null) {
             String txt;
             if (currentState == State.STREAMING) {
+                String routeTag = "aware".equals(activeTransportMode) ? "P2P Aware"
+                        : ("lan_v2".equals(activeTransportMode) ? "Relay v2"
+                        : ("cloud_v2".equals(activeTransportMode) ? "Cloud Relay"
+                        : ("lan_v1".equals(activeTransportMode) ? "Relay" : targetIp)));
                 txt = watchOnlyMulticast
                         ? ("Đang xem Multicast (" + mcastGroup + ":" + mcastVideoPort + ") — Chạm quay lại ngay")
-                        : ("Đang chạy nền (" + targetIp + ") — Chạm để quay lại ngay");
+                        : ("Đang chạy nền (" + routeTag + ") — Chạm để quay lại ngay");
             } else {
                 txt = statusMessage;
             }
@@ -2298,6 +2585,12 @@ public final class VmSessionService extends Service {
             openIntent.putExtra(MirrorActivity.EXTRA_IP, targetIp);
             openIntent.putExtra(MirrorActivity.EXTRA_PORT, targetPort);
             openIntent.putExtra(MirrorActivity.EXTRA_NAME, targetName);
+            openIntent.putExtra(MirrorActivity.EXTRA_AGENT_ID, targetAgentId);
+            openIntent.putExtra(MirrorActivity.EXTRA_TRANSPORT_MODE, activeTransportMode);
+            openIntent.putExtra(MirrorActivity.EXTRA_RELAY_HOST, relayHost);
+            openIntent.putExtra(MirrorActivity.EXTRA_RELAY_PORT, relayPort);
+            openIntent.putExtra(MirrorActivity.EXTRA_RELAY_NAME, relayName);
+            openIntent.putExtra(MirrorActivity.EXTRA_RELAY_TOKEN, relayToken);
         }
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         PendingIntent contentPi = PendingIntent.getActivity(this, 10, openIntent, piFlags);

@@ -323,8 +323,37 @@ public final class AdbTcpClient implements Closeable {
         return connect(host, port, crypto, authTimeoutMs, listener, null);
     }
 
-    private interface SocketConnector {
+    public interface SocketConnector {
         Socket open() throws IOException;
+    }
+
+    public static AdbTcpClient connectWithSocketConnector(
+            SocketConnector connector,
+            AdbCrypto crypto,
+            int authTimeoutMs,
+            AuthStatusListener listener
+    ) throws IOException, GeneralSecurityException {
+        return connectWithConnector(connector, crypto, authTimeoutMs, listener);
+    }
+
+    public static AdbTcpClient connectViaRelayAgent(
+            String relayHost,
+            int relayPort,
+            String token,
+            String agentId,
+            int targetPort,
+            AdbCrypto crypto,
+            int authTimeoutMs,
+            AuthStatusListener listener,
+            NetworkSocketBinder binder
+    ) throws IOException, GeneralSecurityException {
+        return connectWithConnector(
+                () -> LanRelayClient.openAgentTcpTunnel(
+                        relayHost, relayPort, token, agentId, targetPort, 7000, binder),
+                crypto,
+                authTimeoutMs,
+                listener
+        );
     }
 
     public static AdbTcpClient connect(
@@ -690,6 +719,25 @@ public final class AdbTcpClient implements Closeable {
             }
         }
         throw new IOException("Timeout waiting for localabstract:" + socketName + " handshake");
+    }
+
+    public AdbStream openRawLocalAbstractWithRetry(String socketName, long timeoutMs) throws IOException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline && !closed.get()) {
+            try {
+                AdbStream stream = openStream("localabstract:" + socketName, 1200L);
+                if (stream != null) {
+                    return stream;
+                }
+            } catch (IOException ignored) {}
+            try {
+                Thread.sleep(90L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted connecting to localabstract:" + socketName, e);
+            }
+        }
+        throw new IOException("Timeout waiting for localabstract:" + socketName);
     }
 
     private void demuxLoop() {

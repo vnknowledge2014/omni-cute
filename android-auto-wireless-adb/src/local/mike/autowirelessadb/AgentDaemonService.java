@@ -53,6 +53,8 @@ public class AgentDaemonService extends Service {
     private static volatile Context sharedAppContext;
     private static volatile AgentContinuityPeer sharedPeer;
     private static volatile MockLocationEngine sharedMockGps;
+    private static volatile AwareP2pBridge sharedAwareBridge;
+    private static volatile OutboundRelayClient sharedRelayClient;
     private static volatile AgentDaemonService activeService;
     private static final CopyOnWriteArrayList<StatusListener> statusListeners = new CopyOnWriteArrayList<>();
 
@@ -78,6 +80,14 @@ public class AgentDaemonService extends Service {
 
     public static MockLocationEngine getMockLocationEngine() {
         return sharedMockGps;
+    }
+
+    public static AwareP2pBridge getAwareBridge() {
+        return sharedAwareBridge;
+    }
+
+    public static OutboundRelayClient getOutboundRelayClient() {
+        return sharedRelayClient;
     }
 
     public static void addStatusListener(StatusListener l) {
@@ -155,6 +165,14 @@ public class AgentDaemonService extends Service {
             appCtx.stopService(new Intent(appCtx, AgentDaemonService.class));
         } catch (Throwable ignored) {}
         synchronized (sharedLock) {
+            if (sharedAwareBridge != null) {
+                sharedAwareBridge.stop();
+                sharedAwareBridge = null;
+            }
+            if (sharedRelayClient != null) {
+                sharedRelayClient.stop();
+                sharedRelayClient = null;
+            }
             if (sharedPeer != null) {
                 sharedPeer.stop();
                 sharedPeer = null;
@@ -174,7 +192,8 @@ public class AgentDaemonService extends Service {
 
         acquireWifiLock();
         ensureMockLocationEngine(this);
-        ensureContinuityPeer(this);
+        AgentContinuityPeer initPeer = ensureContinuityPeer(this);
+        ensureP2pAndRelay(this, initPeer);
         AdbAutoEnabler.ensureSecureAccessibilityEnabled(this);
         SecureUiAccessibilityService.setStateListener((json, force) -> {
             AgentContinuityPeer peer = ensureContinuityPeer(this);
@@ -217,6 +236,16 @@ public class AgentDaemonService extends Service {
             watchExecutor = null;
         }
         releaseWifiLock();
+        synchronized (sharedLock) {
+            if (sharedAwareBridge != null) {
+                sharedAwareBridge.stop();
+                sharedAwareBridge = null;
+            }
+            if (sharedRelayClient != null) {
+                sharedRelayClient.stop();
+                sharedRelayClient = null;
+            }
+        }
         if (sharedMockGps != null) {
             sharedMockGps.stopMocking();
         }
@@ -254,9 +283,23 @@ public class AgentDaemonService extends Service {
                     acquireWifiLock();
                 }
                 AgentContinuityPeer peer = sharedPeer;
+                int curAdbPort = AdbAutoEnabler.detectAdbPort(this);
+                int curPxdrPort = PxdrProtocol.DEFAULT_PORT;
                 if (peer != null) {
                     peer.refreshWifiNetwork();
-                    peer.setAdbPort(AdbAutoEnabler.detectAdbPort(this));
+                    peer.setAdbPort(curAdbPort);
+                    if (peer.getBoundTcpPort() > 0) {
+                        curPxdrPort = peer.getBoundTcpPort();
+                    }
+                    AwareP2pBridge ab = sharedAwareBridge;
+                    if (ab != null) {
+                        ab.updateMetadata(peer.getSelfId(), peer.getSelfName(), curAdbPort, curPxdrPort);
+                    }
+                    OutboundRelayClient rc = sharedRelayClient;
+                    if (rc != null) {
+                        rc.updatePorts(curAdbPort, curPxdrPort);
+                        syncLanRelayFromPeers(rc, peer.getPeers());
+                    }
                 }
                 updateDaemonNotification();
                 notifyStatusListeners();
@@ -357,6 +400,10 @@ public class AgentDaemonService extends Service {
         return new AgentContinuityPeer.Listener() {
             @Override
             public void onPeersChanged(List<AgentContinuityPeer.PeerInfo> peers) {
+                OutboundRelayClient rc = sharedRelayClient;
+                if (rc != null) {
+                    syncLanRelayFromPeers(rc, peers);
+                }
                 AgentDaemonService svc = activeService;
                 if (svc != null) svc.updateDaemonNotification();
                 notifyStatusListeners();
@@ -493,8 +540,55 @@ public class AgentDaemonService extends Service {
         boolean gpsOn = gps != null && gps.isActive();
 
         return "ADB Wi-Fi: " + (adbOn ? "ON" : "OFF")
-                + " • PXDR peers: " + peerCount
-                + (gpsOn ? " • GPS Mock: ON" : "");
+                + " • PXDR: " + peerCount
+                + (sharedAwareBridge != null && sharedAwareBridge.getStatusSummary().startsWith("Publishing") ? " • Aware" : "")
+                + (sharedRelayClient != null && sharedRelayClient.isAnyRelayConnected() ? " • ORLYv2" : "")
+                + (gpsOn ? " • GPS" : "");
+    }
+
+    private static void ensureP2pAndRelay(Context context, AgentContinuityPeer peer) {
+        if (context == null || peer == null) return;
+        Context appCtx = context.getApplicationContext();
+        int curAdbPort = AdbAutoEnabler.detectAdbPort(appCtx);
+        int curPxdrPort = peer.getBoundTcpPort() > 0 ? peer.getBoundTcpPort() : PxdrProtocol.DEFAULT_PORT;
+        synchronized (sharedLock) {
+            if (sharedAwareBridge == null) {
+                AwareP2pBridge ab = new AwareP2pBridge(appCtx);
+                ab.updateMetadata(peer.getSelfId(), peer.getSelfName(), curAdbPort, curPxdrPort);
+                ab.start();
+                sharedAwareBridge = ab;
+            } else {
+                sharedAwareBridge.updateMetadata(peer.getSelfId(), peer.getSelfName(), curAdbPort, curPxdrPort);
+            }
+            if (sharedRelayClient == null) {
+                OutboundRelayClient rc = new OutboundRelayClient(appCtx, peer);
+                rc.updatePorts(curAdbPort, curPxdrPort);
+                rc.start();
+                syncLanRelayFromPeers(rc, peer.getPeers());
+                sharedRelayClient = rc;
+            } else {
+                sharedRelayClient.updatePorts(curAdbPort, curPxdrPort);
+                syncLanRelayFromPeers(sharedRelayClient, peer.getPeers());
+            }
+        }
+    }
+
+    private static void syncLanRelayFromPeers(OutboundRelayClient rc, List<AgentContinuityPeer.PeerInfo> peers) {
+        if (rc == null) return;
+        AgentContinuityPeer.PeerInfo relayPeer = null;
+        if (peers != null) {
+            for (AgentContinuityPeer.PeerInfo p : peers) {
+                if (p != null && p.isRelayCapable()) {
+                    relayPeer = p;
+                    break;
+                }
+            }
+        }
+        if (relayPeer != null) {
+            rc.setLanRelayTarget(relayPeer.ip, relayPeer.relayPort, relayPeer.name);
+        } else {
+            rc.setLanRelayTarget("", 0, "");
+        }
     }
 
     private Notification buildDaemonNotification(String status) {

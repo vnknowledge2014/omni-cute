@@ -519,6 +519,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
     var onStopSidecar: (() -> Void)?
     var onRestartSidecar: (() -> Void)?
     var onTestLlmRequested: (() -> Void)?
+    var onTestS1Requested: (() -> Void)?
     var onStatusFooter: ((String, Bool) -> Void)?
 
     private var gatewayField: NSTextField!
@@ -533,7 +534,6 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
     private var llmKeyEnvField: NSTextField!
     private var llmSecretField: NSSecureTextField!
     private var testLlmBtn: NSButton!
-    private var llmDetailRow1: NSStackView!
     private var llmDetailRow2: NSStackView!
 
     private var s1Popup: NSPopUpButton!
@@ -541,8 +541,9 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
     private var s1ModelField: NSTextField!
     private var s1KeyEnvField: NSTextField!
     private var s1SecretField: NSSecureTextField!
-    private var s1DetailRow1: NSStackView!
+    private var testS1Btn: NSButton!
     private var s1DetailRow2: NSStackView!
+    private var s1HintLabel: NSTextField!
 
     private var profileSegment: NSSegmentedControl!
     private var profileDescLabel: NSTextField!
@@ -609,11 +610,15 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         return f
     }
 
-    private func makeSmallLabel(_ text: String) -> NSTextField {
+    private func makeSmallLabel(_ text: String, minWidth: CGFloat? = nil) -> NSTextField {
         let l = NSTextField(labelWithString: text)
         l.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         l.textColor = NSColor(srgbRed: 0.72, green: 0.76, blue: 0.82, alpha: 1.0)
         l.setContentHuggingPriority(.required, for: .horizontal)
+        l.setContentCompressionResistancePriority(.required, for: .horizontal)
+        if let minWidth {
+            l.widthAnchor.constraint(greaterThanOrEqualToConstant: minWidth).isActive = true
+        }
         return l
     }
 
@@ -728,8 +733,11 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
             textColor: .white
         ))
 
+        // 2a. System-2 LLM Planner Section
         llmPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         llmPopup.controlSize = .small
+        llmPopup.setContentHuggingPriority(.required, for: .horizontal)
+        llmPopup.setContentCompressionResistancePriority(.required, for: .horizontal)
         for p in GapLlmProviderPreset.allPresets {
             llmPopup.addItem(withTitle: p.label)
         }
@@ -740,8 +748,69 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         llmPopup.target = self
         llmPopup.action = #selector(onLlmPresetChanged)
 
+        llmEndpointField = makeMonoField(
+            initialPrefs.gapLlmEndpoint,
+            placeholder: llmPreset.defaultEndpoint.isEmpty ? "http://127.0.0.1:4000/v1" : llmPreset.defaultEndpoint,
+            action: #selector(onModelFieldCommitted)
+        )
+        llmEndpointField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        llmEndpointField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        testLlmBtn = NSButton(title: "Test LLM", target: self, action: #selector(onTestLlmClicked))
+        testLlmBtn.bezelStyle = .rounded
+        testLlmBtn.controlSize = .small
+        testLlmBtn.setContentHuggingPriority(.required, for: .horizontal)
+        testLlmBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        SvgIcons.configureButton(testLlmBtn, icon: "activity", title: "Test LLM", size: 11, tint: accentEmerald)
+
+        let llmRow1 = NSStackView(views: [
+            makeSmallLabel("LLM Planner:", minWidth: 78), llmPopup,
+            makeSmallLabel("Endpoint:"), llmEndpointField, testLlmBtn
+        ])
+        llmRow1.orientation = .horizontal
+        llmRow1.alignment = .centerY
+        llmRow1.spacing = 6
+
+        llmModelField = makeMonoField(
+            initialPrefs.gapLlmModel,
+            placeholder: llmPreset.defaultModel.isEmpty ? "model-name" : llmPreset.defaultModel,
+            action: #selector(onModelFieldCommitted)
+        )
+        llmModelField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        llmModelField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        llmKeyEnvField = makeMonoField(
+            initialPrefs.gapLlmApiKeyEnv,
+            placeholder: llmPreset.defaultApiKeyEnv.isEmpty ? "API_KEY_ENV" : llmPreset.defaultApiKeyEnv,
+            action: #selector(onModelFieldCommitted)
+        )
+        llmKeyEnvField.setContentHuggingPriority(.required, for: .horizontal)
+        llmKeyEnvField.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        llmSecretField = makeSecureMonoField(initialSecrets.llmApiKey, placeholder: "API Key (0o600)", action: #selector(onSecretFieldCommitted))
+        llmSecretField.setContentHuggingPriority(.required, for: .horizontal)
+        llmSecretField.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        llmDetailRow2 = NSStackView(views: [
+            makeSmallLabel("Model:", minWidth: 78), llmModelField,
+            makeSmallLabel("Env:"), llmKeyEnvField,
+            makeSmallLabel("Key:"), llmSecretField
+        ])
+        llmDetailRow2.orientation = .horizontal
+        llmDetailRow2.alignment = .centerY
+        llmDetailRow2.spacing = 6
+
+        let brainDivider = NSView()
+        brainDivider.wantsLayer = true
+        brainDivider.layer?.backgroundColor = borderGraphite.withAlphaComponent(0.7).cgColor
+        brainDivider.translatesAutoresizingMaskIntoConstraints = false
+        brainDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
+
+        // 2b. System-1 Decision Model Section
         s1Popup = NSPopUpButton(frame: .zero, pullsDown: false)
         s1Popup.controlSize = .small
+        s1Popup.setContentHuggingPriority(.required, for: .horizontal)
+        s1Popup.setContentCompressionResistancePriority(.required, for: .horizontal)
         for p in GapS1ProviderPreset.allPresets {
             s1Popup.addItem(withTitle: p.label)
         }
@@ -752,64 +821,89 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         s1Popup.target = self
         s1Popup.action = #selector(onS1PresetChanged)
 
-        let selectorRow = NSStackView(views: [
-            makeSmallLabel("LLM Planner:"), llmPopup,
-            NSView(),
-            makeSmallLabel("S1 Decision:"), s1Popup
+        s1EndpointField = makeMonoField(
+            initialPrefs.gapS1Endpoint,
+            placeholder: s1Preset.needsEndpoint
+                ? (s1Preset.defaultEndpoint.isEmpty ? "http://127.0.0.1:11434" : s1Preset.defaultEndpoint)
+                : "Built-in (không cần Endpoint)",
+            action: #selector(onModelFieldCommitted)
+        )
+        s1EndpointField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        s1EndpointField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        testS1Btn = NSButton(title: "Test S1", target: self, action: #selector(onTestS1Clicked))
+        testS1Btn.bezelStyle = .rounded
+        testS1Btn.controlSize = .small
+        testS1Btn.setContentHuggingPriority(.required, for: .horizontal)
+        testS1Btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        SvgIcons.configureButton(testS1Btn, icon: "activity", title: "Test S1", size: 11, tint: accentCyan)
+
+        let s1Row1 = NSStackView(views: [
+            makeSmallLabel("S1 Decision:", minWidth: 78), s1Popup,
+            makeSmallLabel("Endpoint:"), s1EndpointField, testS1Btn
         ])
-        selectorRow.orientation = .horizontal
-        selectorRow.alignment = .centerY
-        selectorRow.spacing = 6
+        s1Row1.orientation = .horizontal
+        s1Row1.alignment = .centerY
+        s1Row1.spacing = 6
 
-        llmEndpointField = makeMonoField(initialPrefs.gapLlmEndpoint, placeholder: llmPreset.defaultEndpoint.isEmpty ? "http://127.0.0.1:4000/v1" : llmPreset.defaultEndpoint, action: #selector(onModelFieldCommitted))
-        testLlmBtn = NSButton(title: "Test LLM", target: self, action: #selector(onTestLlmClicked))
-        testLlmBtn.bezelStyle = .rounded
-        testLlmBtn.controlSize = .small
-        SvgIcons.configureButton(testLlmBtn, icon: "activity", title: "Test LLM", size: 11, tint: accentEmerald)
+        s1ModelField = makeMonoField(
+            initialPrefs.gapS1Model,
+            placeholder: s1Preset.id == "laya_candle"
+                ? "trống = built-in F16 (hoặc .safetensors)"
+                : (s1Preset.defaultModel.isEmpty ? "s1-model" : s1Preset.defaultModel),
+            action: #selector(onModelFieldCommitted)
+        )
+        s1ModelField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        s1ModelField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        llmDetailRow1 = NSStackView(views: [makeSmallLabel("LLM Endpoint:"), llmEndpointField, testLlmBtn])
-        llmDetailRow1.orientation = .horizontal
-        llmDetailRow1.alignment = .centerY
-        llmDetailRow1.spacing = 5
+        s1KeyEnvField = makeMonoField(
+            initialPrefs.gapS1ApiKeyEnv,
+            placeholder: s1Preset.defaultApiKeyEnv.isEmpty ? "S1_KEY_ENV" : s1Preset.defaultApiKeyEnv,
+            action: #selector(onModelFieldCommitted)
+        )
+        s1KeyEnvField.setContentHuggingPriority(.required, for: .horizontal)
+        s1KeyEnvField.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        llmModelField = makeMonoField(initialPrefs.gapLlmModel, placeholder: llmPreset.defaultModel.isEmpty ? "model-name" : llmPreset.defaultModel, action: #selector(onModelFieldCommitted))
-        llmKeyEnvField = makeMonoField(initialPrefs.gapLlmApiKeyEnv, placeholder: llmPreset.defaultApiKeyEnv.isEmpty ? "API_KEY_ENV" : llmPreset.defaultApiKeyEnv, action: #selector(onModelFieldCommitted))
-        llmSecretField = makeSecureMonoField(initialSecrets.llmApiKey, placeholder: "API Key (0o600)", action: #selector(onSecretFieldCommitted))
-
-        llmDetailRow2 = NSStackView(views: [
-            makeSmallLabel("Model:"), llmModelField,
-            makeSmallLabel("Env:"), llmKeyEnvField,
-            makeSmallLabel("Key:"), llmSecretField
-        ])
-        llmDetailRow2.orientation = .horizontal
-        llmDetailRow2.alignment = .centerY
-        llmDetailRow2.spacing = 5
-
-        s1EndpointField = makeMonoField(initialPrefs.gapS1Endpoint, placeholder: "https://router.example.com/v1/systemone", action: #selector(onModelFieldCommitted))
-        s1DetailRow1 = NSStackView(views: [makeSmallLabel("S1 Endpoint:"), s1EndpointField])
-        s1DetailRow1.orientation = .horizontal
-        s1DetailRow1.alignment = .centerY
-        s1DetailRow1.spacing = 5
-
-        s1ModelField = makeMonoField(initialPrefs.gapS1Model, placeholder: s1Preset.defaultModel.isEmpty ? "s1-model" : s1Preset.defaultModel, action: #selector(onModelFieldCommitted))
-        s1KeyEnvField = makeMonoField(initialPrefs.gapS1ApiKeyEnv, placeholder: s1Preset.defaultApiKeyEnv.isEmpty ? "S1_KEY_ENV" : s1Preset.defaultApiKeyEnv, action: #selector(onModelFieldCommitted))
         s1SecretField = makeSecureMonoField(initialSecrets.s1ApiKey, placeholder: "S1 Key (0o600)", action: #selector(onSecretFieldCommitted))
+        s1SecretField.setContentHuggingPriority(.required, for: .horizontal)
+        s1SecretField.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         s1DetailRow2 = NSStackView(views: [
-            makeSmallLabel("S1 Model:"), s1ModelField,
+            makeSmallLabel("S1 Model:", minWidth: 78), s1ModelField,
             makeSmallLabel("Env:"), s1KeyEnvField,
             makeSmallLabel("Key:"), s1SecretField
         ])
         s1DetailRow2.orientation = .horizontal
         s1DetailRow2.alignment = .centerY
-        s1DetailRow2.spacing = 5
+        s1DetailRow2.spacing = 6
 
-        let modelStack = NSStackView(views: [modelHdr, selectorRow, llmDetailRow1, llmDetailRow2, s1DetailRow1, s1DetailRow2])
+        s1HintLabel = NSTextField(wrappingLabelWithString: s1Preset.hintText)
+        s1HintLabel.font = NSFont.systemFont(ofSize: 10)
+        s1HintLabel.textColor = NSColor(srgbRed: 0.62, green: 0.68, blue: 0.76, alpha: 1.0)
+
+        let modelStack = NSStackView(views: [modelHdr, llmRow1, llmDetailRow2, brainDivider, s1Row1, s1DetailRow2, s1HintLabel])
         modelStack.orientation = .vertical
         modelStack.alignment = .leading
         modelStack.spacing = 6
         modelStack.translatesAutoresizingMaskIntoConstraints = false
         modelCard.addSubview(modelStack)
+
+        NSLayoutConstraint.activate([
+            llmPopup.widthAnchor.constraint(equalToConstant: 166),
+            s1Popup.widthAnchor.constraint(equalToConstant: 166),
+            llmModelField.widthAnchor.constraint(greaterThanOrEqualToConstant: 150),
+            llmKeyEnvField.widthAnchor.constraint(equalToConstant: 115),
+            llmSecretField.widthAnchor.constraint(equalToConstant: 128),
+            s1ModelField.widthAnchor.constraint(greaterThanOrEqualToConstant: 150),
+            s1KeyEnvField.widthAnchor.constraint(equalToConstant: 115),
+            s1SecretField.widthAnchor.constraint(equalToConstant: 128),
+            llmRow1.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
+            llmDetailRow2.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
+            brainDivider.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
+            s1Row1.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
+            s1DetailRow2.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
+            s1HintLabel.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
+        ])
 
         // 3. Cedar Safety Profile Card
         let policyCard = makeGraphiteCard()
@@ -965,11 +1059,6 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
             modelStack.bottomAnchor.constraint(equalTo: modelCard.bottomAnchor, constant: -8),
             modelStack.leadingAnchor.constraint(equalTo: modelCard.leadingAnchor, constant: 11),
             modelStack.trailingAnchor.constraint(equalTo: modelCard.trailingAnchor, constant: -11),
-            selectorRow.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
-            llmDetailRow1.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
-            llmDetailRow2.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
-            s1DetailRow1.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
-            s1DetailRow2.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
 
             policyCard.topAnchor.constraint(equalTo: modelCard.bottomAnchor, constant: 7),
             policyCard.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 12),
@@ -1060,12 +1149,28 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
     private func refreshModelVisibility() {
         let llmPreset = GapLlmProviderPreset.preset(for: currentPrefs.gapLlmProvider)
         let showLlm = llmPreset.id != "disabled"
-        llmDetailRow1.isHidden = !showLlm
+        llmEndpointField.isEnabled = showLlm
+        testLlmBtn.isEnabled = showLlm
         llmDetailRow2.isHidden = !showLlm
+        let showLlmAuth = showLlm && llmPreset.id != "ollama_local"
+        llmKeyEnvField.isEnabled = showLlmAuth
+        llmSecretField.isEnabled = showLlmAuth
+
         let s1Preset = GapS1ProviderPreset.preset(for: currentPrefs.gapS1Provider)
-        let showS1Details = s1Preset.needsEndpoint
-        s1DetailRow1.isHidden = !showS1Details
-        s1DetailRow2.isHidden = !showS1Details
+        let showS1 = s1Preset.id != "disabled"
+        s1EndpointField.isEnabled = s1Preset.needsEndpoint
+        s1EndpointField.placeholderString = s1Preset.needsEndpoint
+            ? (s1Preset.defaultEndpoint.isEmpty ? "http://127.0.0.1:11434" : s1Preset.defaultEndpoint)
+            : (showS1 ? "Built-in (không cần Endpoint)" : "S1 Off (Baseline)")
+        testS1Btn.isEnabled = showS1
+        s1DetailRow2.isHidden = !s1Preset.showsModelField
+        s1ModelField.placeholderString = s1Preset.id == "laya_candle"
+            ? "trống = built-in F16 (hoặc .safetensors)"
+            : (s1Preset.defaultModel.isEmpty ? "s1-model" : s1Preset.defaultModel)
+        s1KeyEnvField.isEnabled = s1Preset.showsAuthFields
+        s1SecretField.isEnabled = s1Preset.showsAuthFields
+        s1HintLabel.stringValue = s1Preset.hintText
+        s1HintLabel.isHidden = s1Preset.hintText.isEmpty
     }
 
     private func commitModelFieldsToStore() {
@@ -1166,28 +1271,20 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         let idx = max(0, min(GapS1ProviderPreset.allPresets.count - 1, s1Popup.indexOfSelectedItem))
         let preset = GapS1ProviderPreset.allPresets[idx]
         currentPrefs.gapS1Provider = preset.id
-        if preset.needsEndpoint {
-            if s1EndpointField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || s1EndpointField.stringValue == "https://" {
-                currentPrefs.gapS1Endpoint = preset.defaultEndpoint
-                s1EndpointField.stringValue = preset.defaultEndpoint
-            }
-            if s1ModelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                currentPrefs.gapS1Model = preset.defaultModel
-                s1ModelField.stringValue = preset.defaultModel
-            }
-            if s1KeyEnvField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                currentPrefs.gapS1ApiKeyEnv = preset.defaultApiKeyEnv
-                s1KeyEnvField.stringValue = preset.defaultApiKeyEnv
-            }
-        }
-        let epSnap = currentPrefs.gapS1Endpoint
-        let mdlSnap = currentPrefs.gapS1Model
-        let envSnap = currentPrefs.gapS1ApiKeyEnv
+        currentPrefs.gapS1Endpoint = preset.defaultEndpoint
+        currentPrefs.gapS1Model = preset.defaultModel
+        currentPrefs.gapS1ApiKeyEnv = preset.defaultApiKeyEnv
+
+        s1EndpointField.stringValue = preset.defaultEndpoint
+        s1ModelField.stringValue = preset.defaultModel
+        s1KeyEnvField.stringValue = preset.defaultApiKeyEnv
+        s1KeyEnvField.placeholderString = preset.defaultApiKeyEnv.isEmpty ? "S1_KEY_ENV" : preset.defaultApiKeyEnv
+
         onPrefsMutated? { p in
             p.gapS1Provider = preset.id
-            p.gapS1Endpoint = epSnap
-            p.gapS1Model = mdlSnap
-            p.gapS1ApiKeyEnv = envSnap
+            p.gapS1Endpoint = preset.defaultEndpoint
+            p.gapS1Model = preset.defaultModel
+            p.gapS1ApiKeyEnv = preset.defaultApiKeyEnv
         }
         refreshModelVisibility()
         if sidecarState == .runningManaged {
@@ -1211,6 +1308,16 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
             body: "{\"provider\":\"\(currentPrefs.gapLlmProvider)\",\"model\":\"\(currentPrefs.gapLlmModel)\",\"endpoint\":\"\(currentPrefs.gapLlmEndpoint)\"}"
         )
         onTestLlmRequested?()
+    }
+
+    @objc private func onTestS1Clicked() {
+        commitModelFieldsToStore()
+        commitSecretsToStore()
+        appendLogEntry(
+            title: "Probing S1 Decision Model",
+            body: "{\"s1Provider\":\"\(currentPrefs.gapS1Provider)\",\"model\":\"\(currentPrefs.gapS1Model)\",\"endpoint\":\"\(currentPrefs.gapS1Endpoint)\"}"
+        )
+        onTestS1Requested?()
     }
 
     @objc private func onQueryConfigGql() {
@@ -1906,6 +2013,9 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         gapAgentPanel.onTestLlmRequested = { [weak self] in
             self?.testGapLlmFromDashboard()
+        }
+        gapAgentPanel.onTestS1Requested = { [weak self] in
+            self?.testGapS1FromDashboard()
         }
         gapAgentPanel.onStatusFooter = { [weak self] text, isErr in
             self?.setFooterStatus(text, isError: isErr)
@@ -3213,6 +3323,40 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             case .failure(let err):
                 self.gapAgentPanel?.appendExternalLog(title: "Test LLM Error", body: "{\"error\":\"\(err.localizedDescription)\"}")
                 self.setFooterStatus("Test LLM lỗi: \(err.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    private func testGapS1FromDashboard() {
+        let p = store.load().preferences
+        gapSecrets = GapSecretStore.load()
+        if GapSidecarManager.resolveBinaryPath() != nil {
+            setFooterStatus("Đang test S1 Decision (\(p.gapS1Provider))...", isError: false)
+            GapSidecarManager.testS1Direct(prefs: p, secrets: gapSecrets) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let jsonOut):
+                    self.gapAgentPanel?.appendExternalLog(title: "Test S1 OK", body: jsonOut)
+                    self.setFooterStatus("S1 Decision hoạt động (\(p.gapS1Provider)).", isError: false)
+                case .failure(let err):
+                    self.gapAgentPanel?.appendExternalLog(
+                        title: "Test S1 Failed",
+                        body: "{\"error\":\"\(err.localizedDescription)\"}"
+                    )
+                    self.setFooterStatus("Test S1 thất bại: \(err.localizedDescription)", isError: true)
+                }
+            }
+            return
+        }
+        GapGatewayClient.testS1ViaA2a(baseURL: p.gapGatewayUrl, safetyProfile: p.resolvedGapSafetyProfile) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                self.gapAgentPanel?.appendExternalLog(title: snap.summary, body: snap.bodyPrettyJson)
+                self.setFooterStatus(snap.summary, isError: !(200...299).contains(snap.httpStatus))
+            case .failure(let err):
+                self.gapAgentPanel?.appendExternalLog(title: "Test S1 Error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                self.setFooterStatus("Test S1 lỗi: \(err.localizedDescription)", isError: true)
             }
         }
     }
@@ -4586,8 +4730,18 @@ struct MirrorHubEntry {
                 fputs("ERROR: v7.0 wire protocol (HEVC/RS-FEC/Gamepad/Prefs) check failed\n", stderr)
                 exit(1)
             }
+            var staleCandlePrefs = MirrorPreferences.default
+            staleCandlePrefs.gapS1Provider = "laya_candle"
+            staleCandlePrefs.gapS1Model = "f16"
+            staleCandlePrefs.gapS1ApiKeyEnv = "LAYA_API_KEY"
+            let staleCandleArgs = GapSidecarManager.buildServeArgs(prefs: staleCandlePrefs)
             guard GapLlmProviderPreset.allPresets.count == 9,
-                  GapS1ProviderPreset.allPresets.count == 5,
+                  GapS1ProviderPreset.allPresets.count == 7,
+                  GapS1ProviderPreset.canonicalId("ollama") == "ollama_local",
+                  GapS1ProviderPreset.canonicalId("ollama-cloud") == "ollama_cloud",
+                  !staleCandleArgs.contains("--s1-key-env"),
+                  !staleCandleArgs.contains("--s1-endpoint"),
+                  !staleCandleArgs.contains("f16"),
                   GapLlmProviderPreset.canonicalId("llmlite") == "litellm",
                   GapLlmProviderPreset.canonicalId("9routers") == "9router",
                   let a2aTestBody = GapGatewayClient.buildA2aSendMessagePayload(prompt: "kiểm tra pin", safetyProfile: .strict),

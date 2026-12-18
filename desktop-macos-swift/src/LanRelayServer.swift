@@ -1,31 +1,94 @@
+import CommonCrypto
 import Darwin
 import Foundation
 
-/// Bidirectional LAN Relay Server ("ORLY" v1 on TCP :5571 + ephemeral UDP forwarding).
-/// Allows an Android controller (Pixel Fold) on an asymmetric Mesh/router Wi-Fi to probe,
-/// tunnel ADB TCP, and bridge UDP video/audio+mic streams to the source Android device via macOS.
+/// Bidirectional LAN & Outbound Reverse Relay Server ("ORLY" v1 + v2 on TCP :5571 + ephemeral UDP forwarding).
+/// Allows Android controllers & desktops behind asymmetric Mesh/router/AP-isolation or 4G networks
+/// to probe, list outbound-registered agents, dial reverse streams (ORLY v2), and bridge UDP video/audio+mic.
 final class LanRelayServer: @unchecked Sendable {
     static let defaultPort: UInt16 = 5571
     static let magicORLY: UInt32 = 0x4F52_4C59 // "ORLY"
     static let version: UInt8 = 1
+    static let versionV2: UInt8 = 2
     static let replyOK: UInt32 = 0x524F_4B31  // "ROK1"
     static let replyERR: UInt32 = 0x5245_5252 // "RERR"
 
     static let cmdPingTarget: UInt8 = 1
     static let cmdTcpTunnel: UInt8 = 2
     static let cmdUdpBridge: UInt8 = 3
+    static let cmdRegisterAgent: UInt8 = 4
+    static let cmdListAgents: UInt8 = 5
+    static let cmdDialAgent: UInt8 = 6
+    static let cmdAcceptStream: UInt8 = 7
+
+    static let agentKeepalive: UInt8 = 0x00
+    static let agentOpenStream: UInt8 = 0x01
+
+    struct RelayAgentInfo: Equatable {
+        let deviceId: String
+        let name: String
+        let adbPort: UInt16
+        let pxdrPort: UInt16
+    }
+
+    private struct RegisteredAgent {
+        let info: RelayAgentInfo
+        let ctlFD: Int32
+        let sendLock: NSLock
+        let connId: UInt64
+    }
+
+    private final class PendingStream {
+        let sem = DispatchSemaphore(value: 0)
+        var dataFD: Int32 = -1
+    }
 
     private let lock = NSLock()
+    private let v2Lock = NSLock()
     private var running = false
     private var listenFD: Int32 = -1
     private let allowLoopback: Bool
+    private let expectedTokenHash: [UInt8]?
+    private var agents: [String: RegisteredAgent] = [:]
+    private var pendingStreams: [UInt64: PendingStream] = [:]
+    private var nextConnId: UInt64 = 1
+    private var nextSessionId: UInt64 = 1
     private(set) var boundPort: UInt16 = 0
 
-    init(port: UInt16 = LanRelayServer.defaultPort, allowLoopback: Bool = false) throws {
+    init(port: UInt16 = LanRelayServer.defaultPort, allowLoopback: Bool = false, token: String? = nil) throws {
         self.allowLoopback = allowLoopback
+        let cleanToken = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.expectedTokenHash = cleanToken.isEmpty ? nil : Self.orlyV2TokenHash(cleanToken)
         let (fd, actualPort) = try Self.bindTcp(port: port, loopbackOnly: allowLoopback)
         self.listenFD = fd
         self.boundPort = actualPort
+    }
+
+    static func orlyV2TokenHash(_ token: String) -> [UInt8] {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return [UInt8](repeating: 0, count: 32)
+        }
+        let msg = [UInt8]("orly-v2-auth:\(trimmed)".utf8)
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        msg.withUnsafeBytes { ptr in
+            _ = CC_SHA256(ptr.baseAddress, CC_LONG(msg.count), &digest)
+        }
+        return digest
+    }
+
+    private static func constantTimeEq32(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+        guard a.count == 32, b.count == 32 else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<32 { diff |= a[i] ^ b[i] }
+        return diff == 0
+    }
+
+    func registeredAgents() -> [RelayAgentInfo] {
+        v2Lock.lock()
+        let out = agents.values.map(\.info).sorted { $0.deviceId < $1.deviceId }
+        v2Lock.unlock()
+        return out
     }
 
     deinit {
@@ -101,7 +164,7 @@ final class LanRelayServer: @unchecked Sendable {
             }
         }
 
-        guard Self.isAllowedLanIPv4(clientIP, allowLoopback: allowLoopback) else {
+        guard Self.isAllowedLanIPv4(clientIP, allowLoopback: true) else {
             return
         }
         Self.tuneTcpSocket(fd: fd, timeoutSec: 5)
@@ -110,7 +173,15 @@ final class LanRelayServer: @unchecked Sendable {
         let magic = Self.readU32BE(hdr, 0)
         let ver = hdr[4]
         let cmd = hdr[5]
-        guard magic == Self.magicORLY, ver == Self.version else {
+        guard magic == Self.magicORLY else {
+            _ = Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyERR))
+            return
+        }
+        if ver == Self.versionV2 {
+            closedByTunnel = handleV2Client(fd: fd, cmd: cmd)
+            return
+        }
+        guard ver == Self.version else {
             _ = Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyERR))
             return
         }
@@ -332,6 +403,215 @@ final class LanRelayServer: @unchecked Sendable {
         default:
             _ = Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyERR))
         }
+    }
+
+    private func handleV2Client(fd: Int32, cmd: UInt8) -> Bool {
+        guard let tokenHash = Self.readExact(fd: fd, count: 32) else { return false }
+        if let expected = expectedTokenHash, !Self.constantTimeEq32(expected, tokenHash) {
+            _ = Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyERR))
+            return false
+        }
+
+        switch cmd {
+        case Self.cmdRegisterAgent:
+            guard let devId = Self.readLenUtf8(fd: fd, minLen: 1, maxLen: 64),
+                  let name = Self.readLenUtf8(fd: fd, minLen: 0, maxLen: 64),
+                  let adbRaw = Self.readExact(fd: fd, count: 2),
+                  let pxdrRaw = Self.readExact(fd: fd, count: 2) else {
+                _ = Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyERR))
+                return false
+            }
+            let adbPort = Self.readU16BE(adbRaw, 0)
+            let pxdrPort = Self.readU16BE(pxdrRaw, 0)
+            let sendLock = NSLock()
+            let effName = name.isEmpty ? devId : name
+            let info = RelayAgentInfo(deviceId: devId, name: effName, adbPort: adbPort, pxdrPort: pxdrPort)
+
+            v2Lock.lock()
+            let connId = nextConnId
+            nextConnId &+= 1
+            agents[devId] = RegisteredAgent(info: info, ctlFD: fd, sendLock: sendLock, connId: connId)
+            v2Lock.unlock()
+
+            sendLock.lock()
+            let replyOKSent = Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyOK))
+            sendLock.unlock()
+            if !replyOKSent {
+                removeAgentIfConn(deviceId: devId, connId: connId)
+                return false
+            }
+
+            Self.tuneTcpSocket(fd: fd, timeoutSec: 0)
+            var lastRx = Date()
+            var lastKa = Date()
+            var buf = [UInt8](repeating: 0, count: 16)
+            while isRunning() {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let pr = Darwin.poll(&pfd, 1, 500)
+                if pr > 0 {
+                    let r = Darwin.recv(fd, &buf, buf.count, 0)
+                    if r <= 0 { break }
+                    lastRx = Date()
+                } else {
+                    if Date().timeIntervalSince(lastRx) >= 45.0 { break }
+                    if Date().timeIntervalSince(lastKa) >= 15.0 {
+                        lastKa = Date()
+                        sendLock.lock()
+                        let kaOk = Self.writeAll(fd: fd, bytes: [Self.agentKeepalive])
+                        sendLock.unlock()
+                        if !kaOk { break }
+                    }
+                }
+            }
+            removeAgentIfConn(deviceId: devId, connId: connId)
+            return false
+
+        case Self.cmdListAgents:
+            let list = registeredAgents()
+            let capped = min(list.count, 65535)
+            var resp = [UInt8]()
+            resp.append(contentsOf: Self.beU32(Self.replyOK))
+            resp.append(contentsOf: Self.beU16(UInt16(capped)))
+            for a in list.prefix(capped) {
+                let idB = Array([UInt8](a.deviceId.utf8).prefix(64))
+                let nmB = Array([UInt8](a.name.utf8).prefix(64))
+                resp.append(UInt8(idB.count))
+                resp.append(contentsOf: idB)
+                resp.append(UInt8(nmB.count))
+                resp.append(contentsOf: nmB)
+                resp.append(contentsOf: Self.beU16(a.adbPort))
+                resp.append(contentsOf: Self.beU16(a.pxdrPort))
+            }
+            _ = Self.writeAll(fd: fd, bytes: resp)
+            return false
+
+        case Self.cmdDialAgent:
+            guard let devId = Self.readLenUtf8(fd: fd, minLen: 1, maxLen: 64),
+                  let portRaw = Self.readExact(fd: fd, count: 2) else {
+                _ = Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyERR))
+                return false
+            }
+            let targetPort = Self.readU16BE(portRaw, 0)
+            guard targetPort >= 1024 else {
+                _ = Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyERR))
+                return false
+            }
+
+            v2Lock.lock()
+            let agent = agents[devId]
+            let sessId = nextSessionId
+            nextSessionId &+= 1
+            let pending = PendingStream()
+            if agent != nil {
+                pendingStreams[sessId] = pending
+            }
+            v2Lock.unlock()
+
+            guard let agent else {
+                _ = Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyERR))
+                return false
+            }
+
+            var reqBytes: [UInt8] = [Self.agentOpenStream]
+            reqBytes.append(contentsOf: Self.beU64(sessId))
+            reqBytes.append(contentsOf: Self.beU16(targetPort))
+            agent.sendLock.lock()
+            let sent = Self.writeAll(fd: agent.ctlFD, bytes: reqBytes)
+            agent.sendLock.unlock()
+            if !sent {
+                v2Lock.lock()
+                pendingStreams.removeValue(forKey: sessId)
+                v2Lock.unlock()
+                _ = Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyERR))
+                return false
+            }
+
+            let waitRes = pending.sem.wait(timeout: .now() + 8.0)
+            v2Lock.lock()
+            pendingStreams.removeValue(forKey: sessId)
+            let dataFD = pending.dataFD
+            v2Lock.unlock()
+
+            guard waitRes == .success, dataFD >= 0 else {
+                if dataFD >= 0 { Darwin.close(dataFD) }
+                _ = Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyERR))
+                return false
+            }
+
+            Self.tuneTcpSocket(fd: fd, timeoutSec: 0)
+            Self.tuneTcpSocket(fd: dataFD, timeoutSec: 0)
+            guard Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyOK)) else {
+                _ = Darwin.shutdown(dataFD, SHUT_RDWR)
+                Darwin.close(dataFD)
+                return false
+            }
+
+            let wg = DispatchGroup()
+            wg.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                Self.spliceBytes(from: fd, to: dataFD)
+                wg.leave()
+            }
+            Self.spliceBytes(from: dataFD, to: fd)
+            wg.wait()
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+            _ = Darwin.shutdown(dataFD, SHUT_RDWR)
+            Darwin.close(dataFD)
+            return true
+
+        case Self.cmdAcceptStream:
+            guard let sessRaw = Self.readExact(fd: fd, count: 8) else {
+                _ = Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyERR))
+                return false
+            }
+            let sessId = Self.readU64BE(sessRaw, 0)
+            v2Lock.lock()
+            let pending = pendingStreams.removeValue(forKey: sessId)
+            v2Lock.unlock()
+            guard let pending else {
+                _ = Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyERR))
+                return false
+            }
+            Self.tuneTcpSocket(fd: fd, timeoutSec: 0)
+            guard Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyOK)) else {
+                return false
+            }
+            pending.dataFD = fd
+            pending.sem.signal()
+            return true
+
+        default:
+            _ = Self.writeAll(fd: fd, bytes: Self.beU32(Self.replyERR))
+            return false
+        }
+    }
+
+    private func removeAgentIfConn(deviceId: String, connId: UInt64) {
+        v2Lock.lock()
+        if agents[deviceId]?.connId == connId {
+            agents.removeValue(forKey: deviceId)
+        }
+        v2Lock.unlock()
+    }
+
+    private static func readLenUtf8(fd: Int32, minLen: Int, maxLen: Int) -> String? {
+        guard let lb = readExact(fd: fd, count: 1) else { return nil }
+        let len = Int(lb[0])
+        guard len >= minLen, len <= maxLen else { return nil }
+        if len == 0 { return "" }
+        guard let raw = readExact(fd: fd, count: len) else { return nil }
+        return String(bytes: raw, encoding: .utf8)
+    }
+
+    private static func beU64(_ v: UInt64) -> [UInt8] {
+        (0..<8).map { UInt8((v >> ((7 - $0) * 8)) & 0xFF) }
+    }
+
+    private static func readU64BE(_ b: [UInt8], _ o: Int) -> UInt64 {
+        var v: UInt64 = 0
+        for i in 0..<8 { v = (v << 8) | UInt64(b[o + i]) }
+        return v
     }
 
     // MARK: - Socket & IP Helpers
@@ -709,5 +989,90 @@ func verifyLanRelaySelfTest() -> Bool {
         return false
     }
     Darwin.close(tfd)
+
+    // 3. Test ORLY v2 Outbound Reverse Register -> List -> Dial -> Accept bidirectional echo
+    let tokenHash = LanRelayServer.orlyV2TokenHash("")
+    guard let regFD = LanRelayServer.connectTcpIPv4(ip: "127.0.0.1", port: rport, timeoutMs: 2000) else {
+        return false
+    }
+    LanRelayServer.tuneTcpSocket(fd: regFD, timeoutSec: 3)
+    let idBytes = [UInt8]("swift-agent-1".utf8)
+    let nameBytes = [UInt8]("Pixel 3 XL".utf8)
+    var regReq: [UInt8] = [0x4F, 0x52, 0x4C, 0x59, LanRelayServer.versionV2, LanRelayServer.cmdRegisterAgent]
+    regReq.append(contentsOf: tokenHash)
+    regReq.append(UInt8(idBytes.count))
+    regReq.append(contentsOf: idBytes)
+    regReq.append(UInt8(nameBytes.count))
+    regReq.append(contentsOf: nameBytes)
+    regReq.append(contentsOf: [UInt8(echoPort >> 8), UInt8(echoPort & 0xFF), 0x15, 0xBF]) // adb=echoPort, pxdr=5567
+    guard LanRelayServer.writeAll(fd: regFD, bytes: regReq),
+          LanRelayServer.readExact(fd: regFD, count: 4) == [0x52, 0x4F, 0x4B, 0x31],
+          relay.registeredAgents().count == 1 else {
+        Darwin.close(regFD)
+        return false
+    }
+
+    // Spawn mock agent control reader answering 0x01 open-stream
+    DispatchQueue.global().async {
+        while true {
+            guard let tag = LanRelayServer.readExact(fd: regFD, count: 1) else { break }
+            if tag[0] == LanRelayServer.agentKeepalive {
+                _ = LanRelayServer.writeAll(fd: regFD, bytes: [LanRelayServer.agentKeepalive])
+                continue
+            }
+            if tag[0] == LanRelayServer.agentOpenStream,
+               let req = LanRelayServer.readExact(fd: regFD, count: 10) {
+                let tPort: UInt16 = (UInt16(req[8]) << 8) | UInt16(req[9])
+                DispatchQueue.global().async {
+                    guard let locFD = LanRelayServer.connectTcpIPv4(ip: "127.0.0.1", port: tPort, timeoutMs: 2000),
+                          let accFD = LanRelayServer.connectTcpIPv4(ip: "127.0.0.1", port: rport, timeoutMs: 2000) else {
+                        return
+                    }
+                    LanRelayServer.tuneTcpSocket(fd: locFD, timeoutSec: 3)
+                    LanRelayServer.tuneTcpSocket(fd: accFD, timeoutSec: 3)
+                    var acc: [UInt8] = [0x4F, 0x52, 0x4C, 0x59, LanRelayServer.versionV2, LanRelayServer.cmdAcceptStream]
+                    acc.append(contentsOf: tokenHash)
+                    acc.append(contentsOf: req[0..<8])
+                    guard LanRelayServer.writeAll(fd: accFD, bytes: acc),
+                          LanRelayServer.readExact(fd: accFD, count: 4) == [0x52, 0x4F, 0x4B, 0x31] else {
+                        Darwin.close(locFD)
+                        Darwin.close(accFD)
+                        return
+                    }
+                    var buf = [UInt8](repeating: 0, count: 1024)
+                    let n = Darwin.recv(accFD, &buf, buf.count, 0)
+                    if n > 0 {
+                        _ = LanRelayServer.writeAll(fd: locFD, bytes: Array(buf[0..<n]))
+                        let n2 = Darwin.recv(locFD, &buf, buf.count, 0)
+                        if n2 > 0 { _ = LanRelayServer.writeAll(fd: accFD, bytes: Array(buf[0..<n2])) }
+                    }
+                    Darwin.close(locFD)
+                    Darwin.close(accFD)
+                }
+            }
+        }
+    }
+
+    guard let dialFD = LanRelayServer.connectTcpIPv4(ip: "127.0.0.1", port: rport, timeoutMs: 2000) else {
+        Darwin.close(regFD)
+        return false
+    }
+    LanRelayServer.tuneTcpSocket(fd: dialFD, timeoutSec: 3)
+    var dialReq: [UInt8] = [0x4F, 0x52, 0x4C, 0x59, LanRelayServer.versionV2, LanRelayServer.cmdDialAgent]
+    dialReq.append(contentsOf: tokenHash)
+    dialReq.append(UInt8(idBytes.count))
+    dialReq.append(contentsOf: idBytes)
+    dialReq.append(contentsOf: [UInt8(echoPort >> 8), UInt8(echoPort & 0xFF)])
+    guard LanRelayServer.writeAll(fd: dialFD, bytes: dialReq),
+          LanRelayServer.readExact(fd: dialFD, count: 4) == [0x52, 0x4F, 0x4B, 0x31],
+          LanRelayServer.writeAll(fd: dialFD, bytes: [UInt8]("SWIFT_V2_OK".utf8)),
+          let echoedV2 = LanRelayServer.readExact(fd: dialFD, count: 11),
+          String(bytes: echoedV2, encoding: .utf8) == "SWIFT_V2_OK" else {
+        Darwin.close(dialFD)
+        Darwin.close(regFD)
+        return false
+    }
+    Darwin.close(dialFD)
+    Darwin.close(regFD)
     return true
 }

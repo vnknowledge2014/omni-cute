@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use crate::bridge::{OrientationMode, SharedDeviceBridge};
 use crate::llm::{GapLlmConfig, LlmClient, LlmPlannedAction};
 use crate::policy::{GapSafetyProfile, SensitiveActionGuard};
+use crate::runtime::GapRouterConfig;
+use crate::s1_bridge::{S1HealthCheck, test_s1_connection};
 
 /// Structured step outcome produced by [`OmniCuteA2aAgent`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +65,7 @@ pub struct OmniCuteA2aAgent {
     guard: SensitiveActionGuard,
     seq: Arc<AtomicU64>,
     llm_config: Option<GapLlmConfig>,
+    router_config: Option<GapRouterConfig>,
     s1_router_label: Arc<std::sync::RwLock<String>>,
     llm_client: LlmClient,
 }
@@ -93,9 +96,17 @@ impl OmniCuteA2aAgent {
             guard,
             seq: Arc::new(AtomicU64::new(1)),
             llm_config,
+            router_config: None,
             s1_router_label: Arc::new(std::sync::RwLock::new(norm_lbl)),
             llm_client: LlmClient,
         }
+    }
+
+    /// Attaches the System-1 router config so `/a2a` `metadata.action == "testS1"` can probe it.
+    #[must_use]
+    pub fn with_router_config(mut self, router_config: Option<GapRouterConfig>) -> Self {
+        self.router_config = router_config;
+        self
     }
 
     /// Updates the reported System-1 router identifier once the gateway discovery layer settles.
@@ -481,6 +492,12 @@ impl OmniCuteA2aAgent {
             return Err("LLM planner đang tắt (provider=disabled)".to_owned());
         }
         self.llm_client.test_connection(llm_cfg).await
+    }
+
+    /// Probes the configured System-1 Decision Model provider or built-in baseline.
+    pub async fn test_s1_connection(&self) -> Result<S1HealthCheck, String> {
+        let cfg = self.router_config.clone().unwrap_or_default();
+        test_s1_connection(&cfg).await
     }
 
     fn gather_llm_device_context(&self, device_id: &str, approved: bool) -> String {
@@ -1511,75 +1528,76 @@ impl A2aTextAgentHandler for OmniCuteA2aAgent {
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false);
 
-            if action_meta == Some("testLlm") {
+            if action_meta == Some("testLlm") || action_meta == Some("testS1") {
+                let is_s1 = action_meta == Some("testS1");
                 let n = self.seq.fetch_add(1, Ordering::AcqRel);
-                let task_id = format!("omni-cute-llm-probe-{n}");
-                let context_id = req
-                    .message
-                    .context_id
-                    .clone()
-                    .unwrap_or_else(|| format!("ctx-{task_id}"));
-                let ts = SystemClock.now_timestamp();
-                let (state, summary_txt, payload_json) = match self.test_llm_connection().await {
-                    Ok(chk) => {
-                        let summary_txt = format!(
-                            "LLM OK: {} ({}) {}ms -> {}",
-                            chk.provider, chk.model, chk.latency_ms, chk.reply_preview
-                        );
-                        let data_str = serde_json::to_string(&chk)
+                let task_id = if is_s1 {
+                    format!("omni-cute-s1-probe-{n}")
+                } else {
+                    format!("omni-cute-llm-probe-{n}")
+                };
+                let (state, summary_txt, payload_json) = if is_s1 {
+                    match self.test_s1_connection().await {
+                        Ok(chk) => {
+                            let summary_txt = format!(
+                                "S1 OK: {} ({}) {}ms -> {}",
+                                chk.provider, chk.model, chk.latency_ms, chk.message
+                            );
+                            let data_str = serde_json::to_string(&chk)
+                                .map_err(|e| GapError::new(ErrorCode::Internal, e.to_string()))?;
+                            (A2aTaskState::Completed, summary_txt, JsonValue::parse(&data_str)?)
+                        }
+                        Err(err_msg) => {
+                            let data_str = serde_json::to_string(&json!({
+                                "ok": false,
+                                "error": err_msg
+                            }))
                             .map_err(|e| GapError::new(ErrorCode::Internal, e.to_string()))?;
-                        (A2aTaskState::Completed, summary_txt, JsonValue::parse(&data_str)?)
+                            (
+                                A2aTaskState::Failed,
+                                format!("S1 Test Failed: {err_msg}"),
+                                JsonValue::parse(&data_str)?,
+                            )
+                        }
                     }
-                    Err(err_msg) => {
-                        let data_str = serde_json::to_string(&json!({
-                            "ok": false,
-                            "error": err_msg
-                        }))
-                        .map_err(|e| GapError::new(ErrorCode::Internal, e.to_string()))?;
-                        (A2aTaskState::Failed, format!("LLM Test Failed: {err_msg}"), JsonValue::parse(&data_str)?)
+                } else {
+                    match self.test_llm_connection().await {
+                        Ok(chk) => {
+                            let summary_txt = format!(
+                                "LLM OK: {} ({}) {}ms -> {}",
+                                chk.provider, chk.model, chk.latency_ms, chk.reply_preview
+                            );
+                            let data_str = serde_json::to_string(&chk)
+                                .map_err(|e| GapError::new(ErrorCode::Internal, e.to_string()))?;
+                            (A2aTaskState::Completed, summary_txt, JsonValue::parse(&data_str)?)
+                        }
+                        Err(err_msg) => {
+                            let data_str = serde_json::to_string(&json!({
+                                "ok": false,
+                                "error": err_msg
+                            }))
+                            .map_err(|e| GapError::new(ErrorCode::Internal, e.to_string()))?;
+                            (
+                                A2aTaskState::Failed,
+                                format!("LLM Test Failed: {err_msg}"),
+                                JsonValue::parse(&data_str)?,
+                            )
+                        }
                     }
                 };
-                return Ok(Some(A2aTask {
-                    id: task_id.clone(),
-                    context_id: context_id.clone(),
-                    status: A2aTaskStatus {
-                        state,
-                        message: Some(A2aMessage {
-                            message_id: format!("msg-out-{task_id}"),
-                            context_id: Some(context_id),
-                            task_id: Some(task_id.clone()),
-                            role: A2aRole::Agent,
-                            parts: vec![A2aPart::Text {
-                                text: summary_txt.clone(),
-                                metadata: BTreeMap::new(),
-                            }],
-                            metadata: BTreeMap::new(),
-                            extensions: Vec::new(),
-                            reference_task_ids: Vec::new(),
-                        }),
-                        timestamp: Some(ts),
+                return Ok(Some(build_probe_health_task(
+                    task_id,
+                    if is_s1 { "omni-cute-s1-health" } else { "omni-cute-llm-health" },
+                    if is_s1 {
+                        "Omni-Cute GAP System-1 decision model connectivity check"
+                    } else {
+                        "Omni-Cute GAP LLM connectivity check"
                     },
-                    artifacts: vec![A2aArtifact {
-                        artifact_id: format!("art-{task_id}"),
-                        name: Some("omni-cute-llm-health".to_owned()),
-                        description: Some("Omni-Cute GAP LLM connectivity check".to_owned()),
-                        parts: vec![
-                            A2aPart::Text {
-                                text: summary_txt,
-                                metadata: BTreeMap::new(),
-                            },
-                            A2aPart::Data {
-                                data: payload_json,
-                                media_type: "application/json".to_owned(),
-                                metadata: BTreeMap::new(),
-                            },
-                        ],
-                        metadata: BTreeMap::new(),
-                        extensions: Vec::new(),
-                    }],
-                    history: vec![req.message.clone()],
-                    metadata: BTreeMap::new(),
-                }));
+                    &req.message,
+                    state,
+                    summary_txt,
+                    payload_json,
+                )));
             }
 
             let Some(result) = self
@@ -1645,6 +1663,63 @@ impl A2aTextAgentHandler for OmniCuteA2aAgent {
                 metadata: BTreeMap::new(),
             }))
         })
+    }
+}
+
+fn build_probe_health_task(
+    task_id: String,
+    artifact_name: &str,
+    description: &str,
+    req_msg: &A2aMessage,
+    state: A2aTaskState,
+    summary_txt: String,
+    payload_json: JsonValue,
+) -> A2aTask {
+    let context_id = req_msg
+        .context_id
+        .clone()
+        .unwrap_or_else(|| format!("ctx-{task_id}"));
+    let ts = SystemClock.now_timestamp();
+    A2aTask {
+        id: task_id.clone(),
+        context_id: context_id.clone(),
+        status: A2aTaskStatus {
+            state,
+            message: Some(A2aMessage {
+                message_id: format!("msg-out-{task_id}"),
+                context_id: Some(context_id),
+                task_id: Some(task_id.clone()),
+                role: A2aRole::Agent,
+                parts: vec![A2aPart::Text {
+                    text: summary_txt.clone(),
+                    metadata: BTreeMap::new(),
+                }],
+                metadata: BTreeMap::new(),
+                extensions: Vec::new(),
+                reference_task_ids: Vec::new(),
+            }),
+            timestamp: Some(ts),
+        },
+        artifacts: vec![A2aArtifact {
+            artifact_id: format!("art-{task_id}"),
+            name: Some(artifact_name.to_owned()),
+            description: Some(description.to_owned()),
+            parts: vec![
+                A2aPart::Text {
+                    text: summary_txt,
+                    metadata: BTreeMap::new(),
+                },
+                A2aPart::Data {
+                    data: payload_json,
+                    media_type: "application/json".to_owned(),
+                    metadata: BTreeMap::new(),
+                },
+            ],
+            metadata: BTreeMap::new(),
+            extensions: Vec::new(),
+        }],
+        history: vec![req_msg.clone()],
+        metadata: BTreeMap::new(),
     }
 }
 

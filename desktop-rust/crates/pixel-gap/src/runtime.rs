@@ -25,6 +25,10 @@ use crate::bridge::SharedDeviceBridge;
 use crate::connector::{AgentConfigSnapshot, OmniCuteDeviceConnector};
 use crate::llm::{GapLlmConfig, LlmHealthCheck};
 use crate::policy::{AuditRecord, GapSafetyProfile, SensitiveActionGuard};
+use crate::s1_bridge::{
+    OllamaS1Bridge, S1HealthCheck, S1ProviderPreset, canonical_s1_provider_id, ollama_chat_url,
+    resolve_s1_api_key, test_s1_connection,
+};
 
 /// Errors produced while spawning or interacting with [`GapAgentRuntime`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +192,8 @@ pub struct GapAgentRuntime {
     policy_store: Arc<PolicyStore>,
     a2a_agent: OmniCuteA2aAgent,
     llm_config: Option<GapLlmConfig>,
+    router_config: Option<GapRouterConfig>,
+    config_snapshot: Arc<RwLock<AgentConfigSnapshot>>,
     warnings: Vec<String>,
     shutdown_tx: Mutex<Option<mpsc::Sender<()>>>,
     host_thread: Mutex<Option<JoinHandle<()>>>,
@@ -237,30 +243,30 @@ impl GapAgentRuntime {
         );
         guard.attach_policy_store(Arc::clone(&policy_store));
 
-        let mut config = config;
-        if let Some(ref mut router) = config.router {
-            let needs_env = router
-                .api_key_env
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(str::is_empty);
-            if needs_env
-                && std::env::var("OMNI_CUTE_S1_API_KEY")
-                    .ok()
-                    .is_some_and(|v| !v.trim().is_empty())
+        let orig_router = config.router.clone();
+        if let Some(ref router) = orig_router {
+            let canon_s1 = canonical_s1_provider_id(&router.provider);
+            let preset = S1ProviderPreset::for_id(canon_s1);
+            if matches!(
+                canon_s1,
+                "ollama_cloud" | "gemini_decisions" | "gemini_decision_1"
+            ) && resolve_s1_api_key(router).0.is_none()
             {
-                router.api_key_env = Some("OMNI_CUTE_S1_API_KEY".to_owned());
+                return Err(RuntimeError::Config(format!(
+                    "Thiếu API key cho S1 `{canon_s1}` (hãy nhập ở ô S1 Key hoặc export `{}`)",
+                    preset.default_api_key_env
+                )));
             }
         }
 
         let llm_enabled = config.llm.as_ref().is_some_and(GapLlmConfig::is_enabled);
+        let init_s1_provider = orig_router
+            .as_ref()
+            .map(|r| canonical_s1_provider_id(&r.provider).to_owned())
+            .filter(|s| s != "disabled")
+            .unwrap_or_else(|| "disabled".to_owned());
         let init_snapshot = AgentConfigSnapshot {
-            s1_provider: config
-                .router
-                .as_ref()
-                .map(|r| r.provider.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "disabled".to_owned()),
+            s1_provider: init_s1_provider.clone(),
             s1_router_id: "baseline".to_owned(),
             using_s1: false,
             llm_provider: if llm_enabled {
@@ -303,12 +309,11 @@ impl GapAgentRuntime {
             bridge.clone(),
             guard.clone(),
             config.llm.clone(),
-            config
-                .router
-                .as_ref()
-                .map_or("baseline", |r| r.provider.as_str()),
-        );
-        let gap_cfg = build_gap_config(&config, &state_dir)?;
+            init_s1_provider.as_str(),
+        )
+        .with_router_config(orig_router.clone());
+        // Pre-validate base config cleanly before spawning background runtime thread.
+        let _ = build_gap_config(&config, &state_dir)?;
         let a2a_base_url = config
             .a2a_base_url
             .clone()
@@ -320,8 +325,10 @@ impl GapAgentRuntime {
         let ps_clone = Arc::clone(&policy_store);
         let a2a_clone = a2a_agent.clone();
         let cfg_clone = config.clone();
+        let orig_router_clone = orig_router.clone();
         let state_dir_clone = state_dir.clone();
         let snap_clone = Arc::clone(&config_snapshot);
+        let snap_for_self = Arc::clone(&config_snapshot);
 
         let host_thread = std::thread::Builder::new()
             .name("pixel-gap-host".to_owned())
@@ -342,8 +349,54 @@ impl GapAgentRuntime {
                 };
                 let rt_handle = rt.handle().clone();
 
-                let boot_res: Result<(Arc<EmbeddedGateway>, Vec<String>), RuntimeError> = rt
+                let boot_res: Result<(Arc<EmbeddedGateway>, Option<OllamaS1Bridge>, Vec<String>), RuntimeError> = rt
                     .block_on(async move {
+                        let mut ollama_bridge: Option<OllamaS1Bridge> = None;
+                        let mut router_override: Option<GapRouterConfig> = None;
+
+                        if let Some(ref r) = orig_router_clone {
+                            let canon = canonical_s1_provider_id(&r.provider);
+                            if canon == "ollama_local" || canon == "ollama_cloud" {
+                                let preset = S1ProviderPreset::for_id(canon);
+                                let ep = r
+                                    .endpoint
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(preset.default_endpoint)
+                                    .to_owned();
+                                let mdl = r
+                                    .model
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(preset.default_model)
+                                    .to_owned();
+                                let (key_val, _) = resolve_s1_api_key(r);
+                                let timeout = Duration::from_millis(r.timeout_ms.clamp(2_000, 12_000));
+                                let bridge = OllamaS1Bridge::start(ep, mdl.clone(), key_val, timeout)
+                                    .await
+                                    .map_err(RuntimeError::Config)?;
+                                router_override = Some(GapRouterConfig {
+                                    provider: "http_sidecar".to_owned(),
+                                    endpoint: Some(bridge.endpoint_url().to_owned()),
+                                    model: Some(mdl),
+                                    api_key_env: None,
+                                    pqc_tls_mode: "classical_only".to_owned(),
+                                    min_confidence: None,
+                                    max_len: None,
+                                    timeout_ms: r.timeout_ms.clamp(2_000, 10_000),
+                                });
+                                ollama_bridge = Some(bridge);
+                            }
+                        }
+
+                        let gap_cfg = build_gap_config_with_override_router(
+                            &cfg_clone,
+                            &state_dir_clone,
+                            router_override.as_ref(),
+                        )?;
+
                         let gw = EmbeddedGatewayBuilder::from_config(gap_cfg)
                             .with_base_dir(&state_dir_clone)
                             .with_sqlite_path(state_dir_clone.join("context.db"))
@@ -358,7 +411,25 @@ impl GapAgentRuntime {
 
                         {
                             let discovery = &gw.assembled().discovery;
-                            let live_rid = discovery.router_id().to_owned();
+                            let live_rid = if let Some(ref r) = orig_router_clone {
+                                let canon = canonical_s1_provider_id(&r.provider);
+                                if (canon == "ollama_local" || canon == "ollama_cloud")
+                                    && discovery.using_s1
+                                {
+                                    let preset = S1ProviderPreset::for_id(canon);
+                                    let mdl = r
+                                        .model
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(preset.default_model);
+                                    format!("s1:{canon}:{mdl}")
+                                } else {
+                                    discovery.router_id().to_owned()
+                                }
+                            } else {
+                                discovery.router_id().to_owned()
+                            };
                             a2a_clone.set_s1_router_label(live_rid.clone());
                             let mut s = snap_clone
                                 .write()
@@ -419,11 +490,11 @@ impl GapAgentRuntime {
                             .await
                             .map_err(|e| RuntimeError::Transport(e.to_string()))?;
 
-                        Ok((Arc::new(gw), warnings))
+                        Ok((Arc::new(gw), ollama_bridge, warnings))
                     });
 
                 match boot_res {
-                    Ok((gateway, warnings)) => {
+                    Ok((gateway, ollama_bridge, warnings)) => {
                         let gw_for_shutdown = Arc::clone(&gateway);
                         if ready_tx
                             .send(Ok(SpawnReady {
@@ -434,12 +505,14 @@ impl GapAgentRuntime {
                             .is_err()
                         {
                             rt.block_on(async move {
+                                drop(ollama_bridge);
                                 gw_for_shutdown.transport_controller().shutdown().await;
                             });
                             return;
                         }
                         let _ = shutdown_rx.recv();
                         rt.block_on(async move {
+                            drop(ollama_bridge);
                             gw_for_shutdown.transport_controller().shutdown().await;
                         });
                         drop(rt);
@@ -480,6 +553,8 @@ impl GapAgentRuntime {
             policy_store,
             a2a_agent,
             llm_config: config.llm,
+            router_config: orig_router,
+            config_snapshot: snap_for_self,
             warnings: ready.warnings,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             host_thread: Mutex::new(Some(host_thread)),
@@ -495,6 +570,17 @@ impl GapAgentRuntime {
         let running = !self.stopped.load(std::sync::atomic::Ordering::Acquire);
         let t_status = self.gateway.transport_controller().status();
         let discovery = &self.gateway.assembled().discovery;
+        let snap_rid = self
+            .config_snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .s1_router_id
+            .clone();
+        let router_id = if snap_rid.is_empty() || snap_rid == "baseline" {
+            discovery.router_id().to_owned()
+        } else {
+            snap_rid
+        };
         let llm_enabled = self.llm_config.as_ref().is_some_and(GapLlmConfig::is_enabled);
         GapAgentStatus {
             running,
@@ -507,7 +593,7 @@ impl GapAgentRuntime {
             warnings: self.warnings.clone(),
             audit_entries: self.guard.audit_log().len(),
             snapshot_generation: self.gateway.assembled().snapshot_handle.generation(),
-            router_id: discovery.router_id().to_owned(),
+            router_id,
             using_s1: discovery.using_s1,
             llm_provider: if llm_enabled {
                 self.llm_config
@@ -710,6 +796,28 @@ impl GapAgentRuntime {
         }
     }
 
+    /// Probes the configured System-1 Decision Model provider or local baseline on the background Tokio runtime.
+    pub fn test_s1(&self) -> Result<S1HealthCheck, RuntimeError> {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeError::Stopped(
+                "cannot test S1 after shutdown".to_owned(),
+            ));
+        }
+        let cfg = self.router_config.clone().unwrap_or_default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.rt_handle.spawn(async move {
+            let res = test_s1_connection(&cfg).await;
+            let _ = tx.send(res);
+        });
+        match rx.recv() {
+            Ok(Ok(chk)) => Ok(chk),
+            Ok(Err(msg)) => Err(RuntimeError::Execution(msg)),
+            Err(_) => Err(RuntimeError::Execution(
+                "background runtime dropped S1 test response".to_owned(),
+            )),
+        }
+    }
+
     /// Gracefully drains all active transport listeners, stops the background Tokio runtime,
     /// and removes any auto-created temporary state directory.
     pub fn shutdown(&self) {
@@ -826,6 +934,14 @@ fn is_valid_env_var_name(name: &str) -> bool {
 }
 
 fn build_gap_config(config: &GapAgentConfig, state_dir: &std::path::Path) -> Result<GapConfig, RuntimeError> {
+    build_gap_config_with_override_router(config, state_dir, None)
+}
+
+fn build_gap_config_with_override_router(
+    config: &GapAgentConfig,
+    state_dir: &std::path::Path,
+    router_override: Option<&GapRouterConfig>,
+) -> Result<GapConfig, RuntimeError> {
     let escaped_sqlite = toml_escape(&state_dir.join("context.db").display().to_string());
     let escaped_node = toml_escape(&config.node_id);
     let mut toml = format!(
@@ -862,10 +978,48 @@ scopes = ["read", "read:all", "mutate:run", "tasks:decide", "admin:schema", "wri
         ));
     }
 
-    if let Some(ref router) = config.router {
-        let prov = router.provider.trim();
-        if !prov.is_empty() && !prov.eq_ignore_ascii_case("disabled") {
-            let escaped_prov = toml_escape(prov);
+    if let Some(router) = router_override.or(config.router.as_ref()) {
+        let canon = canonical_s1_provider_id(&router.provider);
+        if canon != "disabled" {
+            let mut effective_prov = canon;
+            let mut effective_ep = router
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let mut effective_model = router
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let mut include_api_key_env = true;
+
+            if canon == "laya_candle" || canon == "laya_ort" {
+                // Built-in Candle / ONNX providers are strictly local: never attach endpoint or api_key_secret.
+                effective_ep = None;
+                include_api_key_env = false;
+                if canon == "laya_candle"
+                    && effective_model.as_deref().is_some_and(|m| {
+                        m.eq_ignore_ascii_case("f16") || m.eq_ignore_ascii_case("f32")
+                    })
+                {
+                    effective_model = None;
+                }
+            } else if canon == "ollama_local" || canon == "ollama_cloud" {
+                // Validate configured Ollama URL and represent via http_sidecar in GapConfig.
+                let preset = S1ProviderPreset::for_id(canon);
+                let ep_to_check = effective_ep
+                    .as_deref()
+                    .unwrap_or(preset.default_endpoint);
+                let _ = ollama_chat_url(ep_to_check).map_err(RuntimeError::Config)?;
+                effective_prov = "http_sidecar";
+                effective_ep = Some(preset.default_endpoint.to_owned());
+                include_api_key_env = false;
+            }
+
+            let escaped_prov = toml_escape(effective_prov);
             let pqc_mode = if router.pqc_tls_mode.trim().is_empty() {
                 "hybrid_preferred"
             } else {
@@ -882,27 +1036,27 @@ use_system_ca_bundle = true
 pqc_tls_mode = "{escaped_pqc}"
 "#
             ));
-            if let Some(ref ep) = router.endpoint {
-                let ep_trimmed = ep.trim();
-                if !ep_trimmed.is_empty() {
-                    toml.push_str(&format!("endpoint = \"{}\"\n", toml_escape(ep_trimmed)));
-                }
+            if let Some(ref ep_trimmed) = effective_ep {
+                toml.push_str(&format!("endpoint = \"{}\"\n", toml_escape(ep_trimmed)));
             }
-            if let Some(ref model) = router.model {
-                let m_trimmed = model.trim();
-                if !m_trimmed.is_empty() {
-                    toml.push_str(&format!("model = \"{}\"\n", toml_escape(m_trimmed)));
-                }
+            if let Some(ref m_trimmed) = effective_model {
+                toml.push_str(&format!("model = \"{}\"\n", toml_escape(m_trimmed)));
             }
-            if let Some(ref env_var) = router.api_key_env {
-                let var_trimmed = env_var.trim();
-                if !var_trimmed.is_empty() {
-                    if !is_valid_env_var_name(var_trimmed) {
+            if include_api_key_env {
+                if let Some(ref var_trimmed) = router.api_key_env {
+                    let t = var_trimmed.trim();
+                    if !t.is_empty() && !is_valid_env_var_name(t) {
                         return Err(RuntimeError::Config(format!(
-                            "invalid router api_key_env identifier `{var_trimmed}` (expected [A-Za-z_][A-Za-z0-9_]*)"
+                            "invalid router api_key_env identifier `{t}` (expected [A-Za-z_][A-Za-z0-9_]*)"
                         )));
                     }
-                    toml.push_str(&format!("api_key_secret = \"env://{var_trimmed}\"\n"));
+                }
+                // Only emit `api_key_secret = "env://<VAR>"` when that env var actually holds a non-empty value,
+                // preventing `gap-server` startup failure when no key is required or configured yet.
+                if let (_, Some(populated_var)) = resolve_s1_api_key(router)
+                    && is_valid_env_var_name(&populated_var)
+                {
+                    toml.push_str(&format!("api_key_secret = \"env://{populated_var}\"\n"));
                 }
             }
             if let Some(min_conf) = router.min_confidence {
