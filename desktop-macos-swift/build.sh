@@ -31,6 +31,7 @@ SRC_FILES=(
   "$PROJECT_DIR/src/AeronTransport.swift"
   "$PROJECT_DIR/src/AudioEngine.swift"
   "$PROJECT_DIR/src/QRPairing.swift"
+  "$PROJECT_DIR/src/LanRelayServer.swift"
   "$PROJECT_DIR/src/ContinuityPeer.swift"
   "$PROJECT_DIR/src/EcosystemOverlay.swift"
   "$PROJECT_DIR/src/VMFileExplorer.swift"

@@ -39,6 +39,13 @@ public final class DeviceStore {
         public transient boolean agentBeaconAlive;
         public transient boolean vpnBlockedLan;
         public transient boolean meshReturnBlocked;
+        public transient String relayHost = "";
+        public transient int relayPort = 0;
+        public transient String relayName = "";
+
+        public boolean isViaRelay() {
+            return relayPort > 0 && relayHost != null && !relayHost.isEmpty();
+        }
 
         public SavedDevice(String id, String name, String ip, int port, long lastSeenMs) {
             this(id, name, ip, port, lastSeenMs, "", "", "", "", 0);

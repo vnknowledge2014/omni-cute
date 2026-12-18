@@ -6,6 +6,7 @@ pub mod continuity;
 pub mod control;
 pub mod coord;
 pub mod discovery;
+pub mod lan_relay;
 pub mod qr;
 pub mod reed_solomon;
 pub mod tunnel;
@@ -52,6 +53,7 @@ pub use discovery::{
     local_ipv4_for_target, probe_tcp_port, scan_local_subnet_5555, start_mdns_discovery,
     DeviceStore, MdnsHandle, SavedDevice, StreamPrefs,
 };
+pub use lan_relay::{LanRelayServer, LAN_RELAY_DEFAULT_PORT};
 pub use qr::{build_adb_qr_payload, generate_qr_matrix};
 pub use reed_solomon::{
     cauchy_coeff, decode_missing_shards, decode_missing_shards_in_place, encode_parity_shard_into,

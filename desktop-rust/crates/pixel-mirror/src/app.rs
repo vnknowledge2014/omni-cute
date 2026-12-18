@@ -40,6 +40,7 @@ use pixel_core::discovery::{
     MdnsHandle, SavedDevice, StreamPrefs,
 };
 use pixel_core::qr::{build_adb_qr_payload, generate_qr_matrix};
+use pixel_core::lan_relay::{LanRelayServer, LAN_RELAY_DEFAULT_PORT};
 use pixel_core::tunnel::RelayEndpoint;
 use pixel_core::video::{
     StreamVideoReceiver, UdpVideoReceiver, VideoCodec, VideoListener, VideoTelemetry,
@@ -797,6 +798,7 @@ pub struct PixelMirrorApp {
     pub(crate) local_ip: String,
     pub(crate) scrcpy_path: Option<PathBuf>,
     pub(crate) continuity: Option<Arc<ContinuityPeer>>,
+    pub(crate) _lan_relay: Option<Arc<LanRelayServer>>,
     pub(crate) continuity_peers: Vec<PeerInfo>,
     pub(crate) _mdns: Option<MdnsHandle>,
 
@@ -1034,6 +1036,11 @@ impl PixelMirrorApp {
         .ok()
         .map(Arc::new);
 
+        let lan_relay = LanRelayServer::start(LAN_RELAY_DEFAULT_PORT).ok().map(Arc::new);
+        if let (Some(cp), Some(relay)) = (&continuity, &lan_relay) {
+            cp.set_relay_port(relay.bound_port());
+            cp.announce_now();
+        }
         if let Some(cp) = &continuity {
             for d in &devices {
                 cp.add_hint_ip(&d.ip);
@@ -1168,6 +1175,7 @@ impl PixelMirrorApp {
             local_ip,
             scrcpy_path: find_scrcpy_executable(),
             continuity,
+            _lan_relay: lan_relay,
             continuity_peers: Vec::new(),
             _mdns: mdns,
             events,

@@ -5,6 +5,7 @@ import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.ControlEventRing;
 import local.mike.pixel3controller.core.CoordinateMapper;
+import local.mike.pixel3controller.core.LanRelayClient;
 import local.mike.pixel3controller.core.NetworkSocketBinder;
 import local.mike.pixel3controller.core.ReedSolomonGf256;
 import local.mike.pixel3controller.core.UdpVideoReceiver;
@@ -54,7 +55,8 @@ public final class ControllerSelfTest {
         testAdbMockServerSyncAndControl();
         testNetworkBinderAndReconnectResilience();
         testContinuityPeerLoopback();
-        System.out.println("OK: Omni-Cute v7.0 Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Ctrl v7.0 opcodes 34..39 & UDPT w1, Cauchy GF(2^8) RS-FEC 1..4 burst+tail & >250 XOR fallback, HEVC/H.264 parser, DSCP 0xB8/0x80, Aeron IDR-NAK+StatusReport+Multicast, AudioStreamClient+IMA-ADPCM+Jitter, ContinuityPeer PXDR v2, LMAX ControlEventRing, Sequence-Gap Gate, CoordinateMapper+4Rot)");
+        testLanRelayClientAndAdbViaRelay();
+        System.out.println("OK: Omni-Cute v7.1 Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Ctrl v7.0 opcodes 34..39 & UDPT w1+ORLY Relay, Cauchy GF(2^8) RS-FEC 1..4 burst+tail & >250 XOR fallback, HEVC/H.264 parser, DSCP 0xB8/0x80, Aeron IDR-NAK+StatusReport+Multicast, AudioStreamClient+IMA-ADPCM+Jitter, ContinuityPeer PXDR v2 + relayPort, LanRelayClient ORLY v1, LMAX ControlEventRing, Sequence-Gap Gate, CoordinateMapper+4Rot)");
     }
 
     private static void assertTrue(boolean cond, String msg) {
@@ -2149,6 +2151,187 @@ public final class ControllerSelfTest {
                 assertTrue(dcLatch.await(3, TimeUnit.SECONDS), "ControlClient onDisconnected not called");
                 assertTrue(dcCount.get() == 1, "ControlClient onDisconnected called more than once: " + dcCount.get());
             }
+        }
+    }
+
+    private static void testLanRelayClientAndAdbViaRelay() throws Exception {
+        // Verify PeerInfo.isRelayCapable()
+        ContinuityPeer.PeerInfo nonRelay = new ContinuityPeer.PeerInfo("p1", "Phone", "android", "192.168.1.50", 5567, 1L, "agent", 5555);
+        assertTrue(!nonRelay.isRelayCapable(), "nonRelay PeerInfo must not be relay capable");
+        ContinuityPeer.PeerInfo macRelay = new ContinuityPeer.PeerInfo("p2", "Mac", "macos", "192.168.1.188", 5567, 1L, "", 0, 5571);
+        assertTrue(macRelay.isRelayCapable(), "Mac PeerInfo with relayPort=5571 must be relay capable");
+
+        // Spin up mock ADB target on 127.0.0.1 and mock ORLY v1 relay on 127.0.0.1
+        File tmpDir = Files.createTempDirectory("orly-adb-relay-test").toFile();
+        AdbCrypto crypto = AdbCrypto.loadOrCreate(tmpDir);
+        try (ServerSocket adbSrv = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+             ServerSocket relaySrv = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
+            final int adbPort = adbSrv.getLocalPort();
+            final int relayPort = relaySrv.getLocalPort();
+            final AtomicInteger udpBridgeClosedCheck = new AtomicInteger(0);
+
+            Thread adbThread = new Thread(() -> {
+                try {
+                    while (!adbSrv.isClosed()) {
+                        final Socket s = adbSrv.accept();
+                        Thread conn = new Thread(() -> {
+                            try (Socket cs = s) {
+                                InputStream in = cs.getInputStream();
+                                OutputStream out = cs.getOutputStream();
+                                readAdbPkt(in); // A_CNXN
+                                byte[] token = new byte[]{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20};
+                                writeAdbPkt(out, AdbTcpClient.A_AUTH, AdbTcpClient.AUTH_TOKEN, 0, token);
+                                readAdbPktWithData(in); // AUTH_SIGNATURE
+                                writeAdbPkt(out, AdbTcpClient.A_CNXN, AdbTcpClient.CONNECT_VERSION, 65536,
+                                        "device::ro.product.model=Pixel_3_XL;\0".getBytes(StandardCharsets.UTF_8));
+                                byte[][] openPkt = readAdbPktWithData(in); // A_OPEN shell:...
+                                int cid = readIntLE(openPkt[0], 4);
+                                writeAdbPkt(out, AdbTcpClient.A_OKAY, 601, cid, null);
+                                writeAdbPkt(out, AdbTcpClient.A_WRTE, 601, cid, "RELAY_SHELL_OK\n".getBytes(StandardCharsets.UTF_8));
+                                writeAdbPkt(out, AdbTcpClient.A_CLSE, 601, cid, null);
+                                Thread.sleep(120L);
+                            } catch (Throwable ignored) {}
+                        }, "mock-adb-conn");
+                        conn.setDaemon(true);
+                        conn.start();
+                    }
+                } catch (Throwable ignored) {}
+            }, "mock-adb-relay-target");
+            adbThread.setDaemon(true);
+            adbThread.start();
+
+            Thread relayThread = new Thread(() -> {
+                try {
+                    while (!relaySrv.isClosed()) {
+                        final Socket cs = relaySrv.accept();
+                        Thread h = new Thread(() -> {
+                            try (Socket clientSock = cs) {
+                                java.io.DataInputStream dis = new java.io.DataInputStream(clientSock.getInputStream());
+                                OutputStream cos = clientSock.getOutputStream();
+                                int magic = dis.readInt();
+                                int ver = dis.readUnsignedByte();
+                                int cmd = dis.readUnsignedByte();
+                                if (magic != 0x4F524C59 || ver != 1) {
+                                    cos.write(new byte[]{0x52, 0x45, 0x52, 0x52});
+                                    return;
+                                }
+                                if (cmd == 1) { // CMD_PING_TARGET
+                                    int ipLen = dis.readUnsignedByte();
+                                    byte[] ipB = new byte[ipLen];
+                                    dis.readFully(ipB);
+                                    int tPort = dis.readUnsignedShort();
+                                    int tmo = dis.readUnsignedShort();
+                                    String tIp = new String(ipB, StandardCharsets.UTF_8);
+                                    try (Socket probe = new Socket()) {
+                                        probe.connect(new java.net.InetSocketAddress(tIp, tPort), tmo);
+                                        cos.write(new byte[]{0x52, 0x4F, 0x4B, 0x31});
+                                    } catch (IOException err) {
+                                        cos.write(new byte[]{0x52, 0x45, 0x52, 0x52});
+                                    }
+                                    cos.flush();
+                                } else if (cmd == 2) { // CMD_TCP_TUNNEL
+                                    int ipLen = dis.readUnsignedByte();
+                                    byte[] ipB = new byte[ipLen];
+                                    dis.readFully(ipB);
+                                    int tPort = dis.readUnsignedShort();
+                                    String tIp = new String(ipB, StandardCharsets.UTF_8);
+                                    try (Socket target = new Socket(tIp, tPort)) {
+                                        cos.write(new byte[]{0x52, 0x4F, 0x4B, 0x31});
+                                        cos.flush();
+                                        InputStream cIn = clientSock.getInputStream();
+                                        OutputStream tOut = target.getOutputStream();
+                                        Thread pump = new Thread(() -> {
+                                            try {
+                                                byte[] b = new byte[8192];
+                                                int n;
+                                                while ((n = cIn.read(b)) != -1) {
+                                                    tOut.write(b, 0, n);
+                                                    tOut.flush();
+                                                }
+                                            } catch (Throwable ignored) {}
+                                        }, "mock-orly-c2t");
+                                        pump.setDaemon(true);
+                                        pump.start();
+                                        InputStream tIn = target.getInputStream();
+                                        byte[] b = new byte[8192];
+                                        int n;
+                                        while ((n = tIn.read(b)) != -1) {
+                                            cos.write(b, 0, n);
+                                            cos.flush();
+                                        }
+                                    } catch (IOException err) {
+                                        cos.write(new byte[]{0x52, 0x45, 0x52, 0x52});
+                                        cos.flush();
+                                    }
+                                } else if (cmd == 3) { // CMD_UDP_BRIDGE
+                                    int cvp = dis.readUnsignedShort();
+                                    int cap = dis.readUnsignedShort();
+                                    int sLen = dis.readUnsignedByte();
+                                    byte[] sB = new byte[sLen];
+                                    dis.readFully(sB);
+                                    if (cvp < 1024 || cap < 1024 || sB.length == 0) {
+                                        cos.write(new byte[]{0x52, 0x45, 0x52, 0x52});
+                                        cos.flush();
+                                        return;
+                                    }
+                                    byte[] rb = "127.0.0.1".getBytes(StandardCharsets.UTF_8);
+                                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                                    bos.write(new byte[]{0x52, 0x4F, 0x4B, 0x31});
+                                    bos.write(rb.length);
+                                    bos.write(rb);
+                                    bos.write((45001 >>> 8) & 0xFF);
+                                    bos.write(45001 & 0xFF);
+                                    bos.write((45002 >>> 8) & 0xFF);
+                                    bos.write(45002 & 0xFF);
+                                    cos.write(bos.toByteArray());
+                                    cos.flush();
+                                    byte[] hold = new byte[16];
+                                    while (dis.read(hold) != -1) {}
+                                    udpBridgeClosedCheck.set(1);
+                                }
+                            } catch (Throwable ignored) {}
+                        }, "mock-orly-h");
+                        h.setDaemon(true);
+                        h.start();
+                    }
+                } catch (Throwable ignored) {}
+            }, "mock-orly-srv");
+            relayThread.setDaemon(true);
+            relayThread.start();
+
+            // 1. Ping reachable target via relay & reject unreachable port via relay
+            assertTrue(LanRelayClient.pingTarget("127.0.0.1", relayPort, "127.0.0.1", adbPort, 1500, null),
+                    "pingTarget must return true for reachable ADB port");
+            int deadPort;
+            try (ServerSocket dead = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+                deadPort = dead.getLocalPort();
+            }
+            assertTrue(!LanRelayClient.pingTarget("127.0.0.1", relayPort, "127.0.0.1", deadPort, 800, null),
+                    "pingTarget must return false for closed port");
+
+            // 2. Full ADB RSA handshake + execShellCommand tunneled via ORLY CMD_TCP_TUNNEL
+            try (AdbTcpClient viaRelay = AdbTcpClient.connectViaRelay(
+                    "127.0.0.1", relayPort, "127.0.0.1", adbPort, crypto, 5000, null, null)) {
+                assertTrue(viaRelay.getDeviceBanner().contains("Pixel_3_XL"),
+                        "connectViaRelay banner mismatch");
+                String shellOut = viaRelay.execShellCommand("echo RELAY_SHELL_OK", 3000L);
+                assertTrue(shellOut.contains("RELAY_SHELL_OK"),
+                        "connectViaRelay execShellCommand mismatch: " + shellOut);
+            }
+
+            // 3. Open UDP bridge & verify response parsing + close notification
+            try (LanRelayClient.UdpBridgeSession bridge = LanRelayClient.openUdpBridge(
+                    "127.0.0.1", relayPort, "127.0.0.1", 40001, 40002, 2000, null)) {
+                assertTrue("127.0.0.1".equals(bridge.relayIp), "UDP bridge relayIp mismatch: " + bridge.relayIp);
+                assertTrue(bridge.relayVideoPort == 45001, "UDP bridge video port mismatch: " + bridge.relayVideoPort);
+                assertTrue(bridge.relayAudioPort == 45002, "UDP bridge audio port mismatch: " + bridge.relayAudioPort);
+                assertTrue(bridge.isAlive(), "UDP bridge control socket must stay alive before close");
+            }
+            long waitDeadline = System.currentTimeMillis() + 1500L;
+            while (udpBridgeClosedCheck.get() == 0 && System.currentTimeMillis() < waitDeadline) {
+                Thread.sleep(20L);
+            }
+            assertTrue(udpBridgeClosedCheck.get() == 1, "Closing UdpBridgeSession did not close control socket");
         }
     }
 

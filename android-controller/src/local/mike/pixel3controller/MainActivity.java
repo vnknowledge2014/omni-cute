@@ -37,6 +37,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.text.SimpleDateFormat;
 import java.util.Collections;
@@ -52,6 +53,7 @@ import local.mike.pixel3controller.core.AdbCrypto;
 import local.mike.pixel3controller.core.AdbTcpClient;
 import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
+import local.mike.pixel3controller.core.LanRelayClient;
 
 /**
  * Mac-inspired responsive Dashboard supporting Fold/Unfold screens, VPN-bypass Wi-Fi
@@ -68,6 +70,7 @@ public final class MainActivity extends Activity {
     private static final int ACCENT_BLUE = 0xFF3B82F6;
     private static final int ACCENT_SLATE = 0xFF2B3245;
     private static final int COLOR_ONLINE = 0xFF22C55E;
+    private static final int COLOR_RELAY = 0xFF38BDF8;
     private static final int COLOR_OFFLINE = 0xFF64748B;
     private static final int COLOR_WARN = 0xFFF59E0B;
     private static final int TEXT_PRIMARY = 0xFFF8FAFC;
@@ -156,11 +159,27 @@ public final class MainActivity extends Activity {
         final boolean online;
         final boolean vpnBlockedLan;
         final boolean meshReturnBlocked;
+        final String relayHost;
+        final int relayPort;
+        final String relayName;
+        final boolean testedWithRelay;
 
-        CachedProbeState(boolean online, boolean vpnBlockedLan, boolean meshReturnBlocked) {
+        CachedProbeState(
+                boolean online,
+                boolean vpnBlockedLan,
+                boolean meshReturnBlocked,
+                String relayHost,
+                int relayPort,
+                String relayName,
+                boolean testedWithRelay
+        ) {
             this.online = online;
             this.vpnBlockedLan = vpnBlockedLan;
             this.meshReturnBlocked = meshReturnBlocked;
+            this.relayHost = (relayHost != null) ? relayHost : "";
+            this.relayPort = Math.max(0, relayPort);
+            this.relayName = (relayName != null) ? relayName : "";
+            this.testedWithRelay = testedWithRelay;
         }
     }
 
@@ -724,8 +743,10 @@ public final class MainActivity extends Activity {
             }
 
             List<ContinuityPeer.PeerInfo> livePeers = Collections.emptyList();
+            List<ContinuityPeer.PeerInfo> relayPeers = Collections.emptyList();
             if (continuity != null) {
                 livePeers = continuity.getPeers();
+                relayPeers = continuity.getRelayPeers();
                 for (ContinuityPeer.PeerInfo p : livePeers) {
                     if (p.isAgent()) {
                         store.upsertDiscoveredPeerDevice(p);
@@ -768,6 +789,10 @@ public final class MainActivity extends Activity {
                 d.agentBeaconAlive = beaconAlive;
                 if (beaconAlive) anyAgentAlive = true;
 
+                d.relayHost = "";
+                d.relayPort = 0;
+                d.relayName = "";
+
                 String key = DeviceStore.deviceKey(d.ip, d.port);
                 if (activeSvc != null
                         && activeSvc.matchesTarget(d.ip, d.port)
@@ -775,16 +800,27 @@ public final class MainActivity extends Activity {
                     d.online = true;
                     d.vpnBlockedLan = false;
                     d.meshReturnBlocked = false;
+                    d.relayHost = activeSvc.getActiveRelayHost();
+                    d.relayPort = activeSvc.getActiveRelayPort();
+                    d.relayName = activeSvc.getActiveRelayName();
                     consecutiveProbeFails.remove(key);
                     nextProbeAllowedMs.remove(key);
-                    cachedProbeStates.put(key, new CachedProbeState(true, false, false));
+                    cachedProbeStates.put(key, new CachedProbeState(
+                            true, false, false, d.relayHost, d.relayPort, d.relayName, d.isViaRelay()));
                 } else {
                     Long nextAllowed = nextProbeAllowedMs.get(key);
                     CachedProbeState prevState = cachedProbeStates.get(key);
-                    if (!scanSubnet && nextAllowed != null && nowMs < nextAllowed && prevState != null) {
+                    boolean retryForNewRelay = prevState != null
+                            && !prevState.online
+                            && !prevState.testedWithRelay
+                            && !relayPeers.isEmpty();
+                    if (!scanSubnet && !retryForNewRelay && nextAllowed != null && nowMs < nextAllowed && prevState != null) {
                         d.online = prevState.online;
                         d.vpnBlockedLan = prevState.vpnBlockedLan;
                         d.meshReturnBlocked = prevState.meshReturnBlocked;
+                        d.relayHost = prevState.relayHost;
+                        d.relayPort = prevState.relayPort;
+                        d.relayName = prevState.relayName;
                     } else {
                         boolean skipped5555ForUnreachableAgent = false;
                         LanScanner.ProbeResult res;
@@ -805,7 +841,24 @@ public final class MainActivity extends Activity {
                         d.vpnBlockedLan = res.vpnBlocked;
                         d.meshReturnBlocked = false;
 
-                        if (!res.reachable && beaconAlive) {
+                        boolean testedWithRelay = false;
+                        if (!d.online && !relayPeers.isEmpty()) {
+                            testedWithRelay = true;
+                            for (ContinuityPeer.PeerInfo rp : relayPeers) {
+                                if (d.ip.equals(rp.ip)) continue;
+                                if (LanRelayClient.pingTarget(rp.ip, rp.relayPort, d.ip, d.port, 1800, wifiHelper)) {
+                                    d.online = true;
+                                    d.vpnBlockedLan = false;
+                                    d.meshReturnBlocked = false;
+                                    d.relayHost = rp.ip;
+                                    d.relayPort = rp.relayPort;
+                                    d.relayName = rp.name;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (!d.online && beaconAlive) {
                             if (gatewayReachableCached == null) {
                                 gatewayReachableCached = LanScanner.probeGatewayReachable(localIp, wifiHelper);
                             }
@@ -824,7 +877,9 @@ public final class MainActivity extends Activity {
                             long backoffMs = nextFails == 1 ? 8_000L : (nextFails == 2 ? 16_000L : 28_000L);
                             nextProbeAllowedMs.put(key, nowMs + backoffMs);
                         }
-                        cachedProbeStates.put(key, new CachedProbeState(d.online, d.vpnBlockedLan, d.meshReturnBlocked));
+                        cachedProbeStates.put(key, new CachedProbeState(
+                                d.online, d.vpnBlockedLan, d.meshReturnBlocked,
+                                d.relayHost, d.relayPort, d.relayName, testedWithRelay));
                     }
                 }
                 if (d.vpnBlockedLan) anyVpnBlocked = true;
@@ -897,6 +952,9 @@ public final class MainActivity extends Activity {
             String osTag = p.os != null && !p.os.isEmpty() ? p.os : "lan";
             String roleTag = p.isAgent() ? (" • OmniAgent:" + p.adbPort)
                     : (p.role != null && !p.role.isEmpty() ? (" • " + p.role) : "");
+            if (p.isRelayCapable()) {
+                roleTag += " • Relay:" + p.relayPort;
+            }
             info.setText("● " + p.name + "\n   " + osTag + roleTag + " • " + p.ip);
             info.setTextColor(TEXT_PRIMARY);
             info.setTextSize(12.5f);
@@ -992,7 +1050,7 @@ public final class MainActivity extends Activity {
         vpnBg.setCornerRadius(dp(10));
         if (anyMeshReturnBlocked) {
             String vpnNote = vpnOn ? " (và bật 'Bypass LAN' nếu dùng VPN)" : "";
-            vpnBadgeLabel.setText("Thấy OmniAgent qua UDP nhưng Router/Mesh Wi-Fi đang chặn gói phản hồi từ máy nguồn — hãy tắt Wi-Fi trên modem FPT để dùng chung 1 hệ Mesh, hoặc tắt/bật lại Wi-Fi máy này" + vpnNote);
+            vpnBadgeLabel.setText("Thấy OmniAgent qua UDP nhưng Router/Mesh Wi-Fi đang chặn gói phản hồi từ máy nguồn — mở Omni-Cute trên Mac/PC cùng Wi-Fi để tự động bật LAN Relay, hoặc tắt Wi-Fi modem FPT" + vpnNote);
             vpnBadgeLabel.setTextColor(COLOR_WARN);
             UiIcons.applyStartIcon(vpnBadgeLabel, R.drawable.ic_ui_alert_triangle, 15, COLOR_WARN);
             vpnBg.setColor(0x1AF59E0B);
@@ -1058,10 +1116,11 @@ public final class MainActivity extends Activity {
             FrameLayout phoneBadge = new FrameLayout(this);
             GradientDrawable badgeBg = new GradientDrawable();
             badgeBg.setCornerRadius(dp(10));
+            boolean viaRelay = d.online && d.isViaRelay();
             boolean warnBeacon = !d.online && d.agentBeaconAlive;
-            int statusColor = d.online ? COLOR_ONLINE : (warnBeacon ? COLOR_WARN : COLOR_OFFLINE);
-            badgeBg.setColor(d.online ? 0x1A22C55E : (warnBeacon ? 0x1AF59E0B : 0x14FFFFFF));
-            badgeBg.setStroke(dp(1), d.online ? 0x6622C55E : (warnBeacon ? 0x66F59E0B : 0x22FFFFFF));
+            int statusColor = viaRelay ? COLOR_RELAY : (d.online ? COLOR_ONLINE : (warnBeacon ? COLOR_WARN : COLOR_OFFLINE));
+            badgeBg.setColor(viaRelay ? 0x1A38BDF8 : (d.online ? 0x1A22C55E : (warnBeacon ? 0x1AF59E0B : 0x14FFFFFF)));
+            badgeBg.setStroke(dp(1), viaRelay ? 0x6638BDF8 : (d.online ? 0x6622C55E : (warnBeacon ? 0x66F59E0B : 0x22FFFFFF)));
             phoneBadge.setBackground(badgeBg);
 
             ImageView handsetIcon = UiIcons.makeIconView(
@@ -1096,9 +1155,11 @@ public final class MainActivity extends Activity {
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
 
             TextView statusBadge = new TextView(this);
-            String badgeText = d.online
-                    ? (d.isDiscoveredAgent() ? "  ● Ready" : "  ● Online")
-                    : (warnBeacon ? "  ● Chặn TCP" : "  ● Offline");
+            String badgeText = viaRelay
+                    ? "  ● Relay"
+                    : (d.online
+                            ? (d.isDiscoveredAgent() ? "  ● Ready" : "  ● Online")
+                            : (warnBeacon ? "  ● Chặn TCP" : "  ● Offline"));
             statusBadge.setText(badgeText);
             statusBadge.setTextColor(statusColor);
             statusBadge.setTextSize(12);
@@ -1109,9 +1170,15 @@ public final class MainActivity extends Activity {
 
             infoCol.addView(titleRow);
 
-            // Line 2: Android 12 • 192.168.1.196 • OmniAgent
+            // Line 2: Android 12 • 192.168.1.196 • OmniAgent (or qua <RelayName>)
             String addr = (d.port == 5555) ? d.ip : (d.ip + ":" + d.port);
-            String svcTag = d.isDiscoveredAgent() ? "OmniAgent" : "Wi-Fi";
+            String svcTag;
+            if (viaRelay) {
+                String rn = (d.relayName != null && !d.relayName.isEmpty()) ? d.relayName : d.relayHost;
+                svcTag = "qua " + rn;
+            } else {
+                svcTag = d.isDiscoveredAgent() ? "OmniAgent" : "Wi-Fi";
+            }
             String metaLine = (d.androidVersion != null && !d.androidVersion.isEmpty())
                     ? (d.androidVersion + " • " + addr + " • " + svcTag)
                     : (addr + " • " + svcTag);
@@ -1222,8 +1289,32 @@ public final class MainActivity extends Activity {
         bgPool.execute(() -> {
             try {
                 AdbCrypto crypto = AdbCrypto.loadOrCreate(getFilesDir());
-                try (AdbTcpClient client = AdbTcpClient.connect(d.ip, d.port, crypto, 15_000, null, wifiHelper)) {
-                    client.execShellCommand(cmd, 5000L);
+                AdbTcpClient client = null;
+                if (d.isViaRelay()) {
+                    try {
+                        client = AdbTcpClient.connectViaRelay(
+                                d.relayHost, d.relayPort, d.ip, d.port, crypto, 15_000, null, wifiHelper);
+                    } catch (IOException ignored) {}
+                }
+                if (client == null) {
+                    try {
+                        client = AdbTcpClient.connect(d.ip, d.port, crypto, 15_000, null, wifiHelper);
+                    } catch (IOException directErr) {
+                        List<ContinuityPeer.PeerInfo> rps = (continuity != null)
+                                ? continuity.getRelayPeers() : Collections.emptyList();
+                        for (ContinuityPeer.PeerInfo rp : rps) {
+                            if (d.ip.equals(rp.ip)) continue;
+                            try {
+                                client = AdbTcpClient.connectViaRelay(
+                                        rp.ip, rp.relayPort, d.ip, d.port, crypto, 15_000, null, wifiHelper);
+                                break;
+                            } catch (IOException ignored) {}
+                        }
+                        if (client == null) throw directErr;
+                    }
+                }
+                try (AdbTcpClient c = client) {
+                    c.execShellCommand(cmd, 5000L);
                 }
                 mainHandler.post(() -> Toast.makeText(this, doneToast, Toast.LENGTH_SHORT).show());
             } catch (Throwable t) {
@@ -1237,6 +1328,11 @@ public final class MainActivity extends Activity {
         it.putExtra(MirrorActivity.EXTRA_NAME, d.name);
         it.putExtra(MirrorActivity.EXTRA_IP, d.ip);
         it.putExtra(MirrorActivity.EXTRA_PORT, d.port);
+        if (d.isViaRelay()) {
+            it.putExtra(MirrorActivity.EXTRA_RELAY_HOST, d.relayHost);
+            it.putExtra(MirrorActivity.EXTRA_RELAY_PORT, d.relayPort);
+            it.putExtra(MirrorActivity.EXTRA_RELAY_NAME, d.relayName);
+        }
         startActivity(it);
     }
 

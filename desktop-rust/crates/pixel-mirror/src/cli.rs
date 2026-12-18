@@ -31,6 +31,7 @@ use pixel_core::discovery::{
     discover_adb_tls_bonjour, format_host_port, local_ipv4_for_target, probe_tcp_port,
     scan_local_subnet_5555, split_host_port, start_mdns_discovery, DeviceStore,
 };
+use pixel_core::lan_relay::{self, LanRelayServer};
 use pixel_core::qr::{build_adb_qr_payload, generate_qr_matrix};
 use pixel_core::reed_solomon::encode_shards;
 use pixel_core::video::{
@@ -618,14 +619,28 @@ fn cmd_check() -> i32 {
             return 1;
         }
     };
+    let relay_srv = match LanRelayServer::start_for_test() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("FAIL LanRelayServer start check: {e}");
+            return 1;
+        }
+    };
+    let relay_port = relay_srv.bound_port();
+    if lan_relay::ping_target("127.0.0.1", relay_port, "8.8.8.8", 5555, 300) {
+        eprintln!("FAIL LanRelayServer security check allowed non-LAN target");
+        return 1;
+    }
+    drop(relay_srv);
 
     println!(
-        "OK: Omni-Cute v7.0 (pixel-mirror v0.4.0) verified (Decoder={}, hw={}, wgpuGPUs={}, ADB key={}, server.jar={} B, Aeron v5.0 + PXDR v2 + DeviceHealth/Haptic v6.0 + RS-FEC HEVC OK | {zc_msg} | {tray_msg} | Gamepad={gp_msg} | {gap_msg}, {} saved device(s))",
+        "OK: Omni-Cute v7.1 (pixel-mirror v0.4.0) verified (Decoder={}, hw={}, wgpuGPUs={}, ADB key={}, server.jar={} B, Aeron v5.0 + PXDR v2 + LanRelay(:5571 self-check={}) + DeviceHealth/Haptic v6.0 + RS-FEC HEVC OK | {zc_msg} | {tray_msg} | Gamepad={gp_msg} | {gap_msg}, {} saved device(s))",
         dec.backend_label(),
         dec.is_hardware_accelerated(),
         gpus.len(),
         key_path.display(),
         EMBEDDED_SERVER_JAR.len(),
+        relay_port,
         saved.len()
     );
     0

@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -53,6 +53,8 @@ pub struct PeerInfo {
     pub role: String,
     #[serde(default, rename = "adbPort")]
     pub adb_port: u16,
+    #[serde(default, rename = "relayPort")]
+    pub relay_port: u16,
     #[serde(default)]
     pub manual: bool,
     #[serde(skip)]
@@ -290,6 +292,8 @@ struct BeaconPacket {
     role: String,
     #[serde(default, rename = "adbPort")]
     adb_port: u16,
+    #[serde(default, rename = "relayPort")]
+    relay_port: u16,
 }
 
 pub struct ContinuityPeer {
@@ -306,6 +310,7 @@ pub struct ContinuityPeer {
     last_clip: Arc<Mutex<String>>,
     last_image_hash: Arc<Mutex<u64>>,
     udp_tx: Option<Arc<UdpSocket>>,
+    relay_port: Arc<AtomicU16>,
     on_event: Arc<dyn Fn(ContinuityEvent) + Send + Sync>,
 }
 
@@ -356,6 +361,7 @@ impl ContinuityPeer {
         let hint_ips: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let last_clip = Arc::new(Mutex::new(String::new()));
         let last_image_hash = Arc::new(Mutex::new(0u64));
+        let relay_port = Arc::new(AtomicU16::new(0));
 
         let self_os = Self::default_os_name().to_string();
 
@@ -437,6 +443,7 @@ impl ContinuityPeer {
                                             tcp_port: beacon.tcp_port,
                                             role: beacon.role,
                                             adb_port: beacon.adb_port,
+                                            relay_port: beacon.relay_port,
                                             manual: false,
                                             last_seen_ms: now,
                                         };
@@ -449,6 +456,7 @@ impl ContinuityPeer {
                                                         || p.name != next.name
                                                         || p.role != next.role
                                                         || p.adb_port != next.adb_port
+                                                        || p.relay_port != next.relay_port
                                                 }
                                             };
                                         guard.insert(beacon.id, next);
@@ -484,12 +492,22 @@ impl ContinuityPeer {
             let pm = Arc::clone(&peers);
             let hints = Arc::clone(&hint_ips);
             let cb = Arc::clone(&on_event);
+            let rp_tx = Arc::clone(&relay_port);
             let target_port = if udp_port == 0 { actual_udp_port } else { udp_port };
             std::thread::Builder::new()
                 .name("pxdr-udp-tx".into())
                 .spawn(move || {
                     while run.load(Ordering::Relaxed) {
-                        send_beacon(&sock, target_port, &sid, &sname, &sos, actual_tcp_port, &hints);
+                        send_beacon(
+                            &sock,
+                            target_port,
+                            &sid,
+                            &sname,
+                            &sos,
+                            actual_tcp_port,
+                            rp_tx.load(Ordering::Relaxed),
+                            &hints,
+                        );
                         prune_expired(&pm, &*cb);
                         std::thread::sleep(Duration::from_millis(BEACON_INTERVAL_MS));
                     }
@@ -511,8 +529,13 @@ impl ContinuityPeer {
             last_clip,
             last_image_hash,
             udp_tx: Some(udp_tx),
+            relay_port,
             on_event,
         })
+    }
+
+    pub fn set_relay_port(&self, port: u16) {
+        self.relay_port.store(port, Ordering::Relaxed);
     }
 
     pub fn bound_tcp_port(&self) -> u16 {
@@ -538,6 +561,7 @@ impl ContinuityPeer {
                 &self.self_name,
                 &self.self_os,
                 self.actual_tcp_port,
+                self.relay_port.load(Ordering::Relaxed),
                 &self.hint_ips,
             );
         }
@@ -566,6 +590,7 @@ impl ContinuityPeer {
                     tcp_port,
                     role: String::new(),
                     adb_port: 0,
+                    relay_port: 0,
                     manual: true,
                     last_seen_ms: now_ms(),
                 },
@@ -1230,6 +1255,7 @@ fn send_beacon(
     sname: &str,
     sos: &str,
     tcp_port: u16,
+    relay_port: u16,
     hints: &Mutex<HashSet<String>>,
 ) {
     let pkt = BeaconPacket {
@@ -1240,6 +1266,7 @@ fn send_beacon(
         tcp_port,
         role: "desktop".to_string(),
         adb_port: 0,
+        relay_port,
     };
     let Ok(bytes) = serde_json::to_vec(&pkt) else {
         return;
@@ -1494,6 +1521,7 @@ mod tests {
             tcp_port: 5567,
             role: "agent".into(),
             adb_port: 5555,
+            relay_port: 0,
         })
         .unwrap();
         assert!(beacon_json.contains("\"tcpPort\":5567"));

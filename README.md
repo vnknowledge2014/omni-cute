@@ -1,10 +1,10 @@
-# omni-cute — Ultra-Low-Latency Android VM Mirroring, Pure-Rust ADB, Continuity & GAP AI Agent (v7.0)
+# omni-cute — Ultra-Low-Latency Android VM Mirroring, Pure-Rust ADB, Continuity & GAP AI Agent (v7.1)
 
-Hệ sinh thái điều khiển, trình chiếu phần cứng độ trễ siêu thấp (Wi-Fi / USB / P2P Relay) và tự động hóa thiết bị Android trên **macOS (Universal2 Intel + Apple Silicon)**, **Windows (x86_64 + ARM64)**, **Linux (x86_64 + ARM64 — NixOS, Ubuntu/Debian, Arch)** và **Android-to-Android**.
+Hệ sinh thái điều khiển, trình chiếu phần cứng độ trễ siêu thấp (Wi-Fi / USB / P2P Relay / **Desktop LAN Relay**) và tự động hóa thiết bị Android trên **macOS (Universal2 Intel + Apple Silicon)**, **Windows (x86_64 + ARM64)**, **Linux (x86_64 + ARM64 — NixOS, Ubuntu/Debian, Arch)** và **Android-to-Android**.
 
 ---
 
-## Kiến trúc & Điểm nổi bật (v7.0)
+## Kiến trúc & Điểm nổi bật (v7.1)
 
 ### 1. Video Engine, Zero-Copy GPU & Codec Thế hệ mới
 - **Zero-Copy GPU (`IOSurface -> Metal`)**: Trên macOS Rust (`wgpu` Metal backend), khung hình NV12 giải mã từ `VideoToolbox` được ánh xạ trực tiếp từ `CVPixelBufferGetIOSurface` sang `MTLTexture` (`R8Unorm` + `RG8Unorm`) qua `wgpu::hal::api::Metal` — bỏ qua bước copy CPU → GPU trong hot path (giữ fallback `queue.write_texture` cho DX12/Vulkan/GLES và chụp ảnh theo yêu cầu).
@@ -20,6 +20,7 @@ Hệ sinh thái điều khiển, trình chiếu phần cứng độ trễ siêu 
 - **DSCP Network QoS**: Đánh dấu `IP_TOS = 0xB8` (Expedited Forwarding, fallback `0x80` CS4) cho luồng UDP video, control và multicast.
 - **USB Direct (RNDIS/NCM/Apple USB Ethernet) + Pure-Rust ADB (`127.0.0.1:5037`)**: Tự động phát hiện giao diện USB Ethernet trực tiếp (`detect_usb_direct_iface_ips`), tinh chỉnh buffer TCP `2 MB` + `TCP_NODELAY`, truyền không mất gói qua `localabstract:` tới `28 Mbps @ 60 fps`, kèm nút bật `:5555` 1 chạm.
 - **P2P Relay (`P2pRelaySocket`, `CMD_SET_RELAY_TARGET`)**: Hỗ trợ kết nối ngoài LAN qua UDP relay có xác thực `RLY1` (`relay://host:port/token` hoặc `host:port`).
+- **Automatic Desktop LAN Relay Bridge (`ORLY` v1, cổng TCP `:5571` + UDP bridge tự động — v7.1)**: Mọi Desktop (`Omni-Cute` Swift / Rust) tự động quảng bá `"relayPort"` qua Continuity `"PXDR"` v2 và phục vụ probe mục tiêu (`CMD_PING_TARGET`), đường hầm TCP ADB/Continuity (`CMD_TCP_TUNNEL`), và cầu nối UDP video/audio+mic 2 chiều (`CMD_UDP_BRIDGE`) chỉ trong dải IP LAN nội bộ. Khi 2 máy Android gặp router/Mesh chặn gói trả về giữa các máy trạm (AP/STA isolation), Android Controller tự động chuyển sang Relay qua Mac/PC mà không cần cấu hình tay.
 - **Selective IDR NAK (`CMD_NACK_IDR`) & LAN Multicast `1 -> N` (`239.255.42.1:5600/5601`)**: Hồi phục mất mảnh Keyframe IDR trong ~6–10 ms và phát đồng thời 1 luồng cho nhiều thiết bị Watch-Only.
 
 ### 3. Virtual Display, Virtual Webcam, Gamepad, Fleet Grid & System Tray
@@ -104,7 +105,7 @@ Hoặc mở panel **AI Agent (GAP)** ngay trong GUI trên cả **macOS Swift** v
 | `desktop-rust/` | Workspace Rust v0.7.0 (`pixel-core` + `pixel-gap` + `pixel-mirror`), Zero-Copy `IOSurface -> Metal`, HEVC/AV1, RS-FEC, USB Direct + P2P Relay, System Tray, Gamepad, Fleet Grid, GAP Agent, Nix Flake |
 | `desktop-macos-swift/` | Ứng dụng macOS Swift native v7.0 (`Omni-Cute.app` Universal2 `x86_64 + arm64`) dùng `VideoToolbox` + `Metal` + `AudioToolbox` + `GameController` + GAP Agent panel |
 | `android-server/` | Server nhúng Android v7.0 (`udp-mirror-server.jar`) với `MediaCodec` HEVC/AV1/H.264, `ReedSolomonGf256`, Idle-Zero VRR, Thermal ABR, VirtualDisplay, `CameraStreamer`, Gamepad `InputInjector` |
-| `android-controller/` | Ứng dụng Android-to-Android v7.0 (`Pixel3XL-Controller.apk` / `Omni-Cute-Controller.apk`) với `MediaCodec` HEVC/H.264, Cauchy RS-FEC, Virtual Display launcher |
+| `android-controller/` | Ứng dụng Android-to-Android v7.1 (`Pixel3XL-Controller.apk` / `Omni-Cute-Controller.apk`) với `MediaCodec` HEVC/H.264, Cauchy RS-FEC, Virtual Display launcher & tự động LAN Relay |
 | `android-auto-wireless-adb/` | Omni Agent (`AutoWirelessADB.apk`) tự bật `adb tcpip 5555`, NotifBridge, Secure UI Bridge & PXDR v2 daemon |
 
 ---

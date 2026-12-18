@@ -13,6 +13,7 @@ struct ContinuityPeerInfo: Equatable, Sendable {
     var role: String = ""
     var adbPort: Int = 0
     var isManual: Bool = false
+    var relayPort: UInt16 = 0
 }
 
 struct MirroredNotification: Equatable, Sendable {
@@ -166,6 +167,17 @@ final class ContinuityPeer: @unchecked Sendable {
     private var hintIPs: Set<String> = []
     private var lastClip = ""
     private var lastImageHash = ""
+    private var selfRelayPort: UInt16 = 0
+
+    func setRelayPort(_ port: UInt16) {
+        lock.lock()
+        selfRelayPort = port
+        let isRunning = running
+        lock.unlock()
+        if isRunning {
+            sendBeacon()
+        }
+    }
 
     static func defaultDownloadDir() -> URL {
         let dl = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
@@ -904,6 +916,8 @@ final class ContinuityPeer: @unchecked Sendable {
             let pos = (json["os"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "unknown"
             let prole = (json["role"] as? String) ?? ""
             let padb = (json["adbPort"] as? NSNumber)?.intValue ?? 0
+            let prelayInt = (json["relayPort"] as? NSNumber)?.intValue ?? 0
+            let prelay: UInt16 = (prelayInt > 0 && prelayInt <= 65535) ? UInt16(prelayInt) : 0
             let now = Self.nowMs()
 
             lock.lock()
@@ -921,7 +935,8 @@ final class ContinuityPeer: @unchecked Sendable {
                 lastSeenMs: now,
                 role: prole,
                 adbPort: padb,
-                isManual: false
+                isManual: false,
+                relayPort: prelay
             )
             let changed = manualRemoved
                 || (prev?.ip != next.ip)
@@ -929,6 +944,7 @@ final class ContinuityPeer: @unchecked Sendable {
                 || (prev?.name != next.name)
                 || (prev?.role != next.role)
                 || (prev?.adbPort != next.adbPort)
+                || (prev?.relayPort != next.relayPort)
             peers[pid] = next
             let sorted = changed ? Self.sortedPeers(peers) : nil
             lock.unlock()
@@ -964,6 +980,7 @@ final class ContinuityPeer: @unchecked Sendable {
         let hints = hintIPs
         let tport = boundTcpPort
         let targetPort = configuredUdpPort
+        let rport = selfRelayPort
         lock.unlock()
         guard fd >= 0, tport > 0 else { return }
 
@@ -975,6 +992,7 @@ final class ContinuityPeer: @unchecked Sendable {
             "tcpPort": Int(tport),
             "role": selfRole,
             "adbPort": selfAdbPort,
+            "relayPort": Int(rport),
         ]
         guard let bytes = try? JSONSerialization.data(withJSONObject: obj) else { return }
 

@@ -323,6 +323,10 @@ public final class AdbTcpClient implements Closeable {
         return connect(host, port, crypto, authTimeoutMs, listener, null);
     }
 
+    private interface SocketConnector {
+        Socket open() throws IOException;
+    }
+
     public static AdbTcpClient connect(
             String host,
             int port,
@@ -331,26 +335,26 @@ public final class AdbTcpClient implements Closeable {
             AuthStatusListener listener,
             NetworkSocketBinder binder
     ) throws IOException, GeneralSecurityException {
-        IOException lastEof = null;
-        for (int attempt = 0; attempt < 2; attempt++) {
+        return connectWithConnector(() -> {
             Socket sock = (binder != null) ? binder.createBoundSocketForTarget(host) : new Socket();
             sock.setTcpNoDelay(true);
             try { sock.setKeepAlive(true); } catch (Throwable ignored) {}
             try {
                 sock.connect(new InetSocketAddress(host, port), 6000);
+                return sock;
             } catch (IOException boundErr) {
-                try {
-                    sock.close();
-                } catch (IOException ignored) {}
+                try { sock.close(); } catch (IOException ignored) {}
                 if (binder == null) {
                     throw boundErr;
                 }
-                sock = new Socket();
-                sock.setTcpNoDelay(true);
-                try { sock.setKeepAlive(true); } catch (Throwable ignored) {}
+                Socket fb = new Socket();
+                fb.setTcpNoDelay(true);
+                try { fb.setKeepAlive(true); } catch (Throwable ignored) {}
                 try {
-                    sock.connect(new InetSocketAddress(host, port), 6000);
+                    fb.connect(new InetSocketAddress(host, port), 6000);
+                    return fb;
                 } catch (IOException fallbackErr) {
+                    try { fb.close(); } catch (IOException ignored) {}
                     if (binder.isLastBindBlockedByVpn()) {
                         String bErr = binder.getLastBindError();
                         throw new IOException("Không kết nối được " + host + ":" + port
@@ -359,6 +363,38 @@ public final class AdbTcpClient implements Closeable {
                     throw fallbackErr;
                 }
             }
+        }, crypto, authTimeoutMs, listener);
+    }
+
+    public static AdbTcpClient connectViaRelay(
+            String relayHost,
+            int relayPort,
+            String targetIp,
+            int targetPort,
+            AdbCrypto crypto,
+            int authTimeoutMs,
+            AuthStatusListener listener,
+            NetworkSocketBinder binder
+    ) throws IOException, GeneralSecurityException {
+        return connectWithConnector(
+                () -> LanRelayClient.openTcpTunnel(relayHost, relayPort, targetIp, targetPort, 6000, binder),
+                crypto,
+                authTimeoutMs,
+                listener
+        );
+    }
+
+    private static AdbTcpClient connectWithConnector(
+            SocketConnector connector,
+            AdbCrypto crypto,
+            int authTimeoutMs,
+            AuthStatusListener listener
+    ) throws IOException, GeneralSecurityException {
+        IOException lastEof = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            Socket sock = connector.open();
+            sock.setTcpNoDelay(true);
+            try { sock.setKeepAlive(true); } catch (Throwable ignored) {}
             sock.setSoTimeout(authTimeoutMs);
 
             InputStream sockIn = new BufferedInputStream(sock.getInputStream());

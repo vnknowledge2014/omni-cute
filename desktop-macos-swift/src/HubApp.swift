@@ -1023,6 +1023,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     private var qrController: QRPairingWindowController?
     private var continuity: ContinuityPeer?
+    private var lanRelay: LanRelayServer?
     private var continuityPeers: [ContinuityPeerInfo] = []
     private var recentNotifications: [MirroredNotification] = []
     private var recentTransfers: [OmniDropTransferRecord] = []
@@ -1148,6 +1149,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         clipPollTimer = nil
         overlayManager.dismissAll()
         continuity?.stop()
+        lanRelay?.stop()
+        lanRelay = nil
         procLock.lock()
         let udpCtrls = Array(activeUDP.values)
         let scrcpyProcs = Array(activeScrcpy.values.map(\.proc))
@@ -2019,6 +2022,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
 
         cp.start()
+        if let relay = try? LanRelayServer(port: LanRelayServer.defaultPort) {
+            relay.start()
+            self.lanRelay = relay
+            cp.setRelayPort(relay.boundPort)
+        }
         self.continuity = cp
     }
 
@@ -4044,9 +4052,13 @@ struct MirrorHubEntry {
                 fputs("ERROR: SvgIcons vector icon check failed\n", stderr)
                 exit(1)
             }
+            guard verifyLanRelaySelfTest() else {
+                fputs("ERROR: LanRelayServer self-check failed\n", stderr)
+                exit(1)
+            }
             let store = HistoryStore()
             let history = store.load()
-            print("OK: omni-cute v7.0 verified (QR 280x280, Cauchy RS-FEC + LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0-v6.0 OK, Aeron v5.0/v7.0 HEVC/DSCP/Relay OK, GAP A2A/GQL OK, Continuity PXDR v2 loopback OK, SvgIcons \(SvgIcons.allNames.count) OK, \(history.devices.count) saved device(s))")
+            print("OK: omni-cute v7.1 verified (QR 280x280, Cauchy RS-FEC + LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0-v6.0 OK, Aeron v5.0/v7.0 HEVC/DSCP/Relay OK, GAP A2A/GQL OK, Continuity PXDR v2 loopback OK, ORLY v1 LAN Relay OK, SvgIcons \(SvgIcons.allNames.count) OK, \(history.devices.count) saved device(s))")
             exit(0)
         }
 

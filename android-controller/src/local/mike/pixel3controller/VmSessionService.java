@@ -51,6 +51,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
@@ -67,6 +68,7 @@ import local.mike.pixel3controller.core.AdbTcpClient;
 import local.mike.pixel3controller.core.AudioStreamClient;
 import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
+import local.mike.pixel3controller.core.LanRelayClient;
 import local.mike.pixel3controller.core.UdpVideoReceiver;
 
 /**
@@ -92,6 +94,9 @@ public final class VmSessionService extends Service {
     public static final String EXTRA_MCAST_GROUP = "mcast_group";
     public static final String EXTRA_MCAST_VPORT = "mcast_vport";
     public static final String EXTRA_MCAST_APORT = "mcast_aport";
+    public static final String EXTRA_RELAY_HOST = "relay_host";
+    public static final String EXTRA_RELAY_PORT = "relay_port";
+    public static final String EXTRA_RELAY_NAME = "relay_name";
 
     private static final String CHANNEL_ID = "pixel_vm_session";
     public static final String MIRRORED_NOTIF_CHANNEL_ID = "omni_mirrored_notifs";
@@ -481,6 +486,10 @@ public final class VmSessionService extends Service {
     private volatile AdbTcpClient adbClient;
     private volatile AdbTcpClient.AdbStream serverShellStream;
     private volatile ControlClient controlClient;
+    private volatile String relayHost = "";
+    private volatile int relayPort = 0;
+    private volatile String relayName = "";
+    private volatile LanRelayClient.UdpBridgeSession activeUdpRelay;
     private ScheduledExecutorService keepaliveScheduler;
     private volatile boolean micUplinkRunning = false;
     private volatile Thread micUplinkThread;
@@ -592,6 +601,9 @@ public final class VmSessionService extends Service {
             String newIp = intent.getStringExtra(EXTRA_IP);
             int newPort = intent.getIntExtra(EXTRA_PORT, 5555);
             String newName = intent.getStringExtra(EXTRA_NAME);
+            String newRelayHost = intent.getStringExtra(EXTRA_RELAY_HOST);
+            int newRelayPort = Math.max(0, intent.getIntExtra(EXTRA_RELAY_PORT, 0));
+            String newRelayName = intent.getStringExtra(EXTRA_RELAY_NAME);
             int w = intent.getIntExtra(EXTRA_VM_W, 1080);
             int h = intent.getIntExtra(EXTRA_VM_H, 2092);
             int dpi = intent.getIntExtra(EXTRA_VM_DPI, 420);
@@ -608,6 +620,11 @@ public final class VmSessionService extends Service {
             this.targetIp = newIp != null ? newIp : "";
             this.targetPort = newPort;
             this.targetName = (newName != null && !newName.isEmpty()) ? newName : "Thiết bị";
+            if (!sameTarget) {
+                this.relayHost = (newRelayHost != null) ? newRelayHost : "";
+                this.relayPort = newRelayPort;
+                this.relayName = (newRelayName != null) ? newRelayName : "";
+            }
             this.vmWidth = w;
             this.vmHeight = h;
             this.vmDpi = dpi;
@@ -682,6 +699,10 @@ public final class VmSessionService extends Service {
     public ControlClient getControlClient() { return controlClient; }
     public AdbTcpClient getAdbClient() { return adbClient; }
     public ControlClient.AudioStatus getLastAudioStatus() { return lastAudioStatus; }
+    public String getActiveRelayHost() { return relayHost; }
+    public int getActiveRelayPort() { return relayPort; }
+    public String getActiveRelayName() { return relayName; }
+    public boolean isUsingLanRelay() { return relayPort > 0 && activeUdpRelay != null; }
 
     private DeviceStore.Prefs loadActivePrefs() {
         if (store == null) return new DeviceStore.Prefs();
@@ -1673,7 +1694,92 @@ public final class VmSessionService extends Service {
                 int audioPort = ac.localPort;
                 this.unicastAudioPort = audioPort;
 
-                boolean launchMulticast = prefs.multicastEnabled;
+                List<ContinuityPeer.PeerInfo> relayCandidates = new ArrayList<>();
+                String prefRelayHost = this.relayHost;
+                int prefRelayPort = this.relayPort;
+                String prefRelayName = this.relayName;
+                if (prefRelayPort > 0 && prefRelayHost != null && !prefRelayHost.isEmpty() && !prefRelayHost.equals(targetIp)) {
+                    String rLabel = (prefRelayName != null && !prefRelayName.isEmpty()) ? prefRelayName : prefRelayHost;
+                    relayCandidates.add(new ContinuityPeer.PeerInfo(
+                            "pref", rLabel, "", prefRelayHost, ContinuityPeer.DEFAULT_PORT, System.currentTimeMillis(), "", 0, prefRelayPort));
+                }
+                ContinuityPeer cpDiscovery = sharedContinuity;
+                if (cpDiscovery != null) {
+                    for (ContinuityPeer.PeerInfo rp : cpDiscovery.getRelayPeers()) {
+                        if (targetIp.equals(rp.ip)) continue;
+                        boolean dup = false;
+                        for (ContinuityPeer.PeerInfo ex : relayCandidates) {
+                            if (ex.ip.equals(rp.ip) && ex.relayPort == rp.relayPort) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) relayCandidates.add(rp);
+                    }
+                }
+
+                AdbTcpClient.AuthStatusListener authListener = () -> updateState(
+                        currentState,
+                        "Đang chờ xác nhận RSA trên " + targetName + "...\nHãy bấm 'Luôn cho phép' trên thiết bị nguồn.",
+                        false
+                );
+
+                AdbTcpClient client = null;
+                String usedRelayHost = "";
+                int usedRelayPort = 0;
+                String usedRelayName = "";
+                if (prefRelayPort > 0 && !relayCandidates.isEmpty()) {
+                    ContinuityPeer.PeerInfo firstRelay = relayCandidates.get(0);
+                    updateState(currentState, "Đang xác thực ADB tới " + targetName + " qua Relay " + firstRelay.name + "...", false);
+                    try {
+                        client = AdbTcpClient.connectViaRelay(
+                                firstRelay.ip, firstRelay.relayPort, targetIp, targetPort, crypto, 45_000, authListener, wifi);
+                        usedRelayHost = firstRelay.ip;
+                        usedRelayPort = firstRelay.relayPort;
+                        usedRelayName = firstRelay.name;
+                    } catch (IOException ignored) {
+                        client = null;
+                    }
+                }
+                if (client == null) {
+                    updateState(currentState, "Đang xác thực ADB tới " + targetName + " (" + targetIp + ":" + targetPort + ")...", false);
+                    try {
+                        client = AdbTcpClient.connect(targetIp, targetPort, crypto, 45_000, authListener, wifi);
+                    } catch (IOException directErr) {
+                        for (ContinuityPeer.PeerInfo rp : relayCandidates) {
+                            updateState(currentState, "Đang chuyển hướng ADB qua Desktop Relay " + rp.name + "...", false);
+                            try {
+                                client = AdbTcpClient.connectViaRelay(
+                                        rp.ip, rp.relayPort, targetIp, targetPort, crypto, 45_000, authListener, wifi);
+                                usedRelayHost = rp.ip;
+                                usedRelayPort = rp.relayPort;
+                                usedRelayName = rp.name;
+                                break;
+                            } catch (IOException ignored) {}
+                        }
+                        if (client == null) {
+                            rx.stop();
+                            ac.stop();
+                            throw directErr;
+                        }
+                    }
+                }
+
+                this.relayHost = usedRelayHost;
+                this.relayPort = usedRelayPort;
+                this.relayName = usedRelayName;
+
+                if (gen != connectGen || !sessionDesired.get()) {
+                    rx.stop();
+                    ac.stop();
+                    client.close();
+                    return;
+                }
+                this.adbClient = client;
+                final AdbTcpClient connectedClient = client;
+                bgPool.execute(() -> queryDeviceMetadata(connectedClient));
+
+                boolean launchMulticast = (usedRelayPort == 0) && prefs.multicastEnabled;
                 if (launchMulticast) {
                     try {
                         rx.stop();
@@ -1699,20 +1805,10 @@ public final class VmSessionService extends Service {
                 this.audioClient = ac;
                 ac.start();
 
-                updateState(currentState, "Đang xác thực ADB tới " + targetName + " (" + targetIp + ":" + targetPort + ")...", false);
-                AdbTcpClient client = AdbTcpClient.connect(targetIp, targetPort, crypto, 45_000, () ->
-                        updateState(currentState,
-                                "Đang chờ xác nhận RSA trên " + targetName + "...\nHãy bấm 'Luôn cho phép' trên thiết bị nguồn.",
-                                false
-                        ), wifi);
-                if (gen != connectGen || !sessionDesired.get()) {
-                    client.close();
-                    return;
-                }
-                this.adbClient = client;
-                bgPool.execute(() -> queryDeviceMetadata(client));
+                String relayLabel = (!usedRelayName.isEmpty()) ? usedRelayName : usedRelayHost;
+                String relaySuffix = (usedRelayPort > 0) ? (" (qua Relay " + relayLabel + ")") : "";
 
-                updateState(currentState, "Đang kiểm tra / nạp engine Omni-Cute v7.0...", false);
+                updateState(currentState, "Đang kiểm tra / nạp engine Omni-Cute v7.1" + relaySuffix + "...", false);
                 try {
                     client.execShellCommand("pkill -f '[u]dp-mirror-server-android\\.jar' || true", 2000L);
                 } catch (Throwable ignored) {}
@@ -1737,7 +1833,23 @@ public final class VmSessionService extends Service {
                     client.execShellCommand("input keyevent KEYCODE_WAKEUP", 3000L);
                 } catch (Throwable ignored) {}
 
-                String localIp = LanScanner.localIPv4ForTarget(targetIp);
+                String serverDestIp;
+                int serverVideoPort;
+                int serverAudioPort;
+                if (usedRelayPort > 0) {
+                    LanRelayClient.UdpBridgeSession bridge = LanRelayClient.openUdpBridge(
+                            usedRelayHost, usedRelayPort, targetIp, udpPort, audioPort, 4000, wifi);
+                    this.activeUdpRelay = bridge;
+                    serverDestIp = bridge.relayIp;
+                    serverVideoPort = bridge.relayVideoPort;
+                    serverAudioPort = bridge.relayAudioPort;
+                } else {
+                    this.activeUdpRelay = null;
+                    serverDestIp = LanScanner.localIPv4ForTarget(targetIp);
+                    serverVideoPort = udpPort;
+                    serverAudioPort = audioPort;
+                }
+
                 String sockName = "udpmirror_" + (100000 + new Random().nextInt(899999));
                 int audioFlags = ControlClient.buildAudioFlags(
                         prefs.micUplinkEnabled, true, prefs.preferBtHfp, prefs.keepSystemAudioOnSource);
@@ -1747,7 +1859,7 @@ public final class VmSessionService extends Service {
                 StringBuilder cmd = new StringBuilder();
                 cmd.append("CLASSPATH=").append(REMOTE_JAR_PATH)
                         .append(" app_process / local.mike.udpmirror.Server ")
-                        .append(localIp).append(" ").append(udpPort)
+                        .append(serverDestIp).append(" ").append(serverVideoPort)
                         .append(" localabstract:").append(sockName)
                         .append(" ").append(prefs.maxSize)
                         .append(" ").append(prefs.bitrateBps)
@@ -1756,7 +1868,7 @@ public final class VmSessionService extends Service {
                 if (autoFitVm && vmWidth >= 480 && vmHeight >= 480) {
                     cmd.append(" ").append(vmWidth).append("x").append(vmHeight).append(" ").append(vmDpi);
                 }
-                cmd.append(" audio_port=").append(audioPort)
+                cmd.append(" audio_port=").append(serverAudioPort)
                         .append(" audio_mode=").append(prefs.mediaAudioMode)
                         .append(",").append(prefs.callAudioMode)
                         .append(",").append(prefs.audioSyncDelayMs)
@@ -1900,7 +2012,7 @@ public final class VmSessionService extends Service {
                     startGpsForwardingIfPermitted();
                 }
 
-                updateState(State.STREAMING, "Đang kết nối " + targetName, false);
+                updateState(State.STREAMING, "Đang kết nối " + targetName + relaySuffix, false);
                 updateNotificationText();
 
                 keepaliveScheduler = Executors.newSingleThreadScheduledExecutor();
@@ -2021,12 +2133,15 @@ public final class VmSessionService extends Service {
         serverShellStream = null;
         final AdbTcpClient adb = adbClient;
         adbClient = null;
+        final LanRelayClient.UdpBridgeSession udpRelay = activeUdpRelay;
+        activeUdpRelay = null;
         final H264SurfaceDecoder dec = decoder;
         decoder = null;
         if (dec != null) dec.release();
 
         Thread bye = new Thread(() -> {
             if (cc != null) cc.sendStopAndClose();
+            if (udpRelay != null) udpRelay.close();
             if (ac != null) ac.stop();
             if (shell != null) shell.close();
             if (adb != null) adb.close();

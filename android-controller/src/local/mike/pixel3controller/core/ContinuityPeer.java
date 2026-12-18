@@ -76,9 +76,10 @@ public final class ContinuityPeer {
         public final long lastSeenMs;
         public final String role;
         public final int adbPort;
+        public final int relayPort;
 
         public PeerInfo(String id, String name, String os, String ip, int tcpPort, long lastSeenMs) {
-            this(id, name, os, ip, tcpPort, lastSeenMs, "", 0);
+            this(id, name, os, ip, tcpPort, lastSeenMs, "", 0, 0);
         }
 
         public PeerInfo(
@@ -91,6 +92,20 @@ public final class ContinuityPeer {
                 String role,
                 int adbPort
         ) {
+            this(id, name, os, ip, tcpPort, lastSeenMs, role, adbPort, 0);
+        }
+
+        public PeerInfo(
+                String id,
+                String name,
+                String os,
+                String ip,
+                int tcpPort,
+                long lastSeenMs,
+                String role,
+                int adbPort,
+                int relayPort
+        ) {
             this.id = id;
             this.name = name;
             this.os = os;
@@ -99,10 +114,15 @@ public final class ContinuityPeer {
             this.lastSeenMs = lastSeenMs;
             this.role = (role != null) ? role : "";
             this.adbPort = Math.max(0, adbPort);
+            this.relayPort = Math.max(0, Math.min(65535, relayPort));
         }
 
         public boolean isAgent() {
             return "agent".equalsIgnoreCase(role) && adbPort > 0;
+        }
+
+        public boolean isRelayCapable() {
+            return relayPort > 0 && ip != null && !ip.isEmpty();
         }
     }
 
@@ -425,6 +445,16 @@ public final class ContinuityPeer {
         return out;
     }
 
+    public List<PeerInfo> getRelayPeers() {
+        List<PeerInfo> out = new ArrayList<>();
+        for (PeerInfo p : getPeers()) {
+            if (p.isRelayCapable()) {
+                out.add(p);
+            }
+        }
+        return out;
+    }
+
     public PeerInfo findPeerById(String id) {
         if (id == null || id.isEmpty()) return null;
         return peers.get(id);
@@ -743,14 +773,37 @@ public final class ContinuityPeer {
         try {
             sock.connect(new InetSocketAddress(ip, port), 4000);
         } catch (IOException boundErr) {
+            IOException lastErr = boundErr;
             try { sock.close(); } catch (IOException ignored) {}
-            if (binder == null) throw boundErr;
-            sock = new Socket();
-            sock.setTcpNoDelay(true);
-            try {
-                sock.setKeepAlive(true);
-            } catch (Throwable ignored) {}
-            sock.connect(new InetSocketAddress(ip, port), 4000);
+            sock = null;
+            if (binder != null) {
+                Socket fb = new Socket();
+                fb.setTcpNoDelay(true);
+                try {
+                    fb.setKeepAlive(true);
+                } catch (Throwable ignored) {}
+                try {
+                    fb.connect(new InetSocketAddress(ip, port), 4000);
+                    sock = fb;
+                } catch (IOException fallbackErr) {
+                    lastErr = fallbackErr;
+                    try { fb.close(); } catch (IOException ignored) {}
+                }
+            }
+            if (sock == null && !ip.startsWith("127.")) {
+                for (PeerInfo rp : getRelayPeers()) {
+                    if (ip.equals(rp.ip)) continue;
+                    try {
+                        sock = LanRelayClient.openTcpTunnel(rp.ip, rp.relayPort, ip, port, 3500, binder);
+                        break;
+                    } catch (IOException relayErr) {
+                        lastErr = relayErr;
+                    }
+                }
+            }
+            if (sock == null) {
+                throw lastErr;
+            }
         }
 
         try (Socket connected = sock) {
@@ -1077,6 +1130,7 @@ public final class ContinuityPeer {
                 if (port <= 0 || port > 65535) continue;
                 String role = jsonStr(obj, "role");
                 int adbPort = (int) jsonLong(obj, "adbPort", 0L);
+                int relayPort = (int) jsonLong(obj, "relayPort", 0L);
 
                 String senderIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";
                 if (senderIp == null || senderIp.isEmpty() || senderIp.startsWith("127.")) continue;
@@ -1090,7 +1144,8 @@ public final class ContinuityPeer {
                         port,
                         System.currentTimeMillis(),
                         role,
-                        adbPort
+                        adbPort,
+                        relayPort
                 );
                 peers.put(id, next);
                 boolean structuralChange = (prev == null)
@@ -1098,7 +1153,8 @@ public final class ContinuityPeer {
                         || prev.tcpPort != next.tcpPort
                         || !prev.name.equals(next.name)
                         || !prev.role.equals(next.role)
-                        || prev.adbPort != next.adbPort;
+                        || prev.adbPort != next.adbPort
+                        || prev.relayPort != next.relayPort;
                 if (structuralChange) {
                     notifyPeersChanged();
                 }

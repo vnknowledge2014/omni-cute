@@ -71,6 +71,9 @@ public final class MirrorActivity extends Activity {
     public static final String EXTRA_NAME = "device_name";
     public static final String EXTRA_IP = "device_ip";
     public static final String EXTRA_PORT = "device_port";
+    public static final String EXTRA_RELAY_HOST = "relay_host";
+    public static final String EXTRA_RELAY_PORT = "relay_port";
+    public static final String EXTRA_RELAY_NAME = "relay_name";
     public static final String EXTRA_MULTICAST_WATCH = "multicast_watch";
     public static final String EXTRA_MCAST_GROUP = "mcast_group";
     public static final String EXTRA_MCAST_VPORT = "mcast_vport";
@@ -98,6 +101,9 @@ public final class MirrorActivity extends Activity {
     private String deviceName;
     private String deviceIp;
     private int devicePort;
+    private String relayHost = "";
+    private int relayPort = 0;
+    private String relayName = "";
     private boolean watchOnlyMulticast = false;
     private String mcastGroup = ControlClient.DEFAULT_MCAST_GROUP;
     private int mcastVideoPort = ControlClient.DEFAULT_MCAST_VIDEO_PORT;
@@ -541,6 +547,12 @@ public final class MirrorActivity extends Activity {
             deviceIp = ip;
             devicePort = p;
         }
+        String rh = it.getStringExtra(EXTRA_RELAY_HOST);
+        int rp = it.getIntExtra(EXTRA_RELAY_PORT, 0);
+        String rn = it.getStringExtra(EXTRA_RELAY_NAME);
+        relayHost = (rh != null) ? rh : "";
+        relayPort = Math.max(0, rp);
+        relayName = (rn != null) ? rn : "";
 
         String launchPkg = it.getStringExtra(EXTRA_LAUNCH_PKG);
         String notifKey = it.getStringExtra(EXTRA_NOTIF_KEY);
@@ -602,6 +614,9 @@ public final class MirrorActivity extends Activity {
             svc.putExtra(VmSessionService.EXTRA_NAME, deviceName);
             svc.putExtra(VmSessionService.EXTRA_IP, deviceIp);
             svc.putExtra(VmSessionService.EXTRA_PORT, devicePort);
+            svc.putExtra(VmSessionService.EXTRA_RELAY_HOST, relayHost);
+            svc.putExtra(VmSessionService.EXTRA_RELAY_PORT, relayPort);
+            svc.putExtra(VmSessionService.EXTRA_RELAY_NAME, relayName);
             svc.putExtra(VmSessionService.EXTRA_VM_W, m[0]);
             svc.putExtra(VmSessionService.EXTRA_VM_H, m[1]);
             svc.putExtra(VmSessionService.EXTRA_VM_DPI, m[2]);
