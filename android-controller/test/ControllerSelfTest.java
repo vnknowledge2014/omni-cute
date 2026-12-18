@@ -2184,12 +2184,18 @@ public final class ControllerSelfTest {
                                 readAdbPktWithData(in); // AUTH_SIGNATURE
                                 writeAdbPkt(out, AdbTcpClient.A_CNXN, AdbTcpClient.CONNECT_VERSION, 65536,
                                         "device::ro.product.model=Pixel_3_XL;\0".getBytes(StandardCharsets.UTF_8));
-                                byte[][] openPkt = readAdbPktWithData(in); // A_OPEN shell:...
-                                int cid = readIntLE(openPkt[0], 4);
-                                writeAdbPkt(out, AdbTcpClient.A_OKAY, 601, cid, null);
-                                writeAdbPkt(out, AdbTcpClient.A_WRTE, 601, cid, "RELAY_SHELL_OK\n".getBytes(StandardCharsets.UTF_8));
-                                writeAdbPkt(out, AdbTcpClient.A_CLSE, 601, cid, null);
-                                Thread.sleep(120L);
+                                int nextRemoteId = 601;
+                                while (true) {
+                                    byte[][] pkt = readAdbPktWithData(in);
+                                    int cmd = readIntLE(pkt[0], 0);
+                                    int arg0 = readIntLE(pkt[0], 4);
+                                    if (cmd == AdbTcpClient.A_OPEN) {
+                                        int rid = nextRemoteId++;
+                                        writeAdbPkt(out, AdbTcpClient.A_OKAY, rid, arg0, null);
+                                        writeAdbPkt(out, AdbTcpClient.A_WRTE, rid, arg0, "RELAY_SHELL_OK\n".getBytes(StandardCharsets.UTF_8));
+                                        writeAdbPkt(out, AdbTcpClient.A_CLSE, rid, arg0, null);
+                                    }
+                                }
                             } catch (Throwable ignored) {}
                         }, "mock-adb-conn");
                         conn.setDaemon(true);
@@ -2309,14 +2315,16 @@ public final class ControllerSelfTest {
             assertTrue(!LanRelayClient.pingTarget("127.0.0.1", relayPort, "127.0.0.1", deadPort, 800, null),
                     "pingTarget must return false for closed port");
 
-            // 2. Full ADB RSA handshake + execShellCommand tunneled via ORLY CMD_TCP_TUNNEL
+            // 2. Full ADB RSA handshake + 5 back-to-back execShellCommand bursts tunneled via ORLY CMD_TCP_TUNNEL
             try (AdbTcpClient viaRelay = AdbTcpClient.connectViaRelay(
                     "127.0.0.1", relayPort, "127.0.0.1", adbPort, crypto, 5000, null, null)) {
                 assertTrue(viaRelay.getDeviceBanner().contains("Pixel_3_XL"),
                         "connectViaRelay banner mismatch");
-                String shellOut = viaRelay.execShellCommand("echo RELAY_SHELL_OK", 3000L);
-                assertTrue(shellOut.contains("RELAY_SHELL_OK"),
-                        "connectViaRelay execShellCommand mismatch: " + shellOut);
+                for (int burst = 0; burst < 5; burst++) {
+                    String shellOut = viaRelay.execShellCommand("echo RELAY_SHELL_OK", 3000L);
+                    assertTrue(shellOut.contains("RELAY_SHELL_OK"),
+                            "connectViaRelay execShellCommand burst " + burst + " mismatch: " + shellOut);
+                }
             }
 
             // 3. Open UDP bridge & verify response parsing + close notification

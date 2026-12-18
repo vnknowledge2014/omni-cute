@@ -145,7 +145,7 @@ public final class AdbTcpClient implements Closeable {
                         throw new IOException("Interrupted opening ADB stream", e);
                     }
                 }
-                return !closed && remoteId != 0 && !AdbTcpClient.this.closed.get();
+                return remoteId != 0 && !AdbTcpClient.this.closed.get();
             }
         }
 
