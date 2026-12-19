@@ -65,6 +65,11 @@ impl PixelMirrorApp {
         }
 
         // Pinned Bottom Dock: Recent OmniDrop Strip + Continuity Card + Hairline + 2-Row Footer + AWDL + Status
+        #[cfg(feature = "gap-agent")]
+        let gap_inline = self.show_gap_modal;
+        #[cfg(not(feature = "gap-agent"))]
+        let gap_inline = false;
+
         let screen_h = ctx.screen_rect().height();
         let (omnidrop_max_h, continuity_max_h) =
             compute_dash_scroll_caps(screen_h, !self.omnidrop_cards.is_empty());
@@ -79,6 +84,7 @@ impl PixelMirrorApp {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
 
+                if !gap_inline {
                 // 1. Recent OmniDrop Received Cards (bounded scrollable strip)
                 if !self.omnidrop_cards.is_empty() {
                     let mut remove_card_id: Option<u64> = None;
@@ -539,6 +545,13 @@ impl PixelMirrorApp {
                         },
                     );
                 }
+                } else {
+                    let (hrect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                    ui.painter().line_segment(
+                        [hrect.left_center(), hrect.right_center()],
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(20)),
+                    );
+                }
 
                 // 5. Live Footer Status Line
                 let (status_txt, status_col) = if !self.status_msg.is_empty() {
@@ -647,19 +660,43 @@ impl PixelMirrorApp {
                         )
                         .clicked()
                         {
+                            #[cfg(feature = "gap-agent")]
+                            if self.show_gap_modal {
+                                self.show_gap_modal = false;
+                            }
                             self.fleet_grid_mode = !self.fleet_grid_mode;
                         }
                         #[cfg(feature = "gap-agent")]
                         {
-                            let gap_on = self.gap_host.is_running();
-                            let gap_col = if gap_on { ACCENT_GREEN } else { TEXT_PRIMARY };
-                            if icons::icon_button(ui, Icon::Cpu, gap_col, "AI Agent")
-                                .on_hover_text("GraphProtocol AI Agent (GAP-QL / A2A / MCP / Cedar)")
+                            if self.show_gap_modal {
+                                if icons::icon_text_button(
+                                    ui,
+                                    Icon::Smartphone,
+                                    egui::Color32::WHITE,
+                                    "Thiết bị",
+                                    24.0,
+                                    12.0,
+                                    Some(ACCENT_BLUE),
+                                    Some(egui::Color32::WHITE),
+                                )
+                                .on_hover_text("Quay lại danh sách thiết bị")
                                 .clicked()
-                            {
-                                let next = !self.show_gap_modal;
-                                self.close_dashboard_modals();
-                                self.show_gap_modal = next;
+                                {
+                                    self.show_gap_modal = false;
+                                }
+                            } else {
+                                let gap_on = self.gap_host.is_running();
+                                let gap_col = if gap_on { ACCENT_GREEN } else { TEXT_PRIMARY };
+                                if icons::icon_button(ui, Icon::Cpu, gap_col, "AI Agent")
+                                    .on_hover_text("GraphProtocol AI Agent (GAP-QL / A2A / MCP / Cedar)")
+                                    .clicked()
+                                {
+                                    self.close_dashboard_modals();
+                                    self.show_gap_modal = true;
+                                    if !self.gap_host.prompt_in_flight {
+                                        self.gap_host.fetch_agent_card_async(&self.v7_prefs.gap_http_addr);
+                                    }
+                                }
                             }
                         }
                         let bell_resp = icons::icon_only_button(
@@ -727,15 +764,88 @@ impl PixelMirrorApp {
                             TEXT_PRIMARY,
                             26.0,
                             false,
-                            "Quét lại Wi-Fi & USB",
+                            "Quét lại Wi-Fi & USB (hoặc kiểm tra GAP Gateway)",
                         )
                         .clicked()
                         {
-                            self.trigger_device_probe(true);
+                            if gap_inline {
+                                #[cfg(feature = "gap-agent")]
+                                {
+                                    self.gap_host.fetch_agent_card_async(&self.v7_prefs.gap_http_addr);
+                                    self.set_toast("Đang kiểm tra GAP Gateway...");
+                                }
+                            } else {
+                                self.trigger_device_probe(true);
+                            }
                         }
                     },
                 );
 
+                let rendered_gap_inline = {
+                    #[cfg(feature = "gap-agent")]
+                    {
+                        if gap_inline {
+                            let mut copy_toast: Option<String> = None;
+                            let mut action_toast: Option<String> = None;
+                            let mut v7_changed = false;
+                            let mut secrets_changed = false;
+
+                            egui::Frame::none()
+                                .fill(BG_CARD)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(10.0)
+                                .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let spacing_y = ui.spacing().item_spacing.y;
+                                    let body_h = (ui.available_height() - spacing_y * 2.0 - 4.0).max(240.0);
+                                    let _ = crate::ui_modals::render_gap_agent_body(
+                                        ui,
+                                        &mut self.v7_prefs,
+                                        &mut self.gap_secrets,
+                                        &mut self.gap_host,
+                                        &mut self.gap_prompt_draft,
+                                        &mut self.gap_split_ratio,
+                                        &mut self.gap_console_expanded,
+                                        body_h,
+                                        &mut copy_toast,
+                                        &mut action_toast,
+                                        &mut v7_changed,
+                                        &mut secrets_changed,
+                                    );
+                                });
+
+                            if let Some(msg) = action_toast {
+                                self.set_toast(msg);
+                            }
+                            if let Some(txt) = copy_toast {
+                                if let Some(cb) = &mut self.clipboard {
+                                    let _ = cb.set_text(txt.clone());
+                                }
+                                if txt.chars().count() > 64 || txt.contains('\n') {
+                                    self.set_toast("Đã copy log GAP vào Clipboard");
+                                } else {
+                                    self.set_toast(format!("Đã copy: {txt}"));
+                                }
+                            }
+                            if v7_changed {
+                                self.v7_prefs.save_default();
+                            }
+                            if secrets_changed {
+                                self.gap_secrets.save_default();
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    #[cfg(not(feature = "gap-agent"))]
+                    {
+                        false
+                    }
+                };
+
+                if !rendered_gap_inline {
                 // Segmented Mode Card
                 let current_mode = ConnectionMode::from_pref(&self.prefs.connection_mode);
                 egui::Frame::none()
@@ -1218,10 +1328,11 @@ impl PixelMirrorApp {
                         ctx_c.request_repaint();
                     });
                 }
+                }
             });
 
         // Dropped files on Dashboard -> broadcast/send via OmniDrop Continuity (:5567)
-        if !dropped_files.is_empty() && !self.show_add_dialog && !self.show_qr_modal {
+        if !dropped_files.is_empty() && !self.show_add_dialog && !self.show_qr_modal && !gap_inline {
             let paths: Vec<std::path::PathBuf> = dropped_files
                 .into_iter()
                 .filter_map(|df| df.path)

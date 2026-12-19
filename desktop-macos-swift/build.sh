@@ -27,6 +27,7 @@ fi
 
 SRC_FILES=(
   "$PROJECT_DIR/src/SvgIcons.swift"
+  "$PROJECT_DIR/src/DarkGraphiteUI.swift"
   "$PROJECT_DIR/src/Models.swift"
   "$PROJECT_DIR/src/AeronTransport.swift"
   "$PROJECT_DIR/src/AudioEngine.swift"

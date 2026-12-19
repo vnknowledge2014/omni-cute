@@ -93,8 +93,8 @@ fn main() {
     };
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([709.0, 635.0])
-        .with_min_inner_size([620.0, 520.0])
+        .with_inner_size([710.0, 650.0])
+        .with_min_inner_size([640.0, 540.0])
         .with_title("Omni-Cute");
     #[cfg(target_os = "macos")]
     {

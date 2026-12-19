@@ -55,7 +55,7 @@ enum ConnectionMode: String, Codable, Equatable, Sendable {
         switch self {
         case .usb: return "usb"
         case .udp: return "zap"
-        case .scrcpy: return "film"
+        case .scrcpy: return "wifi"
         }
     }
 }
@@ -315,6 +315,11 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
     var keepSystemAudioOnSource: Bool
     var autoCopyOtp: Bool
 
+    // v7.1 Dashboard Quality & Display Fit preferences (1:1 parity with Rust)
+    var maxSize: Int
+    var bitrateBps: Int
+    var fitVmDisplay: Bool
+
     // v7.0 Codec, RS-FEC, VRR, Thermal, Relay, Fleet & GAP Agent preferences
     var videoCodecMode: Int
     var rsFecEnabled: Bool
@@ -360,6 +365,9 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         multicastAudioPort: 5601,
         keepSystemAudioOnSource: false,
         autoCopyOtp: true,
+        maxSize: 0,
+        bitrateBps: 28_000_000,
+        fitVmDisplay: true,
         videoCodecMode: VideoCodec.auto.rawValue,
         rsFecEnabled: true,
         vrrIdleEnabled: true,
@@ -405,6 +413,9 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         multicastAudioPort: Int = 5601,
         keepSystemAudioOnSource: Bool = false,
         autoCopyOtp: Bool = true,
+        maxSize: Int = 0,
+        bitrateBps: Int = 28_000_000,
+        fitVmDisplay: Bool = true,
         videoCodecMode: Int = VideoCodec.auto.rawValue,
         rsFecEnabled: Bool = true,
         vrrIdleEnabled: Bool = true,
@@ -449,6 +460,9 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.multicastAudioPort = (multicastAudioPort > 0 && multicastAudioPort <= 65535) ? multicastAudioPort : Int(defaultMulticastAudioPort)
         self.keepSystemAudioOnSource = keepSystemAudioOnSource
         self.autoCopyOtp = autoCopyOtp
+        self.maxSize = max(0, maxSize)
+        self.bitrateBps = bitrateBps > 0 ? max(2_000_000, min(50_000_000, bitrateBps)) : 28_000_000
+        self.fitVmDisplay = fitVmDisplay
         self.videoCodecMode = max(0, min(3, videoCodecMode))
         self.rsFecEnabled = rsFecEnabled
         self.vrrIdleEnabled = vrrIdleEnabled
@@ -511,6 +525,11 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.multicastAudioPort = (rawAudPort > 0 && rawAudPort <= 65535) ? rawAudPort : Int(defaultMulticastAudioPort)
         self.keepSystemAudioOnSource = try c.decodeIfPresent(Bool.self, forKey: .keepSystemAudioOnSource) ?? false
         self.autoCopyOtp = try c.decodeIfPresent(Bool.self, forKey: .autoCopyOtp) ?? true
+        let rawMaxSize = try c.decodeIfPresent(Int.self, forKey: .maxSize) ?? 0
+        self.maxSize = max(0, rawMaxSize)
+        let rawBitrate = try c.decodeIfPresent(Int.self, forKey: .bitrateBps) ?? 28_000_000
+        self.bitrateBps = rawBitrate > 0 ? max(2_000_000, min(50_000_000, rawBitrate)) : 28_000_000
+        self.fitVmDisplay = try c.decodeIfPresent(Bool.self, forKey: .fitVmDisplay) ?? true
 
         let rawCodec = try c.decodeIfPresent(Int.self, forKey: .videoCodecMode) ?? VideoCodec.auto.rawValue
         self.videoCodecMode = max(0, min(3, rawCodec))

@@ -2403,7 +2403,7 @@ impl PixelMirrorApp {
         // I2. GraphProtocol AI Agent (GAP v7.0) Modal
         // -------------------------------------------------------------------
         #[cfg(feature = "gap-agent")]
-        if self.show_gap_modal {
+        if self.show_gap_modal && self.active.is_some() {
             let mut close = esc_available;
             let mut copy_toast: Option<String> = None;
             let mut action_toast: Option<String> = None;
@@ -3085,12 +3085,55 @@ fn render_gap_agent_modal(
                         close,
                     );
 
-                    let running = gap_host.is_running();
-                    let status_snap = gap_host.status();
-                    let busy = gap_host.prompt_in_flight;
                     let header_used_h = (ui.cursor().top() - frame_top_y).max(32.0);
                     let spacing_y = ui.spacing().item_spacing.y;
                     let body_h = (modal_max_h - 24.0 - header_used_h - spacing_y * 2.0 - 2.0).max(240.0);
+                    let (sb, cc) = render_gap_agent_body(
+                        ui,
+                        v7_prefs,
+                        gap_secrets,
+                        gap_host,
+                        prompt_draft,
+                        split_ratio,
+                        console_expanded,
+                        body_h,
+                        copy_toast,
+                        action_toast,
+                        v7_changed,
+                        secrets_changed,
+                    );
+                    send_btn_rect = sb;
+                    console_card_rect = cc;
+                });
+            modal_rect = outer_resp.response.rect;
+        });
+
+    (modal_rect, send_btn_rect, console_card_rect)
+}
+
+#[cfg(feature = "gap-agent")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_gap_agent_body(
+    ui: &mut egui::Ui,
+    v7_prefs: &mut crate::v7_prefs::V7Prefs,
+    gap_secrets: &mut crate::v7_prefs::GapSecrets,
+    gap_host: &mut crate::gap_host::GapHost,
+    prompt_draft: &mut String,
+    split_ratio: &mut f32,
+    console_expanded: &mut bool,
+    body_h: f32,
+    copy_toast: &mut Option<String>,
+    action_toast: &mut Option<String>,
+    v7_changed: &mut bool,
+    secrets_changed: &mut bool,
+) -> (Option<egui::Rect>, Option<egui::Rect>) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+    let inner_w = ui.available_width().max(320.0);
+    let mut send_btn_rect: Option<egui::Rect> = None;
+
+    let running = gap_host.is_running();
+    let status_snap = gap_host.status();
+    let busy = gap_host.prompt_in_flight;
                     let splitter_h = 8.0_f32;
                     let min_top = 130.0_f32.min(body_h * 0.45);
                     let min_console = 125.0_f32.min(body_h * 0.45);
@@ -3828,7 +3871,7 @@ fn render_gap_agent_modal(
                         egui::Sense::drag(),
                     );
                     if split_resp.hovered() || split_resp.dragged() {
-                        ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
                     }
                     if split_resp.dragged() {
                         let dy = split_resp.drag_delta().y;
@@ -4007,12 +4050,8 @@ fn render_gap_agent_modal(
                                     }
                                 });
                         });
-                    console_card_rect = Some(console_resp.response.rect);
-                });
-            modal_rect = outer_resp.response.rect;
-        });
-
-    (modal_rect, send_btn_rect, console_card_rect)
+    let console_card_rect = Some(console_resp.response.rect);
+    (send_btn_rect, console_card_rect)
 }
 
 #[cfg(test)]
@@ -4421,5 +4460,74 @@ mod tests {
             console_rect,
             modal_rect
         );
+    }
+
+    #[cfg(feature = "gap-agent")]
+    #[test]
+    fn inline_gap_body_fits_min_dashboard_without_overflow() {
+        let ctx = egui::Context::default();
+        crate::fonts::configure_vietnamese_fonts(&ctx);
+        let mut v7_prefs = crate::v7_prefs::V7Prefs::default();
+        let mut gap_secrets = crate::v7_prefs::GapSecrets::default();
+        let mut gap_host = crate::gap_host::GapHost::new();
+        gap_host.append_log("Inline", "{\"ok\":true}");
+        let mut draft = String::new();
+        let mut split_ratio = 0.54_f32;
+        let mut console_expanded = false;
+        let mut copy_toast = None;
+        let mut action_toast = None;
+        let mut v7_changed = false;
+        let mut secrets_changed = false;
+
+        let mut body_out = (None, None);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 540.0));
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(18.0, 12.0)))
+                        .show(ctx, |ui| {
+                            let avail_w = ui.available_width();
+                            let body_h = (ui.available_height() - 16.0).max(240.0);
+                            body_out = render_gap_agent_body(
+                                ui,
+                                &mut v7_prefs,
+                                &mut gap_secrets,
+                                &mut gap_host,
+                                &mut draft,
+                                &mut split_ratio,
+                                &mut console_expanded,
+                                body_h,
+                                &mut copy_toast,
+                                &mut action_toast,
+                                &mut v7_changed,
+                                &mut secrets_changed,
+                            );
+                            if let Some(sb) = body_out.0 {
+                                assert!(
+                                    sb.right() <= ui.max_rect().left() + avail_w + 4.0,
+                                    "inline GAP send button overflowed 640px min width: {:?} (avail_w={})",
+                                    sb,
+                                    avail_w
+                                );
+                            }
+                            if let Some(cc) = body_out.1 {
+                                assert!(
+                                    cc.right() <= ui.max_rect().left() + avail_w + 4.0,
+                                    "inline GAP console overflowed 640px min width: {:?} (avail_w={})",
+                                    cc,
+                                    avail_w
+                                );
+                            }
+                        });
+                },
+            );
+        }
+        assert!(body_out.0.is_some(), "expected inline GAP send_btn_rect");
+        assert!(body_out.1.is_some(), "expected inline GAP console_card_rect");
     }
 }

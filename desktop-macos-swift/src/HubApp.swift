@@ -26,61 +26,6 @@ private final class FlippedStackView: NSStackView {
     override var isFlipped: Bool { true }
 }
 
-private final class PillBadge: NSView {
-    private let textField = NSTextField(labelWithString: "")
-
-    init(icon: String? = nil, dotColor: NSColor? = nil, text: String, textColor: NSColor, bgColor: NSColor, toolTip: String? = nil) {
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.backgroundColor = bgColor.cgColor
-        layer?.cornerRadius = 9
-        self.toolTip = toolTip
-
-        let font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-        textField.font = font
-        textField.textColor = textColor
-        textField.usesSingleLineMode = true
-        textField.maximumNumberOfLines = 1
-        textField.setContentHuggingPriority(.required, for: .horizontal)
-        textField.setContentCompressionResistancePriority(.required, for: .horizontal)
-        setContentHuggingPriority(.required, for: .horizontal)
-        setContentCompressionResistancePriority(.required, for: .horizontal)
-        if let icon {
-            textField.attributedStringValue = SvgIcons.attributed(
-                icon: icon,
-                text: text,
-                size: 11,
-                font: font,
-                tint: textColor,
-                textColor: textColor
-            )
-        } else if let dotColor {
-            textField.attributedStringValue = SvgIcons.attributedDot(
-                color: dotColor,
-                text: text,
-                dotSize: 7.5,
-                font: font,
-                textColor: textColor
-            )
-        } else {
-            textField.stringValue = text
-        }
-        textField.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(textField)
-
-        NSLayoutConstraint.activate([
-            textField.topAnchor.constraint(equalTo: topAnchor, constant: 2.5),
-            textField.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2.5),
-            textField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            textField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-}
-
 private final class DeviceCardView: NSView {
     private let device: DisplayDevice
     private let selectedMode: ConnectionMode
@@ -91,6 +36,10 @@ private final class DeviceCardView: NSView {
     private let onDelete: (DisplayDevice) -> Void
     private var trackingArea: NSTrackingArea?
     private var isHovered = false
+    private var titleLabel: NSTextField!
+    private var actionStack: NSStackView!
+
+    var debugTitleLabelWidth: CGFloat { titleLabel?.frame.width ?? 0 }
 
     init(
         device: DisplayDevice,
@@ -124,7 +73,7 @@ private final class DeviceCardView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow],
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -144,7 +93,7 @@ private final class DeviceCardView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        if let hit = hitTest(pt), hit is NSButton {
+        if let hit = hitTest(pt), (hit is NSButton || hit is OmniButton || hit.isDescendant(of: actionStack)) {
             super.mouseDown(with: event)
             return
         }
@@ -164,63 +113,81 @@ private final class DeviceCardView: NSView {
     }
 
     private func updateAppearance() {
-        if isHovered {
-            layer?.backgroundColor = NSColor.selectedContentBackgroundColor.withAlphaComponent(0.11).cgColor
-        } else {
-            layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.85).cgColor
-        }
+        layer?.backgroundColor = (isHovered ? OmniTheme.bgCardHover : OmniTheme.bgCard).cgColor
         if isReadyForSelectedMode() {
-            layer?.borderColor = NSColor.systemGreen.withAlphaComponent(0.42).cgColor
+            layer?.borderColor = OmniTheme.borderOnline.cgColor
         } else if device.isOnline {
-            layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.32).cgColor
+            layer?.borderColor = OmniTheme.borderWarn.cgColor
         } else {
-            layer?.borderColor = NSColor.separatorColor.cgColor
+            layer?.borderColor = OmniTheme.borderSubtle.cgColor
         }
     }
 
     private func setupUI() {
         wantsLayer = true
-        layer?.cornerRadius = 12
+        layer?.cornerRadius = 10
         layer?.borderWidth = 1
         translatesAutoresizingMaskIntoConstraints = false
         updateAppearance()
 
-        let phoneIcon = NSImageView()
-        let ready = isReadyForSelectedMode()
-        let svgIconName: String
-        if selectedMode == .usb {
-            svgIconName = device.usbTarget != nil ? "usb" : (device.wifiTarget != nil ? "wifi" : "smartphone")
-        } else {
-            svgIconName = device.wifiTarget != nil ? "wifi" : (device.usbTarget != nil ? "usb" : "smartphone")
-        }
-        let iconTint: NSColor = ready ? .systemGreen : (device.isOnline ? .systemOrange : .tertiaryLabelColor)
-        phoneIcon.image = SvgIcons.image(svgIconName, size: 22, tint: iconTint)
-        phoneIcon.translatesAutoresizingMaskIntoConstraints = false
+        let usbReady = (device.usbTarget != nil)
+        let wifiReady = (device.wifiTarget != nil)
+        let anyReady = (selectedMode == .usb) ? usbReady : (wifiReady || usbReady)
+        let usbMissingInUsbMode = (selectedMode == .usb && !usbReady)
 
-        let titleLabel = NSTextField(labelWithString: device.model)
-        titleLabel.font = NSFont.systemFont(ofSize: 14.5, weight: .semibold)
-        titleLabel.textColor = device.isOnline ? .labelColor : .secondaryLabelColor
-        configureTruncatingSingleLine(titleLabel, toolTip: device.model)
+        let icoColor: NSColor = anyReady ? OmniTheme.accentGreen : (usbMissingInUsbMode ? OmniTheme.accentOrange : OmniTheme.textTertiary)
+        let phoneBox = NSView()
+        phoneBox.wantsLayer = true
+        phoneBox.layer?.backgroundColor = OmniTheme.bgCardHover.cgColor
+        phoneBox.layer?.cornerRadius = 8
+        phoneBox.translatesAutoresizingMaskIntoConstraints = false
+
+        let phoneIcon = NSImageView()
+        phoneIcon.image = SvgIcons.image("smartphone", size: 18, tint: icoColor)
+        phoneIcon.translatesAutoresizingMaskIntoConstraints = false
+        phoneBox.addSubview(phoneIcon)
+
+        titleLabel = NSTextField(labelWithString: device.model)
+        titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+        titleLabel.textColor = OmniTheme.textPrimary
+        titleLabel.usesSingleLineMode = true
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.cell?.truncatesLastVisibleLine = true
+        titleLabel.toolTip = device.model
+        titleLabel.setContentCompressionResistancePriority(.init(rawValue: 249), for: .horizontal)
+        titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
 
         var badges: [NSView] = []
-        switch selectedMode {
-        case .usb:
-            if device.usbTarget != nil {
-                badges.append(PillBadge(dotColor: .systemGreen, text: "USB", textColor: .systemGreen, bgColor: NSColor.systemGreen.withAlphaComponent(0.15), toolTip: "Đã cắm cáp USB"))
-            } else if device.wifiTarget != nil {
-                badges.append(PillBadge(text: "Chưa USB", textColor: .systemOrange, bgColor: NSColor.systemOrange.withAlphaComponent(0.14), toolTip: "Chưa cắm cáp USB"))
-            } else {
-                badges.append(PillBadge(dotColor: .secondaryLabelColor, text: "Offline", textColor: .secondaryLabelColor, bgColor: .quaternaryLabelColor))
-            }
-        case .udp, .scrcpy:
-            if device.wifiTarget != nil {
-                badges.append(PillBadge(dotColor: .systemGreen, text: "Online", textColor: .systemGreen, bgColor: NSColor.systemGreen.withAlphaComponent(0.15)))
-                badges.append(PillBadge(text: "Wi-Fi", textColor: .labelColor, bgColor: .quaternaryLabelColor))
-            } else if device.usbTarget != nil {
-                badges.append(PillBadge(dotColor: .systemGreen, text: "USB", textColor: .systemGreen, bgColor: NSColor.systemGreen.withAlphaComponent(0.15), toolTip: "Đang cắm cáp USB"))
-            } else {
-                badges.append(PillBadge(dotColor: .secondaryLabelColor, text: "Offline", textColor: .secondaryLabelColor, bgColor: .quaternaryLabelColor))
-            }
+        if usbMissingInUsbMode {
+            badges.append(OmniPillBadge(
+                text: "Chưa cắm cáp USB",
+                textColor: OmniTheme.accentOrange,
+                bgColor: OmniTheme.accentOrange.withAlphaComponent(0.14),
+                toolTip: "Chưa cắm cáp USB"
+            ))
+        } else if wifiReady {
+            badges.append(OmniPillBadge(
+                dotColor: OmniTheme.accentGreen,
+                text: "Online",
+                textColor: OmniTheme.accentGreen,
+                bgColor: OmniTheme.accentGreen.withAlphaComponent(0.12)
+            ))
+        } else if usbReady {
+            badges.append(OmniPillBadge(
+                dotColor: OmniTheme.accentBlue,
+                text: "USB",
+                textColor: OmniTheme.accentBlue,
+                bgColor: OmniTheme.accentBlue.withAlphaComponent(0.13),
+                toolTip: "Đang cắm cáp USB"
+            ))
+        } else {
+            badges.append(OmniPillBadge(
+                dotColor: OmniTheme.textTertiary,
+                text: "Offline",
+                textColor: OmniTheme.textSecondary,
+                bgColor: OmniTheme.bgCardHover
+            ))
         }
 
         if let active = device.activeMode {
@@ -237,38 +204,43 @@ private final class DeviceCardView: NSView {
                 activeText = "TCP"
                 activeTip = "Đang mở chế độ Wi-Fi Đầy đủ (TCP)"
             }
-            badges.append(PillBadge(
+            badges.append(OmniPillBadge(
                 icon: active.iconName,
                 text: activeText,
-                textColor: .systemBlue,
-                bgColor: NSColor.systemBlue.withAlphaComponent(0.15),
+                textColor: OmniTheme.accentBlue,
+                bgColor: OmniTheme.accentBlue.withAlphaComponent(0.14),
                 toolTip: activeTip
             ))
         }
 
-        let topRow = NSStackView(views: [titleLabel] + badges)
+        let topRow = NSStackView(views: [titleLabel] + badges + [makeFlexibleSpacer()])
         topRow.orientation = .horizontal
         topRow.alignment = .centerY
         topRow.spacing = 6
+        topRow.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        topRow.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         var meta: [String] = []
         if !device.androidVersion.isEmpty { meta.append("Android \(device.androidVersion)") }
-        if !device.ip.isEmpty { meta.append(device.ip) }
-        if !device.isOnline && !device.lastSeen.isEmpty {
-            meta.append("Lần cuối: \(formatRelativeOrShortDate(device.lastSeen))")
+        if !device.ip.isEmpty {
+            meta.append(device.port > 0 ? formatAdbTarget(host: device.ip, port: device.port) : device.ip)
         }
-        if meta.isEmpty { meta.append(device.serial) }
+        if !device.serial.isEmpty { meta.append(device.serial) }
+        if !device.lastSeen.isEmpty {
+            let rel = formatRelativeOrShortDate(device.lastSeen)
+            if !rel.isEmpty { meta.append("Lần cuối: \(rel)") }
+        }
 
         let metaJoined = meta.joined(separator: " • ")
         let subLabel = NSTextField(labelWithString: metaJoined)
-        subLabel.font = NSFont.systemFont(ofSize: 11.5)
-        subLabel.textColor = .secondaryLabelColor
+        subLabel.font = NSFont.systemFont(ofSize: 11)
+        subLabel.textColor = OmniTheme.textSecondary
         configureTruncatingSingleLine(subLabel, toolTip: metaJoined)
 
         let infoStack = NSStackView(views: [topRow, subLabel])
         infoStack.orientation = .vertical
-        infoStack.alignment = .leading
-        infoStack.spacing = 5
+        infoStack.alignment = .width
+        infoStack.spacing = 3
         infoStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         infoStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
         infoStack.translatesAutoresizingMaskIntoConstraints = false
@@ -282,77 +254,98 @@ private final class DeviceCardView: NSView {
         } else {
             switch selectedMode {
             case .usb:
-                if device.usbTarget != nil {
+                if usbReady {
                     primaryTitle = "Điều khiển"
                     primaryAccent = true
-                } else if device.wifiTarget != nil {
-                    primaryTitle = "Dùng Wi-Fi"
-                    primaryAccent = false
                 } else {
-                    primaryTitle = "Thử lại"
+                    primaryTitle = "Cần cáp USB"
                     primaryAccent = false
                 }
             case .udp, .scrcpy:
-                if device.wifiTarget != nil {
+                if wifiReady {
                     primaryTitle = "Điều khiển"
                     primaryAccent = true
-                } else if device.usbTarget != nil {
+                } else if usbReady {
                     primaryTitle = "Bật Wi-Fi"
                     primaryAccent = true
                 } else {
-                    primaryTitle = "Thử lại"
+                    primaryTitle = "Điều khiển"
                     primaryAccent = false
                 }
             }
         }
 
-        let ctrlBtn = NSButton(title: primaryTitle, target: self, action: #selector(onPrimaryBtn))
-        ctrlBtn.bezelStyle = .rounded
-        ctrlBtn.setContentHuggingPriority(.required, for: .horizontal)
-        ctrlBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        if primaryAccent {
-            ctrlBtn.bezelColor = .controlAccentColor
-        }
-        ctrlBtn.isEnabled = !device.isMirroring
+        let canPrimaryClick = !device.isMirroring && ((selectedMode == .usb) ? usbReady : (wifiReady || usbReady || !device.ip.isEmpty))
+        let ctrlBtn = OmniButton.text(
+            primaryTitle,
+            height: 26,
+            fontSize: 12,
+            accentBlue: primaryAccent && canPrimaryClick,
+            minWidth: 86,
+            target: self,
+            action: #selector(onPrimaryBtn)
+        )
+        ctrlBtn.isEnabled = canPrimaryClick
         buttons.append(ctrlBtn)
 
+        if usbReady && !wifiReady {
+            let wifiBtn = OmniButton.text(
+                "Bật Wi-Fi",
+                height: 26,
+                fontSize: 11.5,
+                accentBlue: false,
+                minWidth: 70,
+                toolTip: "Mở ADB TCP :5555 qua cáp USB",
+                target: self,
+                action: #selector(onTcpipBtn)
+            )
+            buttons.append(wifiBtn)
+        }
+
         if device.isSaved {
-            let delBtn = NSButton()
-            delBtn.bezelStyle = .rounded
-            delBtn.image = SvgIcons.image("trash-2", size: 13)
-            delBtn.toolTip = "Xóa khỏi lịch sử"
-            delBtn.target = self
-            delBtn.action = #selector(onDeleteBtn)
-            delBtn.setContentHuggingPriority(.required, for: .horizontal)
-            delBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-            delBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
+            let delBtn = OmniButton.iconOnly(
+                "trash-2",
+                iconTint: OmniTheme.textSecondary,
+                size: 26,
+                toolTip: "Xóa thiết bị khỏi lịch sử",
+                target: self,
+                action: #selector(onDeleteBtn)
+            )
             buttons.append(delBtn)
         }
 
-        let actionStack = NSStackView(views: buttons)
+        actionStack = NSStackView(views: buttons)
         actionStack.orientation = .horizontal
         actionStack.alignment = .centerY
-        actionStack.spacing = 6
+        actionStack.spacing = 5
         actionStack.setContentHuggingPriority(.required, for: .horizontal)
         actionStack.setContentCompressionResistancePriority(.required, for: .horizontal)
         actionStack.translatesAutoresizingMaskIntoConstraints = false
 
-        addSubview(phoneIcon)
+        addSubview(phoneBox)
         addSubview(infoStack)
         addSubview(actionStack)
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(greaterThanOrEqualToConstant: 74),
+            heightAnchor.constraint(greaterThanOrEqualToConstant: 60),
 
-            phoneIcon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            phoneIcon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            phoneIcon.widthAnchor.constraint(equalToConstant: 28),
+            phoneBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            phoneBox.centerYAnchor.constraint(equalTo: centerYAnchor),
+            phoneBox.widthAnchor.constraint(equalToConstant: 30),
+            phoneBox.heightAnchor.constraint(equalToConstant: 30),
 
-            infoStack.leadingAnchor.constraint(equalTo: phoneIcon.trailingAnchor, constant: 12),
+            phoneIcon.centerXAnchor.constraint(equalTo: phoneBox.centerXAnchor),
+            phoneIcon.centerYAnchor.constraint(equalTo: phoneBox.centerYAnchor),
+            phoneIcon.widthAnchor.constraint(equalToConstant: 18),
+            phoneIcon.heightAnchor.constraint(equalToConstant: 18),
+
+            infoStack.leadingAnchor.constraint(equalTo: phoneBox.trailingAnchor, constant: 10),
+            infoStack.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 10),
+            infoStack.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -10),
             infoStack.centerYAnchor.constraint(equalTo: centerYAnchor),
             infoStack.trailingAnchor.constraint(lessThanOrEqualTo: actionStack.leadingAnchor, constant: -12),
 
-            actionStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            actionStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             actionStack.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
@@ -409,11 +402,138 @@ private final class DeviceCardView: NSView {
     @objc private func onCtxScrcpyWifi() { onLaunchScrcpyPro(device, false) }
 }
 
-private final class OmniDropDropCardView: NSView {
+private final class FleetGridTileView: OmniCardView {
+    private let device: DisplayDevice
+    private let selectedMode: ConnectionMode
+    private let onPrimary: (DisplayDevice) -> Void
+    private let onLaunchSpecificMode: (DisplayDevice, ConnectionMode) -> Void
+    private let onTcpip: (DisplayDevice) -> Void
+    private let onDelete: (DisplayDevice) -> Void
+    private var btnRow: NSStackView!
+
+    init(
+        device: DisplayDevice,
+        selectedMode: ConnectionMode,
+        onPrimary: @escaping (DisplayDevice) -> Void,
+        onLaunchSpecificMode: @escaping (DisplayDevice, ConnectionMode) -> Void,
+        onTcpip: @escaping (DisplayDevice) -> Void,
+        onDelete: @escaping (DisplayDevice) -> Void
+    ) {
+        self.device = device
+        self.selectedMode = selectedMode
+        self.onPrimary = onPrimary
+        self.onLaunchSpecificMode = onLaunchSpecificMode
+        self.onTcpip = onTcpip
+        self.onDelete = onDelete
+        let usbReady = (device.usbTarget != nil)
+        let wifiReady = (device.wifiTarget != nil)
+        let anyReady = (selectedMode == .usb) ? usbReady : (wifiReady || usbReady)
+        let stroke = anyReady ? OmniTheme.borderOnline : (device.isOnline ? OmniTheme.borderWarn : OmniTheme.borderSubtle)
+        super.init(cornerRadius: 10, fill: OmniTheme.bgCard, stroke: stroke)
+        setupTile(usbReady: usbReady, wifiReady: wifiReady, anyReady: anyReady)
+        setupMenu(usbReady: usbReady)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if let hit = hitTest(pt), (hit is OmniButton || hit.isDescendant(of: btnRow)) {
+            super.mouseDown(with: event)
+            return
+        }
+        onPrimary(device)
+    }
+
+    private func setupTile(usbReady: Bool, wifiReady: Bool, anyReady: Bool) {
+        let dotCol: NSColor = anyReady ? OmniTheme.accentGreen : ((selectedMode == .usb && !usbReady) ? OmniTheme.accentOrange : OmniTheme.textTertiary)
+        let dotView = NSImageView(image: SvgIcons.dotImage(color: dotCol, size: 7))
+        dotView.translatesAutoresizingMaskIntoConstraints = false
+        dotView.widthAnchor.constraint(equalToConstant: 8).isActive = true
+        dotView.heightAnchor.constraint(equalToConstant: 8).isActive = true
+
+        let nameLbl = NSTextField(labelWithString: device.model)
+        nameLbl.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        nameLbl.textColor = OmniTheme.textPrimary
+        configureTruncatingSingleLine(nameLbl, toolTip: device.model)
+
+        let titleRow = NSStackView(views: [dotView, nameLbl])
+        titleRow.orientation = .horizontal
+        titleRow.alignment = .centerY
+        titleRow.spacing = 6
+
+        var meta = !device.ip.isEmpty ? (device.port > 0 ? formatAdbTarget(host: device.ip, port: device.port) : device.ip) : (!device.serial.isEmpty ? device.serial : "USB Device")
+        if !device.androidVersion.isEmpty {
+            meta += " • Android \(device.androidVersion)"
+        }
+        let metaLbl = NSTextField(labelWithString: meta)
+        metaLbl.font = NSFont.systemFont(ofSize: 10.5)
+        metaLbl.textColor = OmniTheme.textSecondary
+        configureTruncatingSingleLine(metaLbl, toolTip: meta)
+
+        let canConnect = !device.isMirroring && ((selectedMode == .usb) ? usbReady : wifiReady)
+        let primaryHL = (selectedMode == .usb) ? usbReady : wifiReady
+        let mirrorBtn = OmniButton.text("Mirror", height: 24, fontSize: 11.5, accentBlue: primaryHL, minWidth: 70, target: self, action: #selector(onPrimaryBtn))
+        mirrorBtn.isEnabled = canConnect || (usbReady && selectedMode != .usb)
+
+        var btns: [NSView] = [mirrorBtn]
+        if usbReady && !wifiReady {
+            btns.append(OmniButton.text("Wi-Fi", height: 24, fontSize: 11, accentBlue: false, minWidth: 52, target: self, action: #selector(onTcpipBtn)))
+        }
+        if device.isSaved {
+            btns.append(OmniButton.iconOnly("trash-2", iconTint: OmniTheme.textSecondary, size: 24, toolTip: "Xóa", target: self, action: #selector(onDeleteBtn)))
+        }
+        btnRow = NSStackView(views: btns + [makeFlexibleSpacer()])
+        btnRow.orientation = .horizontal
+        btnRow.alignment = .centerY
+        btnRow.spacing = 5
+
+        let col = NSStackView(views: [titleRow, metaLbl, btnRow])
+        col.orientation = .vertical
+        col.alignment = .width
+        col.spacing = 5
+        col.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(col)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 100),
+            col.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            col.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -9),
+            col.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            col.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+        ])
+    }
+
+    private func setupMenu(usbReady: Bool) {
+        let menu = NSMenu()
+        let openItem = NSMenuItem(title: "Điều khiển ngay", action: #selector(onPrimaryBtn), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+        if usbReady {
+            let wifiItem = NSMenuItem(title: "Bật Wi-Fi ADB (:5555)", action: #selector(onTcpipBtn), keyEquivalent: "")
+            wifiItem.target = self
+            menu.addItem(wifiItem)
+        }
+        if device.isSaved {
+            let delItem = NSMenuItem(title: "Xóa khỏi danh sách", action: #selector(onDeleteBtn), keyEquivalent: "")
+            delItem.target = self
+            menu.addItem(delItem)
+        }
+        self.menu = menu
+    }
+
+    @objc private func onPrimaryBtn() { onPrimary(device) }
+    @objc private func onTcpipBtn() { onTcpip(device) }
+    @objc private func onDeleteBtn() { onDelete(device) }
+}
+
+private final class OmniDropDropCardView: OmniCardView {
     var onFilesDropped: (([URL]) -> Void)?
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
+    init() {
+        super.init(cornerRadius: 10, fill: OmniTheme.bgCard, stroke: OmniTheme.borderSubtle)
         registerForDraggedTypes([.fileURL])
     }
 
@@ -428,24 +548,24 @@ private final class OmniDropDropCardView: NSView {
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard let urls = extractURLs(from: sender), !urls.isEmpty else { return [] }
-        layer?.borderWidth = 2
-        layer?.borderColor = NSColor.controlAccentColor.cgColor
+        layer?.borderWidth = 1.5
+        layer?.borderColor = OmniTheme.accentBlue.cgColor
         return .copy
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
         layer?.borderWidth = 1
-        layer?.borderColor = NSColor.separatorColor.cgColor
+        layer?.borderColor = OmniTheme.borderSubtle.cgColor
     }
 
     override func draggingEnded(_ sender: NSDraggingInfo) {
         layer?.borderWidth = 1
-        layer?.borderColor = NSColor.separatorColor.cgColor
+        layer?.borderColor = OmniTheme.borderSubtle.cgColor
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         layer?.borderWidth = 1
-        layer?.borderColor = NSColor.separatorColor.cgColor
+        layer?.borderColor = OmniTheme.borderSubtle.cgColor
         guard let urls = extractURLs(from: sender), !urls.isEmpty else { return false }
         onFilesDropped?(urls)
         return true
@@ -453,49 +573,60 @@ private final class OmniDropDropCardView: NSView {
 }
 
 private final class OEMGuidePopoverController: NSViewController {
-    private var seg: NSSegmentedControl!
+    private var seg: OmniSegmentedBar!
     private var bodyLabel: NSTextField!
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 256))
+        let root = OmniCanvasView(frame: NSRect(x: 0, y: 0, width: 420, height: 268))
         self.view = root
+
+        let card = OmniCardView(cornerRadius: 12)
+        root.addSubview(card)
 
         let titleLbl = NSTextField(labelWithAttributedString: SvgIcons.attributed(
             icon: "book-open",
             text: "Hướng dẫn nhanh OEM (Android 10–16)",
             size: 14.5,
             font: NSFont.systemFont(ofSize: 13.5, weight: .bold),
-            tint: .controlAccentColor,
-            textColor: .labelColor
+            tint: OmniTheme.accentBlue,
+            textColor: OmniTheme.textPrimary
         ))
 
-        seg = NSSegmentedControl(
-            labels: ["Android 14–16", "Xiaomi", "Oppo/Realme", "Samsung"],
-            trackingMode: .selectOne,
+        seg = OmniSegmentedBar(
+            segments: [
+                .init(icon: nil, title: "Android 14–16"),
+                .init(icon: nil, title: "Xiaomi"),
+                .init(icon: nil, title: "Oppo/Realme"),
+                .init(icon: nil, title: "Samsung"),
+            ],
+            selected: 0,
+            height: 26,
+            fontSize: 11,
             target: self,
             action: #selector(onTabChanged)
         )
-        seg.controlSize = .small
-        seg.segmentStyle = .rounded
-        seg.selectedSegment = 0
 
         bodyLabel = NSTextField(wrappingLabelWithString: "")
         bodyLabel.font = NSFont.systemFont(ofSize: 11.5)
-        bodyLabel.textColor = .labelColor
+        bodyLabel.textColor = OmniTheme.textPrimary
 
         let stack = NSStackView(views: [titleLbl, seg, bodyLabel])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
+        card.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
-            stack.widthAnchor.constraint(equalToConstant: 388),
+            card.topAnchor.constraint(equalTo: root.topAnchor, constant: 8),
+            card.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
+            card.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
+            card.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
+            stack.widthAnchor.constraint(equalToConstant: 376),
             seg.widthAnchor.constraint(equalTo: stack.widthAnchor),
             bodyLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
@@ -547,6 +678,423 @@ private final class OEMGuidePopoverController: NSViewController {
     }
 }
 
+private final class NotificationHubPopoverController: NSViewController {
+    private var notifications: [MirroredNotification]
+    private let onCopyOtp: (String) -> Void
+    private let onReply: (MirroredNotification, String) -> Void
+    private let onOpenApp: (MirroredNotification) -> Void
+    private let onDismissOne: (MirroredNotification) -> Void
+    private let onClearAll: () -> Void
+    private var listStack: FlippedStackView!
+    private var replyFields: [String: NSTextField] = [:]
+
+    init(
+        notifications: [MirroredNotification],
+        onCopyOtp: @escaping (String) -> Void,
+        onReply: @escaping (MirroredNotification, String) -> Void,
+        onOpenApp: @escaping (MirroredNotification) -> Void,
+        onDismissOne: @escaping (MirroredNotification) -> Void,
+        onClearAll: @escaping () -> Void
+    ) {
+        self.notifications = notifications
+        self.onCopyOtp = onCopyOtp
+        self.onReply = onReply
+        self.onOpenApp = onOpenApp
+        self.onDismissOne = onDismissOne
+        self.onClearAll = onClearAll
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let root = OmniCanvasView(frame: NSRect(x: 0, y: 0, width: 376, height: 340))
+        self.view = root
+
+        let hdrTitle = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "bell",
+            text: "Trung tâm thông báo Android",
+            size: 13.5,
+            font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            tint: OmniTheme.accentBlue,
+            textColor: OmniTheme.textPrimary
+        ))
+        configureTruncatingSingleLine(hdrTitle)
+
+        let clearBtn = OmniButton.iconSmall("trash-2", title: "Xóa hết", iconTint: OmniTheme.textSecondary, target: self, action: #selector(onClearAllClicked))
+        clearBtn.isEnabled = !notifications.isEmpty
+
+        let hdrRow = NSStackView(views: [hdrTitle, makeFlexibleSpacer(), clearBtn])
+        hdrRow.orientation = .horizontal
+        hdrRow.alignment = .centerY
+        hdrRow.spacing = 6
+        hdrRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        listStack = FlippedStackView()
+        listStack.orientation = .vertical
+        listStack.alignment = .width
+        listStack.spacing = 6
+        listStack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = listStack
+
+        root.addSubview(hdrRow)
+        root.addSubview(scroll)
+
+        NSLayoutConstraint.activate([
+            root.widthAnchor.constraint(equalToConstant: 376),
+            root.heightAnchor.constraint(equalToConstant: 340),
+            hdrRow.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+            hdrRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            hdrRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+            scroll.topAnchor.constraint(equalTo: hdrRow.bottomAnchor, constant: 8),
+            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+            scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+            listStack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            listStack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            listStack.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
+            listStack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+        ])
+
+        rebuildList()
+    }
+
+    private func rebuildList() {
+        replyFields.removeAll()
+        for sub in listStack.arrangedSubviews {
+            listStack.removeArrangedSubview(sub)
+            sub.removeFromSuperview()
+        }
+        if notifications.isEmpty {
+            let empty = NSTextField(wrappingLabelWithString: "Chưa có thông báo mới. Bật Quyền truy cập thông báo trên Omni Agent để đồng bộ tức thì.")
+            empty.font = NSFont.systemFont(ofSize: 11.5)
+            empty.textColor = OmniTheme.textSecondary
+            empty.alignment = .center
+            listStack.addArrangedSubview(empty)
+            return
+        }
+        for (idx, n) in notifications.enumerated() {
+            let card = OmniCardView(cornerRadius: 9, fill: OmniTheme.bgWell, stroke: OmniTheme.borderSubtle)
+            let appLbl = NSTextField(labelWithString: n.appName.isEmpty ? n.pkg : n.appName)
+            appLbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+            appLbl.textColor = OmniTheme.accentBlue
+            configureTruncatingSingleLine(appLbl)
+
+            let closeBtn = OmniButton.iconOnly("x", iconTint: OmniTheme.textSecondary, size: 20, toolTip: "Đóng", target: self, action: #selector(onDismissOneClicked(_:)))
+            closeBtn.tag = idx
+
+            let top = NSStackView(views: [appLbl, makeFlexibleSpacer(), closeBtn])
+            top.orientation = .horizontal
+            top.alignment = .centerY
+
+            let titleLbl = NSTextField(labelWithString: n.title)
+            titleLbl.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+            titleLbl.textColor = OmniTheme.textPrimary
+            configureTruncatingSingleLine(titleLbl, toolTip: n.title)
+
+            let bodyLbl = NSTextField(wrappingLabelWithString: n.text)
+            bodyLbl.font = NSFont.systemFont(ofSize: 11)
+            bodyLbl.textColor = OmniTheme.textSecondary
+            bodyLbl.setContentCompressionResistancePriority(.init(40), for: .horizontal)
+
+            var views: [NSView] = [top, titleLbl, bodyLbl]
+            var actBtns: [NSView] = []
+            if !n.otp.isEmpty {
+                let otpBtn = OmniButton.iconSmall("clipboard", title: "OTP: \(n.otp)", iconTint: OmniTheme.accentGreen, target: self, action: #selector(onCopyOtpClicked(_:)))
+                otpBtn.tag = idx
+                actBtns.append(otpBtn)
+            }
+            if !n.pkg.isEmpty {
+                let openBtn = OmniButton.iconSmall("play", title: "Mở App", iconTint: OmniTheme.accentBlue, target: self, action: #selector(onOpenAppClicked(_:)))
+                openBtn.tag = idx
+                actBtns.append(openBtn)
+            }
+            if n.canReply {
+                let rf = NSTextField(string: "")
+                rf.placeholderString = "Trả lời nhanh..."
+                rf.font = NSFont.systemFont(ofSize: 11)
+                rf.controlSize = .small
+                rf.usesSingleLineMode = true
+                rf.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                rf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                replyFields[n.notifKey] = rf
+
+                let sendBtn = OmniButton.text("Gửi", height: 22, fontSize: 11, accentBlue: true, minWidth: 46, target: self, action: #selector(onReplyClicked(_:)))
+                sendBtn.tag = idx
+
+                let replyRow = NSStackView(views: [rf, sendBtn])
+                replyRow.orientation = .horizontal
+                replyRow.alignment = .centerY
+                replyRow.spacing = 4
+                views.append(replyRow)
+            }
+            if !actBtns.isEmpty {
+                let actRow = NSStackView(views: actBtns + [makeFlexibleSpacer()])
+                actRow.orientation = .horizontal
+                actRow.spacing = 5
+                views.append(actRow)
+            }
+
+            let col = NSStackView(views: views)
+            col.orientation = .vertical
+            col.alignment = .width
+            col.spacing = 4
+            col.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(col)
+            NSLayoutConstraint.activate([
+                col.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
+                col.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8),
+                col.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 9),
+                col.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -9),
+            ])
+            listStack.addArrangedSubview(card)
+        }
+    }
+
+    @objc private func onClearAllClicked() {
+        notifications.removeAll()
+        onClearAll()
+        rebuildList()
+    }
+
+    @objc private func onDismissOneClicked(_ sender: NSControl) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < notifications.count else { return }
+        let n = notifications.remove(at: idx)
+        onDismissOne(n)
+        rebuildList()
+    }
+
+    @objc private func onCopyOtpClicked(_ sender: NSControl) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < notifications.count else { return }
+        onCopyOtp(notifications[idx].otp)
+    }
+
+    @objc private func onOpenAppClicked(_ sender: NSControl) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < notifications.count else { return }
+        onOpenApp(notifications[idx])
+    }
+
+    @objc private func onReplyClicked(_ sender: NSControl) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < notifications.count else { return }
+        let n = notifications[idx]
+        let txt = (replyFields[n.notifKey]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !txt.isEmpty else { return }
+        replyFields[n.notifKey]?.stringValue = ""
+        onReply(n, txt)
+    }
+}
+
+private final class DashboardQualityPopoverController: NSViewController {
+    private var prefs: MirrorPreferences
+    private let onApply: (MirrorPreferences) -> Void
+    private var resButtons: [(Int, OmniButton)] = []
+    private var brButtons: [(Int, OmniButton)] = []
+    private var fitCheck: OmniCheckbox!
+    private var mcastGroupField: NSTextField!
+    private var mcastVidField: NSTextField!
+    private var mcastAudField: NSTextField!
+    private var relayField: NSTextField!
+
+    init(prefs: MirrorPreferences, onApply: @escaping (MirrorPreferences) -> Void) {
+        self.prefs = prefs
+        self.onApply = onApply
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let root = OmniCanvasView(frame: NSRect(x: 0, y: 0, width: 392, height: 344))
+        self.view = root
+
+        let hdrTitle = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "sliders",
+            text: "Chất lượng hình ảnh, Multicast & GPU",
+            size: 13.5,
+            font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            tint: OmniTheme.accentBlue,
+            textColor: OmniTheme.textPrimary
+        ))
+        configureTruncatingSingleLine(hdrTitle)
+
+        let card1 = OmniCardView(cornerRadius: 9, fill: OmniTheme.bgWell, stroke: OmniTheme.borderSubtle)
+        let rLbl = NSTextField(labelWithString: "Độ phân giải tối đa & Bitrate:")
+        rLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        rLbl.textColor = OmniTheme.textPrimary
+
+        let resSpecs: [(Int, String)] = [(0, "Native"), (1920, "1920p"), (1440, "1440p"), (1080, "1080p")]
+        var resViews: [NSView] = []
+        for (idx, (val, lbl)) in resSpecs.enumerated() {
+            let b = OmniButton.text(lbl, height: 22, fontSize: 11, accentBlue: prefs.maxSize == val, minWidth: 54, target: self, action: #selector(onResPicked(_:)))
+            b.tag = idx
+            resButtons.append((val, b))
+            resViews.append(b)
+        }
+        let resRow = NSStackView(views: resViews + [makeFlexibleSpacer()])
+        resRow.orientation = .horizontal
+        resRow.spacing = 5
+
+        let brSpecs: [(Int, String)] = [
+            (4_000_000, "4M"), (8_000_000, "8M"), (12_000_000, "12M"),
+            (16_000_000, "16M"), (24_000_000, "24M"), (28_000_000, "28M"),
+        ]
+        var brViews: [NSView] = []
+        for (idx, (val, lbl)) in brSpecs.enumerated() {
+            let b = OmniButton.text(lbl, height: 22, fontSize: 11, accentBlue: prefs.bitrateBps == val, minWidth: 42, target: self, action: #selector(onBrPicked(_:)))
+            b.tag = idx
+            brButtons.append((val, b))
+            brViews.append(b)
+        }
+        let brRow = NSStackView(views: brViews + [makeFlexibleSpacer()])
+        brRow.orientation = .horizontal
+        brRow.spacing = 5
+
+        fitCheck = OmniCheckbox(title: "Khớp độ phân giải máy ảo theo cửa sổ desktop", checked: prefs.fitVmDisplay, target: self, action: #selector(onFitToggled))
+
+        let c1Stack = NSStackView(views: [rLbl, resRow, brRow, fitCheck])
+        c1Stack.orientation = .vertical
+        c1Stack.alignment = .leading
+        c1Stack.spacing = 7
+        c1Stack.translatesAutoresizingMaskIntoConstraints = false
+        card1.addSubview(c1Stack)
+
+        let card2 = OmniCardView(cornerRadius: 9, fill: OmniTheme.bgWell, stroke: OmniTheme.borderSubtle)
+        let mLbl = NSTextField(labelWithString: "LAN UDP Multicast 1→N & P2P Relay:")
+        mLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        mLbl.textColor = OmniTheme.textPrimary
+
+        mcastGroupField = NSTextField(string: prefs.multicastGroup)
+        mcastGroupField.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        mcastGroupField.controlSize = .small
+        mcastGroupField.widthAnchor.constraint(equalToConstant: 120).isActive = true
+
+        mcastVidField = NSTextField(string: "\(prefs.multicastVideoPort)")
+        mcastVidField.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        mcastVidField.controlSize = .small
+        mcastVidField.widthAnchor.constraint(equalToConstant: 60).isActive = true
+
+        mcastAudField = NSTextField(string: "\(prefs.multicastAudioPort)")
+        mcastAudField.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        mcastAudField.controlSize = .small
+        mcastAudField.widthAnchor.constraint(equalToConstant: 60).isActive = true
+
+        let mkLbl: (String) -> NSTextField = { t in
+            let l = NSTextField(labelWithString: t)
+            l.font = NSFont.systemFont(ofSize: 10.5)
+            l.textColor = OmniTheme.textSecondary
+            return l
+        }
+        let mRow = NSStackView(views: [mkLbl("Group:"), mcastGroupField, mkLbl("Vid:"), mcastVidField, mkLbl("Aud:"), mcastAudField, makeFlexibleSpacer()])
+        mRow.orientation = .horizontal
+        mRow.alignment = .centerY
+        mRow.spacing = 4
+
+        relayField = NSTextField(string: prefs.relayTarget)
+        relayField.placeholderString = "Relay IP:5571 (để trống = trực tiếp)"
+        relayField.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        relayField.controlSize = .small
+        let rRow = NSStackView(views: [mkLbl("Relay:"), relayField])
+        rRow.orientation = .horizontal
+        rRow.alignment = .centerY
+        rRow.spacing = 6
+
+        let c2Stack = NSStackView(views: [mLbl, mRow, rRow])
+        c2Stack.orientation = .vertical
+        c2Stack.alignment = .width
+        c2Stack.spacing = 6
+        c2Stack.translatesAutoresizingMaskIntoConstraints = false
+        card2.addSubview(c2Stack)
+
+        let applyBtn = OmniButton.text("Áp dụng & Lưu", height: 26, fontSize: 12, accentBlue: true, minWidth: 110, target: self, action: #selector(onApplyClicked))
+        let footerRow = NSStackView(views: [makeFlexibleSpacer(), applyBtn])
+        footerRow.orientation = .horizontal
+
+        let mainStack = NSStackView(views: [hdrTitle, card1, card2, footerRow])
+        mainStack.orientation = .vertical
+        mainStack.alignment = .width
+        mainStack.spacing = 10
+        mainStack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(mainStack)
+
+        NSLayoutConstraint.activate([
+            root.widthAnchor.constraint(equalToConstant: 392),
+            mainStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+            mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+            mainStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            mainStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            c1Stack.topAnchor.constraint(equalTo: card1.topAnchor, constant: 9),
+            c1Stack.bottomAnchor.constraint(equalTo: card1.bottomAnchor, constant: -9),
+            c1Stack.leadingAnchor.constraint(equalTo: card1.leadingAnchor, constant: 10),
+            c1Stack.trailingAnchor.constraint(equalTo: card1.trailingAnchor, constant: -10),
+            c2Stack.topAnchor.constraint(equalTo: card2.topAnchor, constant: 9),
+            c2Stack.bottomAnchor.constraint(equalTo: card2.bottomAnchor, constant: -9),
+            c2Stack.leadingAnchor.constraint(equalTo: card2.leadingAnchor, constant: 10),
+            c2Stack.trailingAnchor.constraint(equalTo: card2.trailingAnchor, constant: -10),
+        ])
+    }
+
+    @objc private func onResPicked(_ sender: NSControl) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < resButtons.count else { return }
+        prefs.maxSize = resButtons[idx].0
+        for (v, b) in resButtons {
+            b.fillOverride = (v == prefs.maxSize) ? OmniTheme.accentBlue : nil
+            b.textColorOverride = (v == prefs.maxSize) ? .white : nil
+        }
+        onApply(prefs)
+    }
+
+    @objc private func onBrPicked(_ sender: NSControl) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < brButtons.count else { return }
+        prefs.bitrateBps = brButtons[idx].0
+        for (v, b) in brButtons {
+            b.fillOverride = (v == prefs.bitrateBps) ? OmniTheme.accentBlue : nil
+            b.textColorOverride = (v == prefs.bitrateBps) ? .white : nil
+        }
+        onApply(prefs)
+    }
+
+    @objc private func onFitToggled() {
+        prefs.fitVmDisplay = fitCheck.isChecked
+        onApply(prefs)
+    }
+
+    @objc private func onApplyClicked() {
+        let grp = mcastGroupField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isValidMulticastIPv4(grp) { prefs.multicastGroup = grp }
+        if let vp = Int(mcastVidField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)), (1024...65535).contains(vp) {
+            prefs.multicastVideoPort = vp
+        }
+        if let ap = Int(mcastAudField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)), (1024...65535).contains(ap) {
+            prefs.multicastAudioPort = ap
+        }
+        prefs.relayTarget = relayField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        onApply(prefs)
+        if let pvc = presentingViewController {
+            pvc.dismiss(self)
+        } else {
+            view.window?.performClose(nil)
+        }
+    }
+}
+
 // MARK: - GraphProtocol AI Agent (GAP) Dark Graphite Panel
 
 private final class GapFlippedClipContentView: NSView {
@@ -587,9 +1135,9 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
 
     private var gatewayField: NSTextField!
     private var statusBadgeLabel: NSTextField!
-    private var startStopBtn: NSButton!
-    private var applyRestartBtn: NSButton!
-    private var autoStartCheck: NSButton!
+    private var startStopBtn: OmniButton!
+    private var applyRestartBtn: OmniButton!
+    private var autoStartCheck: OmniCheckbox!
 
     private var llmPopup: NSPopUpButton!
     private var llmEndpointField: NSTextField!
@@ -599,7 +1147,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     private var llmKeyEnvField: NSTextField!
     private var llmSecretField: NSSecureTextField!
     private var llmAuthGroup: NSStackView!
-    private var testLlmBtn: NSButton!
+    private var testLlmBtn: OmniButton!
     private var llmDetailRow2: NSStackView!
 
     private var s1Popup: NSPopUpButton!
@@ -610,14 +1158,14 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     private var s1KeyEnvField: NSTextField!
     private var s1SecretField: NSSecureTextField!
     private var s1AuthGroup: NSStackView!
-    private var testS1Btn: NSButton!
+    private var testS1Btn: OmniButton!
     private var s1DetailRow2: NSStackView!
     private var s1HintLabel: NSTextField!
 
-    private var profileSegment: NSSegmentedControl!
+    private var profileSegment: OmniSegmentedBar!
     private var profileDescLabel: NSTextField!
     private var promptField: NSTextField!
-    private var sendBtn: NSButton!
+    private var sendBtn: OmniButton!
     private var outputTextView: NSTextView!
 
     private var splitView: GapSplitView!
@@ -625,7 +1173,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     private var topDocView: GapFlippedClipContentView!
     private var consoleContainer: NSView!
     private var consoleCard: NSView!
-    private var expandLogBtn: NSButton!
+    private var expandLogBtn: OmniButton!
     private var isConsoleExpanded = false
     private var userDraggedDivider = false
     private var isAdjustingSplitProgrammatically = false
@@ -649,13 +1197,13 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     private var currentPrefs: MirrorPreferences
     private var currentSecrets: GapSecretStore.Secrets
 
-    private let bgOuter = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 1.0)      // #14171C Dark Graphite
-    private let bgCard = NSColor(srgbRed: 0.11, green: 0.125, blue: 0.15, alpha: 1.0)      // #1C2026
-    private let bgConsole = NSColor(srgbRed: 0.055, green: 0.065, blue: 0.08, alpha: 1.0)  // #0E1014
-    private let borderGraphite = NSColor(srgbRed: 0.19, green: 0.22, blue: 0.27, alpha: 1.0)
-    private let accentCyan = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 1.0)
-    private let accentEmerald = NSColor(srgbRed: 0.20, green: 0.83, blue: 0.60, alpha: 1.0)
-    private let accentAmber = NSColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
+    private let bgOuter = OmniTheme.bgCanvas
+    private let bgCard = OmniTheme.bgCard
+    private let bgConsole = OmniTheme.bgConsole
+    private let borderGraphite = OmniTheme.borderSubtle
+    private let accentCyan = OmniTheme.accentBlue
+    private let accentEmerald = OmniTheme.accentGreen
+    private let accentAmber = OmniTheme.accentOrange
 
     init(prefs: MirrorPreferences, secrets: GapSecretStore.Secrets) {
         self.currentProfile = prefs.resolvedGapSafetyProfile
@@ -728,9 +1276,6 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     private func buildUI(initialPrefs: MirrorPreferences, initialSecrets: GapSecretStore.Secrets) {
         wantsLayer = true
         layer?.backgroundColor = bgOuter.cgColor
-        layer?.cornerRadius = 12
-        layer?.borderWidth = 1
-        layer?.borderColor = borderGraphite.cgColor
         translatesAutoresizingMaskIntoConstraints = false
 
         splitView = GapSplitView()
@@ -787,30 +1332,37 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         statusBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
         statusBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        startStopBtn = NSButton(title: "Khởi chạy", target: self, action: #selector(onStartStopClicked))
-        startStopBtn.bezelStyle = .rounded
-        startStopBtn.controlSize = .small
-        startStopBtn.bezelColor = accentEmerald
-        startStopBtn.toolTip = "Khởi chạy / Dừng GAP AI Agent Sidecar"
-        startStopBtn.setContentHuggingPriority(.required, for: .horizontal)
-        startStopBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(startStopBtn, icon: "power", title: "Khởi chạy", size: 11.5, tint: .white)
+        startStopBtn = OmniButton.iconText(
+            "power",
+            title: "Khởi chạy",
+            iconTint: .white,
+            height: 22,
+            fontSize: 11.5,
+            fillOverride: accentEmerald,
+            textColorOverride: .white,
+            toolTip: "Khởi chạy / Dừng GAP AI Agent Sidecar",
+            target: self,
+            action: #selector(onStartStopClicked)
+        )
 
-        applyRestartBtn = NSButton(title: "Áp dụng", target: self, action: #selector(onRestartSidecarClicked))
-        applyRestartBtn.bezelStyle = .rounded
-        applyRestartBtn.controlSize = .small
+        applyRestartBtn = OmniButton.iconText(
+            "refresh-cw",
+            title: "Áp dụng",
+            iconTint: accentCyan,
+            height: 22,
+            fontSize: 10.5,
+            toolTip: "Áp dụng cấu hình Model & khởi động lại GAP Sidecar",
+            target: self,
+            action: #selector(onRestartSidecarClicked)
+        )
         applyRestartBtn.isHidden = true
-        applyRestartBtn.toolTip = "Áp dụng cấu hình Model & khởi động lại GAP Sidecar"
-        applyRestartBtn.setContentHuggingPriority(.required, for: .horizontal)
-        applyRestartBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(applyRestartBtn, icon: "refresh-cw", title: "Áp dụng", size: 11, tint: accentCyan)
 
-        autoStartCheck = NSButton(checkboxWithTitle: "Tự mở", target: self, action: #selector(onAutoStartToggled))
-        autoStartCheck.controlSize = .small
-        autoStartCheck.font = NSFont.systemFont(ofSize: 10.5)
-        autoStartCheck.state = initialPrefs.gapAutoStart ? .on : .off
-        autoStartCheck.setContentHuggingPriority(.required, for: .horizontal)
-        autoStartCheck.setContentCompressionResistancePriority(.required, for: .horizontal)
+        autoStartCheck = OmniCheckbox(
+            title: "Tự mở",
+            checked: initialPrefs.gapAutoStart,
+            target: self,
+            action: #selector(onAutoStartToggled)
+        )
 
         let topTitleRow = NSStackView(views: [cpuIcon, titleCol, makeFlexibleSpacer(), statusBadgeLabel, autoStartCheck, applyRestartBtn, startStopBtn])
         topTitleRow.orientation = .horizontal
@@ -820,26 +1372,9 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         let urlLbl = makeSmallLabel("Gateway:")
         gatewayField = makeMonoField(initialPrefs.gapGatewayUrl, placeholder: GapGatewayClient.defaultBaseURL, action: #selector(onGatewayEdited))
 
-        let pingBtn = NSButton(title: "Agent Card", target: self, action: #selector(onCheckAgentCard))
-        pingBtn.bezelStyle = .rounded
-        pingBtn.controlSize = .small
-        pingBtn.setContentHuggingPriority(.required, for: .horizontal)
-        pingBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(pingBtn, icon: "refresh-cw", title: "Agent Card", size: 11.5, tint: accentCyan)
-
-        let gqlDevicesBtn = NSButton(title: "GQL Devices", target: self, action: #selector(onQueryDevicesGql))
-        gqlDevicesBtn.bezelStyle = .rounded
-        gqlDevicesBtn.controlSize = .small
-        gqlDevicesBtn.setContentHuggingPriority(.required, for: .horizontal)
-        gqlDevicesBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(gqlDevicesBtn, icon: "terminal", title: "GQL Devices", size: 11.5, tint: accentEmerald)
-
-        let gqlConfigBtn = NSButton(title: "GQL Config", target: self, action: #selector(onQueryConfigGql))
-        gqlConfigBtn.bezelStyle = .rounded
-        gqlConfigBtn.controlSize = .small
-        gqlConfigBtn.setContentHuggingPriority(.required, for: .horizontal)
-        gqlConfigBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(gqlConfigBtn, icon: "sliders", title: "GQL Config", size: 11.5, tint: accentCyan)
+        let pingBtn = OmniButton.text("Agent Card", height: 20, fontSize: 10, minWidth: 72, target: self, action: #selector(onCheckAgentCard))
+        let gqlDevicesBtn = OmniButton.text("GQL Devices", height: 20, fontSize: 10, minWidth: 78, target: self, action: #selector(onQueryDevicesGql))
+        let gqlConfigBtn = OmniButton.text("GQL Config", height: 20, fontSize: 10, minWidth: 72, target: self, action: #selector(onQueryConfigGql))
 
         let urlRow = NSStackView(views: [urlLbl, gatewayField, pingBtn, gqlDevicesBtn, gqlConfigBtn])
         urlRow.orientation = .horizontal
@@ -894,12 +1429,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         llmEndpointGroup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         llmRowSpacer = makeFlexibleSpacer()
 
-        testLlmBtn = NSButton(title: "Test LLM", target: self, action: #selector(onTestLlmClicked))
-        testLlmBtn.bezelStyle = .rounded
-        testLlmBtn.controlSize = .small
-        testLlmBtn.setContentHuggingPriority(.required, for: .horizontal)
-        testLlmBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(testLlmBtn, icon: "activity", title: "Test LLM", size: 11, tint: accentEmerald)
+        testLlmBtn = OmniButton.text("Test LLM", height: 20, fontSize: 10, minWidth: 68, target: self, action: #selector(onTestLlmClicked))
 
         let llmRow1 = NSStackView(views: [
             makeSmallLabel("LLM Planner:", minWidth: 74), llmPopup,
@@ -978,12 +1508,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         s1EndpointGroup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         s1RowSpacer = makeFlexibleSpacer()
 
-        testS1Btn = NSButton(title: "Test S1", target: self, action: #selector(onTestS1Clicked))
-        testS1Btn.bezelStyle = .rounded
-        testS1Btn.controlSize = .small
-        testS1Btn.setContentHuggingPriority(.required, for: .horizontal)
-        testS1Btn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(testS1Btn, icon: "activity", title: "Test S1", size: 11, tint: accentCyan)
+        testS1Btn = OmniButton.text("Test S1", height: 20, fontSize: 10, minWidth: 68, target: self, action: #selector(onTestS1Clicked))
 
         let s1Row1 = NSStackView(views: [
             makeSmallLabel("S1 Decision:", minWidth: 74), s1Popup,
@@ -1065,21 +1590,25 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         ))
         configureTruncatingSingleLine(policyHdr, toolTip: "Cedar Safety Profile")
 
-        profileSegment = NSSegmentedControl(
-            labels: ["Strict", "Standard", "AllowSecure"],
-            trackingMode: .selectOne,
+        let initProfIdx: Int
+        switch currentProfile {
+        case .strict: initProfIdx = 0
+        case .standard: initProfIdx = 1
+        case .allowSecure: initProfIdx = 2
+        }
+        profileSegment = OmniSegmentedBar(
+            segments: [
+                .init(icon: nil, title: "Strict"),
+                .init(icon: nil, title: "Standard"),
+                .init(icon: nil, title: "AllowSecure"),
+            ],
+            selected: initProfIdx,
+            height: 22,
+            fontSize: 10.5,
             target: self,
             action: #selector(onProfileSegmentChanged)
         )
-        profileSegment.controlSize = .small
-        profileSegment.segmentStyle = .rounded
-        profileSegment.setContentHuggingPriority(.required, for: .horizontal)
-        profileSegment.setContentCompressionResistancePriority(.required, for: .horizontal)
-        switch currentProfile {
-        case .strict: profileSegment.selectedSegment = 0
-        case .standard: profileSegment.selectedSegment = 1
-        case .allowSecure: profileSegment.selectedSegment = 2
-        }
+        profileSegment.widthAnchor.constraint(equalToConstant: 214).isActive = true
 
         profileDescLabel = NSTextField(wrappingLabelWithString: currentProfile.summaryText)
         profileDescLabel.font = NSFont.systemFont(ofSize: 11)
@@ -1111,12 +1640,17 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         promptField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         promptField.delegate = self
 
-        sendBtn = NSButton(title: "Gửi A2A", target: self, action: #selector(onSendPromptClicked))
-        sendBtn.bezelStyle = .rounded
-        sendBtn.bezelColor = .controlAccentColor
-        sendBtn.setContentHuggingPriority(.required, for: .horizontal)
-        sendBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(sendBtn, icon: "send", title: "Gửi A2A", size: 12, tint: .white)
+        sendBtn = OmniButton.iconText(
+            "send",
+            title: "Gửi A2A",
+            iconTint: .white,
+            height: 23,
+            fontSize: 10.5,
+            fillOverride: OmniTheme.accentBlue,
+            textColorOverride: .white,
+            target: self,
+            action: #selector(onSendPromptClicked)
+        )
 
         let promptRow = NSStackView(views: [promptField, sendBtn])
         promptRow.orientation = .horizontal
@@ -1155,10 +1689,10 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             textColor: NSColor(srgbRed: 0.85, green: 0.90, blue: 0.95, alpha: 1.0)
         ))
         configureTruncatingSingleLine(consoleHdr, toolTip: "Live JSON, LLM & Cedar Audit Responses")
-        expandLogBtn = makePresetBtn(icon: "maximize-2", title: "Mở rộng", action: #selector(onToggleExpandConsoleClicked))
+        expandLogBtn = OmniButton.text("Mở rộng", height: 19, fontSize: 10, minWidth: 62, target: self, action: #selector(onToggleExpandConsoleClicked))
         expandLogBtn.toolTip = "Mở rộng / thu gọn khung hiển thị log (hoặc kéo thanh chia phía trên)"
-        let copyJsonBtn = makePresetBtn(icon: "clipboard", title: "Copy", action: #selector(onCopyOutputClicked))
-        let clearJsonBtn = makePresetBtn(icon: "trash-2", title: "Clear", action: #selector(onClearOutputClicked))
+        let copyJsonBtn = OmniButton.text("Copy", height: 19, fontSize: 10, minWidth: 42, target: self, action: #selector(onCopyOutputClicked))
+        let clearJsonBtn = OmniButton.text("Clear", height: 19, fontSize: 10, minWidth: 44, target: self, action: #selector(onClearOutputClicked))
         let consoleTop = NSStackView(views: [consoleHdr, makeFlexibleSpacer(), expandLogBtn, copyJsonBtn, clearJsonBtn])
         consoleTop.orientation = .horizontal
         consoleTop.alignment = .centerY
@@ -1298,25 +1832,38 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         case .stopped:
             setGatewayBadge(connected: false, label: "Offline :\(port)")
             startStopBtn.isEnabled = true
-            startStopBtn.bezelColor = accentEmerald
-            SvgIcons.configureButton(startStopBtn, icon: "power", title: "Khởi chạy", size: 11.5, tint: .white)
+            startStopBtn.iconName = "power"
+            startStopBtn.title = "Khởi chạy"
+            startStopBtn.iconTint = .white
+            startStopBtn.fillOverride = accentEmerald
+            startStopBtn.textColorOverride = .white
             applyRestartBtn.isHidden = true
         case .starting:
             setGatewayBadge(connected: false, label: "Starting :\(port)...")
             startStopBtn.isEnabled = false
-            SvgIcons.configureButton(startStopBtn, icon: "refresh-cw", title: "Đang bật...", size: 11.5, tint: .white)
+            startStopBtn.iconName = "refresh-cw"
+            startStopBtn.title = "Đang bật..."
+            startStopBtn.iconTint = .white
+            startStopBtn.fillOverride = OmniTheme.bgBtn
+            startStopBtn.textColorOverride = .white
             applyRestartBtn.isHidden = true
         case .runningManaged:
             setGatewayBadge(connected: true, label: "Online :\(port)")
             startStopBtn.isEnabled = true
-            startStopBtn.bezelColor = nil
-            SvgIcons.configureButton(startStopBtn, icon: "square", title: "Dừng", size: 11.5, tint: accentAmber)
+            startStopBtn.iconName = "square"
+            startStopBtn.title = "Dừng Agent"
+            startStopBtn.iconTint = accentAmber
+            startStopBtn.fillOverride = nil
+            startStopBtn.textColorOverride = nil
             applyRestartBtn.isHidden = false
         case .runningExternal:
             setGatewayBadge(connected: true, label: "External :\(port)")
             startStopBtn.isEnabled = true
-            startStopBtn.bezelColor = nil
-            SvgIcons.configureButton(startStopBtn, icon: "refresh-cw", title: "Kiểm tra lại", size: 11.5, tint: accentCyan)
+            startStopBtn.iconName = "refresh-cw"
+            startStopBtn.title = "Kiểm tra lại"
+            startStopBtn.iconTint = accentCyan
+            startStopBtn.fillOverride = nil
+            startStopBtn.textColorOverride = nil
             applyRestartBtn.isHidden = true
         }
     }
@@ -1438,7 +1985,8 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         userDraggedDivider = false
         let totalH = splitView.bounds.height
         if isConsoleExpanded {
-            SvgIcons.configureButton(expandLogBtn, icon: "minimize-2", title: "Thu gọn", size: 11, tint: accentCyan)
+            expandLogBtn.title = "Thu gọn"
+            expandLogBtn.isSelected = true
             let targetY = max(120, min(175, floor(max(totalH, 320) * 0.25)))
             isAdjustingSplitProgrammatically = true
             splitView.setPosition(targetY, ofDividerAt: 0)
@@ -1448,7 +1996,8 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             window?.layoutIfNeeded()
             isAdjustingSplitProgrammatically = false
         } else {
-            SvgIcons.configureButton(expandLogBtn, icon: "maximize-2", title: "Mở rộng", size: 11, tint: accentCyan)
+            expandLogBtn.title = "Mở rộng"
+            expandLogBtn.isSelected = false
             syncSplitPositionIfNeeded(force: true)
         }
     }
@@ -1470,7 +2019,8 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             userDraggedDivider = true
             if isConsoleExpanded {
                 isConsoleExpanded = false
-                SvgIcons.configureButton(expandLogBtn, icon: "maximize-2", title: "Mở rộng", size: 11, tint: accentCyan)
+                expandLogBtn.title = "Mở rộng"
+                expandLogBtn.isSelected = false
             }
         }
     }
@@ -1644,14 +2194,8 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         ok && (sidecarState == .runningManaged || sidecarState == .runningExternal)
     }
 
-    private func makePresetBtn(icon: String, title: String, action: Selector) -> NSButton {
-        let b = NSButton(title: title, target: self, action: action)
-        b.bezelStyle = .rounded
-        b.controlSize = .small
-        b.setContentHuggingPriority(.required, for: .horizontal)
-        b.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(b, icon: icon, title: title, size: 11, tint: accentCyan)
-        return b
+    private func makePresetBtn(icon: String, title: String, action: Selector) -> OmniButton {
+        OmniButton.text(title, height: 19, fontSize: 10, target: self, action: action)
     }
 
     private func refreshPolicyUI() {
@@ -1846,36 +2390,43 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var statusItem: NSStatusItem?
     private var window: NSWindow!
     private var countLabel: NSTextField!
-    private var modeSegment: NSSegmentedControl!
+    private var modeSegment: OmniSegmentedBar!
     private var modeDescLabel: NSTextField!
     private var listStack: FlippedStackView!
     private var continuityStack: NSStackView!
     private var statusLabel: NSTextField!
-    private var screenOffCheck: NSButton!
-    private var floatCheck: NSButton!
-    private var syncClipCheck: NSButton!
-    private var autoCopyOtpCheck: NSButton!
+    private var screenOffCheck: OmniCheckbox!
+    private var floatCheck: OmniCheckbox!
+    private var syncClipCheck: OmniCheckbox!
+    private var autoCopyOtpCheck: OmniCheckbox!
     private var prefsRow2: NSStackView!
-    private var audioCheck: NSButton!
-    private var smoothCheck: NSButton!
-    private var abrCheck: NSButton!
-    private var multicastCheck: NSButton!
-    private var scrcpyFallbackCheck: NSButton!
+    private var audioCheck: OmniCheckbox!
+    private var smoothCheck: OmniCheckbox!
+    private var abrCheck: OmniCheckbox!
+    private var multicastCheck: OmniCheckbox!
+    private var scrcpyFallbackCheck: OmniCheckbox!
+    private var qualitySettingsBtn: OmniButton!
+    private var qualityPopover: NSPopover?
     private var awdlRow: NSStackView!
     private var awdlStatusLabel: NSTextField!
-    private var awdlButton: NSButton!
-    private var oemGuideBtn: NSButton!
+    private var awdlButton: OmniButton!
+    private var watchMulticastBtn: OmniButton!
+    private var oemGuideBtn: OmniButton!
     private var oemPopover: NSPopover?
-    private var fleetGridBtn: NSButton!
-    private var agentToggleBtn: NSButton!
-    private var addQRBtn: NSButton!
-    private var refreshBtn: NSButton!
+    private var notifBellBtn: OmniButton!
+    private var notifPopover: NSPopover?
+    private var fleetGridBtn: OmniButton!
+    private var fleetGridMode = false
+    private var agentToggleBtn: OmniButton!
+    private var addQRBtn: OmniButton!
+    private var refreshBtn: OmniButton!
     private var contentHost: NSView!
     private var devicesContainer: NSView!
     private var gapAgentPanel: GapAgentPanelView!
     private var devicesPanelConstraints: [NSLayoutConstraint] = []
     private var agentPanelConstraints: [NSLayoutConstraint] = []
     private var isAgentPanelShown = false
+    private var footerDivider: OmniHairlineView!
 
     private var qrController: QRPairingWindowController?
     private var continuity: ContinuityPeer?
@@ -1998,6 +2549,57 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             return false
         }
         return true
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        updateResponsiveHeaderButtons()
+    }
+
+    private func updateResponsiveHeaderButtons() {
+        guard let contentW = window?.contentView?.bounds.width, contentW > 0 else { return }
+        let availW = contentW - 36.0
+        let compact = availW < 640.0
+        watchMulticastBtn?.title = compact ? "" : "Multicast"
+        oemGuideBtn?.title = compact ? "" : "OEM"
+    }
+
+    private func qualitySettingsTitle(for prefs: MirrorPreferences) -> String {
+        let brMbps = max(2, prefs.bitrateBps / 1_000_000)
+        let resTag: String
+        if prefs.fitVmDisplay {
+            resTag = "Fit"
+        } else if prefs.maxSize <= 0 {
+            resTag = "Native"
+        } else {
+            resTag = "\(prefs.maxSize)p"
+        }
+        return "\(resTag) • \(brMbps)M"
+    }
+
+    private func updateNotifBellBadge() {
+        let hasNotif = !recentNotifications.isEmpty
+        notifBellBtn?.iconTint = hasNotif ? OmniTheme.accentBlue : OmniTheme.textPrimary
+        notifBellBtn?.badgeDotColor = hasNotif ? OmniTheme.accentRed : nil
+    }
+
+    private func updateAgentToggleButtonAppearance() {
+        guard let btn = agentToggleBtn else { return }
+        let gapRunning = (gapSidecar.state == .runningManaged || gapSidecar.state == .runningExternal)
+        if isAgentPanelShown {
+            btn.iconName = "smartphone"
+            btn.title = "Thiết bị"
+            btn.iconTint = .white
+            btn.fillOverride = OmniTheme.accentBlue
+            btn.textColorOverride = .white
+            btn.toolTip = "Quay lại danh sách thiết bị"
+        } else {
+            btn.iconName = "cpu"
+            btn.title = "AI Agent"
+            btn.iconTint = gapRunning ? OmniTheme.accentGreen : OmniTheme.textPrimary
+            btn.fillOverride = nil
+            btn.textColorOverride = nil
+            btn.toolTip = "GraphProtocol AI Agent (GAP-QL / A2A / MCP / Cedar)"
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -2206,7 +2808,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     private func buildMainWindow() {
-        let winSize = NSSize(width: 710, height: 660)
+        let winSize = NSSize(width: 710, height: 650)
         window = NSWindow(
             contentRect: NSRect(origin: .zero, size: winSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -2214,17 +2816,22 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             defer: false
         )
         window.title = "Omni-Cute"
+        window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = OmniTheme.bgCanvas
         window.minSize = NSSize(width: 640, height: 540)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
 
-        let root = NSVisualEffectView(frame: NSRect(origin: .zero, size: winSize))
-        root.material = .underWindowBackground
-        root.blendingMode = .behindWindow
-        root.state = .followsWindowActiveState
+        let root = OmniCanvasView(frame: NSRect(origin: .zero, size: winSize))
         window.contentView = root
+
+        let macTitleLabel = NSTextField(labelWithString: "Omni-Cute")
+        macTitleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        macTitleLabel.textColor = OmniTheme.textPrimary
+        macTitleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         // Header
         let emblem = NSImageView()
@@ -2239,86 +2846,112 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 emblem.heightAnchor.constraint(equalToConstant: 28),
             ])
         } else {
-            emblem.image = SvgIcons.image("smartphone", size: 22, tint: .controlAccentColor)
+            emblem.image = SvgIcons.image("smartphone", size: 22, tint: OmniTheme.accentBlue)
         }
 
         let titleLabel = NSTextField(labelWithString: "Omni-Cute")
-        titleLabel.font = NSFont.systemFont(ofSize: 17.5, weight: .bold)
+        titleLabel.font = NSFont.systemFont(ofSize: 15.5, weight: .semibold)
+        titleLabel.textColor = OmniTheme.textPrimary
         configureTruncatingSingleLine(titleLabel, toolTip: "Omni-Cute")
 
         countLabel = NSTextField(labelWithString: "Đang quét thiết bị...")
-        countLabel.font = NSFont.systemFont(ofSize: 12)
-        countLabel.textColor = .secondaryLabelColor
+        countLabel.font = NSFont.systemFont(ofSize: 11)
+        countLabel.textColor = OmniTheme.textSecondary
         configureTruncatingSingleLine(countLabel, toolTip: "Trạng thái thiết bị")
 
         let titleTextStack = NSStackView(views: [titleLabel, countLabel])
         titleTextStack.orientation = .vertical
         titleTextStack.alignment = .leading
-        titleTextStack.spacing = 1
+        titleTextStack.spacing = 0
         titleTextStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleTextStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let headerLeft = NSStackView(views: [emblem, titleTextStack])
         headerLeft.orientation = .horizontal
         headerLeft.alignment = .centerY
-        headerLeft.spacing = 9
+        headerLeft.spacing = 10
         headerLeft.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         headerLeft.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        fleetGridBtn = NSButton(title: "Fleet", target: self, action: #selector(onFleetGridClicked))
-        fleetGridBtn.bezelStyle = .rounded
-        fleetGridBtn.controlSize = .small
-        fleetGridBtn.toolTip = "Mở và xếp lưới nhiều thiết bị Android (Multi-Device Fleet Grid)"
-        fleetGridBtn.setContentHuggingPriority(.required, for: .horizontal)
-        fleetGridBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(fleetGridBtn, icon: "layout-grid", title: "Fleet", size: 12)
+        fleetGridBtn = OmniButton.iconOnly(
+            "layout-grid",
+            iconTint: OmniTheme.textPrimary,
+            size: 26,
+            selected: false,
+            toolTip: "Fleet Grid (chế độ lưới đa thiết bị)",
+            target: self,
+            action: #selector(onFleetGridClicked)
+        )
 
-        agentToggleBtn = NSButton(title: "AI Agent", target: self, action: #selector(onToggleAgentPanelClicked))
-        agentToggleBtn.bezelStyle = .rounded
-        agentToggleBtn.controlSize = .small
-        agentToggleBtn.toolTip = "GraphProtocol AI Agent (GAP) — A2A / GraphQL / Cedar Policy"
-        agentToggleBtn.setContentHuggingPriority(.required, for: .horizontal)
-        agentToggleBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(agentToggleBtn, icon: "cpu", title: "AI Agent", size: 12)
+        agentToggleBtn = OmniButton.iconText(
+            "cpu",
+            title: "AI Agent",
+            iconTint: OmniTheme.textPrimary,
+            height: 24,
+            fontSize: 12,
+            toolTip: "GraphProtocol AI Agent (GAP-QL / A2A / MCP / Cedar)",
+            target: self,
+            action: #selector(onToggleAgentPanelClicked)
+        )
 
-        let watchMulticastBtn = NSButton(title: "Multicast", target: self, action: #selector(onWatchMulticastClicked))
-        watchMulticastBtn.bezelStyle = .rounded
-        watchMulticastBtn.controlSize = .small
-        watchMulticastBtn.toolTip = "Xem & nghe luồng LAN UDP Multicast (239.255.42.1:5600/5601) không cần ADB"
-        watchMulticastBtn.setContentHuggingPriority(.required, for: .horizontal)
-        watchMulticastBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(watchMulticastBtn, icon: "radio", title: "Multicast", size: 12)
+        notifBellBtn = OmniButton.iconOnly(
+            "bell",
+            iconTint: OmniTheme.textPrimary,
+            size: 26,
+            selected: false,
+            toolTip: "Trung tâm thông báo Android",
+            target: self,
+            action: #selector(onNotifHubClicked)
+        )
 
-        oemGuideBtn = NSButton(title: "OEM", target: self, action: #selector(onOEMGuideClicked))
-        oemGuideBtn.bezelStyle = .rounded
-        oemGuideBtn.controlSize = .small
-        oemGuideBtn.toolTip = "Hướng dẫn bật quyền cho Xiaomi / Oppo / Samsung / Android 14–16"
-        oemGuideBtn.setContentHuggingPriority(.required, for: .horizontal)
-        oemGuideBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(oemGuideBtn, icon: "book-open", title: "OEM", size: 12)
+        watchMulticastBtn = OmniButton.iconText(
+            "radio",
+            title: "Multicast",
+            iconTint: OmniTheme.accentGreen,
+            height: 24,
+            fontSize: 12,
+            toolTip: "Xem & nghe luồng LAN UDP Multicast không cần ADB",
+            target: self,
+            action: #selector(onWatchMulticastClicked)
+        )
 
-        addQRBtn = NSButton(title: "Quét QR", target: self, action: #selector(onAddQRClicked))
-        addQRBtn.bezelStyle = .rounded
-        addQRBtn.controlSize = .small
-        addQRBtn.bezelColor = .controlAccentColor
-        addQRBtn.toolTip = "Ghép nối thiết bị Android qua mã QR (⌘N)"
-        addQRBtn.setContentHuggingPriority(.required, for: .horizontal)
-        addQRBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(addQRBtn, icon: "qr-code", title: "Quét QR", size: 12, tint: .white)
+        oemGuideBtn = OmniButton.iconText(
+            "book-open",
+            title: "OEM",
+            iconTint: OmniTheme.textPrimary,
+            height: 24,
+            fontSize: 12,
+            toolTip: "Hướng dẫn nhanh Xiaomi / Oppo / Samsung / Android 14–16",
+            target: self,
+            action: #selector(onOEMGuideClicked)
+        )
 
-        refreshBtn = NSButton()
-        refreshBtn.bezelStyle = .rounded
-        refreshBtn.controlSize = .small
-        SvgIcons.configureButton(refreshBtn, icon: "refresh-cw", title: "", size: 12)
-        refreshBtn.toolTip = "Làm mới thiết bị hoặc kiểm tra GAP Gateway (⌘R)"
-        refreshBtn.target = self
-        refreshBtn.action = #selector(onRefreshClicked)
-        refreshBtn.setContentHuggingPriority(.required, for: .horizontal)
-        refreshBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        addQRBtn = OmniButton.iconText(
+            "qr-code",
+            title: "Quét QR",
+            iconTint: .white,
+            height: 24,
+            fontSize: 12,
+            fillOverride: OmniTheme.accentBlue,
+            textColorOverride: .white,
+            toolTip: "Ghép nối Wireless Debugging bằng mã QR hoặc mã 6 số",
+            target: self,
+            action: #selector(onAddQRClicked)
+        )
 
-        let headerRight = NSStackView(views: [fleetGridBtn, agentToggleBtn, watchMulticastBtn, oemGuideBtn, addQRBtn, refreshBtn])
+        refreshBtn = OmniButton.iconOnly(
+            "refresh-cw",
+            iconTint: OmniTheme.textPrimary,
+            size: 26,
+            toolTip: "Quét lại Wi-Fi & USB (hoặc kiểm tra GAP Gateway)",
+            target: self,
+            action: #selector(onRefreshClicked)
+        )
+
+        let headerRight = NSStackView(views: [fleetGridBtn, agentToggleBtn, notifBellBtn, watchMulticastBtn, oemGuideBtn, addQRBtn, refreshBtn])
         headerRight.orientation = .horizontal
-        headerRight.spacing = 4
+        headerRight.alignment = .centerY
+        headerRight.spacing = 5
         headerRight.setContentHuggingPriority(.required, for: .horizontal)
         headerRight.setContentCompressionResistancePriority(.required, for: .horizontal)
 
@@ -2375,36 +3008,31 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
 
         // 3-Way Mode Selector Card
-        let modeCard = NSView()
-        modeCard.wantsLayer = true
-        modeCard.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.65).cgColor
-        modeCard.layer?.cornerRadius = 11
-        modeCard.layer?.borderWidth = 1
-        modeCard.layer?.borderColor = NSColor.separatorColor.cgColor
-        modeCard.translatesAutoresizingMaskIntoConstraints = false
+        let modeCard = OmniCardView(cornerRadius: 10, fill: OmniTheme.bgCard, stroke: OmniTheme.borderSubtle)
 
-        modeSegment = NSSegmentedControl(
-            labels: ["Có dây (USB)", "Wi-Fi Mượt", "Wi-Fi Đầy đủ"],
-            trackingMode: .selectOne,
+        modeSegment = OmniSegmentedBar(
+            segments: [
+                .init(icon: "usb", title: "Có dây (USB)"),
+                .init(icon: "zap", title: "Wi-Fi Mượt"),
+                .init(icon: "wifi", title: "Wi-Fi Đầy đủ"),
+            ],
+            selected: 1,
+            height: 28,
+            fontSize: 12,
             target: self,
             action: #selector(onModeChanged)
         )
-        modeSegment.segmentStyle = .rounded
-        modeSegment.setImage(SvgIcons.image("usb", size: 12.5), forSegment: 0)
-        modeSegment.setImage(SvgIcons.image("zap", size: 12.5), forSegment: 1)
-        modeSegment.setImage(SvgIcons.image("film", size: 12.5), forSegment: 2)
-        modeSegment.translatesAutoresizingMaskIntoConstraints = false
 
         modeDescLabel = NSTextField(wrappingLabelWithString: "")
-        modeDescLabel.font = NSFont.systemFont(ofSize: 11.5)
-        modeDescLabel.textColor = .secondaryLabelColor
-        modeDescLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        modeDescLabel.font = NSFont.systemFont(ofSize: 11)
+        modeDescLabel.textColor = OmniTheme.textSecondary
+        modeDescLabel.setContentCompressionResistancePriority(.init(40), for: .horizontal)
         modeDescLabel.translatesAutoresizingMaskIntoConstraints = false
 
         modeCard.addSubview(modeSegment)
         modeCard.addSubview(modeDescLabel)
 
-        // Device List ScrollView (clean overlay scrollbars, no dark right track)
+        // Device List ScrollView
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
         scrollView.scrollerStyle = .overlay
@@ -2416,30 +3044,25 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         listStack = FlippedStackView()
         listStack.orientation = .vertical
         listStack.alignment = .width
-        listStack.spacing = 8
-        listStack.edgeInsets = NSEdgeInsets(top: 2, left: 0, bottom: 2, right: 0)
+        listStack.spacing = 6
+        listStack.edgeInsets = NSEdgeInsets(top: 1, left: 0, bottom: 1, right: 0)
         listStack.translatesAutoresizingMaskIntoConstraints = false
         scrollView.documentView = listStack
 
         // OmniDrop & Continuity Peers Card (AirDrop / Universal Clipboard :5567)
         let contCard = OmniDropDropCardView()
-        contCard.wantsLayer = true
-        contCard.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.60).cgColor
-        contCard.layer?.cornerRadius = 11
-        contCard.layer?.borderWidth = 1
-        contCard.layer?.borderColor = NSColor.separatorColor.cgColor
-        contCard.translatesAutoresizingMaskIntoConstraints = false
         contCard.onFilesDropped = { [weak self] urls in
             self?.sendFilesViaOmniDrop(urls)
         }
 
-        let contTitle = NSTextField(labelWithString: "OmniDrop & Continuity (AirDrop / Clipboard)")
-        contTitle.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-        configureTruncatingSingleLine(contTitle, toolTip: "OmniDrop & Continuity (AirDrop / Clipboard)")
-        let contSubFull = "Nhận tại: ~/Downloads/OmniDrop — Kéo-thả tệp vào đây để gửi nhanh"
+        let contTitle = NSTextField(labelWithString: "OmniDrop & Continuity")
+        contTitle.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        contTitle.textColor = OmniTheme.textPrimary
+        configureTruncatingSingleLine(contTitle, toolTip: "OmniDrop & Continuity")
+        let contSubFull = "Nhận tại: ~/Downloads/OmniDrop — Kéo-thả tệp để gửi nhanh"
         let contSub = NSTextField(labelWithString: contSubFull)
         contSub.font = NSFont.systemFont(ofSize: 10.5)
-        contSub.textColor = .secondaryLabelColor
+        contSub.textColor = OmniTheme.textSecondary
         configureTruncatingSingleLine(contSub, toolTip: contSubFull)
         let contTitleStack = NSStackView(views: [contTitle, contSub])
         contTitleStack.orientation = .vertical
@@ -2448,24 +3071,38 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         contTitleStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         contTitleStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let addPeerIPBtn = NSButton(title: "+ Nhập IP", target: self, action: #selector(onAddPeerIPClicked))
-        addPeerIPBtn.bezelStyle = .rounded
-        addPeerIPBtn.controlSize = .small
-        addPeerIPBtn.setContentHuggingPriority(.required, for: .horizontal)
-        addPeerIPBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let scanPeerBtn = NSButton(title: "Dò peer", target: self, action: #selector(onAnnouncePeersClicked))
-        scanPeerBtn.bezelStyle = .rounded
-        scanPeerBtn.controlSize = .small
-        scanPeerBtn.setContentHuggingPriority(.required, for: .horizontal)
-        scanPeerBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(scanPeerBtn, icon: "refresh-cw", title: "Dò peer", size: 11.5)
-        let openDropBtn = NSButton(title: "OmniDrop", target: self, action: #selector(onOpenOmniDropClicked))
-        openDropBtn.bezelStyle = .rounded
-        openDropBtn.controlSize = .small
-        openDropBtn.setContentHuggingPriority(.required, for: .horizontal)
-        openDropBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        SvgIcons.configureButton(openDropBtn, icon: "folder-open", title: "OmniDrop", size: 11.5)
-        let contHdrBtns = NSStackView(views: [addPeerIPBtn, scanPeerBtn, openDropBtn])
+        let addPeerIPBtn = OmniButton.iconSmall(
+            "plus",
+            title: "Nhập IP",
+            iconTint: OmniTheme.textPrimary,
+            toolTip: "Thêm IP thiết bị ADB Wi-Fi / Continuity thủ công",
+            target: self,
+            action: #selector(onAddPeerIPClicked)
+        )
+        let scanPeerBtn = OmniButton.iconSmall(
+            "refresh-cw",
+            title: "Dò peer",
+            iconTint: OmniTheme.textPrimary,
+            target: self,
+            action: #selector(onAnnouncePeersClicked)
+        )
+        let sendImgAllBtn = OmniButton.iconSmall(
+            "image",
+            title: "Ảnh Clip",
+            iconTint: OmniTheme.textPrimary,
+            toolTip: "Phát ảnh đang có trong Clipboard",
+            target: self,
+            action: #selector(onSendClipImageAllClicked)
+        )
+        let openDropBtn = OmniButton.iconSmall(
+            "folder-open",
+            title: "OmniDrop",
+            iconTint: OmniTheme.accentBlue,
+            toolTip: "Mở thư mục Downloads/OmniDrop",
+            target: self,
+            action: #selector(onOpenOmniDropClicked)
+        )
+        let contHdrBtns = NSStackView(views: [addPeerIPBtn, scanPeerBtn, sendImgAllBtn, openDropBtn])
         contHdrBtns.orientation = .horizontal
         contHdrBtns.spacing = 4
         contHdrBtns.setContentHuggingPriority(.required, for: .horizontal)
@@ -2497,42 +3134,58 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         contCard.addSubview(contScrollView)
 
         // Bottom Context-Sensitive Stack
-        let divider = NSBox()
-        divider.boxType = .separator
-        divider.translatesAutoresizingMaskIntoConstraints = false
+        let divider = OmniHairlineView()
 
-        screenOffCheck = NSButton(checkboxWithTitle: "Tắt màn hình máy", target: self, action: #selector(onPrefChanged))
-        floatCheck = NSButton(checkboxWithTitle: "Luôn nổi", target: self, action: #selector(onPrefChanged))
-        syncClipCheck = NSButton(checkboxWithTitle: "Đồng bộ Clipboard", target: self, action: #selector(onPrefChanged))
-        autoCopyOtpCheck = NSButton(checkboxWithTitle: "Tự chép OTP", target: self, action: #selector(onPrefChanged))
-        audioCheck = NSButton(checkboxWithTitle: "Âm thanh", target: self, action: #selector(onPrefChanged))
-        smoothCheck = NSButton(checkboxWithTitle: "Chống rung 30ms", target: self, action: #selector(onPrefChanged))
-        abrCheck = NSButton(checkboxWithTitle: "ABR/FEC", target: self, action: #selector(onPrefChanged))
-        SvgIcons.setCheckbox(abrCheck, icon: "rocket", title: "ABR/FEC", size: 12, font: abrCheck.font)
-        multicastCheck = NSButton(checkboxWithTitle: "Multicast 1→N", target: self, action: #selector(onPrefChanged))
-        SvgIcons.setCheckbox(multicastCheck, icon: "radio", title: "Multicast 1→N", size: 12, font: multicastCheck.font)
-        scrcpyFallbackCheck = NSButton(checkboxWithTitle: "Dùng scrcpy Pro (dự phòng)", target: self, action: #selector(onPrefChanged))
+        screenOffCheck = OmniCheckbox(title: "Tắt màn hình máy", target: self, action: #selector(onPrefChanged))
+        floatCheck = OmniCheckbox(title: "Luôn nổi", target: self, action: #selector(onPrefChanged))
+        syncClipCheck = OmniCheckbox(title: "Clipboard", target: self, action: #selector(onPrefChanged))
+        autoCopyOtpCheck = OmniCheckbox(title: "Tự chép OTP", target: self, action: #selector(onPrefChanged))
 
-        let prefsRow1 = NSStackView(views: [screenOffCheck, floatCheck, syncClipCheck, autoCopyOtpCheck])
+        audioCheck = OmniCheckbox(title: "Âm thanh", target: self, action: #selector(onPrefChanged))
+        smoothCheck = OmniCheckbox(title: "Chống rung 30ms", target: self, action: #selector(onPrefChanged))
+        abrCheck = OmniCheckbox(title: "ABR/FEC", target: self, action: #selector(onPrefChanged))
+        multicastCheck = OmniCheckbox(title: "Multicast 1→N", target: self, action: #selector(onPrefChanged))
+        scrcpyFallbackCheck = OmniCheckbox(title: "scrcpy Pro", target: self, action: #selector(onPrefChanged))
+
+        qualitySettingsBtn = OmniButton.iconSmall(
+            "sliders",
+            title: qualitySettingsTitle(for: initPrefs),
+            iconTint: OmniTheme.textPrimary,
+            toolTip: "Độ phân giải, Bitrate, Multicast & GPU",
+            target: self,
+            action: #selector(onQualitySettingsClicked)
+        )
+
+        let prefsRow1 = NSStackView(views: [screenOffCheck, floatCheck, syncClipCheck, autoCopyOtpCheck, makeFlexibleSpacer()])
         prefsRow1.orientation = .horizontal
         prefsRow1.alignment = .centerY
         prefsRow1.spacing = 12
 
-        prefsRow2 = NSStackView(views: [audioCheck, smoothCheck, abrCheck, multicastCheck, scrcpyFallbackCheck])
+        prefsRow2 = NSStackView(views: [audioCheck, smoothCheck, abrCheck, multicastCheck, scrcpyFallbackCheck, makeFlexibleSpacer(), qualitySettingsBtn])
         prefsRow2.orientation = .horizontal
         prefsRow2.alignment = .centerY
         prefsRow2.spacing = 12
 
-        awdlStatusLabel = NSTextField(labelWithString: "Wi-Fi Mac đang chia sẻ kênh AirDrop")
+        awdlStatusLabel = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "alert-triangle",
+            text: "AWDL: Đang bật (AirDrop/Handoff — có thể gây khựng Wi-Fi)",
+            size: 12.5,
+            font: NSFont.systemFont(ofSize: 11),
+            tint: OmniTheme.accentOrange,
+            textColor: OmniTheme.accentOrange
+        ))
         awdlStatusLabel.font = NSFont.systemFont(ofSize: 11)
-        awdlStatusLabel.textColor = .secondaryLabelColor
-        configureTruncatingSingleLine(awdlStatusLabel, toolTip: awdlStatusLabel.stringValue)
+        configureTruncatingSingleLine(awdlStatusLabel, toolTip: "AWDL: Đang bật (AirDrop/Handoff — có thể gây khựng Wi-Fi)")
 
-        awdlButton = NSButton(title: "Tối ưu Wi-Fi", target: self, action: #selector(onToggleAWDLClicked))
-        awdlButton.bezelStyle = .rounded
-        awdlButton.controlSize = .small
-        awdlButton.setContentHuggingPriority(.required, for: .horizontal)
-        awdlButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        awdlButton = OmniButton.text(
+            "Tối ưu Wi-Fi",
+            height: 21,
+            fontSize: 11,
+            accentBlue: false,
+            minWidth: 96,
+            target: self,
+            action: #selector(onToggleAWDLClicked)
+        )
 
         awdlRow = NSStackView(views: [awdlStatusLabel, makeFlexibleSpacer(), awdlButton])
         awdlRow.orientation = .horizontal
@@ -2542,19 +3195,19 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         let bottomStack = NSStackView(views: [prefsRow1, prefsRow2, awdlRow])
         bottomStack.orientation = .vertical
         bottomStack.alignment = .width
-        bottomStack.spacing = 8
+        bottomStack.spacing = 6
         bottomStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let footerDivider = NSBox()
-        footerDivider.boxType = .separator
-        footerDivider.translatesAutoresizingMaskIntoConstraints = false
+        footerDivider = OmniHairlineView()
+        footerDivider.isHidden = true
 
-        statusLabel = NSTextField(labelWithString: "Sẵn sàng. Bấm vào thiết bị để điều khiển.")
-        statusLabel.font = NSFont.systemFont(ofSize: 11.5)
-        statusLabel.textColor = .secondaryLabelColor
+        statusLabel = NSTextField(labelWithString: "Sẵn sàng • Aeron v5.0")
+        statusLabel.font = NSFont.systemFont(ofSize: 11)
+        statusLabel.textColor = OmniTheme.textTertiary
         configureTruncatingSingleLine(statusLabel, toolTip: statusLabel.stringValue)
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        root.addSubview(macTitleLabel)
         root.addSubview(headerRow)
         root.addSubview(contentHost)
         root.addSubview(footerDivider)
@@ -2585,41 +3238,45 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         contHeightPreferred.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
-            headerRow.topAnchor.constraint(equalTo: root.topAnchor, constant: 32),
-            headerRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            headerRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            macTitleLabel.topAnchor.constraint(equalTo: root.topAnchor, constant: 6),
+            macTitleLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 76),
 
-            contentHost.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 12),
-            contentHost.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            contentHost.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            contentHost.bottomAnchor.constraint(equalTo: footerDivider.topAnchor, constant: -8),
+            headerRow.topAnchor.constraint(equalTo: root.topAnchor, constant: 34),
+            headerRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
+            headerRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18),
+            headerRow.heightAnchor.constraint(equalToConstant: 36),
 
-            footerDivider.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            footerDivider.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            footerDivider.bottomAnchor.constraint(equalTo: statusLabel.topAnchor, constant: -6),
+            contentHost.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 8),
+            contentHost.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
+            contentHost.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18),
+            contentHost.bottomAnchor.constraint(equalTo: footerDivider.topAnchor, constant: -6),
 
-            statusLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            statusLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            statusLabel.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+            footerDivider.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
+            footerDivider.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18),
+            footerDivider.bottomAnchor.constraint(equalTo: statusLabel.topAnchor, constant: -5),
+
+            statusLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
+            statusLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18),
+            statusLabel.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10),
             statusLabel.heightAnchor.constraint(lessThanOrEqualToConstant: 18),
 
             modeCard.topAnchor.constraint(equalTo: devicesContainer.topAnchor),
             modeCard.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
             modeCard.trailingAnchor.constraint(equalTo: devicesContainer.trailingAnchor),
 
-            modeSegment.topAnchor.constraint(equalTo: modeCard.topAnchor, constant: 10),
+            modeSegment.topAnchor.constraint(equalTo: modeCard.topAnchor, constant: 9),
             modeSegment.leadingAnchor.constraint(equalTo: modeCard.leadingAnchor, constant: 12),
             modeSegment.trailingAnchor.constraint(equalTo: modeCard.trailingAnchor, constant: -12),
 
-            modeDescLabel.topAnchor.constraint(equalTo: modeSegment.bottomAnchor, constant: 6),
-            modeDescLabel.leadingAnchor.constraint(equalTo: modeCard.leadingAnchor, constant: 14),
-            modeDescLabel.trailingAnchor.constraint(equalTo: modeCard.trailingAnchor, constant: -14),
-            modeDescLabel.bottomAnchor.constraint(equalTo: modeCard.bottomAnchor, constant: -10),
+            modeDescLabel.topAnchor.constraint(equalTo: modeSegment.bottomAnchor, constant: 5),
+            modeDescLabel.leadingAnchor.constraint(equalTo: modeCard.leadingAnchor, constant: 12),
+            modeDescLabel.trailingAnchor.constraint(equalTo: modeCard.trailingAnchor, constant: -12),
+            modeDescLabel.bottomAnchor.constraint(equalTo: modeCard.bottomAnchor, constant: -9),
 
-            scrollView.topAnchor.constraint(equalTo: modeCard.bottomAnchor, constant: 12),
+            scrollView.topAnchor.constraint(equalTo: modeCard.bottomAnchor, constant: 8),
             scrollView.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: devicesContainer.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: contCard.topAnchor, constant: -10),
+            scrollView.bottomAnchor.constraint(equalTo: contCard.topAnchor, constant: -8),
             scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
 
             listStack.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
@@ -2629,18 +3286,18 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
             contCard.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
             contCard.trailingAnchor.constraint(equalTo: devicesContainer.trailingAnchor),
-            contCard.bottomAnchor.constraint(equalTo: divider.topAnchor, constant: -10),
+            contCard.bottomAnchor.constraint(equalTo: divider.topAnchor, constant: -6),
 
             contHeader.topAnchor.constraint(equalTo: contCard.topAnchor, constant: 9),
             contHeader.leadingAnchor.constraint(equalTo: contCard.leadingAnchor, constant: 12),
             contHeader.trailingAnchor.constraint(equalTo: contCard.trailingAnchor, constant: -12),
 
-            contScrollView.topAnchor.constraint(equalTo: contHeader.bottomAnchor, constant: 6),
+            contScrollView.topAnchor.constraint(equalTo: contHeader.bottomAnchor, constant: 5),
             contScrollView.leadingAnchor.constraint(equalTo: contCard.leadingAnchor, constant: 12),
             contScrollView.trailingAnchor.constraint(equalTo: contCard.trailingAnchor, constant: -12),
             contScrollView.bottomAnchor.constraint(equalTo: contCard.bottomAnchor, constant: -9),
             contScrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 22),
-            contScrollView.heightAnchor.constraint(lessThanOrEqualToConstant: 110),
+            contScrollView.heightAnchor.constraint(lessThanOrEqualToConstant: 84),
             contHeightPreferred,
 
             continuityStack.leadingAnchor.constraint(equalTo: contScrollView.contentView.leadingAnchor),
@@ -2650,7 +3307,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
             divider.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
             divider.trailingAnchor.constraint(equalTo: devicesContainer.trailingAnchor),
-            divider.bottomAnchor.constraint(equalTo: bottomStack.topAnchor, constant: -10),
+            divider.bottomAnchor.constraint(equalTo: bottomStack.topAnchor, constant: -6),
 
             bottomStack.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
             bottomStack.trailingAnchor.constraint(equalTo: devicesContainer.trailingAnchor),
@@ -2659,6 +3316,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         renderContinuityPeers([])
         loadPreferencesToUI()
+        updateResponsiveHeaderButtons()
+        updateNotifBellBadge()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -2679,6 +3338,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         smoothCheck.state = prefs.smoothMode ? .on : .off
         abrCheck.state = prefs.adaptiveBitrate ? .on : .off
         multicastCheck.state = prefs.multicastEnabled ? .on : .off
+        qualitySettingsBtn?.title = qualitySettingsTitle(for: prefs)
         applyModeUI(mode, prefs: prefs)
     }
 
@@ -2696,7 +3356,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             scrcpyFallbackCheck.state = curPrefs.usbUseScrcpyFallback ? .on : .off
             awdlRow.isHidden = true
         case .udp:
-            modeDescLabel.stringValue = "Không dây Omni-Cute v7.0 (HEVC + Cauchy RS-FEC + VRR + Thermal ABR + Gamepad + Multicast 1→N) — kéo thả 2 chiều."
+            modeDescLabel.stringValue = "Không dây Omni-Cute v7.0 (HEVC + Cauchy RS-FEC + VRR + Thermal ABR + Gamepad + Multicast 1→N) — tự ẩn thanh trên, kéo thả 2 chiều."
             prefsRow2.isHidden = false
             audioCheck.isHidden = false
             smoothCheck.isHidden = false
@@ -2950,6 +3610,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                     self.recentNotifications.removeLast(self.recentNotifications.count - 12)
                 }
                 self.rebuildStatusMenu(devices: self.lastRenderedDevices)
+                self.updateNotifBellBadge()
 
                 let autoOtp = self.store.load().preferences.autoCopyOtp
                 self.overlayManager.showMirroredNotification(
@@ -2981,6 +3642,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 self.recentNotifications.removeAll { $0.notifKey == notifKey }
                 self.overlayManager.dismissNotification(notifKey: notifKey)
                 self.rebuildStatusMenu(devices: self.lastRenderedDevices)
+                self.updateNotifBellBadge()
             }
         }
         cp.onSecureUiReceived = { [weak self] _, fromIP, snapshot in
@@ -3033,6 +3695,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private func dismissNotificationTwoWay(_ notif: MirroredNotification) {
         recentNotifications.removeAll { $0.notifKey == notif.notifKey }
         rebuildStatusMenu(devices: lastRenderedDevices)
+        updateNotifBellBadge()
         guard !notif.notifKey.isEmpty else { return }
 
         if let cp = continuity, !notif.fromIP.isEmpty {
@@ -3260,44 +3923,63 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             sub.removeFromSuperview()
         }
         if peers.isEmpty {
-            let emptyFull = "Chưa thấy máy khác. Mở Omni-Cute / Omni Agent trên Android / Linux / Windows cùng Wi-Fi."
+            let emptyFull = "Chưa phát hiện peer. Mở Omni-Cute / OmniAgent trên thiết bị cùng Wi-Fi."
             let empty = NSTextField(labelWithString: emptyFull)
             empty.font = NSFont.systemFont(ofSize: 11)
-            empty.textColor = .secondaryLabelColor
+            empty.textColor = OmniTheme.textSecondary
             configureTruncatingSingleLine(empty, toolTip: emptyFull)
             continuityStack.addArrangedSubview(empty)
             return
         }
         for (idx, p) in peers.enumerated() {
-            let roleTag = p.role.isEmpty ? p.os.uppercased() : "\(p.os.uppercased())/\(p.role.uppercased())"
-            let peerText = "\(p.name) [\(roleTag) • \(p.ip)]"
-            let lblFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+            let roleBadge: String
+            if p.role.lowercased() == "agent" {
+                roleBadge = p.adbPort > 0 ? " • Agent :\(p.adbPort)" : " • Agent"
+            } else if !p.role.isEmpty {
+                roleBadge = " • \(p.role)"
+            } else {
+                roleBadge = ""
+            }
+            let peerText = "\(p.name) (\(p.os.uppercased()) • \(p.ip)\(roleBadge))"
+            let lblFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
             let lbl = NSTextField(labelWithAttributedString: SvgIcons.attributedDot(
-                color: .systemGreen,
+                color: OmniTheme.accentGreen,
                 text: peerText,
-                dotSize: 7.5,
+                dotSize: 7.2,
                 font: lblFont,
-                textColor: .systemGreen
+                textColor: OmniTheme.textPrimary
             ))
             configureTruncatingSingleLine(lbl, toolTip: peerText)
 
-            let fileBtn = NSButton(title: "Gửi tệp", target: self, action: #selector(onSendPeerFileClicked(_:)))
-            fileBtn.bezelStyle = .rounded
-            fileBtn.controlSize = .small
-            fileBtn.setContentHuggingPriority(.required, for: .horizontal)
-            fileBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-            SvgIcons.configureButton(fileBtn, icon: "folder", title: "Gửi tệp", size: 11.5)
-            fileBtn.tag = idx
-
-            let clipBtn = NSButton(title: "Clip", target: self, action: #selector(onSendPeerClipClicked(_:)))
-            clipBtn.bezelStyle = .rounded
-            clipBtn.controlSize = .small
-            clipBtn.setContentHuggingPriority(.required, for: .horizontal)
-            clipBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-            SvgIcons.configureButton(clipBtn, icon: "clipboard", title: "Clip", size: 11.5)
+            let clipBtn = OmniButton.iconSmall(
+                "clipboard",
+                title: "Clip",
+                iconTint: OmniTheme.textPrimary,
+                target: self,
+                action: #selector(onSendPeerClipClicked(_:))
+            )
             clipBtn.tag = idx
 
-            let btns = NSStackView(views: [fileBtn, clipBtn])
+            let imgBtn = OmniButton.iconSmall(
+                "image",
+                title: "Ảnh",
+                iconTint: OmniTheme.textPrimary,
+                toolTip: "Gửi ảnh Clipboard qua PXDR v2",
+                target: self,
+                action: #selector(onSendPeerImageClicked(_:))
+            )
+            imgBtn.tag = idx
+
+            let fileBtn = OmniButton.iconSmall(
+                "folder",
+                title: "Tệp",
+                iconTint: OmniTheme.textPrimary,
+                target: self,
+                action: #selector(onSendPeerFileClicked(_:))
+            )
+            fileBtn.tag = idx
+
+            let btns = NSStackView(views: [clipBtn, imgBtn, fileBtn])
             btns.orientation = .horizontal
             btns.spacing = 4
             btns.setContentHuggingPriority(.required, for: .horizontal)
@@ -3322,6 +4004,120 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         NSWorkspace.shared.open(dir)
     }
 
+    @objc private func onNotifHubClicked() {
+        if let pop = notifPopover, pop.isShown {
+            pop.performClose(nil)
+            return
+        }
+        guard let anchor = notifBellBtn ?? window?.contentView else { return }
+        let vc = NotificationHubPopoverController(
+            notifications: recentNotifications,
+            onCopyOtp: { [weak self] otp in
+                guard let self else { return }
+                self.lastSyncedClipboard = otp
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(otp, forType: .string)
+                self.lastPasteChangeCount = NSPasteboard.general.changeCount
+                self.setFooterStatus("Đã chép mã OTP: \(otp)", isError: false)
+            },
+            onReply: { [weak self] n, reply in
+                self?.sendQuickReply(for: n, replyText: reply)
+            },
+            onOpenApp: { [weak self] n in
+                self?.notifPopover?.performClose(nil)
+                self?.openNotificationInMirror(n)
+            },
+            onDismissOne: { [weak self] n in
+                self?.dismissNotificationTwoWay(n)
+            },
+            onClearAll: { [weak self] in
+                guard let self else { return }
+                for n in self.recentNotifications {
+                    self.dismissNotificationTwoWay(n)
+                }
+                self.recentNotifications.removeAll()
+                self.rebuildStatusMenu(devices: self.lastRenderedDevices)
+                self.updateNotifBellBadge()
+            }
+        )
+        let pop = NSPopover()
+        pop.appearance = NSAppearance(named: .darkAqua)
+        pop.contentViewController = vc
+        pop.behavior = .transient
+        pop.animates = true
+        pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+        notifPopover = pop
+    }
+
+    @objc private func onQualitySettingsClicked() {
+        if let pop = qualityPopover, pop.isShown {
+            pop.performClose(nil)
+            return
+        }
+        guard let anchor = qualitySettingsBtn ?? window?.contentView else { return }
+        let prefs = store.load().preferences
+        let vc = DashboardQualityPopoverController(prefs: prefs) { [weak self] updated in
+            guard let self else { return }
+            let saved = self.store.updatePreferences { p in
+                p.maxSize = updated.maxSize
+                p.bitrateBps = updated.bitrateBps
+                p.fitVmDisplay = updated.fitVmDisplay
+                p.multicastGroup = updated.multicastGroup
+                p.multicastVideoPort = updated.multicastVideoPort
+                p.multicastAudioPort = updated.multicastAudioPort
+                p.relayTarget = updated.relayTarget
+            }
+            self.qualitySettingsBtn?.title = self.qualitySettingsTitle(for: saved)
+            self.setFooterStatus("Đã lưu chất lượng \(self.qualitySettingsTitle(for: saved)).", isError: false)
+        }
+        let pop = NSPopover()
+        pop.appearance = NSAppearance(named: .darkAqua)
+        pop.contentViewController = vc
+        pop.behavior = .transient
+        pop.animates = true
+        pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        qualityPopover = pop
+    }
+
+    @objc private func onSendClipImageAllClicked() {
+        guard let cp = continuity else {
+            setFooterStatus("Continuity chưa sẵn sàng.", isError: true)
+            return
+        }
+        guard let img = PasteboardImageHelper.extractPNG(from: NSPasteboard.general) else {
+            setFooterStatus("Clipboard hiện tại không có ảnh PNG/TIFF.", isError: true)
+            return
+        }
+        setFooterStatus("Đang phát ảnh Clipboard (\(img.width)×\(img.height))...", isError: false)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            cp.broadcastImageClipboard(img.data, width: img.width, height: img.height)
+            DispatchQueue.main.async {
+                self?.setFooterStatus("Đã phát ảnh Clipboard (\(img.width)×\(img.height)) qua PXDR v2.", isError: false)
+            }
+        }
+    }
+
+    @objc private func onSendPeerImageClicked(_ sender: NSControl) {
+        guard sender.tag >= 0, sender.tag < continuityPeers.count, let cp = continuity else { return }
+        let peer = continuityPeers[sender.tag]
+        guard let img = PasteboardImageHelper.extractPNG(from: NSPasteboard.general) else {
+            setFooterStatus("Clipboard hiện tại không có ảnh PNG/TIFF.", isError: true)
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                try cp.sendImageClipboard(to: peer, pngData: img.data, width: img.width, height: img.height)
+                DispatchQueue.main.async {
+                    self?.setFooterStatus("Đã gửi ảnh Clipboard tới \(peer.name).", isError: false)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.setFooterStatus("Lỗi gửi ảnh Clipboard: \(error.localizedDescription)", isError: true)
+                }
+            }
+        }
+    }
+
     @objc private func onOEMGuideClicked() {
         if let pop = oemPopover, pop.isShown {
             pop.performClose(nil)
@@ -3331,6 +4127,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         guard let anchor = anchorView else { return }
         let vc = OEMGuidePopoverController()
         let pop = NSPopover()
+        pop.appearance = NSAppearance(named: .darkAqua)
         pop.contentViewController = vc
         pop.behavior = .transient
         pop.animates = true
@@ -3479,7 +4276,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
     }
 
-    @objc private func onSendPeerFileClicked(_ sender: NSButton) {
+    @objc private func onSendPeerFileClicked(_ sender: NSControl) {
         guard sender.tag >= 0, sender.tag < continuityPeers.count, let cp = continuity else { return }
         let peer = continuityPeers[sender.tag]
         let panel = NSOpenPanel()
@@ -3512,7 +4309,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
     }
 
-    @objc private func onSendPeerClipClicked(_ sender: NSButton) {
+    @objc private func onSendPeerClipClicked(_ sender: NSControl) {
         guard sender.tag >= 0, sender.tag < continuityPeers.count, let cp = continuity else { return }
         let peer = continuityPeers[sender.tag]
         let pb = NSPasteboard.general
@@ -3633,6 +4430,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     private func setAgentPanelVisible(_ visible: Bool, probeGateway: Bool) {
         isAgentPanelShown = visible
+        footerDivider?.isHidden = !visible
         if visible {
             NSLayoutConstraint.deactivate(devicesPanelConstraints)
             devicesContainer?.removeFromSuperview()
@@ -3651,17 +4449,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             NSLayoutConstraint.activate(devicesPanelConstraints)
             devicesContainer?.isHidden = false
         }
-        if let btn = agentToggleBtn {
-            if visible {
-                btn.bezelColor = nil
-                SvgIcons.configureButton(btn, icon: "smartphone", title: "Thiết bị", size: 12, tint: .controlAccentColor)
-                btn.toolTip = "Quay lại danh sách thiết bị"
-            } else {
-                btn.bezelColor = nil
-                SvgIcons.configureButton(btn, icon: "cpu", title: "AI Agent", size: 12)
-                btn.toolTip = "GraphProtocol AI Agent (GAP) — A2A / GraphQL / Cedar Policy"
-            }
-        }
+        updateAgentToggleButtonAppearance()
         if visible && probeGateway {
             gapAgentPanel?.probeGateway()
         }
@@ -3683,6 +4471,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 switch result {
                 case .success(let st):
                     self.gapAgentPanel?.updateSidecarState(st)
+                    self.updateAgentToggleButtonAppearance()
                     self.gapAgentPanel?.probeGateway()
                     let msg = (st == .runningExternal)
                         ? "GAP Gateway đang chạy sẵn ngoài app trên \(p.gapGatewayUrl)"
@@ -3703,6 +4492,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private func stopGapSidecarFromDashboard() {
         gapSidecar.stop()
         gapAgentPanel?.updateSidecarState(.stopped)
+        updateAgentToggleButtonAppearance()
         gapAgentPanel?.appendExternalLog(title: "GAP Sidecar Stopped", body: "{\"status\":\"stopped\"}")
         setFooterStatus("Đã dừng GAP AI Agent.", isError: false)
     }
@@ -3723,6 +4513,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 switch result {
                 case .success(let st):
                     self.gapAgentPanel?.updateSidecarState(st)
+                    self.updateAgentToggleButtonAppearance()
                     self.gapAgentPanel?.probeGateway()
                     self.setFooterStatus("Đã áp dụng Model mới cho GAP AI Agent.", isError: false)
                 case .failure(let err):
@@ -3806,6 +4597,19 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     @objc private func onFleetGridClicked() {
+        if isAgentPanelShown {
+            setAgentPanelVisible(false, probeGateway: false)
+        }
+        fleetGridMode.toggle()
+        fleetGridBtn?.isSelected = fleetGridMode
+        fleetGridBtn?.iconTint = fleetGridMode ? OmniTheme.accentBlue : OmniTheme.textPrimary
+        fleetGridBtn?.toolTip = fleetGridMode
+            ? "Fleet Grid (đang bật — bấm để về danh sách)"
+            : "Fleet Grid (chế độ lưới đa thiết bị)"
+        renderDeviceList(lastRenderedDevices, force: true)
+    }
+
+    @objc private func onCascadeFleetGridLegacy() {
         if isAgentPanelShown {
             setAgentPanelVisible(false, probeGateway: false)
         }
@@ -4080,23 +4884,36 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private func updateAWDLUI(_ active: Bool) {
         guard awdlStatusLabel != nil, awdlButton != nil else { return }
         if active {
-            let msg = "Wi-Fi Mac đang chia sẻ kênh AirDrop (có thể gây khựng nhẹ)"
-            awdlStatusLabel.stringValue = msg
+            let msg = "AWDL: Đang bật (AirDrop/Handoff — có thể gây khựng Wi-Fi)"
+            awdlStatusLabel.attributedStringValue = SvgIcons.attributed(
+                icon: "alert-triangle",
+                text: msg,
+                size: 12.5,
+                font: NSFont.systemFont(ofSize: 11),
+                tint: OmniTheme.accentOrange,
+                textColor: OmniTheme.accentOrange
+            )
             awdlStatusLabel.toolTip = msg
-            awdlStatusLabel.textColor = .secondaryLabelColor
             awdlButton.title = "Tối ưu Wi-Fi"
         } else {
-            let msg = "Wi-Fi đã tối ưu (tạm tắt AirDrop)"
-            awdlStatusLabel.stringValue = msg
+            let msg = "AWDL: Đã tắt — Wi-Fi ổn định tối đa"
+            awdlStatusLabel.attributedStringValue = SvgIcons.attributed(
+                icon: "check",
+                text: msg,
+                size: 12.5,
+                font: NSFont.systemFont(ofSize: 11),
+                tint: OmniTheme.accentGreen,
+                textColor: OmniTheme.accentGreen
+            )
             awdlStatusLabel.toolTip = msg
-            awdlStatusLabel.textColor = .systemGreen
-            awdlButton.title = "Bật lại AirDrop"
+            awdlButton.title = "Bật lại AWDL"
         }
     }
 
     private func renderDeviceList(_ devices: [DisplayDevice], force: Bool = false) {
         guard let listStack else { return }
-        let currentMode = store.load().preferences.resolvedMode
+        let curPrefs = store.load().preferences
+        let currentMode = curPrefs.resolvedMode
         if !force && devices == lastRenderedDevices && currentMode == lastRenderedMode && !listStack.arrangedSubviews.isEmpty {
             return
         }
@@ -4114,11 +4931,68 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         countLabel.toolTip = countText
 
         if devices.isEmpty {
+            let emptyCard = OmniCardView(cornerRadius: 10, fill: OmniTheme.bgCard, stroke: OmniTheme.borderSubtle)
+            let emptyIco = NSImageView(image: SvgIcons.image("smartphone", size: 28, tint: OmniTheme.textTertiary))
             let emptyLabel = NSTextField(wrappingLabelWithString: "Chưa có thiết bị nào. Bấm \"Quét QR\" hoặc cắm cáp USB để thêm máy mới.")
-            emptyLabel.font = NSFont.systemFont(ofSize: 13)
-            emptyLabel.textColor = .secondaryLabelColor
+            emptyLabel.font = NSFont.systemFont(ofSize: 12)
+            emptyLabel.textColor = OmniTheme.textSecondary
             emptyLabel.alignment = .center
-            listStack.addArrangedSubview(emptyLabel)
+            let emptyStack = NSStackView(views: [emptyIco, emptyLabel])
+            emptyStack.orientation = .vertical
+            emptyStack.alignment = .centerX
+            emptyStack.spacing = 8
+            emptyStack.translatesAutoresizingMaskIntoConstraints = false
+            emptyCard.addSubview(emptyStack)
+            NSLayoutConstraint.activate([
+                emptyStack.topAnchor.constraint(equalTo: emptyCard.topAnchor, constant: 24),
+                emptyStack.bottomAnchor.constraint(equalTo: emptyCard.bottomAnchor, constant: -24),
+                emptyStack.leadingAnchor.constraint(equalTo: emptyCard.leadingAnchor, constant: 18),
+                emptyStack.trailingAnchor.constraint(equalTo: emptyCard.trailingAnchor, constant: -18),
+            ])
+            listStack.addArrangedSubview(emptyCard)
+            return
+        }
+
+        if fleetGridMode {
+            let cols = max(1, min(4, curPrefs.fleetGridCols > 0 ? curPrefs.fleetGridCols : 2))
+            var idx = 0
+            while idx < devices.count {
+                let endIdx = min(idx + cols, devices.count)
+                var rowTiles: [NSView] = []
+                for j in idx..<endIdx {
+                    let dev = devices[j]
+                    let tile = FleetGridTileView(
+                        device: dev,
+                        selectedMode: currentMode,
+                        onPrimary: { [weak self] clicked in
+                            self?.handlePrimaryAction(clicked)
+                        },
+                        onLaunchSpecificMode: { [weak self] clicked, specificMode in
+                            self?.launchControl(for: clicked, modeOverride: specificMode)
+                        },
+                        onTcpip: { [weak self] clicked in
+                            self?.switchToTCPIP(clicked, autoStartMode: nil)
+                        },
+                        onDelete: { [weak self] clicked in
+                            self?.store.removeDevice(serial: clicked.serial)
+                            self?.setFooterStatus("Đã xóa \(clicked.model) khỏi lịch sử.", isError: false)
+                            self?.refreshDevicesAsync(force: true)
+                        }
+                    )
+                    rowTiles.append(tile)
+                }
+                while rowTiles.count < cols {
+                    let spacer = NSView()
+                    spacer.translatesAutoresizingMaskIntoConstraints = false
+                    rowTiles.append(spacer)
+                }
+                let rowStack = NSStackView(views: rowTiles)
+                rowStack.orientation = .horizontal
+                rowStack.distribution = .fillEqually
+                rowStack.spacing = 10
+                listStack.addArrangedSubview(rowStack)
+                idx = endIdx
+            }
             return
         }
 
@@ -4721,7 +5595,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private func setFooterStatus(_ text: String, isError: Bool) {
         statusLabel?.toolTip = text
         statusLabel?.stringValue = GapGatewayClient.singleLineTruncated(text, maxLength: 160)
-        statusLabel?.textColor = isError ? .systemRed : .secondaryLabelColor
+        statusLabel?.textColor = isError ? OmniTheme.accentRed : OmniTheme.textSecondary
     }
 
     private func runAutoConnect(target: String) {
@@ -5340,6 +6214,46 @@ struct MirrorHubEntry {
                     exit(1)
                 }
                 testWin.close()
+
+                // 5. DeviceCardView "Pixel 3 XL" must never collapse to "Pi..."
+                let cardHost = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 96))
+                let sampleDev = DisplayDevice(
+                    serial: "8B2Y0SWD9",
+                    model: "Pixel 3 XL",
+                    androidVersion: "12",
+                    hardware: "crosshatch",
+                    ip: "192.168.1.196",
+                    port: 5555,
+                    usbTarget: nil,
+                    wifiTarget: "192.168.1.196:5555",
+                    wifiNeedsConnect: false,
+                    wifiTransport: .tcpip,
+                    lastSeen: "",
+                    pairedVia: "OmniAgent",
+                    isSaved: true,
+                    activeMode: nil
+                )
+                let devCard = DeviceCardView(
+                    device: sampleDev,
+                    selectedMode: .udp,
+                    onPrimary: { _ in },
+                    onLaunchSpecificMode: { _, _ in },
+                    onLaunchScrcpyPro: { _, _ in },
+                    onTcpip: { _ in },
+                    onDelete: { _ in }
+                )
+                cardHost.addSubview(devCard)
+                NSLayoutConstraint.activate([
+                    devCard.topAnchor.constraint(equalTo: cardHost.topAnchor, constant: 6),
+                    devCard.leadingAnchor.constraint(equalTo: cardHost.leadingAnchor, constant: 18),
+                    devCard.trailingAnchor.constraint(equalTo: cardHost.trailingAnchor, constant: -18),
+                ])
+                cardHost.layoutSubtreeIfNeeded()
+                let titleW = devCard.debugTitleLabelWidth
+                guard titleW >= 58 else {
+                    fputs("ERROR: DeviceCardView collapsed Pixel 3 XL title (titleW=\(titleW))\n", stderr)
+                    exit(1)
+                }
             }
             let store = HistoryStore()
             let history = store.load()

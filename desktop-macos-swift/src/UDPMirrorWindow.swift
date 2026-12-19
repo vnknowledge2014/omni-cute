@@ -7795,19 +7795,17 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         let mode = self.transportMode
         let ipArg = mode.isLocalStream ? "local" : self.macIP
         let vidPortArg = mode.isLocalStream ? "0" : "\(udpVideoPort)"
-        let maxSizeArg: Int
-        let bitrateArg: Int
+        let maxSizeArg = prefs.maxSize > 0 ? prefs.maxSize : 0
+        let defaultBitrate: Int
         switch mode {
         case .usbLocalStream:
-            maxSizeArg = 0
-            bitrateArg = 28_000_000
+            defaultBitrate = 28_000_000
         case .tcpWifiLocalStream:
-            maxSizeArg = 0
-            bitrateArg = 16_000_000
+            defaultBitrate = 16_000_000
         case .udpWifi:
-            maxSizeArg = 0
-            bitrateArg = 12_000_000
+            defaultBitrate = 12_000_000
         }
+        let bitrateArg = prefs.bitrateBps > 0 ? max(2_000_000, min(50_000_000, prefs.bitrateBps)) : defaultBitrate
 
         let initMedia = prefs.enableAudio ? prefs.mediaAudioMode : 0
         let initCall = prefs.enableAudio ? prefs.callAudioMode : 0
