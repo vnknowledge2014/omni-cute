@@ -1791,7 +1791,7 @@ fn cmd_agent(args: &[String]) -> i32 {
                 .map_err(|e| format!("Invalid address `{host_port}`: {e}"))?;
             let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
                 .map_err(|e| format!("Connect failed: {e}"))?;
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(35)));
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
             let payload = body.unwrap_or("");
             let req = if body.is_some() {
                 format!(

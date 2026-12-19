@@ -1555,3 +1555,195 @@ async fn h_live_http_a2a_set_safety_profile_switches_strict_to_standard_and_allo
 
     rt.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn i_multi_turn_react_action_flow_launches_app_observes_new_screen_and_completes() {
+    use axum::{Router, extract::Request, response::IntoResponse, routing::post};
+    use pixel_gap::GapLlmConfig;
+
+    let mock = MockDeviceBridge::with_demo_device();
+    // Initial screen is launcher/home (does NOT have Anna or Send yet).
+    let home_tree = mock.screen_tree("pixel-demo-01").unwrap();
+    let mock_for_server = mock.clone();
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |req: Request| {
+            let mock_for_server = mock_for_server.clone();
+            async move {
+                let body_bytes = axum::body::to_bytes(req.into_body(), 2 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                let payload: Value = serde_json::from_slice(&body_bytes).unwrap();
+                let user_msg = payload["messages"]
+                    .as_array()
+                    .and_then(|arr| arr.last())
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+
+                let make_tg_tree = || pixel_gap::SecureUiTree {
+                    device_id: "pixel-demo-01".to_owned(),
+                    package_name: "org.telegram.messenger".to_owned(),
+                    title: "Telegram".to_owned(),
+                    secure_screen: false,
+                    keyguard_locked: false,
+                    width: 1080,
+                    height: 1924,
+                    seq: 2,
+                    nodes: vec![
+                        UiNodeInfo {
+                            id: 99,
+                            kind: "android.widget.Button".to_owned(),
+                            text: "Thanh toán".to_owned(),
+                            hint: String::new(),
+                            desc: "Thanh toán".to_owned(),
+                            res_id: "org.telegram.messenger:id/pay".to_owned(),
+                            focused: false,
+                            clickable: true,
+                            editable: false,
+                            checked: false,
+                            bounds: [0, 100, 300, 200],
+                        },
+                        UiNodeInfo {
+                            id: 101,
+                            kind: "android.view.ViewGroup".to_owned(),
+                            text: String::new(),
+                            hint: String::new(),
+                            desc: "Anna. Online".to_owned(),
+                            res_id: String::new(),
+                            focused: false,
+                            clickable: true,
+                            editable: false,
+                            checked: false,
+                            bounds: [0, 523, 1080, 708],
+                        },
+                        UiNodeInfo {
+                            id: 102,
+                            kind: "android.widget.ImageButton".to_owned(),
+                            text: "Send".to_owned(),
+                            hint: String::new(),
+                            desc: "Send".to_owned(),
+                            res_id: "org.telegram.messenger:id/send".to_owned(),
+                            focused: false,
+                            clickable: true,
+                            editable: false,
+                            checked: false,
+                            bounds: [930, 1750, 1060, 1880],
+                        },
+                    ],
+                };
+
+                let plan = if user_msg.contains("BLOCK_ME") {
+                    if user_msg.contains("org.telegram.messenger") {
+                        json!({
+                            "done": false,
+                            "reply": "Thử bấm thanh toán",
+                            "steps": [{ "action": "tap_node", "node_id": 99 }]
+                        })
+                    } else {
+                        mock_for_server.set_screen_tree("pixel-demo-01", make_tg_tree());
+                        json!({
+                            "done": false,
+                            "reply": "Mở Telegram trước",
+                            "steps": [{ "action": "launch_app", "pkg": "org.telegram.messenger" }]
+                        })
+                    }
+                } else if user_msg.contains("\"action\":\"typeText\"") {
+                    json!({
+                        "done": true,
+                        "reply": "Đã gửi tin nhắn cho Anna.",
+                        "steps": [{ "action": "tap_label", "label": "Send" }]
+                    })
+                } else if user_msg.contains("org.telegram.messenger") {
+                    // Verify Turn 2 actually observed the fresh node list pushed after launch_app!
+                    assert!(
+                        user_msg.contains("\"id\":101") && user_msg.contains("Anna"),
+                        "Turn 2 must observe fresh Anna node #101: {user_msg}"
+                    );
+                    json!({
+                        "done": false,
+                        "reply": "Mở chat Anna và nhập tin",
+                        "steps": [
+                            { "action": "tap_node", "node_id": 101 },
+                            { "action": "type_text", "text": "Đúng zậy, xin chào Anna!" }
+                        ]
+                    })
+                } else {
+                    // Turn 1: simulate Telegram UI arriving on screen right after launchApp runs.
+                    mock_for_server.set_screen_tree("pixel-demo-01", make_tg_tree());
+                    json!({
+                        "done": false,
+                        "reply": "Mở Telegram",
+                        "steps": [{ "action": "launch_app", "pkg": "org.telegram.messenger" }]
+                    })
+                };
+
+                let resp_json = json!({
+                    "choices": [{
+                        "message": { "content": serde_json::to_string(&plan).unwrap() }
+                    }]
+                });
+                (axum::http::StatusCode::OK, axum::Json(resp_json)).into_response()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ReAct server");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    let mut cfg = ephemeral_http_config(GapSafetyProfile::Standard);
+    cfg.llm = Some(GapLlmConfig {
+        provider: "openai".to_owned(),
+        endpoint: Some(format!("http://{addr}/v1")),
+        model: Some("mock-react-llm".to_owned()),
+        api_key: Some("sk-test".to_owned()),
+        ..GapLlmConfig::default()
+    });
+    let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::new(mock.clone()))
+        .expect("spawn GapAgentRuntime");
+
+    // 1. Full 3-turn ReAct flow: launchApp -> tap_node(101) -> type_text(Unicode) -> tap_label(Send)
+    let res = rt
+        .send_prompt("Mở telegram nhắn cho Anna: Đúng zậy, xin chào Anna!")
+        .expect("multi-turn ReAct flow");
+    assert_eq!(res.state, "TASK_STATE_COMPLETED", "got: {:?}", res);
+    assert!(res.allowed);
+    let actions: Vec<&str> = res.steps.iter().map(|s| s.action.as_str()).collect();
+    assert_eq!(actions, vec!["launchApp", "tapNode", "typeText", "tapNode"]);
+    assert!(res.steps.iter().all(|s| s.ok && !s.audit_hash.is_empty()));
+    let recorded: Vec<String> = mock
+        .recorded_actions()
+        .into_iter()
+        .map(|a| format!("{a:?}"))
+        .collect();
+    assert!(recorded.iter().any(|a| a.contains("org.telegram.messenger")));
+    assert!(recorded.iter().any(|a| a.contains("101")));
+    assert!(recorded.iter().any(|a| a.contains("Đúng zậy, xin chào Anna!")));
+    assert!(recorded.iter().any(|a| a.contains("102")));
+
+    // 2. Safety invariant: Turn 2 targeting sensitive node #99 ("Thanh toán") under Standard is rejected.
+    mock.set_screen_tree("pixel-demo-01", home_tree);
+    let blocked_before = mock.recorded_actions().len();
+    let blocked = rt
+        .send_prompt("BLOCK_ME mở telegram bấm node 99")
+        .expect("blocked Turn 2");
+    assert_eq!(blocked.state, "TASK_STATE_REJECTED", "got: {:?}", blocked);
+    assert!(!blocked.allowed);
+    assert!(blocked.steps.last().is_some_and(|s| s.blocked));
+    // Only launchApp from Turn 1 ran; tap_node #99 was blocked at precheck.
+    assert_eq!(mock.recorded_actions().len(), blocked_before + 1);
+    assert!(rt.guard().verify_chain().is_ok());
+
+    rt.shutdown();
+    let _ = stop_tx.send(());
+}

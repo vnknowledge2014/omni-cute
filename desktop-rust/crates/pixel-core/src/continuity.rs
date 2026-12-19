@@ -981,7 +981,12 @@ pub fn send_frame_json(
     data_len: u64,
     reader: &mut dyn Read,
 ) -> io::Result<()> {
-    let addr: SocketAddr = format!("{ip}:{port}")
+    let host = if ip.contains(':') && !ip.starts_with('[') {
+        format!("[{ip}]:{port}")
+    } else {
+        format!("{ip}:{port}")
+    };
+    let addr: SocketAddr = host
         .parse()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("Bad peer addr: {e}")))?;
     let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(4))?;

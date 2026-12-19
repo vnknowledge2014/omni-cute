@@ -1771,7 +1771,7 @@ enum GapGatewayClient {
             completion(.failure(NSError(domain: "GapGateway", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid A2A request"])))
             return
         }
-        var req = URLRequest(url: url, timeoutInterval: 35.0)
+        var req = URLRequest(url: url, timeoutInterval: 120.0)
         req.httpMethod = "POST"
         req.httpBody = body
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")

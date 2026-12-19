@@ -400,6 +400,7 @@ pub enum LlmPlannedAction {
     InstalledApps,
     LaunchApp { pkg: String },
     TapLabel { label: String },
+    TapNodeId { node_id: i32 },
     TapCoords { x: i32, y: i32 },
     TypeText { text: String },
     SetOrientation { mode: String },
@@ -407,12 +408,15 @@ pub enum LlmPlannedAction {
     PressKey { keycode: i32 },
     Swipe { direction: String },
     DismissNotification { notif_key: String },
+    Wait { ms: u64 },
 }
 
 /// Parsed System-2 LLM planning response combining human explanation + ordered device actions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmPlanOutput {
+    #[serde(default)]
+    pub done: Option<bool>,
     pub reply: String,
     pub steps: Vec<LlmPlannedAction>,
 }
@@ -432,6 +436,8 @@ pub struct LlmHealthCheck {
 
 #[derive(Debug, Deserialize)]
 struct RawLlmPlan {
+    #[serde(default)]
+    done: Option<bool>,
     #[serde(default)]
     reply: Option<String>,
     #[serde(default)]
@@ -456,6 +462,8 @@ struct RawLlmStep {
     label: Option<String>,
     #[serde(default)]
     target: Option<String>,
+    #[serde(default, alias = "node_id")]
+    node_id: Option<i32>,
     #[serde(default)]
     x: Option<i32>,
     #[serde(default)]
@@ -472,6 +480,8 @@ struct RawLlmStep {
     direction: Option<String>,
     #[serde(default, alias = "notif_key")]
     notif_key: Option<String>,
+    #[serde(default, alias = "duration_ms")]
+    ms: Option<u64>,
 }
 
 impl RawLlmStep {
@@ -511,7 +521,19 @@ impl RawLlmStep {
                 ])?;
                 Some(LlmPlannedAction::LaunchApp { pkg })
             }
-            "tap_label" | "taplabel" | "tap_node" | "click_label" => {
+            "tap_node" | "tapnode" => {
+                if let Some(id) = self.node_id {
+                    Some(LlmPlannedAction::TapNodeId { node_id: id })
+                } else {
+                    let label = Self::first_non_empty(&[
+                        self.label.as_deref(),
+                        self.target.as_deref(),
+                        self.text.as_deref(),
+                    ])?;
+                    Some(LlmPlannedAction::TapLabel { label })
+                }
+            }
+            "tap_label" | "taplabel" | "click_label" => {
                 let label = Self::first_non_empty(&[
                     self.label.as_deref(),
                     self.target.as_deref(),
@@ -524,7 +546,9 @@ impl RawLlmStep {
                 y: self.y?,
             }),
             "tap" | "click" => {
-                if let (Some(x), Some(y)) = (self.x, self.y) {
+                if let Some(id) = self.node_id {
+                    Some(LlmPlannedAction::TapNodeId { node_id: id })
+                } else if let (Some(x), Some(y)) = (self.x, self.y) {
                     Some(LlmPlannedAction::TapCoords { x, y })
                 } else {
                     let label = Self::first_non_empty(&[
@@ -582,6 +606,9 @@ impl RawLlmStep {
                 ])?;
                 Some(LlmPlannedAction::DismissNotification { notif_key })
             }
+            "wait" | "sleep" | "delay" => Some(LlmPlannedAction::Wait {
+                ms: self.ms.unwrap_or(800).clamp(100, 5_000),
+            }),
             _ => None,
         }
     }
@@ -899,9 +926,14 @@ pub fn parse_llm_plan_output(raw_text: &str, max_steps: usize) -> Result<LlmPlan
             .filter_map(RawLlmStep::into_planned_action)
             .take(max_steps.clamp(1, 12))
             .collect();
-        return Ok(LlmPlanOutput { reply, steps });
+        return Ok(LlmPlanOutput {
+            done: parsed.done,
+            reply,
+            steps,
+        });
     }
     Ok(LlmPlanOutput {
+        done: Some(true),
         reply: raw_text.trim().to_owned(),
         steps: Vec::new(),
     })
@@ -1122,5 +1154,20 @@ Here is the plan:
             .block_on(meta.send(HttpRequest::get("http://169.254.169.254/latest/meta-data")))
             .expect_err("metadata egress must fail");
         assert!(err.to_string().contains("169.254") || err.to_string().to_lowercase().contains("egress") || err.to_string().to_lowercase().contains("denied") || err.to_string().to_lowercase().contains("blocked"));
+    }
+
+    #[test]
+    fn parse_llm_plan_output_supports_done_tap_node_and_wait() {
+        let raw = r#"{"done":false,"reply":"Mở chat Anna","steps":[{"action":"tap_node","node_id":42},{"action":"wait","duration_ms":600}]}"#;
+        let out = parse_llm_plan_output(raw, 8).expect("react plan");
+        assert_eq!(out.done, Some(false));
+        assert_eq!(out.reply, "Mở chat Anna");
+        assert_eq!(
+            out.steps,
+            vec![
+                LlmPlannedAction::TapNodeId { node_id: 42 },
+                LlmPlannedAction::Wait { ms: 600 },
+            ]
+        );
     }
 }

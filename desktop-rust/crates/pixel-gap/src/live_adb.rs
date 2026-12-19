@@ -14,18 +14,29 @@ use serde_json::Value;
 
 use crate::bridge::{
     ActionOutcome, BridgeError, BridgeResult, DeviceBridge, DeviceSnapshot, MockDeviceBridge,
-    OrientationMode, ScreenshotData, SecureUiTree,
+    OrientationMode, ScreenshotData, SecureUiTree, UiNodeInfo,
 };
 
 const DISCOVERY_TTL: Duration = Duration::from_secs(3);
 const HEALTH_TTL: Duration = Duration::from_millis(2_500);
 const NOTIFS_TTL: Duration = Duration::from_secs(3);
 const APPS_TTL: Duration = Duration::from_secs(30);
+const UI_TREE_TTL: Duration = Duration::from_millis(600);
 const STREAM_HEALTH_GRACE: Duration = Duration::from_secs(5);
 const SHELL_TIMEOUT: Duration = Duration::from_millis(3_500);
+const UI_DUMP_TIMEOUT: Duration = Duration::from_secs(5);
 const SCREENCAP_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_SCREENCAP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UI_NODES: usize = 120;
+const PXDR_DEFAULT_PORT: u16 = 5567;
 const DEFAULT_ADB_HOST_PORT: u16 = 5037;
+
+const UI_DUMP_CMD: &str = concat!(
+    "rm -f /data/local/tmp/omni_ui_dump.xml && ",
+    "(uiautomator dump --compressed /data/local/tmp/omni_ui_dump.xml >/dev/null 2>&1 || ",
+    "uiautomator dump /data/local/tmp/omni_ui_dump.xml >/dev/null 2>&1) && ",
+    "cat /data/local/tmp/omni_ui_dump.xml 2>/dev/null"
+);
 
 const BATCH_HEALTH_CMD: &str = concat!(
     "echo '===BAT==='; dumpsys battery 2>/dev/null; ",
@@ -74,6 +85,7 @@ struct AdbDeviceRoute {
     last_health_at: Option<Instant>,
     last_notifs_at: Option<Instant>,
     last_apps_at: Option<Instant>,
+    last_ui_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -309,6 +321,7 @@ impl LiveAdbDeviceBridge {
                         last_health_at: None,
                         last_notifs_at: None,
                         last_apps_at: None,
+                        last_ui_at: None,
                     },
                 );
             }
@@ -371,6 +384,7 @@ impl LiveAdbDeviceBridge {
                     last_health_at: None,
                     last_notifs_at: None,
                     last_apps_at: None,
+                    last_ui_at: None,
                 },
             );
         }
@@ -682,6 +696,138 @@ impl LiveAdbDeviceBridge {
             }
         }
     }
+    fn invalidate_ui_cache(&self, canonical_id: &str) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(route) = st.routes.get_mut(canonical_id) {
+            route.last_ui_at = None;
+        }
+    }
+
+    fn device_ip_for(&self, canonical_id: &str) -> Option<String> {
+        if let Some(route) = self.route_for(canonical_id) {
+            let ip = match route.kind {
+                AdbRouteKind::HostAdb { ip, .. } | AdbRouteKind::DirectTcp { ip, .. } => ip,
+            };
+            let trimmed = ip.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        self.inner
+            .device_health(canonical_id)
+            .ok()
+            .map(|d| d.ip.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn refresh_screen_tree_if_stale(&self, canonical_id: &str, force: bool) {
+        if !force
+            && self.stream_touched_recently(canonical_id)
+            && self
+                .inner
+                .screen_tree(canonical_id)
+                .is_ok_and(|t| !t.nodes.is_empty())
+        {
+            return;
+        }
+        let need_poll = if force {
+            self.route_for(canonical_id).is_some()
+        } else {
+            let st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match st.routes.get(canonical_id) {
+                None => false,
+                Some(r) => r.last_ui_at.is_none_or(|t| t.elapsed() >= UI_TREE_TTL),
+            }
+        };
+        if !need_poll {
+            return;
+        }
+        let mut raw_xml = self
+            .exec_shell_for(canonical_id, UI_DUMP_CMD, UI_DUMP_TIMEOUT)
+            .unwrap_or_default();
+        if !raw_xml.contains("<node") {
+            std::thread::sleep(Duration::from_millis(220));
+            raw_xml = self
+                .exec_shell_for(canonical_id, UI_DUMP_CMD, UI_DUMP_TIMEOUT)
+                .unwrap_or_default();
+        }
+        if let Some(mut tree) = parse_uiautomator_xml(canonical_id, &raw_xml) {
+            let prev_seq = self
+                .inner
+                .screen_tree(canonical_id)
+                .map(|t| t.seq)
+                .unwrap_or(0);
+            if let Ok(dev) = self.inner.device_health(canonical_id) {
+                tree.secure_screen = tree.secure_screen || dev.secure_screen;
+                tree.keyguard_locked = tree.keyguard_locked || dev.keyguard_locked;
+                if tree.width <= 0 {
+                    tree.width = dev.width;
+                }
+                if tree.height <= 0 {
+                    tree.height = dev.height;
+                }
+            }
+            tree.seq = prev_seq + 1;
+            self.inner.set_screen_tree(canonical_id, tree);
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(route) = st.routes.get_mut(canonical_id) {
+                route.last_ui_at = Some(Instant::now());
+            }
+        }
+    }
+
+    fn send_pxdr_set_text(&self, ip: &str, text: &str) -> Result<(), String> {
+        let payload = text.as_bytes();
+        let meta = serde_json::json!({
+            "id": "omni-cute-gap",
+            "name": "Omni-Cute GAP",
+            "os": "desktop",
+            "tcpPort": PXDR_DEFAULT_PORT,
+            "action": "set_text",
+            "nodeId": -1,
+            "nx": -1.0,
+            "ny": -1.0,
+            "submit": false,
+            "globalAction": 0,
+        });
+        pixel_core::continuity::send_frame_json(
+            ip,
+            PXDR_DEFAULT_PORT,
+            pixel_core::KIND_SECURE_UI_ACTION,
+            &meta,
+            payload.len() as u64,
+            &mut &payload[..],
+        )
+        .map_err(|e| format!("PXDR set_text failed on {ip}:{PXDR_DEFAULT_PORT}: {e}"))
+    }
+
+    fn send_pxdr_clip_text(&self, ip: &str, text: &str) -> Result<(), String> {
+        let payload = text.as_bytes();
+        let meta = serde_json::json!({
+            "id": "omni-cute-gap",
+            "name": "Omni-Cute GAP",
+            "os": "desktop",
+            "tcpPort": PXDR_DEFAULT_PORT,
+        });
+        pixel_core::continuity::send_frame_json(
+            ip,
+            PXDR_DEFAULT_PORT,
+            pixel_core::KIND_CLIP_TEXT,
+            &meta,
+            payload.len() as u64,
+            &mut &payload[..],
+        )
+        .map_err(|e| format!("PXDR clip_text failed on {ip}:{PXDR_DEFAULT_PORT}: {e}"))
+    }
 }
 
 impl DeviceBridge for LiveAdbDeviceBridge {
@@ -710,6 +856,7 @@ impl DeviceBridge for LiveAdbDeviceBridge {
     fn screen_tree(&self, device_id: &str) -> BridgeResult<SecureUiTree> {
         self.refresh_devices_if_stale(false);
         let canonical = self.resolve_alias(device_id);
+        self.refresh_screen_tree_if_stale(&canonical, false);
         self.inner.screen_tree(&canonical)
     }
 
@@ -770,6 +917,7 @@ impl DeviceBridge for LiveAdbDeviceBridge {
             let cmd = format!("input tap {sx} {sy}");
             self.exec_shell_for(&canonical, &cmd, SHELL_TIMEOUT)
                 .map_err(BridgeError::Unavailable)?;
+            self.invalidate_ui_cache(&canonical);
         }
         self.inner.tap(&canonical, x, y)
     }
@@ -778,6 +926,7 @@ impl DeviceBridge for LiveAdbDeviceBridge {
         self.refresh_devices_if_stale(false);
         let canonical = self.resolve_alias(device_id);
         if !self.inner.has_control_client(&canonical) && self.route_for(&canonical).is_some() {
+            self.refresh_screen_tree_if_stale(&canonical, false);
             let tree = self.inner.screen_tree(&canonical)?;
             let node = tree
                 .find_node_by_id(node_id)
@@ -786,6 +935,7 @@ impl DeviceBridge for LiveAdbDeviceBridge {
             let cmd = format!("input tap {} {}", cx.max(0), cy.max(0));
             self.exec_shell_for(&canonical, &cmd, SHELL_TIMEOUT)
                 .map_err(BridgeError::Unavailable)?;
+            self.invalidate_ui_cache(&canonical);
         }
         self.inner.tap_node(&canonical, node_id)
     }
@@ -812,6 +962,7 @@ impl DeviceBridge for LiveAdbDeviceBridge {
             );
             self.exec_shell_for(&canonical, &cmd, SHELL_TIMEOUT)
                 .map_err(BridgeError::Unavailable)?;
+            self.invalidate_ui_cache(&canonical);
         }
         self.inner.swipe(&canonical, x1, y1, x2, y2, duration_ms)
     }
@@ -820,9 +971,56 @@ impl DeviceBridge for LiveAdbDeviceBridge {
         self.refresh_devices_if_stale(false);
         let canonical = self.resolve_alias(device_id);
         if !self.inner.has_control_client(&canonical) && self.route_for(&canonical).is_some() {
-            let cmd = format!("input text {}", escape_adb_input_text(text));
-            self.exec_shell_for(&canonical, &cmd, SHELL_TIMEOUT)
-                .map_err(BridgeError::Unavailable)?;
+            let maybe_tree = self
+                .inner
+                .screen_tree(&canonical)
+                .ok()
+                .filter(|t| !t.nodes.is_empty())
+                .or_else(|| {
+                    self.refresh_screen_tree_if_stale(&canonical, false);
+                    self.inner.screen_tree(&canonical).ok()
+                });
+            if let Some(tree) = maybe_tree {
+                let has_focused_editable = tree.nodes.iter().any(|n| n.editable && n.focused);
+                if !has_focused_editable
+                    && let Some(edit_node) = tree.nodes.iter().find(|n| n.editable)
+                {
+                    let (cx, cy) = edit_node.center();
+                    if cx > 0 && cy > 0 {
+                        let _ = self.exec_shell_for(
+                            &canonical,
+                            &format!("input tap {cx} {cy}"),
+                            SHELL_TIMEOUT,
+                        );
+                        std::thread::sleep(Duration::from_millis(180));
+                    }
+                }
+            }
+
+            let mut injected = false;
+            if needs_unicode_text_bridge(text)
+                && let Some(ip) = self.device_ip_for(&canonical)
+            {
+                if self.send_pxdr_set_text(&ip, text).is_ok() {
+                    std::thread::sleep(Duration::from_millis(120));
+                    injected = true;
+                } else if self.send_pxdr_clip_text(&ip, text).is_ok() {
+                    std::thread::sleep(Duration::from_millis(120));
+                    if self
+                        .exec_shell_for(&canonical, "input keyevent 279", SHELL_TIMEOUT)
+                        .is_ok()
+                    {
+                        std::thread::sleep(Duration::from_millis(100));
+                        injected = true;
+                    }
+                }
+            }
+            if !injected {
+                let cmd = format!("input text {}", escape_adb_input_text(text));
+                self.exec_shell_for(&canonical, &cmd, SHELL_TIMEOUT)
+                    .map_err(BridgeError::Unavailable)?;
+            }
+            self.invalidate_ui_cache(&canonical);
         }
         self.inner.type_text(&canonical, text)
     }
@@ -835,6 +1033,7 @@ impl DeviceBridge for LiveAdbDeviceBridge {
             let cmd = format!("input keyevent {kc}");
             self.exec_shell_for(&canonical, &cmd, SHELL_TIMEOUT)
                 .map_err(BridgeError::Unavailable)?;
+            self.invalidate_ui_cache(&canonical);
         }
         self.inner.press_key(&canonical, keycode)
     }
@@ -854,6 +1053,7 @@ impl DeviceBridge for LiveAdbDeviceBridge {
             };
             self.exec_shell_for(&canonical, &cmd, SHELL_TIMEOUT)
                 .map_err(BridgeError::Unavailable)?;
+            self.invalidate_ui_cache(&canonical);
         }
         self.inner.launch_app(&canonical, clean_pkg)
     }
@@ -889,6 +1089,7 @@ impl DeviceBridge for LiveAdbDeviceBridge {
             };
             self.exec_shell_for(&canonical, &cmd, SHELL_TIMEOUT)
                 .map_err(BridgeError::Unavailable)?;
+            self.invalidate_ui_cache(&canonical);
         }
         self.inner.set_orientation(&canonical, mode)
     }
@@ -896,12 +1097,18 @@ impl DeviceBridge for LiveAdbDeviceBridge {
     fn set_clipboard(&self, device_id: &str, text: &str) -> BridgeResult<ActionOutcome> {
         self.refresh_devices_if_stale(false);
         let canonical = self.resolve_alias(device_id);
+        if !self.inner.has_control_client(&canonical)
+            && let Some(ip) = self.device_ip_for(&canonical)
+        {
+            let _ = self.send_pxdr_clip_text(&ip, text);
+        }
         self.inner.set_clipboard(&canonical, text)
     }
 
     fn dismiss_notification(&self, device_id: &str, key: &str) -> BridgeResult<ActionOutcome> {
         self.refresh_devices_if_stale(false);
         let canonical = self.resolve_alias(device_id);
+        self.invalidate_ui_cache(&canonical);
         self.inner.dismiss_notification(&canonical, key)
     }
 }
@@ -919,6 +1126,256 @@ pub fn validate_package_name(pkg: &str) -> BridgeResult<()> {
         )));
     }
     Ok(())
+}
+
+/// Returns `true` when `text` contains non-ASCII Unicode or shell metacharacters that
+/// Android `adb shell input text` would drop or misinterpret.
+#[must_use]
+pub fn needs_unicode_text_bridge(text: &str) -> bool {
+    !text.is_ascii()
+        || text.contains([';', '"', '\'', '&', '|', '(', ')', '<', '>', '$', '`', '\\'])
+}
+
+/// Parses raw `uiautomator dump` XML into a compact [`SecureUiTree`] with 1-based node IDs.
+#[must_use]
+pub fn parse_uiautomator_xml(device_id: &str, raw_xml: &str) -> Option<SecureUiTree> {
+    let mut found_any_tag = false;
+    let mut width: i32 = 0;
+    let mut height: i32 = 0;
+    let mut first_pkg = String::new();
+    let mut app_pkg = String::new();
+    let mut raw_nodes: Vec<(String, String, String, String, bool, bool, bool, bool, [i32; 4])> =
+        Vec::new();
+
+    let mut pos = 0_usize;
+    while let Some(rel) = raw_xml[pos..].find("<node") {
+        let tag_start = pos + rel + 5;
+        let next_b = raw_xml.as_bytes().get(tag_start).copied();
+        if !matches!(next_b, Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            pos = tag_start;
+            continue;
+        }
+        let mut cursor = tag_start;
+        let mut in_quote: Option<u8> = None;
+        let bytes = raw_xml.as_bytes();
+        let mut tag_end = None;
+        while cursor < bytes.len() {
+            let b = bytes[cursor];
+            if let Some(q) = in_quote {
+                if b == q {
+                    in_quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                in_quote = Some(b);
+            } else if b == b'>' {
+                tag_end = Some(cursor);
+                break;
+            }
+            cursor += 1;
+        }
+        let Some(end_idx) = tag_end else { break };
+        found_any_tag = true;
+        let attrs = parse_xml_attrs(&raw_xml[tag_start..end_idx]);
+        pos = end_idx + 1;
+
+        let text = xml_attr(&attrs, "text");
+        let desc = xml_attr(&attrs, "content-desc");
+        let res_id = xml_attr(&attrs, "resource-id");
+        let cls = xml_attr(&attrs, "class");
+        let pkg = xml_attr(&attrs, "package");
+        let clickable = xml_attr_bool(&attrs, "clickable");
+        let focused = xml_attr_bool(&attrs, "focused");
+        let checked = xml_attr_bool(&attrs, "checked");
+        let password = xml_attr_bool(&attrs, "password");
+        let bounds = match parse_xml_bounds(&xml_attr(&attrs, "bounds")) {
+            Some(b) => b,
+            None => continue,
+        };
+
+        if !pkg.is_empty() {
+            if first_pkg.is_empty() {
+                first_pkg = pkg.clone();
+            }
+            if app_pkg.is_empty() && pkg != "com.android.systemui" {
+                app_pkg = pkg;
+            }
+        }
+        width = width.max(bounds[2]);
+        height = height.max(bounds[3]);
+
+        let [l, t, r, b] = bounds;
+        if r <= l || b <= t {
+            continue;
+        }
+        let cls_lower = cls.to_ascii_lowercase();
+        let editable = password
+            || cls_lower.contains("edittext")
+            || cls_lower.contains("autocompletetextview")
+            || cls_lower.contains("textinput");
+        raw_nodes.push((cls, text, desc, res_id, focused, clickable, editable, checked, bounds));
+    }
+
+    if !found_any_tag {
+        return None;
+    }
+
+    let mut nodes = Vec::with_capacity(MAX_UI_NODES.min(raw_nodes.len()));
+    for (cls, text, desc, res_id, focused, clickable, editable, checked, bounds) in raw_nodes {
+        if nodes.len() >= MAX_UI_NODES {
+            break;
+        }
+        let [l, t, r, b] = bounds;
+        let non_full_clickable =
+            clickable && (!res_id.is_empty() || (r - l) < width || (b - t) < height);
+        let informative =
+            !text.is_empty() || !desc.is_empty() || editable || focused || non_full_clickable;
+        if !informative {
+            continue;
+        }
+        let id = (nodes.len() as i32) + 1;
+        nodes.push(UiNodeInfo {
+            id,
+            kind: cls,
+            text,
+            hint: String::new(),
+            desc,
+            res_id,
+            focused,
+            clickable,
+            editable,
+            checked,
+            bounds,
+        });
+    }
+
+    Some(SecureUiTree {
+        device_id: device_id.to_owned(),
+        package_name: if app_pkg.is_empty() { first_pkg } else { app_pkg },
+        title: String::new(),
+        secure_screen: false,
+        keyguard_locked: false,
+        width,
+        height,
+        seq: 0,
+        nodes,
+    })
+}
+
+fn parse_xml_attrs(segment: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = segment.as_bytes();
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = segment[name_start..i].to_owned();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            continue;
+        }
+        let quote = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        let val = xml_unescape(&segment[val_start..i]);
+        if i < bytes.len() {
+            i += 1;
+        }
+        if !name.is_empty() {
+            out.push((name, val));
+        }
+    }
+    out
+}
+
+fn xml_attr(attrs: &[(String, String)], key: &str) -> String {
+    attrs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
+fn xml_attr_bool(attrs: &[(String, String)], key: &str) -> bool {
+    attrs
+        .iter()
+        .find(|(k, _)| k == key)
+        .is_some_and(|(_, v)| v.eq_ignore_ascii_case("true"))
+}
+
+fn xml_unescape(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let ent = &after[..semi];
+            let decoded = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) => {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                }
+                _ if let Some(dec) = ent.strip_prefix('#') => {
+                    dec.parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_xml_bounds(raw: &str) -> Option<[i32; 4]> {
+    let inner = raw.trim().strip_prefix('[')?;
+    let (p1, p2) = inner.split_once("][")?;
+    let p2 = p2.strip_suffix(']')?;
+    let (l, t) = p1.split_once(',')?;
+    let (r, b) = p2.split_once(',')?;
+    Some([
+        l.trim().parse().ok()?,
+        t.trim().parse().ok()?,
+        r.trim().parse().ok()?,
+        b.trim().parse().ok()?,
+    ])
 }
 
 /// Safely quotes arbitrary text for Android `input text` shell invocation without shell expansion.
@@ -1516,5 +1973,34 @@ Physical size: 1440x2960
         assert_eq!(health.battery_pct, 96);
         assert_eq!(health.free_ram_mb, 692);
         assert_eq!(health.wifi_rssi, -49);
+    }
+
+    #[test]
+    fn parse_uiautomator_xml_extracts_telegram_nodes_and_bounds() {
+        let xml = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.android.systemui" content-desc="" clickable="false" focused="false" checked="false" password="false" bounds="[0,0][1080,1924]" />
+  <node index="1" text="" resource-id="" class="android.view.ViewGroup" package="org.telegram.messenger" content-desc="Anna. Online. Received at 6:33 PM. Rửa &amp; mở &quot;ok&quot;" clickable="false" focused="false" checked="false" password="false" bounds="[0,523][1080,708]" />
+  <node index="2" text="" resource-id="" class="android.view.ViewGroup" package="org.telegram.messenger" content-desc="" clickable="false" focused="false" checked="false" password="false" bounds="[0,0][0,0]" />
+  <node index="3" text="" resource-id="org.telegram.messenger:id/msg_input" class="android.widget.EditText" package="org.telegram.messenger" content-desc="Message" clickable="true" focused="true" checked="false" password="false" bounds="[140,1750][920,1890]" />
+  <node index="4" text="" resource-id="" class="android.widget.ImageButton" package="org.telegram.messenger" content-desc="More options" clickable="true" focused="false" checked="false" password="false" bounds="[940,98][1066,245]" />
+</hierarchy>"#;
+        let tree = parse_uiautomator_xml("192.168.1.196:5555", xml).expect("parsed tree");
+        assert_eq!(tree.package_name, "org.telegram.messenger");
+        assert_eq!(tree.width, 1080);
+        assert_eq!(tree.height, 1924);
+        assert_eq!(tree.nodes.len(), 3);
+        let anna = tree.find_node_by_label("Anna").expect("find Anna node");
+        assert_eq!(anna.bounds, [0, 523, 1080, 708]);
+        assert!(anna.desc.contains("Rửa & mở \"ok\""));
+        assert!(tree.nodes.iter().any(|n| n.editable && n.focused));
+    }
+
+    #[test]
+    fn needs_unicode_text_bridge_detects_vietnamese_and_shell_punctuation() {
+        assert!(!needs_unicode_text_bridge("hello world 123"));
+        assert!(needs_unicode_text_bridge("Đúng zậy, hơi bùn vì lạnh"));
+        assert!(needs_unicode_text_bridge("ok ;)) =))"));
+        assert!(needs_unicode_text_bridge("say \"hi\""));
     }
 }
