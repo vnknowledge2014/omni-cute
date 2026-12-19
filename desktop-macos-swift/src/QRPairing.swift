@@ -159,12 +159,12 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
         window.contentView = bg
 
         let iconView = NSImageView()
-        if let sym = NSImage(systemSymbolName: "qrcode.viewfinder", accessibilityDescription: nil) {
-            iconView.image = sym
-            iconView.contentTintColor = .controlAccentColor
-        }
-        iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 22, weight: .medium)
+        iconView.image = SvgIcons.image("qr-code", size: 22, tint: .controlAccentColor)
         iconView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: 24),
+            iconView.heightAnchor.constraint(equalToConstant: 24),
+        ])
 
         let titleLabel = NSTextField(labelWithString: "Quét mã QR để thêm thiết bị")
         titleLabel.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
@@ -194,6 +194,9 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
 
         qrImageView = NSImageView()
         qrImageView.imageScaling = .scaleProportionallyUpOrDown
+        qrImageView.wantsLayer = true
+        qrImageView.layer?.cornerRadius = 16
+        qrImageView.layer?.masksToBounds = true
         qrImageView.translatesAutoresizingMaskIntoConstraints = false
         qrContainer.addSubview(qrImageView)
 
@@ -207,6 +210,10 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
         statusLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         statusLabel.textColor = .labelColor
         statusLabel.alignment = .left
+        statusLabel.maximumNumberOfLines = 3
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.cell?.truncatesLastVisibleLine = true
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let statusStack = NSStackView(views: [spinner, statusLabel])
@@ -258,6 +265,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
             statusStack.topAnchor.constraint(equalTo: qrContainer.bottomAnchor, constant: 18),
             statusStack.leadingAnchor.constraint(equalTo: bg.leadingAnchor, constant: 28),
             statusStack.trailingAnchor.constraint(equalTo: bg.trailingAnchor, constant: -28),
+            statusStack.bottomAnchor.constraint(lessThanOrEqualTo: buttonStack.topAnchor, constant: -10),
 
             buttonStack.leadingAnchor.constraint(equalTo: bg.leadingAnchor, constant: 24),
             buttonStack.trailingAnchor.constraint(equalTo: bg.trailingAnchor, constant: -24),
@@ -275,7 +283,9 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.statusLabel.stringValue = text
+            self.statusLabel.toolTip = text
             self.statusLabel.textColor = color
+            self.spinner.isHidden = !spinning
             if spinning {
                 self.spinner.startAnimation(nil)
             } else {

@@ -3098,7 +3098,12 @@ private final class ToastView: NSView {
         label.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         label.textColor = .white
         label.alignment = .center
+        label.usesSingleLineMode = true
+        label.maximumNumberOfLines = 1
         label.lineBreakMode = .byTruncatingMiddle
+        label.cell?.truncatesLastVisibleLine = true
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
 
@@ -3628,15 +3633,28 @@ private final class AudioControlPopoverController: NSViewController {
             font: NSFont.systemFont(ofSize: 13.5, weight: .bold),
             textColor: .labelColor
         ))
+        titleLabel.usesSingleLineMode = true
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         statusBadge = NSTextField(labelWithString: "")
         statusBadge.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         statusBadge.alignment = .right
+        statusBadge.usesSingleLineMode = true
+        statusBadge.maximumNumberOfLines = 1
+        statusBadge.setContentHuggingPriority(.required, for: .horizontal)
+        statusBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let hdrRow = NSStackView(views: [titleLabel, statusBadge])
+        let hdrSpacer = NSView()
+        hdrSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        hdrSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+        let hdrRow = NSStackView(views: [titleLabel, hdrSpacer, statusBadge])
         hdrRow.orientation = .horizontal
         hdrRow.alignment = .centerY
-        hdrRow.distribution = .equalSpacing
+        hdrRow.spacing = 6
 
         let mediaLbl = NSTextField(labelWithString: "Media (Nhạc / Video / Game)")
         mediaLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
@@ -3667,14 +3685,25 @@ private final class AudioControlPopoverController: NSViewController {
         let delayTitle = NSTextField(labelWithString: "Đồng bộ loa máy (Android 11–12):")
         delayTitle.font = NSFont.systemFont(ofSize: 11)
         delayTitle.textColor = .secondaryLabelColor
+        delayTitle.usesSingleLineMode = true
+        delayTitle.lineBreakMode = .byTruncatingTail
+        delayTitle.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        delayTitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         delayValueLabel = NSTextField(labelWithString: "25 ms")
         delayValueLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
         delayValueLabel.alignment = .right
+        delayValueLabel.usesSingleLineMode = true
+        delayValueLabel.setContentHuggingPriority(.required, for: .horizontal)
+        delayValueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let delayHdr = NSStackView(views: [delayTitle, delayValueLabel])
+        let delaySpacer = NSView()
+        delaySpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        delaySpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+        let delayHdr = NSStackView(views: [delayTitle, delaySpacer, delayValueLabel])
         delayHdr.orientation = .horizontal
-        delayHdr.distribution = .equalSpacing
+        delayHdr.spacing = 6
 
         delaySlider = NSSlider(value: Double(prefs.audioSyncDelayMs), minValue: 0, maxValue: 150, target: self, action: #selector(onDelaySliderChanged))
         delaySlider.isContinuous = true
@@ -3700,6 +3729,12 @@ private final class AudioControlPopoverController: NSViewController {
         backendStatusLabel = NSTextField(labelWithString: "")
         backendStatusLabel.font = NSFont.systemFont(ofSize: 10.5)
         backendStatusLabel.textColor = .tertiaryLabelColor
+        backendStatusLabel.usesSingleLineMode = true
+        backendStatusLabel.maximumNumberOfLines = 1
+        backendStatusLabel.lineBreakMode = .byTruncatingTail
+        backendStatusLabel.cell?.truncatesLastVisibleLine = true
+        backendStatusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        backendStatusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         feedbackBox = NSView()
         feedbackBox.wantsLayer = true
@@ -3717,10 +3752,13 @@ private final class AudioControlPopoverController: NSViewController {
             tint: .systemOrange,
             textColor: .systemOrange
         )
+        feedbackLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let resetBtn = NSButton(title: "Đặt lại", target: self, action: #selector(onResetGuardClicked))
         resetBtn.bezelStyle = .rounded
         resetBtn.controlSize = .mini
+        resetBtn.setContentHuggingPriority(.required, for: .horizontal)
+        resetBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let fbRow = NSStackView(views: [feedbackLabel, resetBtn])
         fbRow.orientation = .horizontal
@@ -3748,7 +3786,7 @@ private final class AudioControlPopoverController: NSViewController {
             feedbackBox
         ])
         stack.orientation = .vertical
-        stack.alignment = .leading
+        stack.alignment = .width
         stack.spacing = 7
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
@@ -3758,15 +3796,7 @@ private final class AudioControlPopoverController: NSViewController {
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-            stack.widthAnchor.constraint(equalToConstant: 300),
-            hdrRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            mediaSegment.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            callSegment.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            delayHdr.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            delaySlider.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            feedbackBox.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            sep1.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            sep2.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            stack.widthAnchor.constraint(equalToConstant: 316),
         ])
 
         syncUI()
@@ -3816,7 +3846,9 @@ private final class AudioControlPopoverController: NSViewController {
 
         micStatusLabel.stringValue = remoteStatus.micStateLabel
         micStatusLabel.textColor = (remoteStatus.micUplinkState == 3) ? .systemOrange : .secondaryLabelColor
-        backendStatusLabel.stringValue = "Nguồn thu: \(remoteStatus.backendLabel) • Trễ: \(remoteStatus.syncDelayMs) ms"
+        let backendLine = "Nguồn thu: \(remoteStatus.backendLabel) • Trễ: \(remoteStatus.syncDelayMs) ms"
+        backendStatusLabel.stringValue = backendLine
+        backendStatusLabel.toolTip = backendLine
         feedbackBox.isHidden = !remoteStatus.feedbackTripped
     }
 
@@ -3877,7 +3909,7 @@ private final class OrientationControlPopoverController: NSViewController {
     }
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 210))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 214))
         self.view = root
 
         let titleLabel = NSTextField(labelWithAttributedString: SvgIcons.attributed(
@@ -3887,18 +3919,32 @@ private final class OrientationControlPopoverController: NSViewController {
             font: NSFont.systemFont(ofSize: 13.5, weight: .bold),
             textColor: .labelColor
         ))
+        titleLabel.usesSingleLineMode = true
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         sourceLabel = NSTextField(labelWithString: "")
         sourceLabel.font = NSFont.systemFont(ofSize: 11)
         sourceLabel.textColor = .secondaryLabelColor
         sourceLabel.alignment = .right
+        sourceLabel.usesSingleLineMode = true
+        sourceLabel.maximumNumberOfLines = 1
+        sourceLabel.lineBreakMode = .byTruncatingTail
+        sourceLabel.cell?.truncatesLastVisibleLine = true
+        sourceLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        sourceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let hdrRow = NSStackView(views: [titleLabel, sourceLabel])
+        let hdrSpacer = NSView()
+        hdrSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        hdrSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+        let hdrRow = NSStackView(views: [titleLabel, hdrSpacer, sourceLabel])
         hdrRow.orientation = .horizontal
-        hdrRow.distribution = .equalSpacing
+        hdrRow.spacing = 6
 
         mainSegment = NSSegmentedControl(
-            labels: ["Theo gốc", "Độc lập", "Force Dọc", "Force Ngang"],
+            labels: ["Theo gốc", "Độc lập", "Dọc", "Ngang"],
             trackingMode: .selectOne,
             target: self,
             action: #selector(onMainSegmentChanged)
@@ -3909,10 +3955,14 @@ private final class OrientationControlPopoverController: NSViewController {
         revPortraitBtn = NSButton(title: "Dọc ngược (180°)", target: self, action: #selector(onRevPortrait))
         revPortraitBtn.bezelStyle = .rounded
         revPortraitBtn.controlSize = .small
+        revPortraitBtn.setContentHuggingPriority(.required, for: .horizontal)
+        revPortraitBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         revLandscapeBtn = NSButton(title: "Ngang ngược (270°)", target: self, action: #selector(onRevLandscape))
         revLandscapeBtn.bezelStyle = .rounded
         revLandscapeBtn.controlSize = .small
+        revLandscapeBtn.setContentHuggingPriority(.required, for: .horizontal)
+        revLandscapeBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let revRow = NSStackView(views: [revPortraitBtn, revLandscapeBtn])
         revRow.orientation = .horizontal
@@ -3920,24 +3970,34 @@ private final class OrientationControlPopoverController: NSViewController {
 
         let localTitle = NSTextField(labelWithString: "Xoay khung Mac:")
         localTitle.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        localTitle.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        localTitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let ccwBtn = NSButton(title: "-90°", target: self, action: #selector(onRotateCCW))
         ccwBtn.bezelStyle = .rounded
         ccwBtn.controlSize = .small
+        ccwBtn.setContentHuggingPriority(.required, for: .horizontal)
+        ccwBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         SvgIcons.configureButton(ccwBtn, icon: "rotate-ccw", title: "-90°", size: 11.5)
 
         let cwBtn = NSButton(title: "+90°", target: self, action: #selector(onRotateCW))
         cwBtn.bezelStyle = .rounded
         cwBtn.controlSize = .small
+        cwBtn.setContentHuggingPriority(.required, for: .horizontal)
+        cwBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         SvgIcons.configureButton(cwBtn, icon: "rotate-cw", title: "+90°", size: 11.5)
 
         let zeroBtn = NSButton(title: "0°", target: self, action: #selector(onRotateReset))
         zeroBtn.bezelStyle = .rounded
         zeroBtn.controlSize = .small
+        zeroBtn.setContentHuggingPriority(.required, for: .horizontal)
+        zeroBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         localAngleLabel = NSTextField(labelWithString: "0°")
         localAngleLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
         localAngleLabel.textColor = .secondaryLabelColor
+        localAngleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        localAngleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let localRow = NSStackView(views: [localTitle, ccwBtn, cwBtn, zeroBtn, localAngleLabel])
         localRow.orientation = .horizontal
@@ -3957,7 +4017,7 @@ private final class OrientationControlPopoverController: NSViewController {
             localRow, forceIgnoreCheck
         ])
         stack.orientation = .vertical
-        stack.alignment = .leading
+        stack.alignment = .width
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
@@ -3967,11 +4027,7 @@ private final class OrientationControlPopoverController: NSViewController {
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-            stack.widthAnchor.constraint(equalToConstant: 296),
-            hdrRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            mainSegment.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            sep1.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            sep2.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            stack.widthAnchor.constraint(equalToConstant: 332),
         ])
 
         syncUI()
@@ -4366,7 +4422,7 @@ private final class MirrorSettingsPopoverController: NSViewController {
     }
 
     override func loadView() {
-        let popSize = NSSize(width: 378, height: 530)
+        let popSize = NSSize(width: 396, height: 530)
         self.preferredContentSize = popSize
         let root = NSView(frame: NSRect(origin: .zero, size: popSize))
         self.view = root
@@ -4394,19 +4450,22 @@ private final class MirrorSettingsPopoverController: NSViewController {
 
         screenBtn = NSButton(title: "Màn hình", target: self, action: #selector(onScreenClicked))
         pasteBtn = NSButton(title: "Dán", target: self, action: #selector(onPasteClicked))
-        filesBtn = NSButton(title: "Tệp 2 chiều", target: self, action: #selector(onFilesClicked))
+        filesBtn = NSButton(title: "Tệp", target: self, action: #selector(onFilesClicked))
+        filesBtn.toolTip = "Trình quản lý tệp 2 chiều (Kéo thả / APK)"
         shotBtn = NSButton(title: "Chụp", target: self, action: #selector(onShotClicked))
         SvgIcons.configureButton(screenBtn, icon: "smartphone", title: "Màn hình", size: 12)
         SvgIcons.configureButton(pasteBtn, icon: "clipboard", title: "Dán", size: 12)
-        SvgIcons.configureButton(filesBtn, icon: "folder", title: "Tệp 2 chiều", size: 12)
+        SvgIcons.configureButton(filesBtn, icon: "folder", title: "Tệp", size: 12)
         SvgIcons.configureButton(shotBtn, icon: "camera", title: "Chụp", size: 12)
         for b in [screenBtn!, pasteBtn!, filesBtn!, shotBtn!] {
             b.bezelStyle = .rounded
             b.controlSize = .small
+            b.setContentHuggingPriority(.required, for: .horizontal)
+            b.setContentCompressionResistancePriority(.required, for: .horizontal)
         }
         let toolsRow = NSStackView(views: [screenBtn, pasteBtn, filesBtn, shotBtn])
         toolsRow.orientation = .horizontal
-        toolsRow.distribution = .fillEqually
+        toolsRow.distribution = .fillProportionally
         toolsRow.spacing = 5
 
         let videoHdr = NSTextField(labelWithAttributedString: SvgIcons.attributed(
@@ -4470,9 +4529,15 @@ private final class MirrorSettingsPopoverController: NSViewController {
         vdPkgField.placeholderString = "Package (vd: com.android.chrome)"
         vdPkgField.controlSize = .small
         vdPkgField.font = NSFont.systemFont(ofSize: 11)
+        vdPkgField.usesSingleLineMode = true
+        vdPkgField.cell?.isScrollable = true
+        vdPkgField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        vdPkgField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         vdLaunchBtn = NSButton(title: "Mở App", target: self, action: #selector(onLaunchVirtualDisplayApp))
         vdLaunchBtn.bezelStyle = .rounded
         vdLaunchBtn.controlSize = .small
+        vdLaunchBtn.setContentHuggingPriority(.required, for: .horizontal)
+        vdLaunchBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         SvgIcons.configureButton(vdLaunchBtn, icon: "rocket", title: "Mở App", size: 11.5)
         let vdRow = NSStackView(views: [vdPkgField, vdLaunchBtn])
         vdRow.orientation = .horizontal
@@ -4522,6 +4587,7 @@ private final class MirrorSettingsPopoverController: NSViewController {
             action: #selector(onKeepSysToggled)
         )
         keepSourceSysCheck.controlSize = .small
+        SvgIcons.setCheckbox(keepSourceSysCheck, icon: "bell", title: "Giữ âm bàn phím/thông báo trên máy gốc (Chỉ Mac)", size: 12)
         keepSourceSysCheck.toolTip = "Mặc định tắt: tự tắt âm hệ thống/thông báo/chuông trên điện thoại khi phát qua Mac"
 
         let mixerBtn = NSButton(title: "Bộ trộn Đàm thoại / Mic / Delay...", target: self, action: #selector(onMixerClicked))
@@ -4568,7 +4634,7 @@ private final class MirrorSettingsPopoverController: NSViewController {
         groupField = NSTextField(string: prefs.multicastGroup)
         groupField.controlSize = .small
         groupField.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        groupField.widthAnchor.constraint(equalToConstant: 108).isActive = true
+        groupField.widthAnchor.constraint(equalToConstant: 96).isActive = true
 
         let vLbl = NSTextField(labelWithString: "V:")
         vLbl.font = NSFont.systemFont(ofSize: 11)
@@ -4576,7 +4642,7 @@ private final class MirrorSettingsPopoverController: NSViewController {
         vidPortField = NSTextField(string: "\(prefs.multicastVideoPort)")
         vidPortField.controlSize = .small
         vidPortField.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        vidPortField.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        vidPortField.widthAnchor.constraint(equalToConstant: 44).isActive = true
 
         let aLbl = NSTextField(labelWithString: "A:")
         aLbl.font = NSFont.systemFont(ofSize: 11)
@@ -4584,11 +4650,13 @@ private final class MirrorSettingsPopoverController: NSViewController {
         audPortField = NSTextField(string: "\(prefs.multicastAudioPort)")
         audPortField.controlSize = .small
         audPortField.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        audPortField.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        audPortField.widthAnchor.constraint(equalToConstant: 44).isActive = true
 
         applyMcastBtn = NSButton(title: "Áp dụng", target: self, action: #selector(onApplyMcastClicked))
         applyMcastBtn.bezelStyle = .rounded
         applyMcastBtn.controlSize = .small
+        applyMcastBtn.setContentHuggingPriority(.required, for: .horizontal)
+        applyMcastBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let mcastRow = NSStackView(views: [gLbl, groupField, vLbl, vidPortField, aLbl, audPortField, applyMcastBtn])
         mcastRow.orientation = .horizontal
@@ -4631,6 +4699,8 @@ private final class MirrorSettingsPopoverController: NSViewController {
             scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
 
+            doc.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            doc.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
             doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
 
             stack.topAnchor.constraint(equalTo: doc.topAnchor, constant: 12),
@@ -4913,12 +4983,16 @@ private final class SecureUiOverlayView: NSView {
         canvasHost.addSubview(proportionalCanvas)
 
         let cw = proportionalCanvas.widthAnchor.constraint(equalToConstant: 260)
+        cw.priority = .defaultHigh
         let ch = proportionalCanvas.heightAnchor.constraint(equalToConstant: 360)
+        ch.priority = .defaultHigh
         canvasWidthConstraint = cw
         canvasHeightConstraint = ch
         NSLayoutConstraint.activate([
             proportionalCanvas.centerXAnchor.constraint(equalTo: canvasHost.centerXAnchor),
             proportionalCanvas.centerYAnchor.constraint(equalTo: canvasHost.centerYAnchor),
+            proportionalCanvas.widthAnchor.constraint(lessThanOrEqualTo: canvasHost.widthAnchor, constant: -4),
+            proportionalCanvas.heightAnchor.constraint(lessThanOrEqualTo: canvasHost.heightAnchor, constant: -4),
             cw,
             ch,
         ])
@@ -4935,6 +5009,11 @@ private final class SecureUiOverlayView: NSView {
 
         secretField.placeholderString = "PIN / Mật khẩu (ẩn cục bộ)..."
         secretField.font = NSFont.systemFont(ofSize: 12.5)
+        secretField.usesSingleLineMode = true
+        secretField.maximumNumberOfLines = 1
+        secretField.cell?.isScrollable = true
+        secretField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        secretField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         secretField.target = self
         secretField.action = #selector(onSendAgentTapped)
         secretField.translatesAutoresizingMaskIntoConstraints = false
@@ -5105,8 +5184,13 @@ private final class SecureUiOverlayView: NSView {
         lbl.alignment = .center
         lbl.textColor = NSColor(srgbRed: 0.58, green: 0.64, blue: 0.72, alpha: 1.0)
         lbl.font = NSFont.systemFont(ofSize: 12)
-        lbl.frame = CGRect(x: 16, y: 80, width: max(80, (canvasWidthConstraint?.constant ?? 220) - 32), height: 80)
+        lbl.translatesAutoresizingMaskIntoConstraints = false
         proportionalCanvas.addSubview(lbl)
+        NSLayoutConstraint.activate([
+            lbl.leadingAnchor.constraint(equalTo: proportionalCanvas.leadingAnchor, constant: 16),
+            lbl.trailingAnchor.constraint(equalTo: proportionalCanvas.trailingAnchor, constant: -16),
+            lbl.centerYAnchor.constraint(equalTo: proportionalCanvas.centerYAnchor),
+        ])
     }
 
     private func makeFlatBtn(icon: String, title: String, tint: NSColor, action: Selector) -> NSButton {
@@ -5114,12 +5198,14 @@ private final class SecureUiOverlayView: NSView {
         b.isBordered = false
         b.image = SvgIcons.image(icon, size: 14, tint: tint)
         b.contentTintColor = tint
+        b.setContentHuggingPriority(.required, for: .horizontal)
+        b.setContentCompressionResistancePriority(.required, for: .horizontal)
         b.translatesAutoresizingMaskIntoConstraints = false
         return b
     }
 
     private func makePillBtn(icon: String, title: String, fill: NSColor, action: Selector) -> NSButton {
-        let b = NSButton(title: " \(title)", target: self, action: action)
+        let b = NSButton(title: " \(title)  ", target: self, action: action)
         b.isBordered = false
         b.wantsLayer = true
         b.layer?.backgroundColor = fill.cgColor
@@ -5128,6 +5214,8 @@ private final class SecureUiOverlayView: NSView {
         b.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         b.image = SvgIcons.image(icon, size: 12.5, tint: .white)
         b.imagePosition = .imageLeading
+        b.setContentHuggingPriority(.required, for: .horizontal)
+        b.setContentCompressionResistancePriority(.required, for: .horizontal)
         b.translatesAutoresizingMaskIntoConstraints = false
         b.heightAnchor.constraint(equalToConstant: 26).isActive = true
         return b
@@ -5185,6 +5273,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     private var toastView: ToastView!
     private var toastHideWorkItem: DispatchWorkItem?
     private var telemetryLabel: NSTextField!
+    private var healthPillWrapper: NSView!
     private var healthPillLabel: NSTextField!
     private var lockBtn: NSButton!
     private var secureUiBtn: NSButton!
@@ -5734,8 +5823,6 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         settingsPopover?.performClose(nil)
         fileExplorer?.close()
         fileExplorer = nil
-        errReadingHandle?.readabilityHandler = nil
-        errReadingHandle = nil
         toolbarAutoHideTimer?.invalidate()
         toolbarAutoHideTimer = nil
         isFullScreen = true
@@ -5911,12 +5998,25 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         healthPillLabel.textColor = NSColor.white.withAlphaComponent(0.86)
         healthPillLabel.lineBreakMode = .byTruncatingTail
         healthPillLabel.usesSingleLineMode = true
-        healthPillLabel.wantsLayer = true
-        healthPillLabel.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
-        healthPillLabel.layer?.cornerRadius = 7
-        healthPillLabel.setContentCompressionResistancePriority(.init(rawValue: 200), for: .horizontal)
-        healthPillLabel.isHidden = true
+        healthPillLabel.setContentHuggingPriority(.required, for: .horizontal)
+        healthPillLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         healthPillLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        healthPillWrapper = NSView()
+        healthPillWrapper.wantsLayer = true
+        healthPillWrapper.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        healthPillWrapper.layer?.cornerRadius = 7
+        healthPillWrapper.setContentHuggingPriority(.required, for: .horizontal)
+        healthPillWrapper.setContentCompressionResistancePriority(.required, for: .horizontal)
+        healthPillWrapper.isHidden = true
+        healthPillWrapper.translatesAutoresizingMaskIntoConstraints = false
+        healthPillWrapper.addSubview(healthPillLabel)
+        NSLayoutConstraint.activate([
+            healthPillLabel.topAnchor.constraint(equalTo: healthPillWrapper.topAnchor, constant: 2),
+            healthPillLabel.bottomAnchor.constraint(equalTo: healthPillWrapper.bottomAnchor, constant: -2),
+            healthPillLabel.leadingAnchor.constraint(equalTo: healthPillWrapper.leadingAnchor, constant: 6),
+            healthPillLabel.trailingAnchor.constraint(equalTo: healthPillWrapper.trailingAnchor, constant: -6),
+        ])
 
         lockBtn = makeHUDSvgButton("lock", tooltip: "Đánh thức & Mở khóa (⌘U)", action: #selector(onWakeUnlockClicked))
         secureUiBtn = makeHUDSvgButton("shield", tooltip: "Màn hình bảo mật (FLAG_SECURE Accessibility)", action: #selector(onToggleSecureUiClicked))
@@ -5951,8 +6051,14 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         btnStack.spacing = 2
         btnStack.translatesAutoresizingMaskIntoConstraints = false
 
-        toolbar.addSubview(telemetryLabel)
-        toolbar.addSubview(healthPillLabel)
+        let statusGroup = NSStackView(views: [telemetryLabel, healthPillWrapper])
+        statusGroup.orientation = .horizontal
+        statusGroup.alignment = .centerY
+        statusGroup.spacing = 5
+        statusGroup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusGroup.translatesAutoresizingMaskIntoConstraints = false
+
+        toolbar.addSubview(statusGroup)
         toolbar.addSubview(btnStack)
 
         canvas = VideoCanvasView(frame: .zero)
@@ -5963,7 +6069,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         toastView = ToastView(frame: .zero)
         toastView.translatesAutoresizingMaskIntoConstraints = false
 
-        unlockPillBtn = NSButton(title: " Đánh thức & Mở khóa", target: self, action: #selector(onWakeUnlockClicked))
+        unlockPillBtn = NSButton(title: " Đánh thức & Mở khóa  ", target: self, action: #selector(onWakeUnlockClicked))
         unlockPillBtn.isBordered = false
         unlockPillBtn.wantsLayer = true
         unlockPillBtn.layer?.backgroundColor = NSColor(srgbRed: 0.06, green: 0.46, blue: 0.43, alpha: 0.94).cgColor
@@ -6028,12 +6134,9 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
             toolbar.trailingAnchor.constraint(equalTo: chassis.trailingAnchor),
             toolbarHeightConstraint,
 
-            telemetryLabel.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 80),
-            telemetryLabel.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-            telemetryLabel.trailingAnchor.constraint(lessThanOrEqualTo: healthPillLabel.leadingAnchor, constant: -5),
-
-            healthPillLabel.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-            healthPillLabel.trailingAnchor.constraint(lessThanOrEqualTo: btnStack.leadingAnchor, constant: -6),
+            statusGroup.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 80),
+            statusGroup.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+            statusGroup.trailingAnchor.constraint(lessThanOrEqualTo: btnStack.leadingAnchor, constant: -6),
 
             btnStack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -6),
             btnStack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
@@ -6160,11 +6263,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         let btn = NSButton()
         btn.bezelStyle = .recessed
         btn.isBordered = false
-        btn.image = SvgIcons.image(iconName, size: 13.5, tint: NSColor.white.withAlphaComponent(0.85))
+        btn.image = SvgIcons.image(iconName, size: 12.5, tint: NSColor.white.withAlphaComponent(0.85))
         btn.toolTip = tooltip
         btn.target = self
         btn.action = action
-        btn.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        btn.widthAnchor.constraint(equalToConstant: 18).isActive = true
         btn.heightAnchor.constraint(equalToConstant: 22).isActive = true
         return btn
     }
@@ -6962,47 +7065,60 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         NSHapticFeedbackManager.defaultPerformer.perform(pattern, performanceTime: .now)
     }
 
+    func windowDidResize(_ notification: Notification) {
+        if let health = latestDeviceHealth {
+            updateHealthPillDisplay(health)
+        }
+    }
+
+    private func updateHealthPillDisplay(_ health: RemoteDeviceHealth) {
+        guard let pill = healthPillLabel, let wrapper = healthPillWrapper else { return }
+        let winW = window?.frame.width ?? 480
+        if winW < 440 {
+            wrapper.isHidden = true
+            return
+        }
+        let iconName = health.isCharging ? "battery-charging" : "battery"
+        let tempStr = String(format: "%.0f°C", health.tempCelsius)
+        let ramStr = health.freeRamMb >= 1024
+            ? String(format: "%.1fG", Double(health.freeRamMb) / 1024.0)
+            : "\(health.freeRamMb)M"
+        let pillColor: NSColor
+        if health.batteryPct <= 15 && !health.isCharging {
+            pillColor = .systemRed
+        } else if health.tempCelsius >= 43.0 || (health.batteryPct <= 25 && !health.isCharging) {
+            pillColor = .systemOrange
+        } else if health.isCharging {
+            pillColor = .systemGreen
+        } else {
+            pillColor = NSColor.white.withAlphaComponent(0.88)
+        }
+        let compactHealth: String
+        if winW >= 510 {
+            compactHealth = "\(health.batteryPct)% • \(tempStr) • \(ramStr)"
+        } else {
+            compactHealth = "\(health.batteryPct)% • \(tempStr)"
+        }
+        pill.attributedStringValue = SvgIcons.attributed(
+            icon: iconName,
+            text: compactHealth,
+            size: 11,
+            font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
+            tint: pillColor,
+            textColor: pillColor
+        )
+        let chgLabel = health.isCharging ? "Đang sạc" : "Pin"
+        let secTag = health.secureScreen ? " • FLAG_SECURE" : (health.keyguardLocked ? " • Đang khóa" : (!health.interactive ? " • Đang ngủ" : ""))
+        let wifiSeg = (health.wifiRssi > -127 && health.wifiRssi < 0) ? " • Wi-Fi: \(health.wifiRssi) dBm (mức \(health.signalLevel)/4)" : ""
+        let tip = "Pin: \(health.batteryPct)% (\(chgLabel)) • Nhiệt độ: \(String(format: "%.1f°C", health.tempCelsius)) • RAM trống: \(health.freeRamMb) MB\(wifiSeg) • Android API \(health.androidSdk)\(secTag)"
+        pill.toolTip = tip
+        wrapper.toolTip = tip
+        wrapper.isHidden = false
+    }
+
     private func handleDeviceHealth(_ health: RemoteDeviceHealth) {
         latestDeviceHealth = health
-        if let pill = healthPillLabel {
-            let iconName = health.isCharging ? "battery-charging" : "battery"
-            let tempStr = String(format: "%.0f°C", health.tempCelsius)
-            let ramStr = health.freeRamMb >= 1024
-                ? String(format: "%.1fG", Double(health.freeRamMb) / 1024.0)
-                : "\(health.freeRamMb)M"
-            let pillColor: NSColor
-            if health.batteryPct <= 15 && !health.isCharging {
-                pillColor = .systemRed
-            } else if health.tempCelsius >= 43.0 || (health.batteryPct <= 25 && !health.isCharging) {
-                pillColor = .systemOrange
-            } else if health.isCharging {
-                pillColor = .systemGreen
-            } else {
-                pillColor = NSColor.white.withAlphaComponent(0.88)
-            }
-            let winW = window?.frame.width ?? 480
-            let compactHealth: String
-            if winW >= 510 {
-                compactHealth = " \(health.batteryPct)% • \(tempStr) • \(ramStr) "
-            } else if winW >= 420 {
-                compactHealth = " \(health.batteryPct)% • \(tempStr) "
-            } else {
-                compactHealth = " \(health.batteryPct)% "
-            }
-            pill.attributedStringValue = SvgIcons.attributed(
-                icon: iconName,
-                text: compactHealth,
-                size: 11,
-                font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
-                tint: pillColor,
-                textColor: pillColor
-            )
-            let chgLabel = health.isCharging ? "Đang sạc" : "Pin"
-            let secTag = health.secureScreen ? " • FLAG_SECURE" : (health.keyguardLocked ? " • Đang khóa" : (!health.interactive ? " • Đang ngủ" : ""))
-            let wifiSeg = (health.wifiRssi > -127 && health.wifiRssi < 0) ? " • Wi-Fi: \(health.wifiRssi) dBm (mức \(health.signalLevel)/4)" : ""
-            pill.toolTip = "Pin: \(health.batteryPct)% (\(chgLabel)) • Nhiệt độ: \(String(format: "%.1f°C", health.tempCelsius)) • RAM trống: \(health.freeRamMb) MB\(wifiSeg) • Android API \(health.androidSdk)\(secTag)"
-            pill.isHidden = false
-        }
+        updateHealthPillDisplay(health)
         let sensitive = health.keyguardLocked || health.secureScreen
         if sensitive && !lastHealthSensitive && !watchOnlyMulticast {
             secureUiDismissed = false

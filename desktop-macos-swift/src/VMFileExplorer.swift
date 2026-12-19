@@ -33,7 +33,7 @@ final class VMFileExplorerController: NSWindowController {
             defer: false
         )
         win.title = "Tệp 2 chiều — \(device.model)"
-        win.minSize = NSSize(width: 440, height: 380)
+        win.minSize = NSSize(width: 480, height: 380)
         win.isReleasedWhenClosed = false
         win.center()
         super.init(window: win)
@@ -58,22 +58,41 @@ final class VMFileExplorerController: NSWindowController {
 
         pathLabel = NSTextField(labelWithString: currentDir)
         pathLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
+        pathLabel.usesSingleLineMode = true
+        pathLabel.maximumNumberOfLines = 1
         pathLabel.lineBreakMode = .byTruncatingMiddle
+        pathLabel.cell?.truncatesLastVisibleLine = true
+        pathLabel.toolTip = currentDir
+        pathLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let upBtn = NSButton(title: "Lên", target: self, action: #selector(onUpClicked))
         upBtn.bezelStyle = .rounded
-        SvgIcons.configureButton(upBtn, icon: "arrow-up", title: "Lên", size: 13)
+        upBtn.controlSize = .small
+        upBtn.setContentHuggingPriority(.required, for: .horizontal)
+        upBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        SvgIcons.configureButton(upBtn, icon: "arrow-up", title: "Lên", size: 12)
         let refBtn = NSButton(title: "", target: self, action: #selector(onRefreshClicked))
         refBtn.bezelStyle = .rounded
+        refBtn.controlSize = .small
         refBtn.toolTip = "Làm mới"
-        SvgIcons.configureButton(refBtn, icon: "refresh-cw", title: "", size: 13)
-        let pushBtn = NSButton(title: "Đẩy tệp / APK", target: self, action: #selector(onPushClicked))
+        refBtn.setContentHuggingPriority(.required, for: .horizontal)
+        refBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        SvgIcons.configureButton(refBtn, icon: "refresh-cw", title: "", size: 12)
+        let pushBtn = NSButton(title: "Đẩy tệp", target: self, action: #selector(onPushClicked))
         pushBtn.bezelStyle = .rounded
+        pushBtn.controlSize = .small
         pushBtn.bezelColor = .controlAccentColor
-        SvgIcons.configureButton(pushBtn, icon: "upload", title: "Đẩy tệp / APK", size: 13)
+        pushBtn.toolTip = "Đẩy tệp hoặc cài APK lên thiết bị"
+        pushBtn.setContentHuggingPriority(.required, for: .horizontal)
+        pushBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        SvgIcons.configureButton(pushBtn, icon: "upload", title: "Đẩy tệp", size: 12, tint: .white)
         let openDlBtn = NSButton(title: "OmniDrop", target: self, action: #selector(onOpenOmniDropClicked))
         openDlBtn.bezelStyle = .rounded
-        SvgIcons.configureButton(openDlBtn, icon: "folder-open", title: "OmniDrop", size: 13)
+        openDlBtn.controlSize = .small
+        openDlBtn.setContentHuggingPriority(.required, for: .horizontal)
+        openDlBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        SvgIcons.configureButton(openDlBtn, icon: "folder-open", title: "OmniDrop", size: 12)
 
         let topBar = NSStackView(views: [pathLabel, upBtn, refBtn, pushBtn, openDlBtn])
         topBar.orientation = .horizontal
@@ -93,8 +112,14 @@ final class VMFileExplorerController: NSWindowController {
             b.bezelStyle = .rounded
             b.controlSize = .small
             b.toolTip = path
+            b.setContentHuggingPriority(.required, for: .horizontal)
+            b.setContentCompressionResistancePriority(.required, for: .horizontal)
             quickBtns.append(b)
         }
+        let quickSpacer = NSView()
+        quickSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        quickSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        quickBtns.append(quickSpacer)
         let quickRow = NSStackView(views: quickBtns)
         quickRow.orientation = .horizontal
         quickRow.spacing = 6
@@ -102,9 +127,15 @@ final class VMFileExplorerController: NSWindowController {
 
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
         scroll.drawsBackground = true
         scroll.backgroundColor = NSColor.controlBackgroundColor
-        scroll.borderType = .bezelBorder
+        scroll.borderType = .noBorder
+        scroll.wantsLayer = true
+        scroll.layer?.cornerRadius = 8
+        scroll.layer?.borderWidth = 1
+        scroll.layer?.borderColor = NSColor.separatorColor.cgColor
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
         listStack = FlippedFileListView()
@@ -118,7 +149,12 @@ final class VMFileExplorerController: NSWindowController {
         statusLabel = NSTextField(labelWithString: "Chọn tệp để tải về ~/Downloads/OmniDrop/")
         statusLabel.font = NSFont.systemFont(ofSize: 11.5)
         statusLabel.textColor = .secondaryLabelColor
+        statusLabel.usesSingleLineMode = true
+        statusLabel.maximumNumberOfLines = 1
         statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.cell?.truncatesLastVisibleLine = true
+        statusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         root.addSubview(topBar)
@@ -133,6 +169,7 @@ final class VMFileExplorerController: NSWindowController {
 
             quickRow.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 8),
             quickRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            quickRow.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -14),
 
             scroll.topAnchor.constraint(equalTo: quickRow.bottomAnchor, constant: 8),
             scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
@@ -142,6 +179,7 @@ final class VMFileExplorerController: NSWindowController {
             listStack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
             listStack.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
             listStack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            listStack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
 
             statusLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
             statusLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
@@ -152,7 +190,9 @@ final class VMFileExplorerController: NSWindowController {
     private func loadDir(_ dir: String) {
         currentDir = dir
         pathLabel.stringValue = dir
+        pathLabel.toolTip = dir
         statusLabel.stringValue = "Đang tải danh sách \(dir)..."
+        statusLabel.toolTip = statusLabel.stringValue
         loadGeneration &+= 1
         let expectedGen = loadGeneration
         let target = adbTarget
@@ -181,9 +221,11 @@ final class VMFileExplorerController: NSWindowController {
                 guard let self, self.loadGeneration == expectedGen else { return }
                 self.entries = items
                 self.renderEntries()
-                self.statusLabel.stringValue = res.status == 0
+                let st = res.status == 0
                     ? "\(items.count) mục trong \(dir)"
                     : "Lỗi đọc \(dir): \(res.output.trimmingCharacters(in: .whitespacesAndNewlines))"
+                self.statusLabel.stringValue = st
+                self.statusLabel.toolTip = st
             }
         }
     }
@@ -209,7 +251,20 @@ final class VMFileExplorerController: NSWindowController {
                 tint: ent.isDir ? .systemYellow : .secondaryLabelColor,
                 textColor: .labelColor
             ))
+            lbl.usesSingleLineMode = true
+            lbl.maximumNumberOfLines = 1
             lbl.lineBreakMode = .byTruncatingMiddle
+            lbl.cell?.truncatesLastVisibleLine = true
+            lbl.toolTip = ent.name
+            lbl.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+            let sizeLbl = NSTextField(labelWithString: ent.sizeText)
+            sizeLbl.font = NSFont.systemFont(ofSize: 10.5)
+            sizeLbl.textColor = .tertiaryLabelColor
+            sizeLbl.usesSingleLineMode = true
+            sizeLbl.setContentHuggingPriority(.required, for: .horizontal)
+            sizeLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
 
             let actBtn = NSButton(
                 title: ent.isDir ? "Mở" : "Tải về",
@@ -218,6 +273,8 @@ final class VMFileExplorerController: NSWindowController {
             )
             actBtn.bezelStyle = .rounded
             actBtn.controlSize = .small
+            actBtn.setContentHuggingPriority(.required, for: .horizontal)
+            actBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
             if !ent.isDir {
                 SvgIcons.configureButton(actBtn, icon: "download", title: "Tải về", size: 11.5)
             } else {
@@ -225,10 +282,14 @@ final class VMFileExplorerController: NSWindowController {
             }
             actBtn.tag = idx
 
-            let row = NSStackView(views: [lbl, actBtn])
+            let rowSpacer = NSView()
+            rowSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+            rowSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+            let row = NSStackView(views: [lbl, rowSpacer, sizeLbl, actBtn])
             row.orientation = .horizontal
             row.alignment = .centerY
-            row.distribution = .equalSpacing
+            row.spacing = 8
             listStack.addArrangedSubview(row)
         }
     }

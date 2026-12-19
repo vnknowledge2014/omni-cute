@@ -1874,12 +1874,27 @@ enum GapGatewayClient {
         }.resume()
     }
 
-    private static func extractSummary(from data: Data, status: Int, endpoint: String) -> String {
+    static func singleLineTruncated(_ raw: String, maxLength: Int = 140) -> String {
+        let singleLine = raw
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard maxLength > 1, singleLine.count > maxLength else {
+            return singleLine
+        }
+        return String(singleLine.prefix(maxLength - 1)) + "…"
+    }
+
+    static func extractSummary(from data: Data, status: Int, endpoint: String) -> String {
         guard let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
             return "\(endpoint) -> HTTP \(status)"
         }
         if let errObj = obj["error"] as? [String: Any], let msg = errObj["message"] as? String {
-            return "\(endpoint) [HTTP \(status)] ERROR: \(msg)"
+            return singleLineTruncated("\(endpoint) [HTTP \(status)] ERROR: \(msg)", maxLength: 140)
         }
         if let result = obj["result"] as? [String: Any],
            let task = (result["task"] as? [String: Any]) ?? result as [String: Any]?,
@@ -1891,10 +1906,10 @@ enum GapGatewayClient {
                let firstText = parts.first?["text"] as? String {
                 textNote = " — \(firstText)"
             }
-            return "\(endpoint) -> \(state)\(textNote)"
+            return singleLineTruncated("\(endpoint) -> \(state)\(textNote)", maxLength: 140)
         }
         if let name = obj["name"] as? String {
-            return "AgentCard: \(name) (HTTP \(status))"
+            return singleLineTruncated("AgentCard: \(name) (HTTP \(status))", maxLength: 140)
         }
         return "\(endpoint) -> HTTP \(status)"
     }

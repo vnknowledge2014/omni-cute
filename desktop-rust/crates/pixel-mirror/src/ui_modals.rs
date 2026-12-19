@@ -14,14 +14,15 @@ use eframe::egui;
 use pixel_core::adb_usb::connect_wifi_preferred;
 use pixel_core::continuity::{ContinuityPeer, NotificationPayload, CONTINUITY_DEFAULT_PORT};
 use pixel_core::control::{
-    parse_ipv4_be, CAMERA_STREAM_FRONT, CAMERA_STREAM_REAR, CAMERA_STREAM_SCREEN,
-    MIC_STATE_BT_HFP_ACTIVE, MIC_STATE_NONROOT_USE_BT_HFP, MIC_STATE_SW_INJ, ORIENT_FOLLOW_SOURCE,
-    ORIENT_FORCE_LANDSCAPE, ORIENT_FORCE_PORTRAIT, ORIENT_FORCE_REV_LANDSCAPE,
-    ORIENT_FORCE_REV_PORTRAIT, ORIENT_INDEPENDENT_REMOTE, VIDEO_CODEC_AUTO, VIDEO_CODEC_AV1,
-    VIDEO_CODEC_H264, VIDEO_CODEC_HEVC,
+    parse_ipv4_be, DeviceHealth, TransportStats, CAMERA_STREAM_FRONT, CAMERA_STREAM_REAR,
+    CAMERA_STREAM_SCREEN, MIC_STATE_BT_HFP_ACTIVE, MIC_STATE_NONROOT_USE_BT_HFP,
+    MIC_STATE_SW_INJ, ORIENT_FOLLOW_SOURCE, ORIENT_FORCE_LANDSCAPE, ORIENT_FORCE_PORTRAIT,
+    ORIENT_FORCE_REV_LANDSCAPE, ORIENT_FORCE_REV_PORTRAIT, ORIENT_INDEPENDENT_REMOTE,
+    VIDEO_CODEC_AUTO, VIDEO_CODEC_AV1, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC,
 };
-use pixel_core::discovery::{split_host_port, DeviceStore};
+use pixel_core::discovery::{split_host_port, DeviceStore, StreamPrefs};
 use pixel_core::tunnel::RelayEndpoint;
+use pixel_core::video::{VideoCodec, VideoTelemetry};
 #[cfg(feature = "gap-agent")]
 use pixel_gap::policy::GuardDecision;
 #[cfg(feature = "gap-agent")]
@@ -66,11 +67,27 @@ fn draw_graphite_card_header(
     ui.add_space(6.0);
 }
 
+fn format_byte_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", (bytes / 1024).max(1))
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn draw_selectable_chip(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
     icons::icon_text_button(
         ui,
         if selected { Icon::Check } else { Icon::CircleDot },
-        egui::Color32::TRANSPARENT,
+        if selected {
+            egui::Color32::WHITE
+        } else {
+            TEXT_SECONDARY
+        },
         label,
         22.0,
         11.0,
@@ -111,45 +128,37 @@ fn render_notif_card_graphite(
         .inner_margin(10.0)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if let Some(tex) = &n.icon_tex {
-                    ui.image((tex.id(), egui::vec2(28.0, 28.0)));
-                } else {
-                    icons::allocate_icon(ui, Icon::Bell, 20.0, ACCENT_BLUE);
-                }
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.horizontal(|ui| {
-                        ui.label(
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            icons::split_row_id(
+                ui,
+                ("notif_card_hdr", &n.payload.notif_key, dev, app),
+                24.0,
+                if is_banner { 64.0 } else { 24.0 },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some(tex) = &n.icon_tex {
+                        ui.image((tex.id(), egui::vec2(22.0, 22.0)));
+                    } else {
+                        icons::allocate_icon(ui, Icon::Bell, 16.0, ACCENT_BLUE);
+                    }
+                    ui.add(
+                        egui::Label::new(
                             egui::RichText::new(format!("[{dev}] {app}"))
                                 .size(11.0)
                                 .color(ACCENT_BLUE),
-                        );
-                        if !n.payload.sub_text.is_empty() {
-                            ui.label(
-                                egui::RichText::new(&n.payload.sub_text)
-                                    .size(10.5)
-                                    .color(TEXT_TERTIARY),
-                            );
-                        }
-                    });
-                    if !n.payload.title.is_empty() {
-                        ui.label(
-                            egui::RichText::new(&n.payload.title)
-                                .font(font_semibold(12.5))
-                                .color(TEXT_PRIMARY),
-                        );
+                        )
+                        .truncate(),
+                    );
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if is_banner
+                        && icons::macos_text_button(ui, "Ẩn", 20.0, 10.5, false, 32.0)
+                            .on_hover_text("Ẩn banner (giữ trong Hub)")
+                            .clicked()
+                    {
+                        n.banner_dismissed = true;
                     }
-                    if !n.payload.text.is_empty() {
-                        ui.label(
-                            egui::RichText::new(&n.payload.text)
-                                .size(11.5)
-                                .color(TEXT_SECONDARY),
-                        );
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                     if icons::icon_only_button(
                         ui,
                         Icon::X,
@@ -167,19 +176,39 @@ fn render_notif_card_graphite(
                             *dismiss_key = Some(n.payload.notif_key.clone());
                         }
                     }
-                    if is_banner
-                        && icons::macos_text_button(ui, "Ẩn", 20.0, 10.5, false, 32.0)
-                            .on_hover_text("Ẩn banner (giữ trong Hub)")
-                            .clicked()
-                    {
-                        n.banner_dismissed = true;
-                    }
-                });
-            });
+                },
+            );
+            if !n.payload.sub_text.is_empty() {
+                ui.label(
+                    egui::RichText::new(&n.payload.sub_text)
+                        .size(10.5)
+                        .color(TEXT_TERTIARY),
+                );
+            }
+            if !n.payload.title.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&n.payload.title)
+                            .font(font_semibold(12.5))
+                            .color(TEXT_PRIMARY),
+                    )
+                    .wrap(),
+                );
+            }
+            if !n.payload.text.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&n.payload.text)
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    )
+                    .wrap(),
+                );
+            }
 
             ui.add_space(5.0);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
                 if !n.payload.otp.is_empty()
                     && icons::icon_small_button(
                         ui,
@@ -213,10 +242,11 @@ fn render_notif_card_graphite(
             if n.reply_open && n.payload.can_reply {
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
+                    let reply_w = (ui.available_width() - 56.0).clamp(90.0, 260.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut n.reply_draft)
                             .hint_text("Nhập trả lời nhanh...")
-                            .desired_width(210.0),
+                            .desired_width(reply_w),
                     );
                     let enter =
                         resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -239,7 +269,8 @@ fn render_notif_card_graphite(
 
 impl PixelMirrorApp {
     pub(crate) fn ui_render_modals_and_toast(&mut self, ctx: &egui::Context) {
-        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut esc_available = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let pop_scroll_max_h = (ctx.screen_rect().height() - 104.0).max(160.0);
 
         // -------------------------------------------------------------------
         // A. Active Mirror Popovers & Sheets (Settings / Audio / Orient / Files & Apps)
@@ -280,8 +311,8 @@ impl PixelMirrorApp {
 
                 // 1. Audio Mixer Popover
                 if m.show_audio_popover && !watch_only {
-                    let mut close = esc_pressed;
-                    let pop_w = (ctx.screen_rect().width() - 20.0).clamp(280.0, 344.0);
+                    let mut close = esc_available;
+                    let pop_w = (ctx.screen_rect().width() - 20.0).clamp(260.0, 344.0);
                     egui::Area::new(egui::Id::new("mirror_audio_popover"))
                         .constrain(true)
                         .order(egui::Order::Foreground)
@@ -303,6 +334,11 @@ impl PixelMirrorApp {
                                         "Bộ trộn Âm thanh & Mic Uplink",
                                         &mut close,
                                     );
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("mirror_audio_scroll")
+                                        .auto_shrink([false, true])
+                                        .max_height(pop_scroll_max_h)
+                                        .show(ui, |ui| {
 
                                     // Media Audio
                                     egui::Frame::none()
@@ -458,13 +494,16 @@ impl PixelMirrorApp {
                                                 }
                                                 _ => "Chờ Mic",
                                             };
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "Capture: {} • Mic: {mic_state_str}",
-                                                    st.backend_label()
-                                                ))
-                                                .size(10.5)
-                                                .color(TEXT_SECONDARY),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(format!(
+                                                        "Capture: {} • Mic: {mic_state_str}",
+                                                        st.backend_label()
+                                                    ))
+                                                    .size(10.5)
+                                                    .color(TEXT_SECONDARY),
+                                                )
+                                                .wrap(),
                                             );
                                             if st.feedback_tripped {
                                                 ui.add_space(3.0);
@@ -480,21 +519,27 @@ impl PixelMirrorApp {
                                                 );
                                             }
                                         });
+                                    });
                                 });
                         });
                     if close {
                         m.show_audio_popover = false;
+                        esc_available = false;
                     }
                 }
 
                 // 2. Orientation Popover
                 if m.show_orient_popover {
-                    let mut close = esc_pressed;
+                    let mut close = esc_available;
+                    let pop_w = (ctx.screen_rect().width() - 20.0).clamp(260.0, 316.0);
                     egui::Area::new(egui::Id::new("mirror_orient_popover"))
+                        .constrain(true)
                         .order(egui::Order::Foreground)
                         .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 38.0))
                         .show(ctx, |ui| {
-                            ui.set_width(310.0);
+                            ui.set_width(pop_w);
+                            ui.set_max_width(pop_w);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                             egui::Frame::none()
                                 .fill(BG_CARD)
                                 .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -508,6 +553,11 @@ impl PixelMirrorApp {
                                         "Xoay màn hình & Định hướng",
                                         &mut close,
                                     );
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("mirror_orient_scroll")
+                                        .auto_shrink([false, true])
+                                        .max_height(pop_scroll_max_h)
+                                        .show(ui, |ui| {
 
                                     egui::Frame::none()
                                         .fill(BG_WELL)
@@ -598,478 +648,103 @@ impl PixelMirrorApp {
                                                 }
                                             });
                                     }
+                                    });
                                 });
                         });
                     if close {
                         m.show_orient_popover = false;
+                        esc_available = false;
                     }
                 }
 
                 // 3. Settings Popover (works in BOTH Normal & Watch-only modes)
                 if m.show_settings_popover {
-                    let mut close = esc_pressed;
-                    let pop_w = (ctx.screen_rect().width() - 20.0).clamp(280.0, 356.0);
-                    egui::Area::new(egui::Id::new("mirror_settings_popover"))
-                        .constrain(true)
-                        .order(egui::Order::Foreground)
-                        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 38.0))
-                        .show(ctx, |ui| {
-                            ui.set_width(pop_w);
-                            ui.set_max_width(pop_w);
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                            egui::Frame::none()
-                                .fill(BG_CARD)
-                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .rounding(12.0)
-                                .inner_margin(12.0)
-                                .show(ui, |ui| {
-                                    ui.set_max_width(pop_w - 24.0);
-                                    draw_graphite_card_header(
-                                        ui,
-                                        Icon::Settings,
-                                        ACCENT_BLUE,
-                                        "Cài đặt, Chất lượng & Sức khỏe",
-                                        &mut close,
-                                    );
-
-                                    let max_sh = (ctx.screen_rect().height() - 120.0).clamp(260.0, 520.0);
-                                    egui::ScrollArea::vertical().max_height(max_sh).show(ui, |ui| {
-                                        ui.set_max_width(pop_w - 28.0);
-                                        ui.spacing_mut().item_spacing.y = 6.0;
-
-                                        // Telemetry + Aeron v5.0 Card
-                                        egui::Frame::none()
-                                            .fill(BG_WELL)
-                                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                            .rounding(9.0)
-                                            .inner_margin(9.0)
-                                            .show(ui, |ui| {
-                                                ui.set_min_width(ui.available_width());
-                                                icons::icon_label(
-                                                    ui,
-                                                    Icon::Activity,
-                                                    ACCENT_GREEN,
-                                                    egui::RichText::new(format!(
-                                                        "{}×{} • {}",
-                                                        m.video_w,
-                                                        m.video_h,
-                                                        m.decoder.backend_label(),
-                                                    ))
-                                                    .font(font_mono(11.0))
-                                                    .color(TEXT_PRIMARY),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&self.active_gpu_label)
-                                                            .size(10.5)
-                                                            .color(TEXT_SECONDARY),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                                let abr_mbps = if m.transport_stats.applied_bitrate_kbps > 0 {
-                                                    m.transport_stats.applied_bitrate_kbps as f32 / 1000.0
-                                                } else {
-                                                    self.prefs.bitrate_bps as f32 / 1_000_000.0
-                                                };
-                                                let zc_txt = if is_zero_copy_metal_active() {
-                                                    "Zero-Copy IOSurface->Metal"
-                                                } else {
-                                                    "GPU YUV Upload"
-                                                };
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(format!(
-                                                            "{} • {zc_txt} • RS-FEC +{}",
-                                                            video_codec_label(m.active_video_codec),
-                                                            m.telemetry.rs_fec_recovered
-                                                        ))
-                                                        .size(10.5)
-                                                        .color(if is_zero_copy_metal_active() {
-                                                            ACCENT_GREEN
-                                                        } else {
-                                                            ACCENT_BLUE
-                                                        }),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(format!(
-                                                            "ABR: {abr_mbps:.2} Mbps • FEC: {} • VRR: {} • Thermal: {} • Pacing: {} µs",
-                                                            m.transport_stats.fec_label(),
-                                                            if m.transport_stats.vrr_idle {
-                                                                "Idle"
-                                                            } else if self.v7_prefs.vrr_idle_enabled {
-                                                                "On"
-                                                            } else {
-                                                                "Off"
-                                                            },
-                                                            if m.transport_stats.thermal_throttled {
-                                                                "Throttled"
-                                                            } else {
-                                                                "OK"
-                                                            },
-                                                            m.transport_stats.pacing_us_per_pkt
-                                                        ))
-                                                        .size(10.5)
-                                                        .color(TEXT_SECONDARY),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(format!(
-                                                            "NAK gửi: {} • NAK cứu: {} (Retx: {}) • Jitter: {:.1} ms • RTT: {} ms",
-                                                            m.telemetry.nack_sent,
-                                                            m.telemetry.nack_recovered,
-                                                            m.transport_stats.nack_retransmits_total,
-                                                            m.telemetry.jitter_ms,
-                                                            m.rtt_ms
-                                                        ))
-                                                        .size(10.5)
-                                                        .color(ACCENT_GREEN),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            });
-
-                                        // Device Health Card
-                                        if let Some(dh) = m.device_health {
-                                            egui::Frame::none()
-                                                .fill(BG_WELL)
-                                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                                .rounding(9.0)
-                                                .inner_margin(9.0)
-                                                .show(ui, |ui| {
-                                                    ui.set_min_width(ui.available_width());
-                                                    let chg = if dh.charging { " (Đang sạc)" } else { "" };
-                                                    icons::icon_label(
-                                                        ui,
-                                                        if dh.charging { Icon::BatteryCharging } else { Icon::Battery },
-                                                        if dh.battery_pct <= 15 { ACCENT_RED } else { ACCENT_GREEN },
-                                                        egui::RichText::new(format!(
-                                                            "Pin {}%{chg} • Nhiệt {:.1}°C • RAM trống {} MB",
-                                                            dh.battery_pct,
-                                                            dh.temp_celsius(),
-                                                            dh.free_ram_mb
-                                                        ))
-                                                        .size(11.5)
-                                                        .color(TEXT_PRIMARY),
-                                                    );
-                                                    icons::icon_label(
-                                                        ui,
-                                                        Icon::Signal,
-                                                        ACCENT_BLUE,
-                                                        egui::RichText::new(format!(
-                                                            "Wi-Fi {} dBm ({}/4) • Android SDK {}",
-                                                            dh.wifi_rssi,
-                                                            dh.wifi_signal_level,
-                                                            dh.android_sdk
-                                                        ))
-                                                        .size(11.0)
-                                                        .color(TEXT_SECONDARY),
-                                                    );
-                                                });
-                                        }
-
-                                        // Bitrate & Display Presets
-                                        if !watch_only {
-                                            egui::Frame::none()
-                                                .fill(BG_WELL)
-                                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                                .rounding(9.0)
-                                                .inner_margin(9.0)
-                                                .show(ui, |ui| {
-                                                    ui.set_min_width(ui.available_width());
-                                                    ui.label(
-                                                        egui::RichText::new("Bitrate (áp dụng nhanh):")
-                                                            .font(font_semibold(11.5))
-                                                            .color(TEXT_PRIMARY),
-                                                    );
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        for (bps, lbl) in [
-                                                            (6_000_000, "6M"),
-                                                            (12_000_000, "12M"),
-                                                            (16_000_000, "16M"),
-                                                            (24_000_000, "24M"),
-                                                            (28_000_000, "28M"),
-                                                        ] {
-                                                            if draw_compact_pill(ui, self.prefs.bitrate_bps == bps, lbl) {
-                                                                self.prefs.bitrate_bps = bps;
-                                                                prefs_dirty = true;
-                                                                bitrate_dirty = true;
-                                                            }
-                                                        }
-                                                    });
-                                                    ui.add_space(4.0);
-                                                    if icons::macos_checkbox(
-                                                        ui,
-                                                        &mut self.prefs.fit_vm_display,
-                                                        "Khớp độ phân giải VM theo cửa sổ này",
-                                                    ) {
-                                                        prefs_dirty = true;
-                                                        m.last_fitted_aspect = 0.0;
-                                                        if !self.prefs.fit_vm_display {
-                                                            m.last_sent_vm_dims = (0, 0);
-                                                            reset_vm_dims_ctrl = true;
-                                                        }
-                                                    }
-                                                    if icons::macos_checkbox(
-                                                        ui,
-                                                        &mut self.prefs.adaptive_bitrate,
-                                                        "Aeron ABR/FEC tự động theo Wi-Fi",
-                                                    ) {
-                                                        m.abr_enabled_atomic.store(self.prefs.adaptive_bitrate, Ordering::Relaxed);
-                                                        prefs_dirty = true;
-                                                        abr_dirty = true;
-                                                    }
-                                                    if icons::macos_checkbox(
-                                                        ui,
-                                                        &mut m.pixel_screen_on,
-                                                        "Bật màn hình vật lý trên Pixel",
-                                                    ) {
-                                                        if let Some(cc) = &m.ctrl {
-                                                            cc.send_screen_power(m.pixel_screen_on);
-                                                        }
-                                                    }
-                                                });
-
-                                            // v7.0 Studio Engine: Codec, RS-FEC, VRR, Thermal Cap, App Stream, Camera & Gamepad
-                                            egui::Frame::none()
-                                                .fill(BG_WELL)
-                                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                                .rounding(9.0)
-                                                .inner_margin(9.0)
-                                                .show(ui, |ui| {
-                                                    ui.set_min_width(ui.available_width());
-                                                    icons::icon_label(
-                                                        ui,
-                                                        Icon::Cpu,
-                                                        ACCENT_BLUE,
-                                                        egui::RichText::new("Omni-Cute v7.0 Codec, VRR & App Stream:")
-                                                            .font(font_semibold(11.5))
-                                                            .color(TEXT_PRIMARY),
-                                                    );
-                                                    ui.add_space(4.0);
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        for (cid, lbl) in [
-                                                            (VIDEO_CODEC_AUTO as u8, "Auto HEVC"),
-                                                            (VIDEO_CODEC_H264 as u8, "H.264"),
-                                                            (VIDEO_CODEC_HEVC as u8, "HEVC"),
-                                                            (VIDEO_CODEC_AV1 as u8, "AV1"),
-                                                        ] {
-                                                            if draw_compact_pill(ui, self.v7_prefs.video_codec_mode == cid, lbl) {
-                                                                self.v7_prefs.video_codec_mode = cid;
-                                                                v7_prefs_dirty = true;
-                                                                v7_codec_dirty = true;
-                                                            }
-                                                        }
-                                                    });
-                                                    if icons::macos_checkbox(
-                                                        ui,
-                                                        &mut self.v7_prefs.rs_fec_enabled,
-                                                        "RS-FEC (Reed-Solomon chống mất gói Wi-Fi)",
-                                                    ) {
-                                                        v7_prefs_dirty = true;
-                                                        v7_codec_dirty = true;
-                                                    }
-                                                    if icons::macos_checkbox(
-                                                        ui,
-                                                        &mut self.v7_prefs.vrr_idle_enabled,
-                                                        "Idle-Zero VRR (giảm FPS & pin khi màn hình tĩnh)",
-                                                    ) {
-                                                        v7_prefs_dirty = true;
-                                                        v7_thermal_dirty = true;
-                                                        v7_codec_dirty = true;
-                                                    }
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        ui.label(egui::RichText::new("Giới hạn nhiệt:").size(11.0).color(TEXT_SECONDARY));
-                                                        for (cap, lbl) in [
-                                                            (0u16, "Off"),
-                                                            (380u16, "38C"),
-                                                            (400u16, "40C"),
-                                                            (420u16, "42C"),
-                                                        ] {
-                                                            if draw_compact_pill(ui, self.v7_prefs.thermal_cap_tenths_c == cap, lbl) {
-                                                                self.v7_prefs.thermal_cap_tenths_c = cap;
-                                                                v7_prefs_dirty = true;
-                                                                v7_thermal_dirty = true;
-                                                            }
-                                                        }
-                                                    });
-                                                    ui.add_space(4.0);
-                                                    ui.horizontal(|ui| {
-                                                        ui.add(
-                                                            egui::TextEdit::singleline(&mut self.v7_prefs.virtual_display_pkg)
-                                                                .hint_text("App package (VD: com.android.chrome)")
-                                                                .desired_width((pop_w - 178.0).max(90.0)),
-                                                        );
-                                                        if icons::icon_small_button(ui, Icon::Monitor, ACCENT_BLUE, "App Display").clicked() {
-                                                            let pkg = self.v7_prefs.virtual_display_pkg.trim().to_string();
-                                                            m.virtual_display_active = true;
-                                                            v7_prefs_dirty = true;
-                                                            action_virtual_disp = Some((
-                                                                true,
-                                                                if pkg.is_empty() { None } else { Some(pkg) },
-                                                            ));
-                                                        }
-                                                        if icons::macos_text_button(ui, "Màn 0", 22.0, 10.5, !m.virtual_display_active, 48.0).clicked() {
-                                                            m.virtual_display_active = false;
-                                                            action_virtual_disp = Some((false, None));
-                                                        }
-                                                    });
-                                                    ui.add_space(4.0);
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        icons::allocate_icon(ui, Icon::Video, 13.0, ACCENT_BLUE);
-                                                        ui.label(egui::RichText::new("Virtual Webcam:").size(11.0).color(TEXT_SECONDARY));
-                                                        for (mode, lbl) in [
-                                                            (CAMERA_STREAM_SCREEN as u8, "Màn hình"),
-                                                            (CAMERA_STREAM_REAR as u8, "Cam Sau"),
-                                                            (CAMERA_STREAM_FRONT as u8, "Cam Trước"),
-                                                        ] {
-                                                            if draw_compact_pill(ui, m.active_camera_mode == mode, lbl) {
-                                                                m.active_camera_mode = mode;
-                                                                self.v7_prefs.virtual_camera_mode = mode;
-                                                                v7_prefs_dirty = true;
-                                                                action_camera_stream = Some(mode);
-                                                            }
-                                                        }
-                                                    });
-                                                    ui.horizontal(|ui| {
-                                                        icons::allocate_icon(ui, Icon::Gamepad, 13.0, if m.gamepad.active { ACCENT_GREEN } else { TEXT_SECONDARY });
-                                                        if icons::macos_checkbox(
-                                                            ui,
-                                                            &mut m.gamepad.active,
-                                                            "Gamepad (WASD/Arrows/J-K-U-I)",
-                                                        ) {
-                                                            self.v7_prefs.gamepad_enabled = m.gamepad.active;
-                                                            v7_prefs_dirty = true;
-                                                            if !m.gamepad.active {
-                                                                action_gamepad_reset = true;
-                                                            }
-                                                        }
-                                                    });
-                                                });
-
-                                            if m.mode == ConnectionMode::WifiSmooth {
-                                                let next_mcast = !m.multicast_active_local;
-                                                let mcast_lbl = if m.multicast_active_local {
-                                                    "Tắt phát Multicast 1→N"
-                                                } else {
-                                                    "Bật phát Multicast 1→N"
-                                                };
-                                                if icons::icon_text_button(
-                                                    ui,
-                                                    Icon::Radio,
-                                                    if m.multicast_active_local {
-                                                        egui::Color32::WHITE
-                                                    } else {
-                                                        ACCENT_GREEN
-                                                    },
-                                                    mcast_lbl,
-                                                    26.0,
-                                                    11.5,
-                                                    if m.multicast_active_local {
-                                                        Some(ACCENT_GREEN)
-                                                    } else {
-                                                        None
-                                                    },
-                                                    None,
-                                                )
-                                                .clicked()
-                                                {
-                                                    action_toggle_mcast = Some(next_mcast);
-                                                }
-                                            }
-
-                                            // Quick Actions & Continuity Card
-                                            egui::Frame::none()
-                                                .fill(BG_WELL)
-                                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                                .rounding(9.0)
-                                                .inner_margin(9.0)
-                                                .show(ui, |ui| {
-                                                    ui.set_min_width(ui.available_width());
-                                                    ui.label(
-                                                        egui::RichText::new("Tệp, Ứng dụng & Tiện ích nhanh:")
-                                                            .font(font_semibold(11.5))
-                                                            .color(TEXT_PRIMARY),
-                                                    );
-                                                    ui.add_space(4.0);
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
-                                                        if icons::icon_small_button(ui, Icon::FolderOpen, ACCENT_BLUE, "Tệp & App VM")
-                                                            .clicked()
-                                                        {
-                                                            m.show_files_modal = true;
-                                                            m.files_tab_apps = false;
-                                                            m.show_settings_popover = false;
-                                                            action_reload_dir = Some(current_dir.clone());
-                                                            action_load_apps = true;
-                                                        }
-                                                        if icons::icon_small_button(ui, Icon::Camera, ACCENT_GREEN, "Chụp ảnh VM")
-                                                            .clicked()
-                                                        {
-                                                            action_screenshot = true;
-                                                        }
-                                                        if icons::icon_small_button(ui, Icon::Image, TEXT_PRIMARY, "Gửi Ảnh Clip")
-                                                            .clicked()
-                                                        {
-                                                            action_send_clip_img = true;
-                                                        }
-                                                        if icons::icon_small_button(ui, Icon::Upload, TEXT_PRIMARY, "Đẩy tệp / APK")
-                                                            .clicked()
-                                                        {
-                                                            action_push_pick = true;
-                                                        }
-                                                    });
-                                                    ui.add_space(5.0);
-                                                    ui.horizontal(|ui| {
-                                                        let resp = ui.add(
-                                                            egui::TextEdit::singleline(&mut m.quick_text_draft)
-                                                                .hint_text("Gõ tiếng Việt / Unicode...")
-                                                                .desired_width((pop_w - 118.0).max(120.0)),
-                                                        );
-                                                        let enter = resp.lost_focus()
-                                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                                        if (icons::macos_text_button(ui, "Gửi", 22.0, 11.0, true, 52.0).clicked() || enter)
-                                                            && !m.quick_text_draft.trim().is_empty()
-                                                        {
-                                                            if let Some(cc) = &m.ctrl {
-                                                                cc.send_commit_text(&m.quick_text_draft);
-                                                            }
-                                                            m.quick_text_draft.clear();
-                                                        }
-                                                    });
-                                                });
-                                        }
-
-                                        if icons::icon_text_button(
-                                            ui,
-                                            Icon::LogOut,
-                                            egui::Color32::WHITE,
-                                            "Đóng phiên (Về Dashboard)",
-                                            26.0,
-                                            11.5,
-                                            Some(egui::Color32::from_rgb(138, 42, 42)),
-                                            Some(egui::Color32::WHITE),
-                                        )
-                                        .clicked()
-                                        {
-                                            exit_mirror = true;
-                                        }
-                                    });
-                                });
-                        });
+                    let mut close = esc_available;
+                    let dec_lbl = m.decoder.backend_label().to_string();
+                    let stats_view = MirrorSettingsStatsView {
+                        video_w: m.video_w,
+                        video_h: m.video_h,
+                        decoder_label: &dec_lbl,
+                        active_gpu_label: &self.active_gpu_label,
+                        watch_only,
+                        mode: m.mode,
+                        active_video_codec: m.active_video_codec,
+                        transport_stats: m.transport_stats,
+                        telemetry: m.telemetry.clone(),
+                        rtt_ms: m.rtt_ms,
+                        device_health: m.device_health,
+                        abr_enabled_atomic: &m.abr_enabled_atomic,
+                        current_dir: &current_dir,
+                    };
+                    let mut state_view = MirrorSettingsMutView {
+                        pixel_screen_on: &mut m.pixel_screen_on,
+                        last_fitted_aspect: &mut m.last_fitted_aspect,
+                        last_sent_vm_dims: &mut m.last_sent_vm_dims,
+                        virtual_display_active: &mut m.virtual_display_active,
+                        active_camera_mode: &mut m.active_camera_mode,
+                        gamepad_active: &mut m.gamepad.active,
+                        multicast_active_local: m.multicast_active_local,
+                        quick_text_draft: &mut m.quick_text_draft,
+                    };
+                    let (_, out) = render_mirror_settings_popover(
+                        ctx,
+                        &mut self.prefs,
+                        &mut self.v7_prefs,
+                        &stats_view,
+                        &mut state_view,
+                        &mut close,
+                    );
+                    prefs_dirty |= out.prefs_dirty;
+                    bitrate_dirty |= out.bitrate_dirty;
+                    abr_dirty |= out.abr_dirty;
+                    reset_vm_dims_ctrl |= out.reset_vm_dims_ctrl;
+                    v7_prefs_dirty |= out.v7_prefs_dirty;
+                    v7_codec_dirty |= out.v7_codec_dirty;
+                    v7_thermal_dirty |= out.v7_thermal_dirty;
+                    if let Some(on) = out.screen_power_cmd {
+                        if let Some(cc) = &m.ctrl {
+                            cc.send_screen_power(on);
+                        }
+                    }
+                    if let Some(txt) = out.commit_text_cmd {
+                        if let Some(cc) = &m.ctrl {
+                            cc.send_commit_text(&txt);
+                        }
+                    }
+                    if let Some(vd) = out.action_virtual_disp {
+                        action_virtual_disp = Some(vd);
+                    }
+                    if let Some(cam) = out.action_camera_stream {
+                        action_camera_stream = Some(cam);
+                    }
+                    action_gamepad_reset |= out.action_gamepad_reset;
+                    if let Some(mc) = out.action_toggle_mcast {
+                        action_toggle_mcast = Some(mc);
+                    }
+                    if out.open_files_modal {
+                        m.show_files_modal = true;
+                        m.files_tab_apps = false;
+                        m.show_settings_popover = false;
+                    }
+                    if let Some(dir) = out.action_reload_dir {
+                        action_reload_dir = Some(dir);
+                    }
+                    action_load_apps |= out.action_load_apps;
+                    action_screenshot |= out.action_screenshot;
+                    action_send_clip_img |= out.action_send_clip_img;
+                    action_push_pick |= out.action_push_pick;
+                    exit_mirror |= out.exit_mirror;
                     if close {
                         m.show_settings_popover = false;
+                        esc_available = false;
                     }
                 }
 
                 // 4. VM File Explorer & App Manager Sheet
                 if m.show_files_modal && !watch_only {
-                    let mut close = esc_pressed;
-                    let sheet_w = (ctx.screen_rect().width() - 24.0).clamp(300.0, 456.0);
+                    let mut close = esc_available;
+                    let sheet_w = (ctx.screen_rect().width() - 24.0).clamp(290.0, 456.0);
+                    let list_max_h = (ctx.screen_rect().height() - 230.0).clamp(130.0, 310.0);
                     egui::Area::new(egui::Id::new("vm_files_apps_sheet"))
                         .constrain(true)
                         .order(egui::Order::Foreground)
@@ -1203,7 +878,8 @@ impl PixelMirrorApp {
                                             .show(ui, |ui| {
                                                 ui.set_min_width(ui.available_width());
                                                 egui::ScrollArea::vertical()
-                                                    .max_height(310.0)
+                                                    .id_salt("vm_files_scroll")
+                                                    .max_height(list_max_h)
                                                     .auto_shrink([false, false])
                                                     .show(ui, |ui| {
                                                         if m.remote_files.is_empty() {
@@ -1215,39 +891,69 @@ impl PixelMirrorApp {
                                                         } else {
                                                             let mut sorted = m.remote_files.clone();
                                                             sorted.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+                                                            let mut reload_left: Option<String> = None;
+                                                            let mut reload_right: Option<String> = None;
                                                             for f in &sorted {
-                                                                icons::split_row(
+                                                                icons::split_row_id(
                                                                     ui,
+                                                                    ("vm_file_row", &f.name, f.is_dir),
                                                                     22.0,
-                                                                    92.0,
+                                                                    if f.is_dir { 28.0 } else { 96.0 },
                                                                     |ui| {
                                                                         if f.is_dir {
-                                                                            if icons::icon_small_button(ui, Icon::Folder, ACCENT_ORANGE, &f.name)
-                                                                                .clicked()
+                                                                            if icons::icon_label_truncated(
+                                                                                ui,
+                                                                                Icon::Folder,
+                                                                                ACCENT_ORANGE,
+                                                                                13.0,
+                                                                                &f.name,
+                                                                                TEXT_PRIMARY,
+                                                                                11.5,
+                                                                            )
+                                                                            .clicked()
                                                                             {
                                                                                 let next = if m.current_dir.ends_with('/') {
                                                                                     format!("{}{}", m.current_dir, f.name)
                                                                                 } else {
                                                                                     format!("{}/{}", m.current_dir, f.name)
                                                                                 };
-                                                                                action_reload_dir = Some(next);
+                                                                                reload_left = Some(next);
                                                                             }
                                                                         } else {
-                                                                            icons::icon_label(
+                                                                            icons::icon_label_truncated(
                                                                                 ui,
                                                                                 Icon::File,
                                                                                 TEXT_SECONDARY,
-                                                                                egui::RichText::new(&f.name)
-                                                                                    .size(11.5)
-                                                                                    .color(TEXT_PRIMARY),
+                                                                                13.0,
+                                                                                &f.name,
+                                                                                TEXT_PRIMARY,
+                                                                                11.5,
                                                                             );
                                                                         }
                                                                     },
                                                                     |ui| {
-                                                                        if !f.is_dir {
-                                                                            let kb = (f.size / 1024).max(1);
+                                                                        if f.is_dir {
+                                                                            if icons::icon_only_button(
+                                                                                ui,
+                                                                                Icon::FolderOpen,
+                                                                                ACCENT_ORANGE,
+                                                                                20.0,
+                                                                                false,
+                                                                                "Mở thư mục",
+                                                                            )
+                                                                            .clicked()
+                                                                            {
+                                                                                let next = if m.current_dir.ends_with('/') {
+                                                                                    format!("{}{}", m.current_dir, f.name)
+                                                                                } else {
+                                                                                    format!("{}/{}", m.current_dir, f.name)
+                                                                                };
+                                                                                reload_right = Some(next);
+                                                                            }
+                                                                        } else {
+                                                                            let sz_str = format_byte_size(u64::from(f.size));
                                                                             ui.label(
-                                                                                egui::RichText::new(format!("{kb} KB"))
+                                                                                egui::RichText::new(sz_str)
                                                                                     .size(10.5)
                                                                                     .color(TEXT_TERTIARY),
                                                                             );
@@ -1271,6 +977,9 @@ impl PixelMirrorApp {
                                                                         }
                                                                     },
                                                                 );
+                                                            }
+                                                            if let Some(next) = reload_left.or(reload_right) {
+                                                                action_reload_dir = Some(next);
                                                             }
                                                         }
                                                     });
@@ -1311,7 +1020,8 @@ impl PixelMirrorApp {
                                             .show(ui, |ui| {
                                                 ui.set_min_width(ui.available_width());
                                                 egui::ScrollArea::vertical()
-                                                    .max_height(310.0)
+                                                    .id_salt("vm_apps_scroll")
+                                                    .max_height(list_max_h)
                                                     .auto_shrink([false, false])
                                                     .show(ui, |ui| {
                                                         let q = m.app_search.trim().to_ascii_lowercase();
@@ -1330,8 +1040,9 @@ impl PixelMirrorApp {
                                                         } else {
                                                             for pkg in filtered {
                                                                 let confirming = m.pending_uninstall_pkg.as_deref() == Some(pkg.as_str());
-                                                                icons::split_row(
+                                                                icons::split_row_id(
                                                                     ui,
+                                                                    ("vm_app_row", &pkg),
                                                                     24.0,
                                                                     if confirming { 140.0 } else { 88.0 },
                                                                     |ui| {
@@ -1342,7 +1053,8 @@ impl PixelMirrorApp {
                                                                                     .color(TEXT_PRIMARY),
                                                                             )
                                                                             .truncate(),
-                                                                        );
+                                                                        )
+                                                                        .on_hover_text(&pkg);
                                                                     },
                                                                     |ui| {
                                                                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -1387,6 +1099,7 @@ impl PixelMirrorApp {
                     if close {
                         m.show_files_modal = false;
                         m.pending_uninstall_pkg = None;
+                        esc_available = false;
                     }
                 }
 
@@ -1611,135 +1324,20 @@ impl PixelMirrorApp {
         }
 
         // -------------------------------------------------------------------
-        // B. QR Pairing Sheet (260x260 white QR card + Live Poll + Manual 6-digit switch)
-        // -------------------------------------------------------------------
-        if self.show_qr_modal {
-            let mut close = esc_pressed;
-            let mut regen = false;
-            let mut open_manual = false;
-            egui::Area::new(egui::Id::new("qr_pairing_sheet"))
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
-                    ui.set_width(370.0);
-                    egui::Frame::none()
-                        .fill(BG_CARD)
-                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .rounding(14.0)
-                        .inner_margin(16.0)
-                        .show(ui, |ui| {
-                            draw_graphite_card_header(
-                                ui,
-                                Icon::QrCode,
-                                ACCENT_BLUE,
-                                "Ghép nối Wireless Debugging QR",
-                                &mut close,
-                            );
-
-                            ui.label(
-                                egui::RichText::new(
-                                    "Trên điện thoại: Tùy chọn nhà phát triển -> Gỡ lỗi qua Wi-Fi -> Ghép nối thiết bị bằng mã QR.",
-                                )
-                                .size(11.5)
-                                .color(TEXT_SECONDARY),
-                            );
-                            ui.add_space(10.0);
-
-                            ui.vertical_centered(|ui| {
-                                let n = self.qr_matrix.len();
-                                let size = 260.0_f32;
-                                let (rect, _) =
-                                    ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-                                let painter = ui.painter();
-                                painter.rect_filled(rect, 10.0, egui::Color32::WHITE);
-                                if n > 0 {
-                                    let pad = 14.0_f32;
-                                    let cell = (size - pad * 2.0) / (n as f32);
-                                    for (r, row) in self.qr_matrix.iter().enumerate() {
-                                        for (c, &dark) in row.iter().enumerate() {
-                                            if dark {
-                                                let min = egui::pos2(
-                                                    rect.min.x + pad + c as f32 * cell,
-                                                    rect.min.y + pad + r as f32 * cell,
-                                                );
-                                                painter.rect_filled(
-                                                    egui::Rect::from_min_size(
-                                                        min,
-                                                        egui::vec2(cell + 0.3, cell + 0.3),
-                                                    ),
-                                                    0.0,
-                                                    egui::Color32::BLACK,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-
-                            ui.add_space(10.0);
-                            egui::Frame::none()
-                                .fill(BG_WELL)
-                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .rounding(8.0)
-                                .inner_margin(8.0)
-                                .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        if self.qr_busy {
-                                            ui.add(egui::Spinner::new().size(14.0).color(ACCENT_BLUE));
-                                        } else if self.qr_paired_ok {
-                                            icons::allocate_icon(ui, Icon::Check, 14.0, ACCENT_GREEN);
-                                        } else {
-                                            icons::allocate_icon(ui, Icon::Wifi, 14.0, TEXT_SECONDARY);
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(&self.qr_status)
-                                                .size(11.5)
-                                                .color(if self.qr_paired_ok { ACCENT_GREEN } else { TEXT_PRIMARY }),
-                                        );
-                                    });
-                                });
-
-                            ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if icons::icon_small_button(ui, Icon::RefreshCw, TEXT_PRIMARY, "Tạo mã mới").clicked() {
-                                    regen = true;
-                                }
-                                if icons::icon_small_button(ui, Icon::Key, ACCENT_BLUE, "Nhập mã 6 số").clicked() {
-                                    open_manual = true;
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if icons::macos_text_button(ui, "Đóng", 24.0, 11.5, false, 64.0).clicked() {
-                                        close = true;
-                                    }
-                                });
-                            });
-                        });
-                });
-            if regen {
-                self.start_qr_pairing_session();
-            }
-            if open_manual {
-                self.show_manual_code_modal = true;
-            }
-            if close {
-                self.show_qr_modal = false;
-                self.qr_poll_active.store(false, Ordering::SeqCst);
-            }
-        }
-
-        // -------------------------------------------------------------------
-        // C. Manual 6-Digit Pairing Sheet
+        // B & C. Manual 6-Digit Pairing Sheet (render top check first for Esc consumption)
         // -------------------------------------------------------------------
         if self.show_manual_code_modal {
-            let mut close = esc_pressed;
+            let mut close = esc_available;
             let mut submit = false;
+            let mw = (ctx.screen_rect().width() - 24.0).clamp(280.0, 340.0);
             egui::Area::new(egui::Id::new("manual_pair_code_sheet"))
+                .constrain(true)
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.set_width(340.0);
+                    ui.set_width(mw);
+                    ui.set_max_width(mw);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     egui::Frame::none()
                         .fill(BG_CARD)
                         .stroke(egui::Stroke::new(1.0_f32, ACCENT_BLUE))
@@ -1790,6 +1388,138 @@ impl PixelMirrorApp {
             }
             if close {
                 self.show_manual_code_modal = false;
+                esc_available = false;
+            }
+        }
+
+        if self.show_qr_modal {
+            let mut close = esc_available;
+            let mut regen = false;
+            let mut open_manual = false;
+            let qrw = (ctx.screen_rect().width() - 24.0).clamp(300.0, 370.0);
+            let qr_scroll_max = (ctx.screen_rect().height() - 96.0).max(200.0);
+            egui::Area::new(egui::Id::new("qr_pairing_sheet"))
+                .constrain(true)
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(qrw);
+                    ui.set_max_width(qrw);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    egui::Frame::none()
+                        .fill(BG_CARD)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(14.0)
+                        .inner_margin(16.0)
+                        .show(ui, |ui| {
+                            draw_graphite_card_header(
+                                ui,
+                                Icon::QrCode,
+                                ACCENT_BLUE,
+                                "Ghép nối Wireless Debugging QR",
+                                &mut close,
+                            );
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("qr_modal_scroll")
+                                .auto_shrink([false, true])
+                                .max_height(qr_scroll_max)
+                                .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Trên điện thoại: Tùy chọn nhà phát triển -> Gỡ lỗi qua Wi-Fi -> Ghép nối thiết bị bằng mã QR.",
+                                )
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                            );
+                            ui.add_space(10.0);
+
+                            ui.vertical_centered(|ui| {
+                                let n = self.qr_matrix.len();
+                                let size = 260.0_f32.min(qrw - 48.0);
+                                let (rect, _) =
+                                    ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+                                let painter = ui.painter();
+                                painter.rect_filled(rect, 10.0, egui::Color32::WHITE);
+                                if n > 0 {
+                                    let pad = 14.0_f32;
+                                    let cell = (size - pad * 2.0) / (n as f32);
+                                    for (r, row) in self.qr_matrix.iter().enumerate() {
+                                        for (c, &dark) in row.iter().enumerate() {
+                                            if dark {
+                                                let min = egui::pos2(
+                                                    rect.min.x + pad + c as f32 * cell,
+                                                    rect.min.y + pad + r as f32 * cell,
+                                                );
+                                                painter.rect_filled(
+                                                    egui::Rect::from_min_size(
+                                                        min,
+                                                        egui::vec2(cell + 0.3, cell + 0.3),
+                                                    ),
+                                                    0.0,
+                                                    egui::Color32::BLACK,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+
+                            ui.add_space(10.0);
+                            egui::Frame::none()
+                                .fill(BG_WELL)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(8.0)
+                                .inner_margin(8.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        if self.qr_busy {
+                                            ui.add(egui::Spinner::new().size(14.0).color(ACCENT_BLUE));
+                                        } else if self.qr_paired_ok {
+                                            icons::allocate_icon(ui, Icon::Check, 14.0, ACCENT_GREEN);
+                                        } else {
+                                            icons::allocate_icon(ui, Icon::Wifi, 14.0, TEXT_SECONDARY);
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&self.qr_status)
+                                                    .size(11.5)
+                                                    .color(if self.qr_paired_ok { ACCENT_GREEN } else { TEXT_PRIMARY }),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                });
+
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if icons::icon_small_button(ui, Icon::RefreshCw, TEXT_PRIMARY, "Tạo mã mới").clicked() {
+                                    regen = true;
+                                }
+                                if icons::icon_small_button(ui, Icon::Key, ACCENT_BLUE, "Nhập mã 6 số").clicked() {
+                                    open_manual = true;
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if icons::macos_text_button(ui, "Đóng", 24.0, 11.5, false, 64.0).clicked() {
+                                        close = true;
+                                    }
+                                });
+                            });
+                            });
+                        });
+                });
+            if regen {
+                self.start_qr_pairing_session();
+            }
+            if open_manual {
+                self.show_manual_code_modal = true;
+            }
+            if close {
+                self.show_qr_modal = false;
+                self.qr_poll_active.store(false, Ordering::SeqCst);
+                esc_available = false;
             }
         }
 
@@ -1797,12 +1527,17 @@ impl PixelMirrorApp {
         // D. 4-Tab OEM Guide Sheet (matching Swift OEMGuidePopoverController)
         // -------------------------------------------------------------------
         if self.show_oem_guide {
-            let mut close = esc_pressed;
+            let mut close = esc_available;
+            let oem_w = (ctx.screen_rect().width() - 24.0).clamp(320.0, 500.0);
+            let oem_max_h = (ctx.screen_rect().height() - 96.0).max(180.0);
             egui::Area::new(egui::Id::new("oem_guide_sheet"))
+                .constrain(true)
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.set_width(500.0);
+                    ui.set_width(oem_w);
+                    ui.set_max_width(oem_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     egui::Frame::none()
                         .fill(BG_CARD)
                         .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -1827,6 +1562,11 @@ impl PixelMirrorApp {
                                 self.oem_tab = t;
                             }
                             ui.add_space(8.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("oem_guide_scroll")
+                                .auto_shrink([false, true])
+                                .max_height(oem_max_h)
+                                .show(ui, |ui| {
                             egui::Frame::none()
                                 .fill(BG_WELL)
                                 .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -1869,6 +1609,7 @@ impl PixelMirrorApp {
                                             .color(TEXT_PRIMARY),
                                     );
                                 });
+                            });
                             ui.add_space(8.0);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if icons::macos_text_button(ui, "Đóng", 24.0, 11.5, false, 70.0).clicked() {
@@ -1879,6 +1620,7 @@ impl PixelMirrorApp {
                 });
             if close {
                 self.show_oem_guide = false;
+                esc_available = false;
             }
         }
 
@@ -1886,13 +1628,17 @@ impl PixelMirrorApp {
         // E. Add IP / Continuity Peer Unified Sheet
         // -------------------------------------------------------------------
         if self.show_peer_ip_modal || self.show_add_dialog {
-            let mut close = esc_pressed;
+            let mut close = esc_available;
             let mut connect_now = false;
+            let add_w = (ctx.screen_rect().width() - 24.0).clamp(290.0, 370.0);
             egui::Area::new(egui::Id::new("add_ip_unified_sheet"))
+                .constrain(true)
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.set_width(370.0);
+                    ui.set_width(add_w);
+                    ui.set_max_width(add_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     egui::Frame::none()
                         .fill(BG_CARD)
                         .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -2051,6 +1797,7 @@ impl PixelMirrorApp {
             if close {
                 self.show_peer_ip_modal = false;
                 self.show_add_dialog = false;
+                esc_available = false;
             }
         }
 
@@ -2058,13 +1805,18 @@ impl PixelMirrorApp {
         // F. Dashboard Advanced Quality, Multicast & GPU Sheet
         // -------------------------------------------------------------------
         if self.show_advanced_settings && self.active.is_none() {
-            let mut close = esc_pressed;
+            let mut close = esc_available;
             let mut changed = false;
+            let adv_w = (ctx.screen_rect().width() - 24.0).clamp(300.0, 450.0);
+            let adv_max_h = (ctx.screen_rect().height() - 96.0).max(180.0);
             egui::Area::new(egui::Id::new("dash_advanced_sheet"))
+                .constrain(true)
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.set_width(450.0);
+                    ui.set_width(adv_w);
+                    ui.set_max_width(adv_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     egui::Frame::none()
                         .fill(BG_CARD)
                         .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -2078,6 +1830,11 @@ impl PixelMirrorApp {
                                 "Chất lượng hình ảnh, Multicast & GPU",
                                 &mut close,
                             );
+                            egui::ScrollArea::vertical()
+                                .id_salt("dash_adv_scroll")
+                                .auto_shrink([false, true])
+                                .max_height(adv_max_h)
+                                .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 8.0;
 
                             egui::Frame::none()
@@ -2250,6 +2007,7 @@ impl PixelMirrorApp {
                                         );
                                     }
                                 });
+                            });
                         });
                 });
             if changed {
@@ -2257,6 +2015,7 @@ impl PixelMirrorApp {
             }
             if close {
                 self.show_advanced_settings = false;
+                esc_available = false;
             }
         }
 
@@ -2271,10 +2030,11 @@ impl PixelMirrorApp {
             let mut reply_submit: Option<(String, String)> = None;
             let mut clear_all = false;
             let mut prefs_dirty = false;
-            let mut close = esc_pressed;
+            let mut close = esc_available;
 
             let y_off = if self.active.is_some() { 38.0 } else { 36.0 };
             let hub_w = (ctx.screen_rect().width() - 20.0).clamp(280.0, 368.0);
+            let hub_list_max = (ctx.screen_rect().height() - 160.0).clamp(140.0, 360.0);
             egui::Area::new(egui::Id::new("notif_hub_popover"))
                 .constrain(true)
                 .order(egui::Order::Foreground)
@@ -2297,7 +2057,8 @@ impl PixelMirrorApp {
                                 &mut close,
                             );
 
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
                                 if icons::icon_checkbox(
                                     ui,
                                     &mut self.prefs.auto_copy_otp,
@@ -2316,14 +2077,12 @@ impl PixelMirrorApp {
                                 ) {
                                     prefs_dirty = true;
                                 }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if !self.notifications.is_empty()
-                                        && icons::macos_text_button(ui, "Xóa hết", 21.0, 10.5, false, 58.0)
-                                            .clicked()
-                                    {
-                                        clear_all = true;
-                                    }
-                                });
+                                if !self.notifications.is_empty()
+                                    && icons::macos_text_button(ui, "Xóa hết", 21.0, 10.5, false, 58.0)
+                                        .clicked()
+                                {
+                                    clear_all = true;
+                                }
                             });
                             ui.add_space(6.0);
 
@@ -2347,8 +2106,9 @@ impl PixelMirrorApp {
                                     });
                             } else {
                                 egui::ScrollArea::vertical()
-                                    .min_scrolled_height(280.0)
-                                    .max_height(360.0)
+                                    .id_salt("notif_hub_list_scroll")
+                                    .min_scrolled_height(120.0)
+                                    .max_height(hub_list_max)
                                     .show(ui, |ui| {
                                     for (idx, n) in self.notifications.iter_mut().enumerate() {
                                         let mut drop_empty = false;
@@ -2374,6 +2134,7 @@ impl PixelMirrorApp {
 
             if close {
                 self.show_notif_hub = false;
+                esc_available = false;
             }
             if prefs_dirty {
                 self.store.save_prefs(&self.prefs);
@@ -2428,11 +2189,15 @@ impl PixelMirrorApp {
             let mut dismiss_empty_idx: Option<usize> = None;
             let mut reply_submit: Option<(String, String)> = None;
             let y_off = if self.active.is_some() { 42.0 } else { 36.0 };
+            let banner_w = (ctx.screen_rect().width() - 20.0).clamp(240.0, 336.0);
             egui::Area::new(egui::Id::new("notif_floating_banners"))
+                .constrain(true)
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, y_off))
                 .show(ctx, |ui| {
-                    ui.set_max_width(336.0);
+                    ui.set_width(banner_w);
+                    ui.set_max_width(banner_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     let mut shown = 0usize;
                     for (idx, n) in self.notifications.iter_mut().enumerate() {
                         if n.banner_dismissed
@@ -2493,38 +2258,86 @@ impl PixelMirrorApp {
                 if card.received_at.elapsed() < Duration::from_secs(10) {
                     let mut close_card = false;
                     let mut copied_url = None;
+                    let card_w = (ctx.screen_rect().width() - 24.0).clamp(240.0, 320.0);
                     egui::Area::new(egui::Id::new("omnidrop_mirror_card"))
+                        .constrain(true)
                         .order(egui::Order::Foreground)
                         .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -16.0))
                         .show(ctx, |ui| {
-                            ui.set_max_width(320.0);
+                            ui.set_width(card_w);
+                            ui.set_max_width(card_w);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                             egui::Frame::none()
                                 .fill(BG_CARD)
                                 .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
                                 .rounding(12.0)
                                 .inner_margin(10.0)
                                 .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        match &card.kind {
-                                            OmniDropKind::File { thumb: Some(tex), .. }
-                                            | OmniDropKind::ImageClip { thumb: Some(tex), .. } => {
-                                                ui.image((tex.id(), egui::vec2(36.0, 36.0)));
-                                            }
-                                            _ => {}
-                                        }
-                                        ui.vertical(|ui| {
-                                            match &mut card.kind {
+                                    ui.set_max_width(card_w - 20.0);
+                                    let thumb_id = match &card.kind {
+                                        OmniDropKind::File { thumb: Some(tex), .. }
+                                        | OmniDropKind::ImageClip { thumb: Some(tex), .. } => Some(tex.id()),
+                                        _ => None,
+                                    };
+                                    icons::split_row_id(
+                                        ui,
+                                        "omnidrop_mirror_hdr",
+                                        24.0,
+                                        24.0,
+                                        |ui| {
+                                            match &card.kind {
                                                 OmniDropKind::File { path, size, .. } => {
                                                     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-                                                    let kb = (*size / 1024).max(1);
-                                                    icons::icon_label(
+                                                    let sz_s = format_byte_size(*size);
+                                                    icons::icon_label_truncated(
                                                         ui,
                                                         Icon::File,
                                                         ACCENT_BLUE,
-                                                        egui::RichText::new(format!("{name} ({kb} KB)"))
-                                                            .font(font_semibold(12.0))
-                                                            .color(TEXT_PRIMARY),
+                                                        14.0,
+                                                        &format!("{name} ({sz_s})"),
+                                                        TEXT_PRIMARY,
+                                                        12.0,
                                                     );
+                                                }
+                                                OmniDropKind::ImageClip { width, height, .. } => {
+                                                    icons::icon_label_truncated(
+                                                        ui,
+                                                        Icon::Image,
+                                                        ACCENT_BLUE,
+                                                        14.0,
+                                                        &format!("Ảnh Clip ({width}×{height})"),
+                                                        TEXT_PRIMARY,
+                                                        12.0,
+                                                    );
+                                                }
+                                                OmniDropKind::Url { title, .. } => {
+                                                    let ttl = if title.is_empty() { "Liên kết OmniDrop" } else { title.as_str() };
+                                                    icons::icon_label_truncated(
+                                                        ui,
+                                                        Icon::Link,
+                                                        ACCENT_BLUE,
+                                                        14.0,
+                                                        ttl,
+                                                        TEXT_PRIMARY,
+                                                        12.0,
+                                                    );
+                                                }
+                                            }
+                                        },
+                                        |ui| {
+                                            if icons::icon_only_button(ui, Icon::X, TEXT_SECONDARY, 20.0, false, "Đóng").clicked() {
+                                                close_card = true;
+                                            }
+                                        },
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if let Some(tid) = thumb_id {
+                                            ui.image((tid, egui::vec2(32.0, 32.0)));
+                                        }
+                                        ui.vertical(|ui| {
+                                            match &mut card.kind {
+                                                OmniDropKind::File { path, .. } => {
                                                     ui.horizontal(|ui| {
                                                         if icons::macos_text_button(ui, "Mở ngay", 21.0, 10.5, false, 58.0).clicked() {
                                                             notifications::open_file(path);
@@ -2534,15 +2347,7 @@ impl PixelMirrorApp {
                                                         }
                                                     });
                                                 }
-                                                OmniDropKind::ImageClip { width, height, png_bytes, saved_path, .. } => {
-                                                    icons::icon_label(
-                                                        ui,
-                                                        Icon::Image,
-                                                        ACCENT_BLUE,
-                                                        egui::RichText::new(format!("Ảnh Clip ({width}×{height})"))
-                                                            .font(font_semibold(12.0))
-                                                            .color(TEXT_PRIMARY),
-                                                    );
+                                                OmniDropKind::ImageClip { png_bytes, saved_path, .. } => {
                                                     ui.horizontal(|ui| {
                                                         if icons::macos_text_button(ui, "Mở ngay", 21.0, 10.5, false, 58.0).clicked() {
                                                             if let Some(ref p) = save_clip_image_if_needed(saved_path, png_bytes) {
@@ -2556,15 +2361,14 @@ impl PixelMirrorApp {
                                                         }
                                                     });
                                                 }
-                                                OmniDropKind::Url { url, title } => {
-                                                    let ttl = if title.is_empty() { "Liên kết OmniDrop" } else { title.as_str() };
-                                                    icons::icon_label(
-                                                        ui,
-                                                        Icon::Link,
-                                                        ACCENT_BLUE,
-                                                        egui::RichText::new(ttl)
-                                                            .font(font_semibold(12.0))
-                                                            .color(TEXT_PRIMARY),
+                                                OmniDropKind::Url { url, .. } => {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(url.as_str())
+                                                                .size(10.5)
+                                                                .color(TEXT_SECONDARY),
+                                                        )
+                                                        .wrap(),
                                                     );
                                                     ui.horizontal(|ui| {
                                                         if icons::macos_text_button(ui, "Mở URL", 21.0, 10.5, true, 56.0).clicked() {
@@ -2575,11 +2379,6 @@ impl PixelMirrorApp {
                                                         }
                                                     });
                                                 }
-                                            }
-                                        });
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                                            if icons::icon_only_button(ui, Icon::X, TEXT_SECONDARY, 20.0, false, "Đóng").clicked() {
-                                                close_card = true;
                                             }
                                         });
                                     });
@@ -2605,7 +2404,7 @@ impl PixelMirrorApp {
         // -------------------------------------------------------------------
         #[cfg(feature = "gap-agent")]
         if self.show_gap_modal {
-            let mut close = esc_pressed;
+            let mut close = esc_available;
             let mut copy_toast: Option<String> = None;
             let mut action_toast: Option<String> = None;
             let mut v7_changed = false;
@@ -2616,6 +2415,8 @@ impl PixelMirrorApp {
                 &mut self.gap_secrets,
                 &mut self.gap_host,
                 &mut self.gap_prompt_draft,
+                &mut self.gap_split_ratio,
+                &mut self.gap_console_expanded,
                 &mut close,
                 &mut copy_toast,
                 &mut action_toast,
@@ -2629,7 +2430,11 @@ impl PixelMirrorApp {
                 if let Some(cb) = &mut self.clipboard {
                     let _ = cb.set_text(txt.clone());
                 }
-                self.set_toast(format!("Đã copy: {txt}"));
+                if txt.chars().count() > 64 || txt.contains('\n') {
+                    self.set_toast("Đã copy log GAP vào Clipboard");
+                } else {
+                    self.set_toast(format!("Đã copy: {txt}"));
+                }
             }
             if v7_changed {
                 self.v7_prefs.save_default();
@@ -2639,26 +2444,37 @@ impl PixelMirrorApp {
             }
             if close {
                 self.show_gap_modal = false;
+                esc_available = false;
             }
         }
+        let _ = esc_available;
 
         // -------------------------------------------------------------------
         // J. Toast Overlay
         // -------------------------------------------------------------------
         if let Some((msg, at)) = &self.toast {
             if at.elapsed() < Duration::from_secs(4) {
-                let y_off = if self.active.is_some() { -18.0 } else { -18.0 };
+                let y_off = if self.active.is_some() { -18.0 } else { -14.0 };
+                let max_w = (ctx.screen_rect().width() - 32.0).clamp(200.0, 420.0);
                 egui::Area::new(egui::Id::new("toast_overlay"))
+                    .constrain(true)
                     .order(egui::Order::Tooltip)
                     .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, y_off))
                     .show(ctx, |ui| {
+                        ui.set_max_width(max_w);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                         egui::Frame::none()
                             .fill(egui::Color32::from_rgba_unmultiplied(38, 39, 44, 244))
                             .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
                             .rounding(10.0)
                             .inner_margin(egui::Margin::symmetric(14.0, 8.0))
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new(msg).color(TEXT_PRIMARY).size(12.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(msg).color(TEXT_PRIMARY).size(12.0),
+                                    )
+                                    .wrap(),
+                                );
                             });
                     });
             } else {
@@ -2666,6 +2482,521 @@ impl PixelMirrorApp {
             }
         }
     }
+}
+
+struct MirrorSettingsStatsView<'a> {
+    video_w: i32,
+    video_h: i32,
+    decoder_label: &'a str,
+    active_gpu_label: &'a str,
+    watch_only: bool,
+    mode: ConnectionMode,
+    active_video_codec: VideoCodec,
+    transport_stats: TransportStats,
+    telemetry: VideoTelemetry,
+    rtt_ms: u16,
+    device_health: Option<DeviceHealth>,
+    abr_enabled_atomic: &'a std::sync::atomic::AtomicBool,
+    current_dir: &'a str,
+}
+
+struct MirrorSettingsMutView<'a> {
+    pixel_screen_on: &'a mut bool,
+    last_fitted_aspect: &'a mut f32,
+    last_sent_vm_dims: &'a mut (i32, i32),
+    virtual_display_active: &'a mut bool,
+    active_camera_mode: &'a mut u8,
+    gamepad_active: &'a mut bool,
+    multicast_active_local: bool,
+    quick_text_draft: &'a mut String,
+}
+
+#[derive(Default)]
+struct MirrorSettingsPopoverOut {
+    prefs_dirty: bool,
+    bitrate_dirty: bool,
+    abr_dirty: bool,
+    reset_vm_dims_ctrl: bool,
+    v7_prefs_dirty: bool,
+    v7_codec_dirty: bool,
+    v7_thermal_dirty: bool,
+    screen_power_cmd: Option<bool>,
+    commit_text_cmd: Option<String>,
+    action_virtual_disp: Option<(bool, Option<String>)>,
+    action_camera_stream: Option<u8>,
+    action_gamepad_reset: bool,
+    action_toggle_mcast: Option<bool>,
+    open_files_modal: bool,
+    action_reload_dir: Option<String>,
+    action_load_apps: bool,
+    action_screenshot: bool,
+    action_send_clip_img: bool,
+    action_push_pick: bool,
+    exit_mirror: bool,
+}
+
+fn render_mirror_settings_popover(
+    ctx: &egui::Context,
+    prefs: &mut StreamPrefs,
+    v7_prefs: &mut crate::v7_prefs::V7Prefs,
+    stats: &MirrorSettingsStatsView<'_>,
+    state: &mut MirrorSettingsMutView<'_>,
+    close: &mut bool,
+) -> (egui::Rect, MirrorSettingsPopoverOut) {
+    let mut out = MirrorSettingsPopoverOut::default();
+    let mut pop_rect = egui::Rect::NOTHING;
+    let pop_w = (ctx.screen_rect().width() - 20.0).clamp(260.0, 356.0);
+    egui::Area::new(egui::Id::new("mirror_settings_popover"))
+        .constrain(true)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 38.0))
+        .show(ctx, |ui| {
+            ui.set_width(pop_w);
+            ui.set_max_width(pop_w);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            let card_resp = egui::Frame::none()
+                .fill(BG_CARD)
+                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .rounding(12.0)
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    ui.set_max_width(pop_w - 24.0);
+                    draw_graphite_card_header(
+                        ui,
+                        Icon::Settings,
+                        ACCENT_BLUE,
+                        "Cài đặt, Chất lượng & Sức khỏe",
+                        close,
+                    );
+
+                    let max_sh = (ctx.screen_rect().height() - 104.0).clamp(160.0, 520.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("mirror_settings_scroll")
+                        .max_height(max_sh)
+                        .show(ui, |ui| {
+                            ui.set_max_width(pop_w - 28.0);
+                            ui.spacing_mut().item_spacing.y = 6.0;
+
+                            // Telemetry + Aeron v5.0 Card
+                            egui::Frame::none()
+                                .fill(BG_WELL)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(9.0)
+                                .inner_margin(9.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    icons::icon_label(
+                                        ui,
+                                        Icon::Activity,
+                                        ACCENT_GREEN,
+                                        egui::RichText::new(format!(
+                                            "{}×{} • {}",
+                                            stats.video_w,
+                                            stats.video_h,
+                                            stats.decoder_label,
+                                        ))
+                                        .font(font_mono(11.0))
+                                        .color(TEXT_PRIMARY),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(stats.active_gpu_label)
+                                                .size(10.5)
+                                                .color(TEXT_SECONDARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                    let abr_mbps = if stats.transport_stats.applied_bitrate_kbps > 0 {
+                                        stats.transport_stats.applied_bitrate_kbps as f32 / 1000.0
+                                    } else {
+                                        prefs.bitrate_bps as f32 / 1_000_000.0
+                                    };
+                                    let zc_txt = if is_zero_copy_metal_active() {
+                                        "Zero-Copy IOSurface->Metal"
+                                    } else {
+                                        "GPU YUV Upload"
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "{} • {zc_txt} • RS-FEC +{}",
+                                                video_codec_label(stats.active_video_codec),
+                                                stats.telemetry.rs_fec_recovered
+                                            ))
+                                            .size(10.5)
+                                            .color(if is_zero_copy_metal_active() {
+                                                ACCENT_GREEN
+                                            } else {
+                                                ACCENT_BLUE
+                                            }),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "ABR: {abr_mbps:.2} Mbps • FEC: {} • VRR: {} • Thermal: {} • Pacing: {} µs",
+                                                stats.transport_stats.fec_label(),
+                                                if stats.transport_stats.vrr_idle {
+                                                    "Idle"
+                                                } else if v7_prefs.vrr_idle_enabled {
+                                                    "On"
+                                                } else {
+                                                    "Off"
+                                                },
+                                                if stats.transport_stats.thermal_throttled {
+                                                    "Throttled"
+                                                } else {
+                                                    "OK"
+                                                },
+                                                stats.transport_stats.pacing_us_per_pkt
+                                            ))
+                                            .size(10.5)
+                                            .color(TEXT_SECONDARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "NAK gửi: {} • NAK cứu: {} (Retx: {}) • Jitter: {:.1} ms • RTT: {} ms",
+                                                stats.telemetry.nack_sent,
+                                                stats.telemetry.nack_recovered,
+                                                stats.transport_stats.nack_retransmits_total,
+                                                stats.telemetry.jitter_ms,
+                                                stats.rtt_ms
+                                            ))
+                                            .size(10.5)
+                                            .color(ACCENT_GREEN),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+
+                            // Device Health Card
+                            if let Some(dh) = stats.device_health {
+                                egui::Frame::none()
+                                    .fill(BG_WELL)
+                                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .rounding(9.0)
+                                    .inner_margin(9.0)
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        let chg = if dh.charging { " (Đang sạc)" } else { "" };
+                                        icons::icon_label(
+                                            ui,
+                                            if dh.charging { Icon::BatteryCharging } else { Icon::Battery },
+                                            if dh.battery_pct <= 15 { ACCENT_RED } else { ACCENT_GREEN },
+                                            egui::RichText::new(format!(
+                                                "Pin {}%{chg} • Nhiệt {:.1}°C • RAM trống {} MB",
+                                                dh.battery_pct,
+                                                dh.temp_celsius(),
+                                                dh.free_ram_mb
+                                            ))
+                                            .size(11.5)
+                                            .color(TEXT_PRIMARY),
+                                        );
+                                        icons::icon_label(
+                                            ui,
+                                            Icon::Signal,
+                                            ACCENT_BLUE,
+                                            egui::RichText::new(format!(
+                                                "Wi-Fi {} dBm ({}/4) • Android SDK {}",
+                                                dh.wifi_rssi,
+                                                dh.wifi_signal_level,
+                                                dh.android_sdk
+                                            ))
+                                            .size(11.0)
+                                            .color(TEXT_SECONDARY),
+                                        );
+                                    });
+                            }
+
+                            // Bitrate & Display Presets
+                            if !stats.watch_only {
+                                egui::Frame::none()
+                                    .fill(BG_WELL)
+                                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .rounding(9.0)
+                                    .inner_margin(9.0)
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            egui::RichText::new("Bitrate (áp dụng nhanh):")
+                                                .font(font_semibold(11.5))
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (bps, lbl) in [
+                                                (6_000_000, "6M"),
+                                                (12_000_000, "12M"),
+                                                (16_000_000, "16M"),
+                                                (24_000_000, "24M"),
+                                                (28_000_000, "28M"),
+                                            ] {
+                                                if draw_compact_pill(ui, prefs.bitrate_bps == bps, lbl) {
+                                                    prefs.bitrate_bps = bps;
+                                                    out.prefs_dirty = true;
+                                                    out.bitrate_dirty = true;
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        if icons::macos_checkbox(
+                                            ui,
+                                            &mut prefs.fit_vm_display,
+                                            "Khớp độ phân giải VM theo cửa sổ này",
+                                        ) {
+                                            out.prefs_dirty = true;
+                                            *state.last_fitted_aspect = 0.0;
+                                            if !prefs.fit_vm_display {
+                                                *state.last_sent_vm_dims = (0, 0);
+                                                out.reset_vm_dims_ctrl = true;
+                                            }
+                                        }
+                                        if icons::macos_checkbox(
+                                            ui,
+                                            &mut prefs.adaptive_bitrate,
+                                            "Aeron ABR/FEC tự động theo Wi-Fi",
+                                        ) {
+                                            stats.abr_enabled_atomic.store(prefs.adaptive_bitrate, Ordering::Relaxed);
+                                            out.prefs_dirty = true;
+                                            out.abr_dirty = true;
+                                        }
+                                        if icons::macos_checkbox(
+                                            ui,
+                                            state.pixel_screen_on,
+                                            "Bật màn hình vật lý trên Pixel",
+                                        ) {
+                                            out.screen_power_cmd = Some(*state.pixel_screen_on);
+                                        }
+                                    });
+
+                                // v7.0 Studio Engine: Codec, RS-FEC, VRR, Thermal Cap, App Stream, Camera & Gamepad
+                                egui::Frame::none()
+                                    .fill(BG_WELL)
+                                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .rounding(9.0)
+                                    .inner_margin(9.0)
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        icons::icon_label(
+                                            ui,
+                                            Icon::Cpu,
+                                            ACCENT_BLUE,
+                                            egui::RichText::new("Omni-Cute v7.0 Codec, VRR & App Stream:")
+                                                .font(font_semibold(11.5))
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (cid, lbl) in [
+                                                (VIDEO_CODEC_AUTO as u8, "Auto HEVC"),
+                                                (VIDEO_CODEC_H264 as u8, "H.264"),
+                                                (VIDEO_CODEC_HEVC as u8, "HEVC"),
+                                                (VIDEO_CODEC_AV1 as u8, "AV1"),
+                                            ] {
+                                                if draw_compact_pill(ui, v7_prefs.video_codec_mode == cid, lbl) {
+                                                    v7_prefs.video_codec_mode = cid;
+                                                    out.v7_prefs_dirty = true;
+                                                    out.v7_codec_dirty = true;
+                                                }
+                                            }
+                                        });
+                                        if icons::macos_checkbox(
+                                            ui,
+                                            &mut v7_prefs.rs_fec_enabled,
+                                            "RS-FEC (Reed-Solomon chống mất gói Wi-Fi)",
+                                        ) {
+                                            out.v7_prefs_dirty = true;
+                                            out.v7_codec_dirty = true;
+                                        }
+                                        if icons::macos_checkbox(
+                                            ui,
+                                            &mut v7_prefs.vrr_idle_enabled,
+                                            "Idle-Zero VRR (giảm FPS & pin khi màn hình tĩnh)",
+                                        ) {
+                                            out.v7_prefs_dirty = true;
+                                            out.v7_thermal_dirty = true;
+                                            out.v7_codec_dirty = true;
+                                        }
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(egui::RichText::new("Giới hạn nhiệt:").size(11.0).color(TEXT_SECONDARY));
+                                            for (cap, lbl) in [
+                                                (0u16, "Off"),
+                                                (380u16, "38C"),
+                                                (400u16, "40C"),
+                                                (420u16, "42C"),
+                                            ] {
+                                                if draw_compact_pill(ui, v7_prefs.thermal_cap_tenths_c == cap, lbl) {
+                                                    v7_prefs.thermal_cap_tenths_c = cap;
+                                                    out.v7_prefs_dirty = true;
+                                                    out.v7_thermal_dirty = true;
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut v7_prefs.virtual_display_pkg)
+                                                .hint_text("App package (VD: com.android.chrome)")
+                                                .desired_width(ui.available_width()),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if icons::icon_small_button(ui, Icon::Monitor, ACCENT_BLUE, "App Display").clicked() {
+                                                let pkg = v7_prefs.virtual_display_pkg.trim().to_string();
+                                                *state.virtual_display_active = true;
+                                                out.v7_prefs_dirty = true;
+                                                out.action_virtual_disp = Some((
+                                                    true,
+                                                    if pkg.is_empty() { None } else { Some(pkg) },
+                                                ));
+                                            }
+                                            if icons::macos_text_button(ui, "Màn 0", 22.0, 10.5, !*state.virtual_display_active, 52.0).clicked() {
+                                                *state.virtual_display_active = false;
+                                                out.action_virtual_disp = Some((false, None));
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            icons::allocate_icon(ui, Icon::Video, 13.0, ACCENT_BLUE);
+                                            ui.label(egui::RichText::new("Virtual Webcam:").size(11.0).color(TEXT_SECONDARY));
+                                            for (mode, lbl) in [
+                                                (CAMERA_STREAM_SCREEN as u8, "Màn hình"),
+                                                (CAMERA_STREAM_REAR as u8, "Cam Sau"),
+                                                (CAMERA_STREAM_FRONT as u8, "Cam Trước"),
+                                            ] {
+                                                if draw_compact_pill(ui, *state.active_camera_mode == mode, lbl) {
+                                                    *state.active_camera_mode = mode;
+                                                    v7_prefs.virtual_camera_mode = mode;
+                                                    out.v7_prefs_dirty = true;
+                                                    out.action_camera_stream = Some(mode);
+                                                }
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            icons::allocate_icon(ui, Icon::Gamepad, 13.0, if *state.gamepad_active { ACCENT_GREEN } else { TEXT_SECONDARY });
+                                            if icons::macos_checkbox(
+                                                ui,
+                                                state.gamepad_active,
+                                                "Gamepad (WASD/Arrows/J-K-U-I)",
+                                            ) {
+                                                v7_prefs.gamepad_enabled = *state.gamepad_active;
+                                                out.v7_prefs_dirty = true;
+                                                if !*state.gamepad_active {
+                                                    out.action_gamepad_reset = true;
+                                                }
+                                            }
+                                        });
+                                    });
+
+                                if stats.mode == ConnectionMode::WifiSmooth {
+                                    let next_mcast = !state.multicast_active_local;
+                                    let mcast_lbl = if state.multicast_active_local {
+                                        "Tắt phát Multicast 1→N"
+                                    } else {
+                                        "Bật phát Multicast 1→N"
+                                    };
+                                    if icons::icon_text_button(
+                                        ui,
+                                        Icon::Radio,
+                                        if state.multicast_active_local {
+                                            egui::Color32::WHITE
+                                        } else {
+                                            ACCENT_GREEN
+                                        },
+                                        mcast_lbl,
+                                        26.0,
+                                        11.5,
+                                        if state.multicast_active_local {
+                                            Some(ACCENT_GREEN)
+                                        } else {
+                                            None
+                                        },
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        out.action_toggle_mcast = Some(next_mcast);
+                                    }
+                                }
+
+                                // Quick Actions & Continuity Card
+                                egui::Frame::none()
+                                    .fill(BG_WELL)
+                                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .rounding(9.0)
+                                    .inner_margin(9.0)
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            egui::RichText::new("Tệp, Ứng dụng & Tiện ích nhanh:")
+                                                .font(font_semibold(11.5))
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                                            if icons::icon_small_button(ui, Icon::FolderOpen, ACCENT_BLUE, "Tệp & App VM")
+                                                .clicked()
+                                            {
+                                                out.open_files_modal = true;
+                                                out.action_reload_dir = Some(stats.current_dir.to_string());
+                                                out.action_load_apps = true;
+                                            }
+                                            if icons::icon_small_button(ui, Icon::Camera, ACCENT_GREEN, "Chụp ảnh VM")
+                                                .clicked()
+                                            {
+                                                out.action_screenshot = true;
+                                            }
+                                            if icons::icon_small_button(ui, Icon::Image, TEXT_PRIMARY, "Gửi Ảnh Clip")
+                                                .clicked()
+                                            {
+                                                out.action_send_clip_img = true;
+                                            }
+                                            if icons::icon_small_button(ui, Icon::Upload, TEXT_PRIMARY, "Đẩy tệp / APK")
+                                                .clicked()
+                                            {
+                                                out.action_push_pick = true;
+                                            }
+                                        });
+                                        ui.add_space(5.0);
+                                        ui.horizontal(|ui| {
+                                            let resp = ui.add(
+                                                egui::TextEdit::singleline(state.quick_text_draft)
+                                                    .hint_text("Gõ tiếng Việt / Unicode...")
+                                                    .desired_width((ui.available_width() - 62.0).max(90.0)),
+                                            );
+                                            let enter = resp.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                            if (icons::macos_text_button(ui, "Gửi", 22.0, 11.0, true, 52.0).clicked() || enter)
+                                                && !state.quick_text_draft.trim().is_empty()
+                                            {
+                                                out.commit_text_cmd = Some(std::mem::take(state.quick_text_draft));
+                                            }
+                                        });
+                                    });
+                            }
+
+                            if icons::icon_text_button(
+                                ui,
+                                Icon::LogOut,
+                                egui::Color32::WHITE,
+                                "Đóng phiên (Về Dashboard)",
+                                26.0,
+                                11.5,
+                                Some(egui::Color32::from_rgb(138, 42, 42)),
+                                Some(egui::Color32::WHITE),
+                            )
+                            .clicked()
+                            {
+                                out.exit_mirror = true;
+                            }
+                        });
+                });
+            pop_rect = card_resp.response.rect;
+        });
+    (pop_rect, out)
 }
 
 #[cfg(feature = "gap-agent")]
@@ -2678,6 +3009,24 @@ fn gap_well_frame() -> egui::Frame {
 }
 
 #[cfg(feature = "gap-agent")]
+fn gap_safety_profile_summary(profile_id: &str) -> (&'static str, egui::Color32) {
+    match profile_id {
+        "strict" => (
+            "Cedar Strict: Chặn FLAG_SECURE + thanh toán/xóa/gỡ cài đặt.",
+            ACCENT_ORANGE,
+        ),
+        "allow-secure" | "allow_secure" | "allowsecure" => (
+            "Cedar AllowSecure: Tự động hóa đầy đủ kèm chữ ký audit BLAKE3.",
+            ACCENT_GREEN,
+        ),
+        _ => (
+            "Cedar Standard: Bảo vệ thao tác tài chính & xóa dữ liệu; đọc UI thường.",
+            ACCENT_BLUE,
+        ),
+    }
+}
+
+#[cfg(feature = "gap-agent")]
 #[allow(clippy::too_many_arguments)]
 fn render_gap_agent_modal(
     ctx: &egui::Context,
@@ -2685,6 +3034,8 @@ fn render_gap_agent_modal(
     gap_secrets: &mut crate::v7_prefs::GapSecrets,
     gap_host: &mut crate::gap_host::GapHost,
     prompt_draft: &mut String,
+    split_ratio: &mut f32,
+    console_expanded: &mut bool,
     close: &mut bool,
     copy_toast: &mut Option<String>,
     action_toast: &mut Option<String>,
@@ -2693,7 +3044,7 @@ fn render_gap_agent_modal(
 ) -> (egui::Rect, Option<egui::Rect>, Option<egui::Rect>) {
     let mut modal_rect = egui::Rect::NOTHING;
     let mut send_btn_rect: Option<egui::Rect> = None;
-    let mut audit_card_rect: Option<egui::Rect> = None;
+    let mut console_card_rect: Option<egui::Rect> = None;
 
     egui::Area::new(egui::Id::new("gap_ai_agent_sheet"))
         .constrain(true)
@@ -2702,17 +3053,18 @@ fn render_gap_agent_modal(
         .show(ctx, |ui| {
             let screen = ctx.screen_rect();
             let mw = if screen.width() <= 740.0 {
-                (screen.width() - 32.0).clamp(380.0, 620.0)
+                (screen.width() - 24.0).clamp(360.0, 620.0)
             } else {
                 (screen.width() - 48.0).clamp(620.0, 880.0)
             };
             let modal_max_h = if screen.height() <= 660.0 {
-                (screen.height() - 55.0).clamp(320.0, 580.0)
+                (screen.height() - 40.0).clamp(320.0, 580.0)
             } else {
                 (screen.height() - 56.0).clamp(580.0, 960.0)
             };
-            let inner_w = (mw - 28.0).max(340.0);
+            let inner_w = (mw - 28.0).max(320.0);
             ui.set_width(mw);
+            ui.set_max_width(mw);
 
             let outer_resp = egui::Frame::none()
                 .fill(BG_CARD)
@@ -2723,6 +3075,8 @@ fn render_gap_agent_modal(
                     ui.set_width(inner_w);
                     ui.set_max_width(inner_w);
                     ui.set_max_height((modal_max_h - 24.0).max(280.0));
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    let frame_top_y = ui.cursor().top();
                     draw_graphite_card_header(
                         ui,
                         Icon::Cpu,
@@ -2733,26 +3087,46 @@ fn render_gap_agent_modal(
 
                     let running = gap_host.is_running();
                     let status_snap = gap_host.status();
-                    let scroll_max_h = (modal_max_h - 72.0).max(220.0);
-                    let card_w = (inner_w - 4.0).max(320.0);
-                    let frame_inner_w = (card_w - 20.0).max(280.0);
+                    let busy = gap_host.prompt_in_flight;
+                    let header_used_h = (ui.cursor().top() - frame_top_y).max(32.0);
+                    let spacing_y = ui.spacing().item_spacing.y;
+                    let body_h = (modal_max_h - 24.0 - header_used_h - spacing_y * 2.0 - 2.0).max(240.0);
+                    let splitter_h = 8.0_f32;
+                    let min_top = 130.0_f32.min(body_h * 0.45);
+                    let min_console = 125.0_f32.min(body_h * 0.45);
+                    let (top_pane_h, console_pane_h) = if *console_expanded {
+                        let t = min_top;
+                        let c = (body_h - t - splitter_h).max(min_console);
+                        (t, c)
+                    } else {
+                        let r = (*split_ratio).clamp(0.25, 0.78);
+                        let t = (body_h * r)
+                            .clamp(min_top, (body_h - min_console - splitter_h).max(min_top));
+                        let c = (body_h - t - splitter_h).max(min_console);
+                        (t, c)
+                    };
 
+                    // TOP PANE: Gateway + Dual-Brain + Cedar Safety Profile + Prompt
                     egui::ScrollArea::vertical()
-                        .id_salt("gap_modal_scroll")
-                        .auto_shrink([false, true])
-                        .max_height(scroll_max_h)
+                        .id_salt("gap_config_scroll")
+                        .min_scrolled_height(top_pane_h)
+                        .max_height(top_pane_h)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            let card_w = (ui.available_width() - 4.0).max(280.0);
+                            let frame_inner_w = (card_w - 20.0).max(250.0);
                             ui.set_max_width(card_w);
-                            ui.spacing_mut().item_spacing.y = 4.5;
+                            ui.spacing_mut().item_spacing.y = 5.0;
 
-                            // 1. Runtime Control & Cedar Safety Profile
+                            // 1. Runtime & Gateway Card
                             gap_well_frame().show(ui, |ui| {
                                 ui.set_width(frame_inner_w);
-                                ui.spacing_mut().item_spacing.y = 3.5;
-                                icons::split_row(
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                icons::split_row_id(
                                     ui,
+                                    "gap_status_hdr_row",
                                     24.0,
-                                    136.0,
+                                    if running { 196.0 } else { 122.0 },
                                     |ui| {
                                         let (st_col, st_txt) = if running {
                                             let r_tag = status_snap
@@ -2766,29 +3140,55 @@ fn render_gap_agent_modal(
                                                 .unwrap_or("rule");
                                             (
                                                 ACCENT_GREEN,
-                                                format!("GAP v1.4.1 • S1:{r_tag} • LLM:{llm_tag}"),
+                                                format!("Online • S1:{r_tag} • LLM:{llm_tag}"),
                                             )
                                         } else {
-                                            (TEXT_SECONDARY, "GAP Gateway đang dừng".to_string())
+                                            (
+                                                ACCENT_ORANGE,
+                                                format!("Offline :{}", v7_prefs.gap_http_addr.rsplit(':').next().unwrap_or("5577")),
+                                            )
                                         };
-                                        icons::icon_label(
+                                        icons::icon_label_truncated(
                                             ui,
                                             Icon::Terminal,
                                             st_col,
-                                            egui::RichText::new(st_txt)
-                                                .font(font_semibold(11.5))
-                                                .color(st_col),
+                                            13.0,
+                                            &st_txt,
+                                            st_col,
+                                            11.5,
                                         );
                                     },
                                     |ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
                                         if running {
+                                            if icons::macos_text_button(
+                                                ui,
+                                                "Áp dụng",
+                                                22.0,
+                                                10.5,
+                                                false,
+                                                62.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                gap_host.stop();
+                                                if let Err(e) =
+                                                    gap_host.start_with_secrets(v7_prefs, gap_secrets)
+                                                {
+                                                    *action_toast = Some(format!("Lỗi restart GAP: {e}"));
+                                                } else {
+                                                    *action_toast = Some(
+                                                        "Đã khởi động lại GAP với cấu hình mới".to_string(),
+                                                    );
+                                                }
+                                            }
                                             if icons::macos_text_button(
                                                 ui,
                                                 "Dừng Agent",
                                                 22.0,
-                                                11.0,
+                                                10.5,
                                                 false,
-                                                104.0,
+                                                92.0,
                                             )
                                             .clicked()
                                             {
@@ -2812,49 +3212,127 @@ fn render_gap_agent_modal(
                                         }
                                     },
                                 );
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
-                                    ui.label(
-                                        egui::RichText::new("Cedar Profile:")
-                                            .size(11.0)
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                    for (pid, lbl) in [
-                                        ("strict", "Strict"),
-                                        ("standard", "Standard"),
-                                        ("allow-secure", "AllowSecure"),
-                                    ] {
-                                        if icons::macos_text_button(
-                                            ui,
-                                            lbl,
-                                            20.0,
-                                            10.5,
-                                            v7_prefs.gap_safety_profile == pid,
-                                            42.0,
-                                        )
-                                        .clicked()
+                                let mut do_fetch_agent_card = false;
+                                icons::split_row_id(
+                                    ui,
+                                    "gap_gateway_row",
+                                    22.0,
+                                    252.0,
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(
+                                            egui::RichText::new("Gateway:")
+                                                .size(10.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        let gw_w = (ui.available_width() - 4.0).max(80.0);
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut v7_prefs.gap_http_addr)
+                                                    .hint_text("127.0.0.1:5577")
+                                                    .desired_width(gw_w),
+                                            )
+                                            .changed()
                                         {
-                                            v7_prefs.gap_safety_profile = pid.to_string();
-                                            gap_host.set_profile(pid);
                                             *v7_changed = true;
                                         }
-                                    }
-                                });
-                                // Compact 1-row Dual-Brain selectors (Decision S1 + LLM Planner S2)
+                                    },
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.add_enabled_ui(!busy, |ui| {
+                                            if icons::macos_text_button(
+                                                ui,
+                                                "Agent Card",
+                                                20.0,
+                                                10.0,
+                                                false,
+                                                72.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                do_fetch_agent_card = true;
+                                            }
+                                            if icons::macos_text_button(
+                                                ui,
+                                                "GQL Devices",
+                                                20.0,
+                                                10.0,
+                                                false,
+                                                78.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                gap_host.query_gql_devices_async();
+                                            }
+                                            if icons::macos_text_button(
+                                                ui,
+                                                "GQL Config",
+                                                20.0,
+                                                10.0,
+                                                false,
+                                                72.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                gap_host.query_gql_config_async();
+                                            }
+                                        });
+                                    },
+                                );
+                                if do_fetch_agent_card {
+                                    gap_host.fetch_agent_card_async(&v7_prefs.gap_http_addr);
+                                }
+                            });
+
+                            // 2. Dual-Brain AI Models Card (S2 LLM Planner + S1 Decision Model)
+                            gap_well_frame().show(ui, |ui| {
+                                ui.set_width(frame_inner_w);
+                                ui.spacing_mut().item_spacing.y = 4.0;
                                 let s1_preset_curr =
                                     S1ProviderPreset::for_id(&v7_prefs.gap_s1_provider);
                                 let llm_preset_curr =
                                     pixel_gap::LlmProviderPreset::for_id(&v7_prefs.gap_llm_provider);
 
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                    ui.label(
+                                        egui::RichText::new("LLM:")
+                                            .size(10.5)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    egui::ComboBox::from_id_salt("gap_llm_combo")
+                                        .width(142.0)
+                                        .wrap_mode(egui::TextWrapMode::Truncate)
+                                        .selected_text(llm_preset_curr.label)
+                                        .show_ui(ui, |ui| {
+                                            for preset in LLM_PROVIDER_PRESETS {
+                                                let sel = llm_preset_curr.id == preset.id;
+                                                if ui.selectable_label(sel, preset.label).clicked() {
+                                                    v7_prefs.gap_llm_provider = preset.id.to_string();
+                                                    v7_prefs.gap_llm_endpoint =
+                                                        preset.default_endpoint.to_string();
+                                                    v7_prefs.gap_llm_model =
+                                                        preset.default_model.to_string();
+                                                    v7_prefs.gap_llm_api_key_env =
+                                                        preset.default_api_key_env.to_string();
+                                                    *v7_changed = true;
+                                                    if running {
+                                                        *action_toast = Some(
+                                                            "Bấm Áp dụng để khởi động lại GAP cho LLM mới"
+                                                                .to_string(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        });
                                     ui.label(
                                         egui::RichText::new("S1 Decision:")
                                             .size(10.5)
                                             .color(TEXT_SECONDARY),
                                     );
                                     egui::ComboBox::from_id_salt("gap_s1_combo")
-                                        .width(126.0)
+                                        .width(142.0)
+                                        .wrap_mode(egui::TextWrapMode::Truncate)
                                         .selected_text(s1_preset_curr.label)
                                         .show_ui(ui, |ui| {
                                             for sp in S1_PROVIDER_PRESETS {
@@ -2875,99 +3353,65 @@ fn render_gap_agent_modal(
                                                     *v7_changed = true;
                                                     if running {
                                                         *action_toast = Some(
-                                                            "Bấm Áp dụng hoặc khởi động lại GAP cho S1 mới"
+                                                            "Bấm Áp dụng để khởi động lại GAP cho S1 mới"
                                                                 .to_string(),
                                                         );
                                                     }
                                                 }
                                             }
                                         });
-                                    ui.label(
-                                        egui::RichText::new("LLM:")
-                                            .size(10.5)
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                    egui::ComboBox::from_id_salt("gap_llm_combo")
-                                        .width(136.0)
-                                        .selected_text(llm_preset_curr.label)
-                                        .show_ui(ui, |ui| {
-                                            for preset in LLM_PROVIDER_PRESETS {
-                                                let sel = llm_preset_curr.id == preset.id;
-                                                if ui.selectable_label(sel, preset.label).clicked() {
-                                                    v7_prefs.gap_llm_provider = preset.id.to_string();
-                                                    v7_prefs.gap_llm_endpoint =
-                                                        preset.default_endpoint.to_string();
-                                                    v7_prefs.gap_llm_model =
-                                                        preset.default_model.to_string();
-                                                    v7_prefs.gap_llm_api_key_env =
-                                                        preset.default_api_key_env.to_string();
-                                                    *v7_changed = true;
-                                                    if running {
-                                                        *action_toast = Some(
-                                                            "Bấm Áp dụng hoặc khởi động lại GAP cho LLM mới"
-                                                                .to_string(),
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        });
-                                    if running {
-                                        if icons::macos_text_button(
-                                            ui,
-                                            "Áp dụng",
-                                            19.0,
-                                            10.0,
-                                            false,
-                                            52.0,
-                                        )
-                                        .clicked()
-                                        {
-                                            gap_host.stop();
-                                            if let Err(e) =
-                                                gap_host.start_with_secrets(v7_prefs, gap_secrets)
-                                            {
-                                                *action_toast = Some(format!("Lỗi restart GAP: {e}"));
-                                            } else {
-                                                *action_toast =
-                                                    Some("Đã khởi động lại GAP với cấu hình mới".to_string());
-                                            }
-                                        }
-                                    }
                                 });
-                                if !v7_prefs.gap_llm_provider.trim().is_empty()
-                                    && !v7_prefs.gap_llm_provider.eq_ignore_ascii_case("disabled")
-                                {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        ui.label(
-                                            egui::RichText::new("LLM Endpoint:")
-                                                .size(10.5)
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut v7_prefs.gap_llm_endpoint,
+
+                                if llm_preset_curr.id != "disabled" {
+                                    let mut do_test_llm = false;
+                                    icons::split_row_id(
+                                        ui,
+                                        "gap_llm_ep_row",
+                                        22.0,
+                                        76.0,
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            ui.label(
+                                                egui::RichText::new("LLM Endpoint:")
+                                                    .size(10.5)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                            let w = (ui.available_width() - 4.0).max(80.0);
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut v7_prefs.gap_llm_endpoint,
+                                                    )
+                                                    .hint_text(llm_preset_curr.default_endpoint)
+                                                    .desired_width(w),
                                                 )
-                                                .hint_text(llm_preset_curr.default_endpoint)
-                                                .desired_width((frame_inner_w - 166.0).max(120.0)),
-                                            )
-                                            .changed()
-                                        {
-                                            *v7_changed = true;
-                                        }
-                                        let test_resp = icons::macos_text_button(
-                                            ui,
-                                            if gap_host.prompt_in_flight { "..." } else { "Test LLM" },
-                                            20.0,
-                                            10.0,
-                                            false,
-                                            68.0,
-                                        );
-                                        if test_resp.clicked() && !gap_host.prompt_in_flight {
-                                            gap_host.test_llm_async(v7_prefs, gap_secrets);
-                                        }
-                                    });
+                                                .changed()
+                                            {
+                                                *v7_changed = true;
+                                            }
+                                        },
+                                        |ui| {
+                                            ui.add_enabled_ui(!busy, |ui| {
+                                                if icons::macos_text_button(
+                                                    ui,
+                                                    "Test LLM",
+                                                    20.0,
+                                                    10.0,
+                                                    false,
+                                                    68.0,
+                                                )
+                                                .on_disabled_hover_text("Đang chờ tác vụ GAP trước đó...")
+                                                .clicked()
+                                                {
+                                                    do_test_llm = true;
+                                                }
+                                            });
+                                        },
+                                    );
+                                    if do_test_llm {
+                                        gap_host.test_llm_async(v7_prefs, gap_secrets);
+                                    }
+                                    let need_llm_auth = llm_preset_curr.id != "ollama_local";
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         ui.label(
@@ -2975,89 +3419,121 @@ fn render_gap_agent_modal(
                                                 .size(10.5)
                                                 .color(TEXT_SECONDARY),
                                         );
-                                        let third_w = ((frame_inner_w - 154.0) / 3.0).max(66.0);
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut v7_prefs.gap_llm_model,
+                                        if need_llm_auth {
+                                            let third_w = ((frame_inner_w - 142.0) / 3.0).max(58.0);
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut v7_prefs.gap_llm_model,
+                                                    )
+                                                    .hint_text(llm_preset_curr.default_model)
+                                                    .desired_width(third_w),
                                                 )
-                                                .hint_text(llm_preset_curr.default_model)
-                                                .desired_width(third_w),
-                                            )
-                                            .changed()
-                                        {
-                                            *v7_changed = true;
-                                        }
-                                        ui.label(
-                                            egui::RichText::new("Env:")
-                                                .size(10.5)
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut v7_prefs.gap_llm_api_key_env,
-                                                )
-                                                .hint_text(llm_preset_curr.default_api_key_env)
-                                                .desired_width(third_w),
-                                            )
-                                            .changed()
-                                        {
-                                            *v7_changed = true;
-                                        }
-                                        ui.label(
-                                            egui::RichText::new("Key:")
-                                                .size(10.5)
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut gap_secrets.llm_api_key,
-                                                )
-                                                .password(true)
-                                                .hint_text("sk-...")
-                                                .desired_width(third_w),
-                                            )
-                                            .changed()
-                                        {
-                                            *secrets_changed = true;
-                                        }
-                                    });
-                                }
-                                if s1_preset_curr.id != "disabled" {
-                                    if s1_preset_curr.needs_endpoint {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                                .changed()
+                                            {
+                                                *v7_changed = true;
+                                            }
                                             ui.label(
-                                                egui::RichText::new("S1 Endpoint:")
+                                                egui::RichText::new("Env:")
                                                     .size(10.5)
                                                     .color(TEXT_SECONDARY),
                                             );
                                             if ui
                                                 .add(
                                                     egui::TextEdit::singleline(
-                                                        &mut v7_prefs.gap_s1_endpoint,
+                                                        &mut v7_prefs.gap_llm_api_key_env,
                                                     )
-                                                    .hint_text(s1_preset_curr.default_endpoint)
-                                                    .desired_width((frame_inner_w - 166.0).max(120.0)),
+                                                    .hint_text(llm_preset_curr.default_api_key_env)
+                                                    .desired_width(third_w),
                                                 )
                                                 .changed()
                                             {
                                                 *v7_changed = true;
                                             }
-                                            let test_s1_resp = icons::macos_text_button(
-                                                ui,
-                                                if gap_host.prompt_in_flight { "..." } else { "Test S1" },
-                                                20.0,
-                                                10.0,
-                                                false,
-                                                68.0,
+                                            ui.label(
+                                                egui::RichText::new("Key:")
+                                                    .size(10.5)
+                                                    .color(TEXT_SECONDARY),
                                             );
-                                            if test_s1_resp.clicked() && !gap_host.prompt_in_flight {
-                                                gap_host.test_s1_async(v7_prefs, gap_secrets);
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut gap_secrets.llm_api_key,
+                                                    )
+                                                    .password(true)
+                                                    .hint_text("sk-...")
+                                                    .desired_width(third_w),
+                                                )
+                                                .changed()
+                                            {
+                                                *secrets_changed = true;
                                             }
-                                        });
+                                        } else {
+                                            let w = (ui.available_width() - 4.0).max(110.0);
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut v7_prefs.gap_llm_model,
+                                                    )
+                                                    .hint_text(llm_preset_curr.default_model)
+                                                    .desired_width(w),
+                                                )
+                                                .changed()
+                                            {
+                                                *v7_changed = true;
+                                            }
+                                        }
+                                    });
+                                }
+
+                                if s1_preset_curr.id != "disabled" {
+                                    let mut do_test_s1 = false;
+                                    if s1_preset_curr.needs_endpoint {
+                                        icons::split_row_id(
+                                            ui,
+                                            "gap_s1_ep_row",
+                                            22.0,
+                                            76.0,
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                ui.label(
+                                                    egui::RichText::new("S1 Endpoint:")
+                                                        .size(10.5)
+                                                        .color(TEXT_SECONDARY),
+                                                );
+                                                let w = (ui.available_width() - 4.0).max(80.0);
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut v7_prefs.gap_s1_endpoint,
+                                                        )
+                                                        .hint_text(s1_preset_curr.default_endpoint)
+                                                        .desired_width(w),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    *v7_changed = true;
+                                                }
+                                            },
+                                            |ui| {
+                                                ui.add_enabled_ui(!busy, |ui| {
+                                                    if icons::macos_text_button(
+                                                        ui,
+                                                        "Test S1",
+                                                        20.0,
+                                                        10.0,
+                                                        false,
+                                                        68.0,
+                                                    )
+                                                    .on_disabled_hover_text("Đang chờ tác vụ GAP trước đó...")
+                                                    .clicked()
+                                                    {
+                                                        do_test_s1 = true;
+                                                    }
+                                                });
+                                            },
+                                        );
+                                        let need_s1_auth = s1_preset_curr.id != "ollama_local";
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 4.0;
                                             ui.label(
@@ -3065,25 +3541,20 @@ fn render_gap_agent_modal(
                                                     .size(10.5)
                                                     .color(TEXT_SECONDARY),
                                             );
-                                            let need_auth = s1_preset_curr.id != "ollama_local";
-                                            let m_w = if need_auth {
-                                                ((frame_inner_w - 170.0) / 3.0).max(64.0)
-                                            } else {
-                                                (frame_inner_w - 72.0).max(140.0)
-                                            };
-                                            if ui
-                                                .add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut v7_prefs.gap_s1_model,
+                                            if need_s1_auth {
+                                                let m_w = ((frame_inner_w - 156.0) / 3.0).max(56.0);
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut v7_prefs.gap_s1_model,
+                                                        )
+                                                        .hint_text(s1_preset_curr.default_model)
+                                                        .desired_width(m_w),
                                                     )
-                                                    .hint_text(s1_preset_curr.default_model)
-                                                    .desired_width(m_w),
-                                                )
-                                                .changed()
-                                            {
-                                                *v7_changed = true;
-                                            }
-                                            if need_auth {
+                                                    .changed()
+                                                {
+                                                    *v7_changed = true;
+                                                }
                                                 ui.label(
                                                     egui::RichText::new("Env:")
                                                         .size(10.5)
@@ -3119,41 +3590,88 @@ fn render_gap_agent_modal(
                                                 {
                                                     *secrets_changed = true;
                                                 }
+                                            } else {
+                                                let w = (ui.available_width() - 4.0).max(110.0);
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut v7_prefs.gap_s1_model,
+                                                        )
+                                                        .hint_text(s1_preset_curr.default_model)
+                                                        .desired_width(w),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    *v7_changed = true;
+                                                }
                                             }
                                         });
                                     } else {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 5.0;
-                                            ui.label(
-                                                egui::RichText::new("S1 Model:")
-                                                    .size(10.5)
-                                                    .color(TEXT_SECONDARY),
-                                            );
-                                            if ui
-                                                .add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut v7_prefs.gap_s1_model,
+                                        icons::split_row_id(
+                                            ui,
+                                            "gap_s1_builtin_row",
+                                            22.0,
+                                            76.0,
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                ui.label(
+                                                    egui::RichText::new("S1 Model:")
+                                                        .size(10.5)
+                                                        .color(TEXT_SECONDARY),
+                                                );
+                                                let w = (ui.available_width() - 4.0).max(80.0);
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut v7_prefs.gap_s1_model,
+                                                        )
+                                                        .hint_text("trống = Built-in F16 (hoặc .safetensors)")
+                                                        .desired_width(w),
                                                     )
-                                                    .hint_text("trống = Built-in F16 (hoặc .safetensors)")
-                                                    .desired_width((frame_inner_w - 156.0).max(120.0)),
-                                                )
-                                                .changed()
-                                            {
-                                                *v7_changed = true;
-                                            }
-                                            let test_s1_resp = icons::macos_text_button(
-                                                ui,
-                                                if gap_host.prompt_in_flight { "..." } else { "Test S1" },
-                                                20.0,
-                                                10.0,
-                                                false,
-                                                68.0,
-                                            );
-                                            if test_s1_resp.clicked() && !gap_host.prompt_in_flight {
-                                                gap_host.test_s1_async(v7_prefs, gap_secrets);
-                                            }
-                                        });
+                                                    .changed()
+                                                {
+                                                    *v7_changed = true;
+                                                }
+                                            },
+                                            |ui| {
+                                                ui.add_enabled_ui(!busy, |ui| {
+                                                    if icons::macos_text_button(
+                                                        ui,
+                                                        "Test S1",
+                                                        20.0,
+                                                        10.0,
+                                                        false,
+                                                        68.0,
+                                                    )
+                                                    .on_disabled_hover_text("Đang chờ tác vụ GAP trước đó...")
+                                                    .clicked()
+                                                    {
+                                                        do_test_s1 = true;
+                                                    }
+                                                });
+                                            },
+                                        );
                                     }
+                                    if do_test_s1 {
+                                        gap_host.test_s1_async(v7_prefs, gap_secrets);
+                                    }
+                                }
+                                let s1_hint = match s1_preset_curr.id {
+                                    "laya_candle" => "Built-in Candle Router (zero network latency). Để trống S1 Model để dùng weights F16 tích hợp.",
+                                    "ollama_local" => "Chạy S1 qua Ollama local (hỗ trợ cả laya:322m-multilingual-bf16, Qwen/Gemma, hay model :cloud).",
+                                    "openjev_http" => "Chạy Laya/OpenJev HTTP S1 (/v1/systemone) trên LAN hoặc localhost.",
+                                    "openrouter" | "litellm" | "anthropic" | "openai_compat" => "Dùng endpoint OpenAI/Anthropic-compatible làm S1 Decision Router.",
+                                    _ => "",
+                                };
+                                if !s1_hint.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(s1_hint)
+                                                .size(10.0)
+                                                .color(TEXT_TERTIARY),
+                                        )
+                                        .wrap(),
+                                    );
                                 }
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 3.0);
@@ -3174,135 +3692,109 @@ fn render_gap_agent_modal(
                                 });
                             });
 
-                            // 2. Transport Endpoints (Compact 2-Column Grid)
+                            // 3. Cedar Safety Profile Card
                             gap_well_frame().show(ui, |ui| {
                                 ui.set_width(frame_inner_w);
                                 ui.spacing_mut().item_spacing.y = 3.0;
-                                ui.label(
-                                    egui::RichText::new("Transport Endpoints (GraphQL / A2A / MCP / IPC):")
-                                        .font(font_semibold(11.5))
-                                        .color(TEXT_PRIMARY),
-                                );
-                                let base_http = status_snap
-                                    .as_ref()
-                                    .and_then(|s| s.http_endpoint.clone())
-                                    .unwrap_or_else(|| format!("http://{}", v7_prefs.gap_http_addr));
-                                let effective_ipc = crate::v7_prefs::resolve_effective_gap_ipc_path(
-                                    &v7_prefs.gap_ipc_path,
-                                );
-                                let ipc_ep = status_snap
-                                    .as_ref()
-                                    .and_then(|s| s.ipc_endpoint.clone())
-                                    .unwrap_or_else(|| {
-                                        if cfg!(windows) {
-                                            effective_ipc
-                                        } else {
-                                            format!("unix://{effective_ipc}")
+                                icons::split_row_id(
+                                    ui,
+                                    "gap_cedar_hdr_row",
+                                    22.0,
+                                    198.0,
+                                    |ui| {
+                                        icons::icon_label_truncated(
+                                            ui,
+                                            Icon::Shield,
+                                            ACCENT_BLUE,
+                                            13.0,
+                                            "Cedar Safety Profile",
+                                            TEXT_PRIMARY,
+                                            11.0,
+                                        );
+                                    },
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        for (pid, lbl) in [
+                                            ("strict", "Strict"),
+                                            ("standard", "Standard"),
+                                            ("allow-secure", "AllowSecure"),
+                                        ] {
+                                            if icons::macos_text_button(
+                                                ui,
+                                                lbl,
+                                                20.0,
+                                                10.0,
+                                                v7_prefs.gap_safety_profile == pid,
+                                                42.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                v7_prefs.gap_safety_profile = pid.to_string();
+                                                gap_host.set_profile(pid);
+                                                *v7_changed = true;
+                                            }
                                         }
-                                    });
-                                let mut ep_rows = vec![
-                                    ("GraphQL", format!("{base_http}/graphql")),
-                                    ("A2A", format!("{base_http}/a2a")),
-                                    ("MCP", format!("{base_http}/mcp")),
-                                    ("IPC", ipc_ep),
-                                ];
-                                if let Some(pqc) =
-                                    status_snap.as_ref().and_then(|s| s.lan_pqc_endpoint.as_ref())
-                                {
-                                    ep_rows.push(("LAN+PQC", pqc.clone()));
-                                }
-                                let col_w = ((frame_inner_w - 8.0) * 0.5).floor().max(150.0);
-                                for pair in ep_rows.chunks(2) {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        for (name, url) in pair {
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(col_w, 20.0),
-                                                egui::Layout::left_to_right(egui::Align::Center),
-                                                |ui| {
-                                                    icons::split_row(
-                                                        ui,
-                                                        20.0,
-                                                        22.0,
-                                                        |ui| {
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(format!(
-                                                                        "{name}: {url}"
-                                                                    ))
-                                                                    .font(font_mono(10.0))
-                                                                    .color(TEXT_SECONDARY),
-                                                                )
-                                                                .truncate(),
-                                                            )
-                                                            .on_hover_text(url.as_str());
-                                                        },
-                                                        |ui| {
-                                                            if icons::icon_only_button(
-                                                                ui,
-                                                                Icon::Clipboard,
-                                                                ACCENT_BLUE,
-                                                                19.0,
-                                                                false,
-                                                                &format!("Copy {name}"),
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                *copy_toast = Some(url.clone());
-                                                            }
-                                                        },
-                                                    );
-                                                },
-                                            );
-                                        }
-                                    });
-                                }
+                                    },
+                                );
+                                let (desc, desc_col) =
+                                    gap_safety_profile_summary(&v7_prefs.gap_safety_profile);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(desc).size(10.5).color(desc_col),
+                                    )
+                                    .wrap(),
+                                );
                             });
 
-                            // 3. Interactive Vi/En Prompt Console + Quick Chips
+                            // 4. Interactive Vi/En Prompt + Quick Chips Card
                             gap_well_frame().show(ui, |ui| {
                                 ui.set_width(frame_inner_w);
                                 ui.spacing_mut().item_spacing.y = 4.0;
-                                ui.label(
-                                    egui::RichText::new("Thử lệnh AI Agent (Tiếng Việt / English):")
-                                        .font(font_semibold(11.5))
-                                        .color(TEXT_PRIMARY),
+                                let mut submit_enter = false;
+                                let mut submit_click = false;
+                                icons::split_row_id(
+                                    ui,
+                                    "gap_prompt_input_row",
+                                    24.0,
+                                    96.0,
+                                    |ui| {
+                                        let w = (ui.available_width() - 4.0).max(100.0);
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(prompt_draft)
+                                                .hint_text(
+                                                    "Nhập lệnh tự do (LLM) hoặc lệnh nhanh (vd: kiểm tra pin)...",
+                                                )
+                                                .desired_width(w),
+                                        );
+                                        if resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        {
+                                            submit_enter = true;
+                                        }
+                                    },
+                                    |ui| {
+                                        ui.add_enabled_ui(!busy, |ui| {
+                                            let send_resp = icons::icon_text_button(
+                                                ui,
+                                                Icon::Send,
+                                                egui::Color32::WHITE,
+                                                if busy { "Đang chờ..." } else { "Gửi A2A" },
+                                                23.0,
+                                                10.5,
+                                                Some(ACCENT_BLUE),
+                                                Some(egui::Color32::WHITE),
+                                            );
+                                            send_btn_rect = Some(send_resp.rect);
+                                            if send_resp.clicked() {
+                                                submit_click = true;
+                                            }
+                                        });
+                                    },
                                 );
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let input_w = (frame_inner_w - 118.0).max(160.0);
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(prompt_draft)
-                                            .hint_text(
-                                                "VD: nhấn nút Home / kiểm tra pin / đọc thông báo...",
-                                            )
-                                            .desired_width(input_w),
-                                    );
-                                    let enter = resp.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                    let send_resp = icons::icon_text_button(
-                                        ui,
-                                        Icon::Send,
-                                        egui::Color32::WHITE,
-                                        if gap_host.prompt_in_flight {
-                                            "Đang hỏi AI..."
-                                        } else {
-                                            "Gửi A2A"
-                                        },
-                                        23.0,
-                                        11.0,
-                                        Some(ACCENT_BLUE),
-                                        Some(egui::Color32::WHITE),
-                                    );
-                                    send_btn_rect = Some(send_resp.rect);
-                                    if (enter || send_resp.clicked())
-                                        && !prompt_draft.trim().is_empty()
-                                        && !gap_host.prompt_in_flight
-                                    {
-                                        let p = prompt_draft.clone();
-                                        gap_host.send_prompt_async(&p);
-                                    }
-                                });
+                                if (submit_enter || submit_click) && !prompt_draft.trim().is_empty() && !busy {
+                                    let p = prompt_draft.clone();
+                                    gap_host.send_prompt_async(&p);
+                                }
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
                                     for (chip_lbl, chip_cmd) in [
@@ -3320,208 +3812,295 @@ fn render_gap_agent_modal(
                                             0.0,
                                         )
                                         .clicked()
-                                            && !gap_host.prompt_in_flight
+                                            && !busy
                                         {
                                             *prompt_draft = chip_cmd.to_string();
                                             gap_host.send_prompt_async(chip_cmd);
                                         }
                                     }
                                 });
-                                if gap_host.prompt_in_flight {
-                                    ui.label(
-                                        egui::RichText::new("Đang hỏi AI Model (S1/S2)...")
-                                            .size(10.5)
-                                            .color(ACCENT_ORANGE),
+                            });
+                        });
+
+                    // DRAGGABLE SPLITTER BAR
+                    let (split_rect, split_resp) = ui.allocate_exact_size(
+                        egui::vec2(inner_w, splitter_h),
+                        egui::Sense::drag(),
+                    );
+                    if split_resp.hovered() || split_resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    }
+                    if split_resp.dragged() {
+                        let dy = split_resp.drag_delta().y;
+                        let next_top = (top_pane_h + dy).clamp(
+                            min_top,
+                            (body_h - min_console - splitter_h).max(min_top),
+                        );
+                        *split_ratio = (next_top / body_h).clamp(0.25, 0.78);
+                        *console_expanded = false;
+                    }
+                    let mid_y = split_rect.center().y;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(split_rect.min.x + 10.0, mid_y),
+                            egui::pos2(split_rect.max.x - 10.0, mid_y),
+                        ],
+                        egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+                    );
+                    let pill_w = 36.0_f32.min((inner_w - 40.0).max(16.0));
+                    let pill_rect = egui::Rect::from_center_size(
+                        egui::pos2(split_rect.center().x, mid_y),
+                        egui::vec2(pill_w, 3.0),
+                    );
+                    ui.painter().rect_filled(
+                        pill_rect,
+                        1.5,
+                        if split_resp.hovered() || split_resp.dragged() {
+                            ACCENT_BLUE
+                        } else {
+                            egui::Color32::from_rgb(86, 98, 118)
+                        },
+                    );
+
+                    // BOTTOM PANE: Independent Resizable Console & BLAKE3 Audit Log
+                    let out_col = match gap_host.last_prompt_allowed {
+                        Some(true) => ACCENT_GREEN,
+                        Some(false) => ACCENT_RED,
+                        None => TEXT_SECONDARY,
+                    };
+                    let console_inner_w = (inner_w - 18.0).max(260.0);
+                    let console_resp = egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(14, 16, 20))
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(9.0)
+                        .inner_margin(egui::Margin::symmetric(9.0, 7.0))
+                        .show(ui, |ui| {
+                            ui.set_width(console_inner_w);
+                            ui.set_min_height((console_pane_h - 14.0).max(100.0));
+                            ui.set_max_height((console_pane_h - 14.0).max(100.0));
+                            icons::split_row_id(
+                                ui,
+                                "gap_console_hdr_row",
+                                22.0,
+                                218.0,
+                                |ui| {
+                                    icons::icon_label_truncated(
+                                        ui,
+                                        Icon::Terminal,
+                                        out_col,
+                                        12.5,
+                                        "Live JSON, LLM & Cedar Audit Responses",
+                                        TEXT_PRIMARY,
+                                        11.0,
                                     );
-                                }
-                                if !gap_host.last_prompt_output.is_empty() {
-                                    let out_col = match gap_host.last_prompt_allowed {
-                                        Some(true) => ACCENT_GREEN,
-                                        Some(false) => ACCENT_RED,
-                                        None => TEXT_SECONDARY,
+                                },
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let exp_lbl = if *console_expanded { "Thu gọn" } else { "Mở rộng" };
+                                    if icons::macos_text_button(ui, exp_lbl, 19.0, 10.0, *console_expanded, 62.0)
+                                        .on_hover_text("Mở rộng / thu gọn khung log (hoặc kéo thanh chia)")
+                                        .clicked()
+                                    {
+                                        *console_expanded = !*console_expanded;
+                                    }
+                                    if icons::macos_text_button(ui, "Verify", 19.0, 10.0, false, 48.0)
+                                        .on_hover_text("Kiểm tra chữ ký BLAKE3 Audit Chain")
+                                        .clicked()
+                                    {
+                                        match gap_host.verify_audit_chain() {
+                                            Ok(()) => {
+                                                gap_host.append_log(
+                                                    "BLAKE3 Verify Chain",
+                                                    "{\"valid\":true,\"message\":\"BLAKE3 audit chain hợp lệ 100%\"}",
+                                                );
+                                                *action_toast = Some("BLAKE3 audit chain hợp lệ 100%".to_string());
+                                            }
+                                            Err(e) => {
+                                                gap_host.append_log(
+                                                    "BLAKE3 Verify Failed",
+                                                    &format!("{{\"valid\":false,\"error\":\"{e}\"}}"),
+                                                );
+                                                *action_toast = Some(format!("Cảnh báo chain: {e}"));
+                                            }
+                                        }
+                                    }
+                                    if icons::macos_text_button(ui, "Copy", 19.0, 10.0, false, 42.0).clicked() {
+                                        let txt = if gap_host.console_log.is_empty() {
+                                            gap_host.last_prompt_output.clone()
+                                        } else {
+                                            gap_host.console_log.clone()
+                                        };
+                                        if !txt.is_empty() {
+                                            *copy_toast = Some(txt);
+                                        }
+                                    }
+                                    if icons::macos_text_button(ui, "Clear", 19.0, 10.0, false, 44.0).clicked() {
+                                        gap_host.clear_log();
+                                    }
+                                },
+                            );
+                            ui.add_space(4.0);
+                            let log_scroll_h = (console_pane_h - 46.0).max(60.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("gap_console_scroll")
+                                .stick_to_bottom(true)
+                                .min_scrolled_height(log_scroll_h)
+                                .max_height(log_scroll_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_max_width((console_inner_w - 8.0).max(220.0));
+                                    let log_txt = if !gap_host.console_log.is_empty() {
+                                        gap_host.console_log.as_str()
+                                    } else if !gap_host.last_prompt_output.is_empty() {
+                                        gap_host.last_prompt_output.as_str()
+                                    } else {
+                                        "Bấm Test LLM / Test S1 / Agent Card hoặc Gửi A2A để xem phản hồi JSON & Audit...\nKéo thanh chia ngang phía trên hoặc bấm Mở rộng để phóng to khung log."
                                     };
-                                    let out_max_h = (modal_max_h - 360.0).clamp(96.0, 340.0);
-                                    let mut clear_output = false;
-                                    let mut copy_output = false;
-                                    egui::Frame::none()
-                                        .fill(egui::Color32::from_rgb(14, 16, 20))
-                                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .rounding(7.0)
-                                        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                                        .show(ui, |ui| {
-                                            ui.set_width((frame_inner_w - 16.0).max(240.0));
-                                            icons::split_row(
-                                                ui,
-                                                20.0,
-                                                116.0,
-                                                |ui| {
-                                                    icons::icon_label(
-                                                        ui,
-                                                        Icon::Terminal,
-                                                        out_col,
-                                                        egui::RichText::new(
-                                                            "Live JSON / S1 / LLM Output",
-                                                        )
-                                                        .font(font_semibold(10.5))
-                                                        .color(TEXT_PRIMARY),
-                                                    );
-                                                },
-                                                |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                                        if icons::macos_text_button(
-                                                            ui,
-                                                            "Copy",
-                                                            18.0,
-                                                            10.0,
-                                                            false,
-                                                            48.0,
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            copy_output = true;
-                                                        }
-                                                        if icons::macos_text_button(
-                                                            ui,
-                                                            "Clear",
-                                                            18.0,
-                                                            10.0,
-                                                            false,
-                                                            50.0,
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            clear_output = true;
-                                                        }
-                                                    });
-                                                },
-                                            );
-                                            ui.add_space(2.0);
-                                            egui::ScrollArea::vertical()
-                                                .id_salt("gap_output_scroll")
-                                                .auto_shrink([false, true])
-                                                .max_height(out_max_h)
-                                                .show(ui, |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(
-                                                                &gap_host.last_prompt_output,
-                                                            )
-                                                            .font(font_mono(10.0))
-                                                            .color(out_col),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                });
-                                        });
-                                    if copy_output {
-                                        *copy_toast = Some(gap_host.last_prompt_output.clone());
-                                    }
-                                    if clear_output {
-                                        gap_host.last_prompt_output.clear();
-                                    }
-                                }
-                                if let Some(err) = &gap_host.last_error {
+                                    let txt_col = if gap_host.console_log.is_empty()
+                                        && gap_host.last_prompt_output.is_empty()
+                                    {
+                                        TEXT_TERTIARY
+                                    } else {
+                                        out_col
+                                    };
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(err)
-                                                .size(10.5)
-                                                .color(ACCENT_RED),
+                                            egui::RichText::new(log_txt)
+                                                .font(font_mono(10.0))
+                                                .color(txt_col),
                                         )
                                         .wrap(),
                                     );
-                                }
-                            });
-
-                            // 4. BLAKE3 Hash-Chained Audit Log Feed
-                            let audit_resp = gap_well_frame().show(ui, |ui| {
-                                ui.set_width(frame_inner_w);
-                                ui.spacing_mut().item_spacing.y = 4.0;
-                                icons::split_row(
-                                    ui,
-                                    22.0,
-                                    108.0,
-                                    |ui| {
-                                        icons::icon_label(
-                                            ui,
-                                            Icon::Shield,
-                                            ACCENT_BLUE,
-                                            egui::RichText::new("BLAKE3 Audit Log")
-                                                .font(font_semibold(11.5))
-                                                .color(TEXT_PRIMARY),
+                                    let logs = gap_host.audit_log();
+                                    if !logs.is_empty() {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new("BLAKE3 Audit Log:")
+                                                .font(font_semibold(10.5))
+                                                .color(ACCENT_BLUE),
                                         );
-                                    },
-                                    |ui| {
-                                        if icons::macos_text_button(
-                                            ui,
-                                            "Verify Chain",
-                                            20.0,
-                                            10.5,
-                                            false,
-                                            92.0,
-                                        )
-                                        .clicked()
-                                        {
-                                            match gap_host.verify_audit_chain() {
-                                                Ok(()) => {
-                                                    *action_toast = Some(
-                                                        "BLAKE3 audit chain hợp lệ 100%".to_string(),
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    *action_toast =
-                                                        Some(format!("Cảnh báo chain: {e}"));
-                                                }
-                                            }
-                                        }
-                                    },
-                                );
-                                let logs = gap_host.audit_log();
-                                if logs.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new("Chưa có sự kiện audit nào.")
-                                            .size(10.5)
-                                            .color(TEXT_TERTIARY),
-                                    );
-                                } else {
-                                    for rec in logs.iter().rev().take(8) {
-                                        let col = match rec.decision {
-                                            GuardDecision::Allow => ACCENT_GREEN,
-                                            GuardDecision::Deny => ACCENT_RED,
-                                        };
-                                        let short_hash =
-                                            &rec.chain_hash[..rec.chain_hash.len().min(10)];
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(format!(
-                                                    "#{} [{}] {} ({}) -> {} #{short_hash}",
-                                                    rec.seq,
-                                                    rec.profile.as_str(),
-                                                    rec.action,
-                                                    rec.target,
-                                                    rec.decision.as_str()
-                                                ))
-                                                .font(font_mono(10.0))
-                                                .color(col),
+                                        for rec in logs.iter().rev().take(10) {
+                                            let r_col = match rec.decision {
+                                                GuardDecision::Allow => ACCENT_GREEN,
+                                                GuardDecision::Deny => ACCENT_RED,
+                                            };
+                                            let short_hash =
+                                                &rec.chain_hash[..rec.chain_hash.len().min(10)];
+                                            let line = format!(
+                                                "#{} [{}] {} ({}) -> {} #{short_hash}",
+                                                rec.seq,
+                                                rec.profile.as_str(),
+                                                rec.action,
+                                                rec.target,
+                                                rec.decision.as_str()
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&line)
+                                                        .font(font_mono(10.0))
+                                                        .color(r_col),
+                                                )
+                                                .truncate(),
                                             )
-                                            .truncate(),
-                                        );
+                                            .on_hover_text(line);
+                                        }
                                     }
-                                }
-                            });
-                            audit_card_rect = Some(audit_resp.response.rect);
+                                });
                         });
+                    console_card_rect = Some(console_resp.response.rect);
                 });
             modal_rect = outer_resp.response.rect;
         });
 
-    (modal_rect, send_btn_rect, audit_card_rect)
+    (modal_rect, send_btn_rect, console_card_rect)
 }
 
-#[cfg(all(test, feature = "gap-agent"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn settings_popover_fits_356px_without_overflow() {
+        let ctx = egui::Context::default();
+        crate::fonts::configure_vietnamese_fonts(&ctx);
+        let mut prefs = StreamPrefs::default();
+        let mut v7_prefs = crate::v7_prefs::V7Prefs::default();
+        v7_prefs.virtual_display_pkg = "com.example.verylongpackagename.activity".to_string();
+        let abr_atomic = std::sync::atomic::AtomicBool::new(true);
+        let stats = MirrorSettingsStatsView {
+            video_w: 1440,
+            video_h: 2960,
+            decoder_label: "VideoToolbox HEVC Zero-Copy",
+            active_gpu_label: "Apple M3 Max Metal Backend (Tier-1)",
+            watch_only: false,
+            mode: ConnectionMode::WifiSmooth,
+            active_video_codec: VideoCodec::Hevc,
+            transport_stats: TransportStats::default(),
+            telemetry: VideoTelemetry::default(),
+            rtt_ms: 4,
+            device_health: Some(DeviceHealth {
+                battery_pct: 85,
+                charging: true,
+                battery_temp_tenths_c: 345,
+                wifi_rssi: -52,
+                wifi_signal_level: 4,
+                screen_on: true,
+                keyguard_locked: false,
+                secure_screen: false,
+                interactive: true,
+                android_sdk: 35,
+                free_ram_mb: 1840,
+            }),
+            abr_enabled_atomic: &abr_atomic,
+            current_dir: "/sdcard/Download",
+        };
+        let mut pixel_screen_on = true;
+        let mut last_fitted_aspect = 0.0_f32;
+        let mut last_sent_vm_dims = (0, 0);
+        let mut virtual_display_active = false;
+        let mut active_camera_mode = CAMERA_STREAM_SCREEN as u8;
+        let mut gamepad_active = false;
+        let mut quick_text_draft = String::new();
+        let mut close = false;
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 540.0));
+        let mut pop_rect = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut state = MirrorSettingsMutView {
+                        pixel_screen_on: &mut pixel_screen_on,
+                        last_fitted_aspect: &mut last_fitted_aspect,
+                        last_sent_vm_dims: &mut last_sent_vm_dims,
+                        virtual_display_active: &mut virtual_display_active,
+                        active_camera_mode: &mut active_camera_mode,
+                        gamepad_active: &mut gamepad_active,
+                        multicast_active_local: false,
+                        quick_text_draft: &mut quick_text_draft,
+                    };
+                    let (r, _) = render_mirror_settings_popover(
+                        ctx,
+                        &mut prefs,
+                        &mut v7_prefs,
+                        &stats,
+                        &mut state,
+                        &mut close,
+                    );
+                    pop_rect = r;
+                },
+            );
+        }
+        assert!(pop_rect.left() >= 0.0, "settings popover clipped left: {:?}", pop_rect);
+        assert!(pop_rect.right() <= 480.0, "settings popover overflowed right: {:?}", pop_rect);
+        assert!(pop_rect.bottom() <= 540.0, "settings popover overflowed bottom: {:?}", pop_rect);
+        assert!(pop_rect.width() <= 358.0, "settings popover width exceeded 356px: {}", pop_rect.width());
+    }
+
+    #[cfg(feature = "gap-agent")]
     fn assert_gap_modal_fits_viewport(use_vietnamese_fonts: bool) {
         let ctx = egui::Context::default();
         if use_vietnamese_fonts {
@@ -3545,6 +4124,8 @@ mod tests {
         let mut gap_secrets = crate::v7_prefs::GapSecrets::default();
         let mut gap_host = crate::gap_host::GapHost::new();
         let mut draft = String::new();
+        let mut split_ratio = 0.58_f32;
+        let mut console_expanded = false;
         let mut close = false;
         let mut copy_toast = None;
         let mut action_toast = None;
@@ -3567,6 +4148,8 @@ mod tests {
                         &mut gap_secrets,
                         &mut gap_host,
                         &mut draft,
+                        &mut split_ratio,
+                        &mut console_expanded,
                         &mut close,
                         &mut copy_toast,
                         &mut action_toast,
@@ -3606,16 +4189,19 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "gap-agent")]
     #[test]
     fn gap_modal_fits_inside_709x635_without_vertical_clipping() {
         assert_gap_modal_fits_viewport(true);
     }
 
+    #[cfg(feature = "gap-agent")]
     #[test]
     fn gap_modal_fits_with_default_egui_fallback_fonts() {
         assert_gap_modal_fits_viewport(false);
     }
 
+    #[cfg(feature = "gap-agent")]
     #[test]
     fn gap_modal_expands_on_tall_viewport() {
         let ctx = egui::Context::default();
@@ -3624,11 +4210,14 @@ mod tests {
         let mut gap_secrets = crate::v7_prefs::GapSecrets::default();
         let mut gap_host = crate::gap_host::GapHost::new();
         gap_host.last_prompt_allowed = Some(true);
-        gap_host.last_prompt_output = (0..28)
+        let sample_log = (0..28)
             .map(|i| format!("line {i:02}: {{\"ok\":true,\"provider\":\"ollama_local\",\"model\":\"laya:322m-multilingual-bf16\"}}"))
             .collect::<Vec<_>>()
             .join("\n");
+        gap_host.append_log("Test S1 OK", &sample_log);
         let mut draft = String::new();
+        let mut split_ratio = 0.58_f32;
+        let mut console_expanded = false;
         let mut close = false;
         let mut copy_toast = None;
         let mut action_toast = None;
@@ -3650,6 +4239,8 @@ mod tests {
                         &mut gap_secrets,
                         &mut gap_host,
                         &mut draft,
+                        &mut split_ratio,
+                        &mut console_expanded,
                         &mut close,
                         &mut copy_toast,
                         &mut action_toast,
@@ -3682,6 +4273,152 @@ mod tests {
             audit_rect.bottom() <= modal_rect.bottom() - 8.0,
             "BLAKE3 audit card clipped at bottom on tall viewport: {:?} vs modal {:?}",
             audit_rect,
+            modal_rect
+        );
+    }
+
+    #[cfg(feature = "gap-agent")]
+    #[test]
+    fn gap_modal_fits_620x520_busy_and_laya() {
+        let ctx = egui::Context::default();
+        crate::fonts::configure_vietnamese_fonts(&ctx);
+        let mut v7_prefs = crate::v7_prefs::V7Prefs::default();
+        v7_prefs.gap_llm_provider = "openrouter".to_string();
+        v7_prefs.gap_s1_provider = "ollama_local".to_string();
+        let mut gap_secrets = crate::v7_prefs::GapSecrets::default();
+        let mut gap_host = crate::gap_host::GapHost::new();
+        gap_host.prompt_in_flight = true;
+        gap_host.append_log("A2A Pending", "{\"state\":\"working\",\"model\":\"laya:322m-multilingual-bf16\"}");
+        let mut draft = "kiểm tra pin và wifi".to_string();
+        let mut split_ratio = 0.58_f32;
+        let mut console_expanded = false;
+        let mut close = false;
+        let mut copy_toast = None;
+        let mut action_toast = None;
+        let mut v7_changed = false;
+        let mut secrets_changed = false;
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(620.0, 520.0));
+        let mut out = (egui::Rect::NOTHING, None, None);
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    out = render_gap_agent_modal(
+                        ctx,
+                        &mut v7_prefs,
+                        &mut gap_secrets,
+                        &mut gap_host,
+                        &mut draft,
+                        &mut split_ratio,
+                        &mut console_expanded,
+                        &mut close,
+                        &mut copy_toast,
+                        &mut action_toast,
+                        &mut v7_changed,
+                        &mut secrets_changed,
+                    );
+                },
+            );
+        }
+
+        let (modal_rect, send_btn_rect, console_card_rect) = out;
+        assert!(modal_rect.width() <= 620.0, "modal width > 620: {}", modal_rect.width());
+        assert!(modal_rect.height() <= 520.0, "modal height > 520: {}", modal_rect.height());
+        let send_rect = send_btn_rect.expect("Gửi A2A button must render");
+        assert!(send_rect.right() <= modal_rect.right(), "send btn overflow: {:?} vs {:?}", send_rect, modal_rect);
+        let console_rect = console_card_rect.expect("Console card must render");
+        assert!(console_rect.height() >= 115.0, "console height too small: {}", console_rect.height());
+        assert!(console_rect.bottom() <= modal_rect.bottom() - 6.0, "console overflowed modal bottom: {:?} vs {:?}", console_rect, modal_rect);
+    }
+
+    #[cfg(feature = "gap-agent")]
+    #[test]
+    fn gap_modal_console_expand_increases_height() {
+        let ctx = egui::Context::default();
+        crate::fonts::configure_vietnamese_fonts(&ctx);
+        let mut v7_prefs = crate::v7_prefs::V7Prefs::default();
+        let mut gap_secrets = crate::v7_prefs::GapSecrets::default();
+        let mut gap_host = crate::gap_host::GapHost::new();
+        gap_host.append_log("Console", "{\"ok\":true}");
+        let mut draft = String::new();
+        let mut split_ratio = 0.58_f32;
+        let mut console_expanded = false;
+        let mut close = false;
+        let mut copy_toast = None;
+        let mut action_toast = None;
+        let mut v7_changed = false;
+        let mut secrets_changed = false;
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 640.0));
+        let mut out_normal = (egui::Rect::NOTHING, None, None);
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    out_normal = render_gap_agent_modal(
+                        ctx,
+                        &mut v7_prefs,
+                        &mut gap_secrets,
+                        &mut gap_host,
+                        &mut draft,
+                        &mut split_ratio,
+                        &mut console_expanded,
+                        &mut close,
+                        &mut copy_toast,
+                        &mut action_toast,
+                        &mut v7_changed,
+                        &mut secrets_changed,
+                    );
+                },
+            );
+        }
+        let h_normal = out_normal.2.expect("normal console rect").height();
+
+        console_expanded = true;
+        let mut out_exp = (egui::Rect::NOTHING, None, None);
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    out_exp = render_gap_agent_modal(
+                        ctx,
+                        &mut v7_prefs,
+                        &mut gap_secrets,
+                        &mut gap_host,
+                        &mut draft,
+                        &mut split_ratio,
+                        &mut console_expanded,
+                        &mut close,
+                        &mut copy_toast,
+                        &mut action_toast,
+                        &mut v7_changed,
+                        &mut secrets_changed,
+                    );
+                },
+            );
+        }
+        let modal_rect = out_exp.0;
+        let console_rect = out_exp.2.expect("expanded console rect");
+        assert!(
+            console_rect.height() > h_normal + 40.0,
+            "expected expanded console > h_normal + 40: expanded={} vs normal={}",
+            console_rect.height(),
+            h_normal
+        );
+        assert!(
+            console_rect.bottom() <= modal_rect.bottom() - 6.0,
+            "expanded console overflowed modal bottom: {:?} vs {:?}",
+            console_rect,
             modal_rect
         );
     }

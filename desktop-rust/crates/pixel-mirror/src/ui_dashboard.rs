@@ -65,6 +65,10 @@ impl PixelMirrorApp {
         }
 
         // Pinned Bottom Dock: Recent OmniDrop Strip + Continuity Card + Hairline + 2-Row Footer + AWDL + Status
+        let screen_h = ctx.screen_rect().height();
+        let (omnidrop_max_h, continuity_max_h) =
+            compute_dash_scroll_caps(screen_h, !self.omnidrop_cards.is_empty());
+
         egui::TopBottomPanel::bottom("dash_bottom_dock")
             .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(egui::Margin {
                 left: 18.0,
@@ -75,11 +79,16 @@ impl PixelMirrorApp {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
 
-                // 1. Recent OmniDrop Received Cards (max 2 compact Dark Graphite strips)
+                // 1. Recent OmniDrop Received Cards (bounded scrollable strip)
                 if !self.omnidrop_cards.is_empty() {
                     let mut remove_card_id: Option<u64> = None;
                     let mut toast_after: Option<String> = None;
-                    for card in self.omnidrop_cards.iter_mut().take(2) {
+                    egui::ScrollArea::vertical()
+                        .id_salt("dash_omnidrop_scroll")
+                        .max_height(omnidrop_max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for card in self.omnidrop_cards.iter_mut().take(4) {
                         let thumb_id = match &card.kind {
                             OmniDropKind::File { thumb: Some(tex), .. }
                             | OmniDropKind::ImageClip { thumb: Some(tex), .. } => Some(tex.id()),
@@ -194,7 +203,8 @@ impl PixelMirrorApp {
                                     },
                                 );
                             });
-                    }
+                            }
+                        });
                     if let Some(id) = remove_card_id {
                         self.omnidrop_cards.retain(|c| c.id != id);
                     }
@@ -266,7 +276,9 @@ impl PixelMirrorApp {
                                     .on_hover_text("Thêm IP thiết bị ADB Wi-Fi / Continuity thủ công")
                                     .clicked()
                                 {
-                                    self.show_peer_ip_modal = true;
+                                    let next = !self.show_peer_ip_modal;
+                                    self.close_dashboard_modals();
+                                    self.show_peer_ip_modal = next;
                                 }
                                 if icons::icon_small_button(ui, Icon::RefreshCw, TEXT_PRIMARY, "Dò peer")
                                     .clicked()
@@ -304,11 +316,17 @@ impl PixelMirrorApp {
                             );
                         } else {
                             let peers = self.continuity_peers.clone();
-                            for p in peers.into_iter().take(3) {
-                                icons::split_row(
+                            egui::ScrollArea::vertical()
+                                .id_salt("dash_continuity_scroll")
+                                .max_height(continuity_max_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                            for (pidx, p) in peers.into_iter().take(6).enumerate() {
+                                icons::split_row_id(
                                     ui,
+                                    ("cont_peer_row", &p.ip, p.tcp_port, pidx),
                                     24.0,
-                                    182.0,
+                                    200.0,
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         let (dr, _) = ui.allocate_exact_size(
@@ -329,20 +347,22 @@ impl PixelMirrorApp {
                                         } else {
                                             String::new()
                                         };
+                                        let peer_full = format!(
+                                            "{} ({} • {}{})",
+                                            p.name,
+                                            p.os.to_uppercase(),
+                                            p.ip,
+                                            role_badge
+                                        );
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(format!(
-                                                    "{} ({} • {}{})",
-                                                    p.name,
-                                                    p.os.to_uppercase(),
-                                                    p.ip,
-                                                    role_badge
-                                                ))
-                                                .size(11.5)
-                                                .color(TEXT_PRIMARY),
+                                                egui::RichText::new(&peer_full)
+                                                    .size(11.5)
+                                                    .color(TEXT_PRIMARY),
                                             )
                                             .truncate(),
-                                        );
+                                        )
+                                        .on_hover_text(peer_full);
                                     },
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -400,6 +420,7 @@ impl PixelMirrorApp {
                                     },
                                 );
                             }
+                                });
                         }
                     });
 
@@ -437,40 +458,22 @@ impl PixelMirrorApp {
                     format!("{}p", self.prefs.max_size)
                 };
                 let pill_lbl = format!("{res_tag} • {br_mbps}M");
-
-                icons::split_row(
+                let scrcpy_avail = self.scrcpy_path.is_some();
+                let mut open_settings = false;
+                let (f2_dirty, _, _) = render_dashboard_footer_row2(
                     ui,
-                    22.0,
-                    118.0,
-                    |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(12.0, 4.0);
-                            let mut audio_on = self.prefs.media_audio_mode > 0;
-                            if icons::macos_checkbox(ui, &mut audio_on, "Âm thanh") {
-                                self.prefs.media_audio_mode = if audio_on { 2 } else { 0 };
-                                prefs_dirty = true;
-                            }
-                            prefs_dirty |= icons::macos_checkbox(ui, &mut self.prefs.smooth_mode, "Chống rung 30ms");
-                            if cur_mode == ConnectionMode::WifiSmooth {
-                                prefs_dirty |= icons::macos_checkbox(ui, &mut self.prefs.adaptive_bitrate, "ABR/FEC");
-                                prefs_dirty |= icons::macos_checkbox(ui, &mut self.prefs.multicast_enabled, "Multicast 1→N");
-                            } else {
-                                let scrcpy_avail = self.scrcpy_path.is_some();
-                                ui.add_enabled_ui(scrcpy_avail, |ui| {
-                                    prefs_dirty |= icons::macos_checkbox(ui, &mut self.prefs.use_scrcpy_fallback, "scrcpy Pro");
-                                });
-                            }
-                        });
-                    },
-                    |ui| {
-                        if icons::icon_small_button(ui, Icon::Sliders, TEXT_PRIMARY, &pill_lbl)
-                            .on_hover_text("Độ phân giải, Bitrate, Multicast & GPU")
-                            .clicked()
-                        {
-                            self.show_advanced_settings = !self.show_advanced_settings;
-                        }
-                    },
+                    &mut self.prefs,
+                    cur_mode,
+                    scrcpy_avail,
+                    &pill_lbl,
+                    &mut open_settings,
                 );
+                prefs_dirty |= f2_dirty;
+                if open_settings {
+                    let next = !self.show_advanced_settings;
+                    self.close_dashboard_modals();
+                    self.show_advanced_settings = next;
+                }
 
                 if prefs_dirty {
                     self.store.save_prefs(&self.prefs);
@@ -587,10 +590,12 @@ impl PixelMirrorApp {
                 let notif_count = self.notifications.len();
                 let icon_id = self.app_icon_tex.as_ref().map(|t| t.id());
 
-                icons::split_row(
+                let compact_hdr = ui.available_width() < 640.0;
+                icons::split_row_id(
                     ui,
+                    "dash_header_row",
                     36.0,
-                    410.0,
+                    if compact_hdr { 320.0 } else { 410.0 },
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         if let Some(tid) = icon_id {
@@ -608,10 +613,13 @@ impl PixelMirrorApp {
                         }
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.label(
-                                egui::RichText::new("Omni-Cute")
-                                    .font(font_semibold(15.5))
-                                    .color(TEXT_PRIMARY),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("Omni-Cute")
+                                        .font(font_semibold(15.5))
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .truncate(),
                             );
                             ui.add(
                                 egui::Label::new(
@@ -649,7 +657,9 @@ impl PixelMirrorApp {
                                 .on_hover_text("GraphProtocol AI Agent (GAP-QL / A2A / MCP / Cedar)")
                                 .clicked()
                             {
-                                self.show_gap_modal = !self.show_gap_modal;
+                                let next = !self.show_gap_modal;
+                                self.close_dashboard_modals();
+                                self.show_gap_modal = next;
                             }
                         }
                         let bell_resp = icons::icon_only_button(
@@ -666,19 +676,33 @@ impl PixelMirrorApp {
                             ui.painter().circle_filled(badge, 4.0, ACCENT_RED);
                         }
                         if bell_resp.clicked() {
-                            self.show_notif_hub = !self.show_notif_hub;
+                            let next = !self.show_notif_hub;
+                            self.close_dashboard_modals();
+                            self.show_notif_hub = next;
                         }
-                        if icons::icon_button(ui, Icon::Radio, ACCENT_GREEN, "Multicast")
-                            .on_hover_text("Xem & nghe luồng LAN UDP Multicast không cần ADB")
-                            .clicked()
+                        if icons::icon_button(
+                            ui,
+                            Icon::Radio,
+                            ACCENT_GREEN,
+                            if compact_hdr { "" } else { "Multicast" },
+                        )
+                        .on_hover_text("Xem & nghe luồng LAN UDP Multicast không cần ADB")
+                        .clicked()
                         {
                             open_mcast_watch = true;
                         }
-                        if icons::icon_button(ui, Icon::BookOpen, TEXT_PRIMARY, "OEM")
-                            .on_hover_text("Hướng dẫn nhanh Xiaomi / Oppo / Samsung / Android 14–16")
-                            .clicked()
+                        if icons::icon_button(
+                            ui,
+                            Icon::BookOpen,
+                            TEXT_PRIMARY,
+                            if compact_hdr { "" } else { "OEM" },
+                        )
+                        .on_hover_text("Hướng dẫn nhanh Xiaomi / Oppo / Samsung / Android 14–16")
+                        .clicked()
                         {
-                            self.show_oem_guide = !self.show_oem_guide;
+                            let next = !self.show_oem_guide;
+                            self.close_dashboard_modals();
+                            self.show_oem_guide = next;
                         }
                         if icons::icon_text_button(
                             ui,
@@ -693,6 +717,7 @@ impl PixelMirrorApp {
                         .on_hover_text("Ghép nối Wireless Debugging bằng mã QR hoặc mã 6 số")
                         .clicked()
                         {
+                            self.close_dashboard_modals();
                             self.start_qr_pairing_session();
                             self.show_qr_modal = true;
                         }
@@ -768,6 +793,7 @@ impl PixelMirrorApp {
                 let mut wifi_enable_req: Option<pixel_core::adb_usb::UsbAdbDevice> = None;
                 let mut delete_id_req: Option<String> = None;
                 let mut reset_screen_req: Option<UnifiedDeviceActionTarget> = None;
+                let mut copy_ip_req: Option<String> = None;
                 let mut toast_req: Option<String> = None;
 
                 egui::ScrollArea::vertical()
@@ -795,12 +821,16 @@ impl PixelMirrorApp {
                                         );
                                         ui.add_space(8.0);
                                         if icons::macos_text_button(ui, "Thêm IP thủ công", 26.0, 11.5, false, 130.0).clicked() {
-                                            self.show_peer_ip_modal = true;
+                                            let next = !self.show_peer_ip_modal;
+                                            self.close_dashboard_modals();
+                                            self.show_peer_ip_modal = next;
                                         }
                                     });
                                 });
                         } else if self.fleet_grid_mode {
-                            let cols = if ui.available_width() >= 900.0 { 3usize } else { 2usize };
+                            let preferred = (self.v7_prefs.fleet_grid_cols as usize).clamp(1, 4);
+                            let max_fit = ((ui.available_width() + 10.0) / 210.0).floor().max(1.0) as usize;
+                            let cols = preferred.min(max_fit).max(1);
                             let gap = 10.0_f32;
                             let avail = ui.available_width();
                             let card_outer_w = ((avail - gap * (cols as f32 - 1.0) - 2.0) / cols as f32)
@@ -820,6 +850,8 @@ impl PixelMirrorApp {
                                             &mut launch_scrcpy_req,
                                             &mut wifi_enable_req,
                                             &mut delete_id_req,
+                                            &mut reset_screen_req,
+                                            &mut copy_ip_req,
                                         );
                                     }
                                 });
@@ -872,8 +904,9 @@ impl PixelMirrorApp {
                                                 .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                                                 .show(ui, |ui| {
                                                     ui.set_min_width(ui.available_width());
-                                                    icons::split_row(
+                                                    icons::split_row_id(
                                                         ui,
+                                                        ("dev_card_split", &dev.id),
                                                         40.0,
                                                         right_w,
                                                         |ui| {
@@ -892,58 +925,43 @@ impl PixelMirrorApp {
 
                                                 ui.vertical(|ui| {
                                                     ui.spacing_mut().item_spacing.y = 2.0;
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(&dev.name)
-                                                                    .font(font_semibold(13.5))
-                                                                    .color(TEXT_PRIMARY),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                        if usb_missing_in_usb_mode {
-                                                            draw_dashboard_pill(
-                                                                ui,
-                                                                None,
-                                                                "Chưa cắm cáp USB",
-                                                                ACCENT_ORANGE,
-                                                                egui::Color32::from_rgba_unmultiplied(255, 159, 10, 34),
-                                                            );
-                                                        } else if dev.wifi_online {
-                                                            draw_dashboard_pill(
-                                                                ui,
-                                                                Some(ACCENT_GREEN),
-                                                                "Online",
-                                                                ACCENT_GREEN,
-                                                                egui::Color32::from_rgba_unmultiplied(48, 209, 88, 30),
-                                                            );
-                                                        } else if usb_ready {
-                                                            draw_dashboard_pill(
-                                                                ui,
-                                                                Some(ACCENT_BLUE),
-                                                                "USB",
-                                                                ACCENT_BLUE,
-                                                                egui::Color32::from_rgba_unmultiplied(10, 132, 255, 32),
-                                                            );
-                                                        } else if usb_unauth {
-                                                            draw_dashboard_pill(
-                                                                ui,
-                                                                Some(ACCENT_ORANGE),
-                                                                "Chờ cho phép USB",
-                                                                ACCENT_ORANGE,
-                                                                egui::Color32::from_rgba_unmultiplied(255, 159, 10, 30),
-                                                            );
-                                                        } else {
-                                                            draw_dashboard_pill(
-                                                                ui,
-                                                                Some(TEXT_TERTIARY),
-                                                                "Offline",
-                                                                TEXT_SECONDARY,
-                                                                BG_CARD_HOVER,
-                                                            );
-                                                        }
-                                                    });
+                                                    let pill_spec = if usb_missing_in_usb_mode {
+                                                        (
+                                                            None,
+                                                            "Chưa cắm cáp USB",
+                                                            ACCENT_ORANGE,
+                                                            egui::Color32::from_rgba_unmultiplied(255, 159, 10, 34),
+                                                        )
+                                                    } else if dev.wifi_online {
+                                                        (
+                                                            Some(ACCENT_GREEN),
+                                                            "Online",
+                                                            ACCENT_GREEN,
+                                                            egui::Color32::from_rgba_unmultiplied(48, 209, 88, 30),
+                                                        )
+                                                    } else if usb_ready {
+                                                        (
+                                                            Some(ACCENT_BLUE),
+                                                            "USB",
+                                                            ACCENT_BLUE,
+                                                            egui::Color32::from_rgba_unmultiplied(10, 132, 255, 32),
+                                                        )
+                                                    } else if usb_unauth {
+                                                        (
+                                                            Some(ACCENT_ORANGE),
+                                                            "Chờ cho phép USB",
+                                                            ACCENT_ORANGE,
+                                                            egui::Color32::from_rgba_unmultiplied(255, 159, 10, 30),
+                                                        )
+                                                    } else {
+                                                        (
+                                                            Some(TEXT_TERTIARY),
+                                                            "Offline",
+                                                            TEXT_SECONDARY,
+                                                            BG_CARD_HOVER,
+                                                        )
+                                                    };
+                                                    let _ = render_device_title_and_pill(ui, &dev.name, pill_spec);
 
                                                     let mut meta_parts: Vec<String> = Vec::new();
                                                     if !dev.android_version.is_empty() {
@@ -959,14 +977,16 @@ impl PixelMirrorApp {
                                                     if !rel.is_empty() {
                                                         meta_parts.push(format!("Lần cuối: {rel}"));
                                                     }
+                                                    let meta_str = meta_parts.join(" • ");
                                                     ui.add(
                                                         egui::Label::new(
-                                                            egui::RichText::new(meta_parts.join(" • "))
+                                                            egui::RichText::new(&meta_str)
                                                                 .size(11.0)
                                                                 .color(TEXT_SECONDARY),
                                                         )
                                                         .truncate(),
-                                                    );
+                                                    )
+                                                    .on_hover_text(meta_str);
                                                 });
                                             },
                                             |ui| {
@@ -1159,6 +1179,14 @@ impl PixelMirrorApp {
                     self.devices = self.store.load_devices();
                     self.set_toast("Đã xóa thiết bị khỏi danh sách");
                 }
+                if let Some(hp) = copy_ip_req {
+                    if let Some(cb) = &mut self.clipboard {
+                        let _ = cb.set_text(hp.clone());
+                    }
+                    self.last_synced_clip = hp.clone();
+                    self.refresh_pb_change_count();
+                    self.set_toast(format!("Đã sao chép {hp}"));
+                }
                 if let Some(msg) = toast_req {
                     self.set_toast(msg);
                 }
@@ -1240,6 +1268,120 @@ impl PixelMirrorApp {
     }
 }
 
+fn compute_dash_scroll_caps(screen_h: f32, has_omnidrop: bool) -> (f32, f32) {
+    let omnidrop_max_h = if screen_h < 580.0 { 44.0 } else { 96.0 };
+    let base = if has_omnidrop { 488.0 } else { 440.0 };
+    let continuity_max_h = (screen_h - base).clamp(28.0, 84.0);
+    (omnidrop_max_h, continuity_max_h)
+}
+
+fn render_device_title_and_pill(
+    ui: &mut egui::Ui,
+    name: &str,
+    pill: (Option<egui::Color32>, &str, egui::Color32, egui::Color32),
+) -> (egui::Rect, egui::Rect) {
+    let (dot_col, pill_txt, pill_fg, pill_bg) = pill;
+    let galley = ui.painter().layout_no_wrap(
+        pill_txt.to_string(),
+        font_semibold(10.0),
+        pill_fg,
+    );
+    let pill_est_w = galley.size().x + 14.0 + if dot_col.is_some() { 10.0 } else { 0.0 };
+    let mut name_rect = egui::Rect::NOTHING;
+    let mut pill_rect = egui::Rect::NOTHING;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let name_max_w = (ui.available_width() - pill_est_w - 6.0).max(56.0);
+        name_rect = ui
+            .allocate_ui_with_layout(
+                egui::vec2(name_max_w, 18.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(name_max_w);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(name)
+                                .font(font_semibold(13.5))
+                                .color(TEXT_PRIMARY),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(name)
+                },
+            )
+            .inner
+            .rect;
+        pill_rect = ui
+            .scope(|ui| {
+                draw_dashboard_pill(ui, dot_col, pill_txt, pill_fg, pill_bg);
+            })
+            .response
+            .rect;
+    });
+    (name_rect, pill_rect)
+}
+
+fn render_dashboard_footer_row2(
+    ui: &mut egui::Ui,
+    prefs: &mut pixel_core::discovery::StreamPrefs,
+    cur_mode: ConnectionMode,
+    scrcpy_avail: bool,
+    pill_lbl: &str,
+    open_settings: &mut bool,
+) -> (bool, egui::Rect, egui::Rect) {
+    let mut prefs_dirty = false;
+    let pill_galley = ui.painter().layout_no_wrap(
+        pill_lbl.to_string(),
+        egui::FontId::proportional(11.0),
+        TEXT_PRIMARY,
+    );
+    let pill_btn_w = (pill_galley.size().x + 30.0).max(96.0);
+    let avail = ui.available_width();
+    let left_w = (avail - pill_btn_w - 8.0).max(160.0);
+    let mut left_rect = egui::Rect::NOTHING;
+    let mut btn_rect = egui::Rect::NOTHING;
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        left_rect = ui
+            .allocate_ui_with_layout(
+                egui::vec2(left_w, 22.0),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.set_max_width(left_w);
+                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 4.0);
+                    let mut audio_on = prefs.media_audio_mode > 0;
+                    if icons::macos_checkbox(ui, &mut audio_on, "Âm thanh") {
+                        prefs.media_audio_mode = if audio_on { 2 } else { 0 };
+                        prefs_dirty = true;
+                    }
+                    prefs_dirty |= icons::macos_checkbox(ui, &mut prefs.smooth_mode, "Chống rung 30ms");
+                    if cur_mode == ConnectionMode::WifiSmooth {
+                        prefs_dirty |= icons::macos_checkbox(ui, &mut prefs.adaptive_bitrate, "ABR/FEC");
+                        prefs_dirty |= icons::macos_checkbox(ui, &mut prefs.multicast_enabled, "Multicast 1→N");
+                    } else {
+                        ui.add_enabled_ui(scrcpy_avail, |ui| {
+                            prefs_dirty |= icons::macos_checkbox(ui, &mut prefs.use_scrcpy_fallback, "scrcpy Pro");
+                        });
+                    }
+                },
+            )
+            .response
+            .rect;
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            let b = icons::icon_small_button(ui, Icon::Sliders, TEXT_PRIMARY, pill_lbl)
+                .on_hover_text("Độ phân giải, Bitrate, Multicast & GPU");
+            btn_rect = b.rect;
+            if b.clicked() {
+                *open_settings = true;
+            }
+        });
+    });
+
+    (prefs_dirty, left_rect, btn_rect)
+}
+
 struct UnifiedDeviceActionTarget {
     ip: String,
     port: u16,
@@ -1257,6 +1399,8 @@ fn render_fleet_grid_tile(
     launch_scrcpy_req: &mut Option<(String, String, bool)>,
     wifi_enable_req: &mut Option<pixel_core::adb_usb::UsbAdbDevice>,
     delete_id_req: &mut Option<String>,
+    reset_screen_req: &mut Option<UnifiedDeviceActionTarget>,
+    copy_ip_req: &mut Option<String>,
 ) -> egui::Response {
     let usb_ready = dev.usb.as_ref().map(|u| u.is_ready()).unwrap_or(false);
     let usb_unauth = dev.usb.as_ref().map(|u| u.state == "unauthorized").unwrap_or(false);
@@ -1279,116 +1423,185 @@ fn render_fleet_grid_tile(
         BORDER_SUBTLE
     };
     let inner_w = (card_outer_w - 20.0).max(160.0);
+    let status_lbl = if usb_missing {
+        "Chưa cắm cáp USB"
+    } else if dev.wifi_online {
+        "Online"
+    } else if usb_ready {
+        "USB"
+    } else if usb_unauth {
+        "Chờ cho phép USB"
+    } else {
+        "Offline"
+    };
+    let meta = if !dev.ip.is_empty() && dev.port > 0 {
+        format_host_port(&dev.ip, dev.port)
+    } else if !dev.serial.is_empty() {
+        dev.serial.clone()
+    } else {
+        "USB Device".to_string()
+    };
+    let ver = if !dev.android_version.is_empty() {
+        format!("{meta} • {}", dev.android_version)
+    } else {
+        meta.clone()
+    };
+    let tile_tip = format!("{} ({status_lbl})\n{ver}", dev.name);
 
-    ui.allocate_ui_with_layout(
-        egui::vec2(card_outer_w, 106.0),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            egui::Frame::none()
-                .fill(BG_CARD)
-                .stroke(egui::Stroke::new(1.0_f32, border_col))
-                .rounding(10.0)
-                .inner_margin(egui::Margin::symmetric(10.0, 9.0))
-                .show(ui, |ui| {
-                    ui.set_width(inner_w);
-                    ui.horizontal(|ui| {
-                        let dot_col = if any_ready {
-                            ACCENT_GREEN
-                        } else if usb_missing || usb_unauth {
-                            ACCENT_ORANGE
-                        } else {
-                            TEXT_TERTIARY
-                        };
-                        let (dr, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dr.center(), 3.5, dot_col);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&dev.name)
-                                    .font(font_semibold(12.5))
-                                    .color(TEXT_PRIMARY),
-                            )
-                            .truncate(),
-                        );
-                    });
-                    ui.add_space(2.0);
-                    let meta = if !dev.ip.is_empty() && dev.port > 0 {
-                        format_host_port(&dev.ip, dev.port)
-                    } else if !dev.serial.is_empty() {
-                        dev.serial.clone()
-                    } else {
-                        "USB Device".to_string()
-                    };
-                    let ver = if !dev.android_version.is_empty() {
-                        format!("{meta} • {}", dev.android_version)
-                    } else {
-                        meta
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(ver)
-                                .size(10.5)
-                                .color(TEXT_SECONDARY),
-                        )
-                        .truncate(),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        let primary_hl = match current_mode {
-                            ConnectionMode::Usb => usb_ready,
-                            ConnectionMode::WifiSmooth | ConnectionMode::WifiFull => dev.wifi_online,
-                        };
-                        ui.add_enabled_ui(can_connect, |ui| {
-                            if icons::macos_text_button(ui, "Mirror", 24.0, 11.5, primary_hl, 70.0).clicked() {
-                                match current_mode {
-                                    ConnectionMode::Usb if usb_ready => {
-                                        if let Some(usb) = &dev.usb {
-                                            if use_scrcpy {
-                                                *launch_scrcpy_req = Some((usb.serial.clone(), dev.name.clone(), true));
-                                            } else {
-                                                *launch_req = Some(LaunchTarget::Usb(usb.clone()));
+    let tile_resp = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .id_salt(("fleet_card_ctx", &dev.id))
+                .sense(egui::Sense::click()),
+            |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(card_outer_w, 106.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::Frame::none()
+                            .fill(BG_CARD)
+                            .stroke(egui::Stroke::new(1.0_f32, border_col))
+                            .rounding(10.0)
+                            .inner_margin(egui::Margin::symmetric(10.0, 9.0))
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                ui.style_mut().interaction.selectable_labels = false;
+                                ui.horizontal(|ui| {
+                                    let dot_col = if any_ready {
+                                        ACCENT_GREEN
+                                    } else if usb_missing || usb_unauth {
+                                        ACCENT_ORANGE
+                                    } else {
+                                        TEXT_TERTIARY
+                                    };
+                                    let (dr, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                                    ui.painter().circle_filled(dr.center(), 3.5, dot_col);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&dev.name)
+                                                .font(font_semibold(12.5))
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&dev.name);
+                                });
+                                ui.add_space(2.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&ver)
+                                            .size(10.5)
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&tile_tip);
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let primary_hl = match current_mode {
+                                        ConnectionMode::Usb => usb_ready,
+                                        ConnectionMode::WifiSmooth | ConnectionMode::WifiFull => dev.wifi_online,
+                                    };
+                                    ui.add_enabled_ui(can_connect, |ui| {
+                                        if icons::macos_text_button(ui, "Mirror", 24.0, 11.5, primary_hl, 70.0).clicked() {
+                                            match current_mode {
+                                                ConnectionMode::Usb if usb_ready => {
+                                                    if let Some(usb) = &dev.usb {
+                                                        if use_scrcpy {
+                                                            *launch_scrcpy_req = Some((usb.serial.clone(), dev.name.clone(), true));
+                                                        } else {
+                                                            *launch_req = Some(LaunchTarget::Usb(usb.clone()));
+                                                        }
+                                                    }
+                                                }
+                                                ConnectionMode::WifiSmooth => {
+                                                    *launch_req = Some(LaunchTarget::Wifi {
+                                                        device: dev.as_saved(),
+                                                        reliable_tcp: false,
+                                                    });
+                                                }
+                                                ConnectionMode::WifiFull => {
+                                                    let hp = format_host_port(&dev.ip, dev.port);
+                                                    if use_scrcpy {
+                                                        *launch_scrcpy_req = Some((hp, dev.name.clone(), false));
+                                                    } else {
+                                                        *launch_req = Some(LaunchTarget::Wifi {
+                                                            device: dev.as_saved(),
+                                                            reliable_tcp: true,
+                                                        });
+                                                    }
+                                                }
+                                                ConnectionMode::Usb => {}
                                             }
                                         }
-                                    }
-                                    ConnectionMode::WifiSmooth => {
-                                        *launch_req = Some(LaunchTarget::Wifi {
-                                            device: dev.as_saved(),
-                                            reliable_tcp: false,
-                                        });
-                                    }
-                                    ConnectionMode::WifiFull => {
-                                        let hp = format_host_port(&dev.ip, dev.port);
-                                        if use_scrcpy {
-                                            *launch_scrcpy_req = Some((hp, dev.name.clone(), false));
-                                        } else {
-                                            *launch_req = Some(LaunchTarget::Wifi {
-                                                device: dev.as_saved(),
-                                                reliable_tcp: true,
-                                            });
+                                    });
+                                    if let Some(usb) = &dev.usb {
+                                        if usb_ready && !dev.wifi_online
+                                            && icons::macos_text_button(ui, "Wi-Fi", 24.0, 11.0, false, 52.0).clicked()
+                                        {
+                                            *wifi_enable_req = Some(usb.clone());
                                         }
                                     }
-                                    ConnectionMode::Usb => {}
-                                }
-                            }
-                        });
-                        if let Some(usb) = &dev.usb {
-                            if usb_ready && !dev.wifi_online
-                                && icons::macos_text_button(ui, "Wi-Fi", 24.0, 11.0, false, 52.0).clicked()
-                            {
-                                *wifi_enable_req = Some(usb.clone());
-                            }
-                        }
-                        if dev.is_saved
-                            && icons::icon_only_button(ui, Icon::Trash2, TEXT_SECONDARY, 24.0, false, "Xóa")
-                                .clicked()
-                        {
-                            *delete_id_req = Some(dev.id.clone());
-                        }
-                    });
+                                    if dev.is_saved
+                                        && icons::icon_only_button(ui, Icon::Trash2, TEXT_SECONDARY, 24.0, false, "Xóa")
+                                            .clicked()
+                                    {
+                                        *delete_id_req = Some(dev.id.clone());
+                                    }
+                                });
+                            });
+                    },
+                );
+            },
+        )
+        .response
+        .on_hover_text(tile_tip);
+
+    tile_resp.context_menu(|ui| {
+        if ui
+            .add_enabled(can_connect, egui::Button::new("Điều khiển ngay"))
+            .clicked()
+        {
+            if current_mode == ConnectionMode::Usb && usb_ready {
+                if let Some(usb) = &dev.usb {
+                    *launch_req = Some(LaunchTarget::Usb(usb.clone()));
+                }
+            } else if current_mode != ConnectionMode::Usb && !dev.ip.is_empty() && dev.port > 0 {
+                *launch_req = Some(LaunchTarget::Wifi {
+                    device: dev.as_saved(),
+                    reliable_tcp: current_mode == ConnectionMode::WifiFull,
                 });
-        },
-    )
-    .response
+            }
+            ui.close_menu();
+        }
+        if let Some(usb) = &dev.usb {
+            if usb.is_ready() && ui.button("Bật Wi-Fi ADB (:5555)").clicked() {
+                *wifi_enable_req = Some(usb.clone());
+                ui.close_menu();
+            }
+        }
+        if !dev.ip.is_empty() && ui.button("Sao chép IP").clicked() {
+            *copy_ip_req = Some(format_host_port(&dev.ip, dev.port));
+            ui.close_menu();
+        }
+        if (!dev.ip.is_empty() || usb_ready)
+            && ui.button("Khôi phục màn hình (Screen ON)").clicked()
+        {
+            *reset_screen_req = Some(UnifiedDeviceActionTarget {
+                ip: dev.ip.clone(),
+                port: dev.port,
+                usb_serial: dev.usb.as_ref().map(|u| u.serial.clone()),
+            });
+            ui.close_menu();
+        }
+        if dev.is_saved && ui.button("Xóa khỏi danh sách").clicked() {
+            *delete_id_req = Some(dev.id.clone());
+            ui.close_menu();
+        }
+    });
+
+    tile_resp
 }
 
 #[cfg(test)]
@@ -1617,6 +1830,8 @@ mod tests {
                                             &mut launch_scrcpy_req,
                                             &mut wifi_enable_req,
                                             &mut delete_id_req,
+                                            &mut None,
+                                            &mut None,
                                         );
                                         tile_rects.push(resp.rect);
                                     }
@@ -1641,5 +1856,179 @@ mod tests {
         assert!(ConnectionMode::WifiSmooth.desc_vi().contains(
             "Omni-Cute v7.0 (HEVC + Cauchy RS-FEC + VRR + Thermal ABR + Gamepad + Multicast 1→N)"
         ));
+    }
+
+    #[test]
+    fn dashboard_620x520_layout_invariants() {
+        let ctx = egui::Context::default();
+        crate::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(620.0, 520.0));
+        let mut prefs = pixel_core::discovery::StreamPrefs::default();
+        let (omnidrop_cap, continuity_cap) = compute_dash_scroll_caps(screen.height(), true);
+
+        let mut device_scroll_rect = egui::Rect::NOTHING;
+        let mut card_rect = egui::Rect::NOTHING;
+        let mut name_rect = egui::Rect::NOTHING;
+        let mut pill_rect = egui::Rect::NOTHING;
+        let mut footer_left_rect = egui::Rect::NOTHING;
+        let mut footer_btn_rect = egui::Rect::NOTHING;
+        let mut central_right = 0.0_f32;
+
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::top("test_dash_titlebar")
+                        .exact_height(28.0)
+                        .show(ctx, |ui| {
+                            ui.label("Omni-Cute");
+                        });
+
+                    egui::TopBottomPanel::bottom("test_dash_dock")
+                        .frame(egui::Frame::none().inner_margin(egui::Margin {
+                            left: 18.0,
+                            right: 18.0,
+                            top: 4.0,
+                            bottom: 10.0,
+                        }))
+                        .show(ctx, |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            egui::ScrollArea::vertical()
+                                .id_salt("test_omnidrop_scroll")
+                                .max_height(omnidrop_cap)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for i in 0..2 {
+                                        egui::Frame::none()
+                                            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                                            .show(ui, |ui| {
+                                                ui.allocate_exact_size(
+                                                    egui::vec2(ui.available_width(), 32.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                let _ = i;
+                                            });
+                                    }
+                                });
+
+                            egui::Frame::none()
+                                .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                                .show(ui, |ui| {
+                                    ui.label("OmniDrop & Continuity");
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("test_cont_scroll")
+                                        .max_height(continuity_cap)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            for i in 0..5 {
+                                                icons::split_row_id(
+                                                    ui,
+                                                    ("test_peer", i),
+                                                    24.0,
+                                                    200.0,
+                                                    |ui| {
+                                                        ui.label(format!("Device Peer {i}"));
+                                                    },
+                                                    |ui| {
+                                                        icons::macos_text_button(ui, "Tệp", 20.0, 10.5, false, 44.0);
+                                                    },
+                                                );
+                                            }
+                                        });
+                                });
+
+                            let mut open_settings = false;
+                            let (_, fl, fb) = render_dashboard_footer_row2(
+                                ui,
+                                &mut prefs,
+                                ConnectionMode::WifiSmooth,
+                                true,
+                                "1440p • 16M",
+                                &mut open_settings,
+                            );
+                            footer_left_rect = fl;
+                            footer_btn_rect = fb;
+                        });
+
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none().inner_margin(egui::Margin {
+                            left: 18.0,
+                            right: 18.0,
+                            top: 6.0,
+                            bottom: 6.0,
+                        }))
+                        .show(ctx, |ui| {
+                            central_right = ui.max_rect().right();
+                            icons::split_row_id(
+                                ui,
+                                "test_dash_hdr",
+                                36.0,
+                                320.0,
+                                |ui| {
+                                    ui.label("Omni-Cute");
+                                },
+                                |ui| {
+                                    icons::icon_text_button(ui, Icon::QrCode, egui::Color32::WHITE, "Quét QR", 24.0, 12.0, Some(ACCENT_BLUE), Some(egui::Color32::WHITE));
+                                },
+                            );
+                            egui::Frame::none().inner_margin(egui::Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
+                                ui.label("Wi-Fi Mượt • Mô tả chế độ kết nối...");
+                            });
+                            let scroll_out = egui::ScrollArea::vertical()
+                                .id_salt("test_device_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let c = egui::Frame::none()
+                                        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            icons::split_row_id(
+                                                ui,
+                                                "test_dev_card",
+                                                40.0,
+                                                120.0,
+                                                |ui| {
+                                                    let (nr, pr) = render_device_title_and_pill(
+                                                        ui,
+                                                        "Google Pixel 8 Pro Ultra Super Long Enterprise Device Name",
+                                                        (Some(ACCENT_GREEN), "Online", ACCENT_GREEN, BG_CARD_HOVER),
+                                                    );
+                                                    name_rect = nr;
+                                                    pill_rect = pr;
+                                                },
+                                                |ui| {
+                                                    icons::macos_text_button(ui, "Điều khiển", 26.0, 12.0, true, 86.0);
+                                                },
+                                            );
+                                        });
+                                    card_rect = c.response.rect;
+                                });
+                            device_scroll_rect = scroll_out.inner_rect;
+                        });
+                },
+            );
+        }
+
+        assert!(
+            device_scroll_rect.height() >= 120.0,
+            "dash_device_scroll squeezed below 120px at 620x520: {}",
+            device_scroll_rect.height()
+        );
+        assert!(
+            pill_rect.right() <= card_rect.right() + 1.0 && name_rect.right() <= pill_rect.left() + 2.0,
+            "device name or status pill overflowed card: name={:?}, pill={:?}, card={:?}",
+            name_rect,
+            pill_rect,
+            card_rect
+        );
+        assert!(
+            footer_btn_rect.right() <= central_right + 1.0 && footer_left_rect.right() <= footer_btn_rect.left() + 2.0,
+            "footer row 2 collided/overflowed at 620x520: left={:?}, btn={:?}, central_right={central_right}",
+            footer_left_rect,
+            footer_btn_rect
+        );
     }
 }

@@ -267,10 +267,33 @@ private final class ActiveBannerItem: NSObject, NSTextFieldDelegate {
 final class EcosystemOverlayManager {
     private var activeBanners: [ActiveBannerItem] = []
     private let maxVisibleBanners = 4
-    private let bannerWidth: CGFloat = 364
+    private let bannerWidth: CGFloat = 388
     private let rightMargin: CGFloat = 16
     private let topMargin: CGFloat = 12
     private let stackSpacing: CGFloat = 10
+
+    private static let previewImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "tiff", "tif", "bmp"
+    ]
+
+    private static func makeOverlaySpacer() -> NSView {
+        let v = NSView()
+        v.setContentHuggingPriority(.init(1), for: .horizontal)
+        v.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        return v
+    }
+
+    private static func configureSingleLineTruncating(_ label: NSTextField, lineBreak: NSLineBreakMode = .byTruncatingTail, toolTip: String? = nil) {
+        label.usesSingleLineMode = true
+        label.maximumNumberOfLines = 1
+        label.lineBreakMode = lineBreak
+        label.cell?.truncatesLastVisibleLine = true
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        if let tip = toolTip {
+            label.toolTip = tip
+        }
+    }
 
     func pulseTrackpadHaptic() {
         DispatchQueue.main.async {
@@ -325,16 +348,17 @@ final class EcosystemOverlayManager {
         // Header: [Device] AppName + Close button
         let devLabel = notif.fromName.isEmpty ? "Android" : notif.fromName
         let appDisplay = notif.appName.isEmpty ? notif.pkg : notif.appName
-        let headerText = NSTextField(labelWithString: "[\(devLabel)] \(appDisplay)")
+        let hdrStr = "[\(devLabel)] \(appDisplay)"
+        let headerText = NSTextField(labelWithString: hdrStr)
         headerText.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         headerText.textColor = .secondaryLabelColor
-        headerText.lineBreakMode = .byTruncatingTail
+        Self.configureSingleLineTruncating(headerText, toolTip: hdrStr)
 
         let closeBtn = makeCloseButton(target: item, action: #selector(ActiveBannerItem.onCloseBtnClicked))
-        let topHeader = NSStackView(views: [headerText, closeBtn])
+        let topHeader = NSStackView(views: [headerText, Self.makeOverlaySpacer(), closeBtn])
         topHeader.orientation = .horizontal
         topHeader.alignment = .centerY
-        topHeader.distribution = .equalSpacing
+        topHeader.spacing = 6
 
         let titleStr = notif.title.isEmpty ? appDisplay : notif.title
         let titleLbl = NSTextField(wrappingLabelWithString: titleStr)
@@ -342,6 +366,7 @@ final class EcosystemOverlayManager {
         titleLbl.textColor = .labelColor
         titleLbl.maximumNumberOfLines = 2
         titleLbl.lineBreakMode = .byTruncatingTail
+        titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         var bodyText = notif.text
         if !notif.subText.isEmpty && !bodyText.contains(notif.subText) {
@@ -352,13 +377,14 @@ final class EcosystemOverlayManager {
         bodyLbl.textColor = .secondaryLabelColor
         bodyLbl.maximumNumberOfLines = 3
         bodyLbl.lineBreakMode = .byTruncatingTail
+        bodyLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         bodyLbl.isHidden = bodyText.isEmpty
 
         // Action pills row
         var actionButtons: [NSView] = []
         if !notif.otp.isEmpty {
             let otpBtn = makeActionPill(
-                title: autoCopyOtp ? "Đã chép OTP: \(notif.otp)" : "Copy OTP: \(notif.otp)",
+                title: autoCopyOtp ? "Đã chép: \(notif.otp)" : "OTP: \(notif.otp)",
                 icon: autoCopyOtp ? "check" : "key",
                 accent: true
             )
@@ -367,7 +393,7 @@ final class EcosystemOverlayManager {
             let handler = ClosureButtonTarget { [weak otpBtn] in
                 onCopyOtp(notif.otp)
                 if let btn = otpBtn {
-                    SvgIcons.configureButton(btn, icon: "check", title: "Đã chép OTP: \(notif.otp)", size: 12)
+                    SvgIcons.configureButton(btn, icon: "check", title: "Đã chép: \(notif.otp)", size: 12, tint: .white)
                 }
             }
             attachTarget(handler, to: otpBtn)
@@ -375,13 +401,13 @@ final class EcosystemOverlayManager {
         }
 
         if notif.canReply {
-            let replyBtn = makeActionPill(title: "Trả lời nhanh", icon: "corner-down-left", accent: false)
+            let replyBtn = makeActionPill(title: "Trả lời", icon: "corner-down-left", accent: false)
             replyBtn.target = item
             replyBtn.action = #selector(ActiveBannerItem.onToggleReplyClicked)
             actionButtons.append(replyBtn)
         }
 
-        let openBtn = makeActionPill(title: "Mở trên máy", accent: false)
+        let openBtn = makeActionPill(title: "Mở", accent: false)
         let openHandler = ClosureButtonTarget { [weak item] in
             onOpenApp(notif)
             item?.dismiss(animated: true)
@@ -400,12 +426,18 @@ final class EcosystemOverlayManager {
         replyField.font = NSFont.systemFont(ofSize: 12)
         replyField.bezelStyle = .roundedBezel
         replyField.controlSize = .small
+        replyField.usesSingleLineMode = true
+        replyField.cell?.isScrollable = true
+        replyField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        replyField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         replyField.delegate = item
 
         let sendBtn = NSButton(title: "Gửi", target: item, action: #selector(ActiveBannerItem.onSendReplyClicked))
         sendBtn.bezelStyle = .rounded
         sendBtn.controlSize = .small
         sendBtn.bezelColor = .controlAccentColor
+        sendBtn.setContentHuggingPriority(.required, for: .horizontal)
+        sendBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let replyRow = NSStackView(views: [replyField, sendBtn])
         replyRow.orientation = .horizontal
@@ -464,7 +496,8 @@ final class EcosystemOverlayManager {
         pulseTrackpadHaptic()
 
         let item = ActiveBannerItem(id: "file-\(UUID().uuidString)", notifKey: nil, timeout: 10.0)
-        let previewImg = NSImage(contentsOf: fileURL)
+        let ext = fileURL.pathExtension.lowercased()
+        let previewImg = Self.previewImageExtensions.contains(ext) ? NSImage(contentsOf: fileURL) : nil
         let iconView = makePreviewImageView(
             image: previewImg,
             svgIcon: "download",
@@ -473,26 +506,29 @@ final class EcosystemOverlayManager {
             cornerRadius: 10
         )
 
-        let headerText = NSTextField(labelWithString: "OmniDrop từ \(fromName)")
+        let fileHdrStr = "OmniDrop từ \(fromName)"
+        let headerText = NSTextField(labelWithString: fileHdrStr)
         headerText.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         headerText.textColor = .secondaryLabelColor
-        headerText.lineBreakMode = .byTruncatingTail
+        Self.configureSingleLineTruncating(headerText, toolTip: fileHdrStr)
 
         let closeBtn = makeCloseButton(target: item, action: #selector(ActiveBannerItem.onCloseBtnClicked))
-        let topHeader = NSStackView(views: [headerText, closeBtn])
+        let topHeader = NSStackView(views: [headerText, Self.makeOverlaySpacer(), closeBtn])
         topHeader.orientation = .horizontal
         topHeader.alignment = .centerY
-        topHeader.distribution = .equalSpacing
+        topHeader.spacing = 6
 
         let titleLbl = NSTextField(labelWithString: fileURL.lastPathComponent)
         titleLbl.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         titleLbl.textColor = .labelColor
-        titleLbl.lineBreakMode = .byTruncatingMiddle
+        Self.configureSingleLineTruncating(titleLbl, lineBreak: .byTruncatingMiddle, toolTip: fileURL.lastPathComponent)
 
         let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
-        let subLbl = NSTextField(labelWithString: "\(sizeStr) • Đã lưu vào OmniDrop")
+        let fileSubStr = "\(sizeStr) • Đã lưu vào OmniDrop"
+        let subLbl = NSTextField(labelWithString: fileSubStr)
         subLbl.font = NSFont.systemFont(ofSize: 11.5)
         subLbl.textColor = .secondaryLabelColor
+        Self.configureSingleLineTruncating(subLbl, toolTip: fileSubStr)
 
         let openNowBtn = makeActionPill(title: "Mở ngay", accent: true)
         attachTarget(ClosureButtonTarget { [weak item] in
@@ -537,6 +573,7 @@ final class EcosystemOverlayManager {
             mainRow.leadingAnchor.constraint(equalTo: item.container.leadingAnchor, constant: 12),
             mainRow.trailingAnchor.constraint(equalTo: item.container.trailingAnchor, constant: -12),
             topHeader.widthAnchor.constraint(equalTo: textColumn.widthAnchor),
+            subLbl.widthAnchor.constraint(equalTo: textColumn.widthAnchor),
             titleLbl.widthAnchor.constraint(equalTo: textColumn.widthAnchor),
         ])
 
@@ -568,22 +605,25 @@ final class EcosystemOverlayManager {
             cornerRadius: 10
         )
 
-        let headerText = NSTextField(labelWithString: "Clipboard Ảnh từ \(fromName)")
+        let imgHdrStr = "Clipboard Ảnh từ \(fromName)"
+        let headerText = NSTextField(labelWithString: imgHdrStr)
         headerText.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         headerText.textColor = .secondaryLabelColor
-        headerText.lineBreakMode = .byTruncatingTail
+        Self.configureSingleLineTruncating(headerText, toolTip: imgHdrStr)
 
         let closeBtn = makeCloseButton(target: item, action: #selector(ActiveBannerItem.onCloseBtnClicked))
-        let topHeader = NSStackView(views: [headerText, closeBtn])
+        let topHeader = NSStackView(views: [headerText, Self.makeOverlaySpacer(), closeBtn])
         topHeader.orientation = .horizontal
         topHeader.alignment = .centerY
-        topHeader.distribution = .equalSpacing
+        topHeader.spacing = 6
 
         let dimStr = (width > 0 && height > 0) ? "\(width)×\(height)" : "PNG"
         let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(pngData.count), countStyle: .file)
-        let subLbl = NSTextField(labelWithString: "\(dimStr) • \(sizeStr) • Đã chép sẵn vào Mac (⌘V)")
+        let imgSubStr = "\(dimStr) • \(sizeStr) • Đã chép sẵn vào Mac (⌘V)"
+        let subLbl = NSTextField(labelWithString: imgSubStr)
         subLbl.font = NSFont.systemFont(ofSize: 12)
         subLbl.textColor = .labelColor
+        Self.configureSingleLineTruncating(subLbl, toolTip: imgSubStr)
 
         let saveBtn = makeActionPill(title: "Lưu OmniDrop", icon: "download", accent: true)
         attachTarget(ClosureButtonTarget { [weak item] in
@@ -624,6 +664,7 @@ final class EcosystemOverlayManager {
             mainRow.leadingAnchor.constraint(equalTo: item.container.leadingAnchor, constant: 12),
             mainRow.trailingAnchor.constraint(equalTo: item.container.trailingAnchor, constant: -12),
             topHeader.widthAnchor.constraint(equalTo: textColumn.widthAnchor),
+            subLbl.widthAnchor.constraint(equalTo: textColumn.widthAnchor),
         ])
 
         presentBanner(item)
@@ -647,27 +688,29 @@ final class EcosystemOverlayManager {
             cornerRadius: 10
         )
 
-        let headerText = NSTextField(labelWithString: "Handoff từ \(event.fromName)")
+        let urlHdrStr = "Handoff từ \(event.fromName)"
+        let headerText = NSTextField(labelWithString: urlHdrStr)
         headerText.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         headerText.textColor = .secondaryLabelColor
-        headerText.lineBreakMode = .byTruncatingTail
+        Self.configureSingleLineTruncating(headerText, toolTip: urlHdrStr)
 
         let closeBtn = makeCloseButton(target: item, action: #selector(ActiveBannerItem.onCloseBtnClicked))
-        let topHeader = NSStackView(views: [headerText, closeBtn])
+        let topHeader = NSStackView(views: [headerText, Self.makeOverlaySpacer(), closeBtn])
         topHeader.orientation = .horizontal
         topHeader.alignment = .centerY
-        topHeader.distribution = .equalSpacing
+        topHeader.spacing = 6
 
         let titleLbl = NSTextField(wrappingLabelWithString: event.title.isEmpty ? "Mở liên kết từ điện thoại" : event.title)
         titleLbl.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         titleLbl.textColor = .labelColor
         titleLbl.maximumNumberOfLines = 2
         titleLbl.lineBreakMode = .byTruncatingTail
+        titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let urlLbl = NSTextField(labelWithString: event.url)
         urlLbl.font = NSFont.systemFont(ofSize: 11.5)
         urlLbl.textColor = .secondaryLabelColor
-        urlLbl.lineBreakMode = .byTruncatingMiddle
+        Self.configureSingleLineTruncating(urlLbl, lineBreak: .byTruncatingMiddle, toolTip: event.url)
 
         let safeURL = Self.validatedWebURL(event.url)
 
@@ -774,7 +817,7 @@ final class EcosystemOverlayManager {
 
         for item in activeBanners {
             let h = item.computeHeight()
-            cursorY -= h
+            cursorY = max(vis.minY + 12, cursorY - h)
             let targetFrame = NSRect(x: targetX, y: cursorY, width: bannerWidth, height: h)
             if animated {
                 NSAnimationContext.runAnimationGroup { ctx in
@@ -839,7 +882,14 @@ final class EcosystemOverlayManager {
         btn.image = SvgIcons.image("x", size: 13.5, tint: .tertiaryLabelColor)
         btn.target = target
         btn.action = action
-        btn.toolTip = "Đóng (Đồng bộ 2 chiều)"
+        btn.toolTip = "Đóng"
+        btn.setContentHuggingPriority(.required, for: .horizontal)
+        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            btn.widthAnchor.constraint(equalToConstant: 20),
+            btn.heightAnchor.constraint(equalToConstant: 20),
+        ])
         return btn
     }
 
@@ -848,8 +898,10 @@ final class EcosystemOverlayManager {
         btn.bezelStyle = .rounded
         btn.controlSize = .small
         btn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        btn.setContentHuggingPriority(.required, for: .horizontal)
+        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
         if let icon {
-            SvgIcons.configureButton(btn, icon: icon, title: title, size: 12)
+            SvgIcons.configureButton(btn, icon: icon, title: title, size: 12, tint: accent ? .white : nil)
         }
         if accent {
             btn.bezelColor = .controlAccentColor

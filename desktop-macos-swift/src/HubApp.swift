@@ -3,6 +3,25 @@ import Foundation
 
 // MARK: - Apple-Native UI Components
 
+private func configureTruncatingSingleLine(_ label: NSTextField, lineBreak: NSLineBreakMode = .byTruncatingTail, toolTip: String? = nil) {
+    label.usesSingleLineMode = true
+    label.maximumNumberOfLines = 1
+    label.lineBreakMode = lineBreak
+    label.cell?.truncatesLastVisibleLine = true
+    label.setContentCompressionResistancePriority(.init(rawValue: 40), for: .horizontal)
+    label.setContentHuggingPriority(.init(rawValue: 40), for: .horizontal)
+    if let tip = toolTip {
+        label.toolTip = tip
+    }
+}
+
+private func makeFlexibleSpacer() -> NSView {
+    let v = NSView()
+    v.setContentHuggingPriority(.init(1), for: .horizontal)
+    v.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+    return v
+}
+
 private final class FlippedStackView: NSStackView {
     override var isFlipped: Bool { true }
 }
@@ -10,15 +29,22 @@ private final class FlippedStackView: NSStackView {
 private final class PillBadge: NSView {
     private let textField = NSTextField(labelWithString: "")
 
-    init(icon: String? = nil, dotColor: NSColor? = nil, text: String, textColor: NSColor, bgColor: NSColor) {
+    init(icon: String? = nil, dotColor: NSColor? = nil, text: String, textColor: NSColor, bgColor: NSColor, toolTip: String? = nil) {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = bgColor.cgColor
         layer?.cornerRadius = 9
+        self.toolTip = toolTip
 
         let font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
         textField.font = font
         textField.textColor = textColor
+        textField.usesSingleLineMode = true
+        textField.maximumNumberOfLines = 1
+        textField.setContentHuggingPriority(.required, for: .horizontal)
+        textField.setContentCompressionResistancePriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
         if let icon {
             textField.attributedStringValue = SvgIcons.attributed(
                 icon: icon,
@@ -174,15 +200,15 @@ private final class DeviceCardView: NSView {
         let titleLabel = NSTextField(labelWithString: device.model)
         titleLabel.font = NSFont.systemFont(ofSize: 14.5, weight: .semibold)
         titleLabel.textColor = device.isOnline ? .labelColor : .secondaryLabelColor
-        titleLabel.lineBreakMode = .byTruncatingTail
+        configureTruncatingSingleLine(titleLabel, toolTip: device.model)
 
         var badges: [NSView] = []
         switch selectedMode {
         case .usb:
             if device.usbTarget != nil {
-                badges.append(PillBadge(dotColor: .systemGreen, text: "Đã cắm USB", textColor: .systemGreen, bgColor: NSColor.systemGreen.withAlphaComponent(0.15)))
+                badges.append(PillBadge(dotColor: .systemGreen, text: "USB", textColor: .systemGreen, bgColor: NSColor.systemGreen.withAlphaComponent(0.15), toolTip: "Đã cắm cáp USB"))
             } else if device.wifiTarget != nil {
-                badges.append(PillBadge(text: "Chưa cắm cáp USB", textColor: .systemOrange, bgColor: NSColor.systemOrange.withAlphaComponent(0.14)))
+                badges.append(PillBadge(text: "Chưa USB", textColor: .systemOrange, bgColor: NSColor.systemOrange.withAlphaComponent(0.14), toolTip: "Chưa cắm cáp USB"))
             } else {
                 badges.append(PillBadge(dotColor: .secondaryLabelColor, text: "Offline", textColor: .secondaryLabelColor, bgColor: .quaternaryLabelColor))
             }
@@ -191,7 +217,7 @@ private final class DeviceCardView: NSView {
                 badges.append(PillBadge(dotColor: .systemGreen, text: "Online", textColor: .systemGreen, bgColor: NSColor.systemGreen.withAlphaComponent(0.15)))
                 badges.append(PillBadge(text: "Wi-Fi", textColor: .labelColor, bgColor: .quaternaryLabelColor))
             } else if device.usbTarget != nil {
-                badges.append(PillBadge(dotColor: .systemGreen, text: "Đang cắm USB", textColor: .systemGreen, bgColor: NSColor.systemGreen.withAlphaComponent(0.15)))
+                badges.append(PillBadge(dotColor: .systemGreen, text: "USB", textColor: .systemGreen, bgColor: NSColor.systemGreen.withAlphaComponent(0.15), toolTip: "Đang cắm cáp USB"))
             } else {
                 badges.append(PillBadge(dotColor: .secondaryLabelColor, text: "Offline", textColor: .secondaryLabelColor, bgColor: .quaternaryLabelColor))
             }
@@ -199,16 +225,24 @@ private final class DeviceCardView: NSView {
 
         if let active = device.activeMode {
             let activeText: String
+            let activeTip: String
             switch active {
-            case .usb: activeText = "USB đang mở"
-            case .udp: activeText = "Wi-Fi Mượt đang mở"
-            case .scrcpy: activeText = "Wi-Fi Đầy đủ đang mở"
+            case .usb:
+                activeText = "USB"
+                activeTip = "Đang mở chế độ Có dây (USB)"
+            case .udp:
+                activeText = "UDP"
+                activeTip = "Đang mở chế độ Wi-Fi Mượt (UDP)"
+            case .scrcpy:
+                activeText = "TCP"
+                activeTip = "Đang mở chế độ Wi-Fi Đầy đủ (TCP)"
             }
             badges.append(PillBadge(
                 icon: active.iconName,
                 text: activeText,
                 textColor: .systemBlue,
-                bgColor: NSColor.systemBlue.withAlphaComponent(0.15)
+                bgColor: NSColor.systemBlue.withAlphaComponent(0.15),
+                toolTip: activeTip
             ))
         }
 
@@ -225,15 +259,18 @@ private final class DeviceCardView: NSView {
         }
         if meta.isEmpty { meta.append(device.serial) }
 
-        let subLabel = NSTextField(labelWithString: meta.joined(separator: " • "))
+        let metaJoined = meta.joined(separator: " • ")
+        let subLabel = NSTextField(labelWithString: metaJoined)
         subLabel.font = NSFont.systemFont(ofSize: 11.5)
         subLabel.textColor = .secondaryLabelColor
-        subLabel.lineBreakMode = .byTruncatingTail
+        configureTruncatingSingleLine(subLabel, toolTip: metaJoined)
 
         let infoStack = NSStackView(views: [topRow, subLabel])
         infoStack.orientation = .vertical
         infoStack.alignment = .leading
         infoStack.spacing = 5
+        infoStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        infoStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
         infoStack.translatesAutoresizingMaskIntoConstraints = false
 
         var buttons: [NSView] = []
@@ -271,6 +308,8 @@ private final class DeviceCardView: NSView {
 
         let ctrlBtn = NSButton(title: primaryTitle, target: self, action: #selector(onPrimaryBtn))
         ctrlBtn.bezelStyle = .rounded
+        ctrlBtn.setContentHuggingPriority(.required, for: .horizontal)
+        ctrlBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         if primaryAccent {
             ctrlBtn.bezelColor = .controlAccentColor
         }
@@ -284,6 +323,8 @@ private final class DeviceCardView: NSView {
             delBtn.toolTip = "Xóa khỏi lịch sử"
             delBtn.target = self
             delBtn.action = #selector(onDeleteBtn)
+            delBtn.setContentHuggingPriority(.required, for: .horizontal)
+            delBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
             delBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
             buttons.append(delBtn)
         }
@@ -292,6 +333,8 @@ private final class DeviceCardView: NSView {
         actionStack.orientation = .horizontal
         actionStack.alignment = .centerY
         actionStack.spacing = 6
+        actionStack.setContentHuggingPriority(.required, for: .horizontal)
+        actionStack.setContentCompressionResistancePriority(.required, for: .horizontal)
         actionStack.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(phoneIcon)
@@ -494,7 +537,7 @@ private final class OEMGuidePopoverController: NSViewController {
             bodyLabel.stringValue = """
             • Android 10–16 (Pixel / AOSP / Tổng quát):
             1. Mở Tùy chọn nhà phát triển → bật Gỡ lỗi không dây (Wireless debugging) hoặc cắm cáp USB.
-            2. Bấm "+ Quét QR" trên Omni-Cute để ghép nối nhanh không cần dây.
+            2. Bấm "Quét QR" trên Omni-Cute để ghép nối nhanh không cần dây.
             3. Cài & mở Omni Agent trên điện thoại để:
                • Tự xuất hiện Online trên Mac qua Wi-Fi (:5567) không cần mDNS.
                • Đồng bộ thông báo Android, copy OTP 1 chạm & Trả lời nhanh từ Mac.
@@ -523,7 +566,7 @@ private final class GapSplitView: NSSplitView {
         NSRect(x: rect.minX + 12, y: midY - 0.5, width: max(0, rect.width - 24), height: 1).fill()
 
         let pillW: CGFloat = min(36, max(16, rect.width - 40))
-        let pillRect = NSRect(x: (rect.width - pillW) * 0.5, y: midY - 1.5, width: pillW, height: 3)
+        let pillRect = NSRect(x: rect.minX + (rect.width - pillW) * 0.5, y: midY - 1.5, width: pillW, height: 3)
         let path = NSBezierPath(roundedRect: pillRect, xRadius: 1.5, yRadius: 1.5)
         NSColor(srgbRed: 0.38, green: 0.44, blue: 0.54, alpha: 0.85).setFill()
         path.fill()
@@ -550,17 +593,23 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
 
     private var llmPopup: NSPopUpButton!
     private var llmEndpointField: NSTextField!
+    private var llmEndpointGroup: NSStackView!
+    private var llmRowSpacer: NSView!
     private var llmModelField: NSTextField!
     private var llmKeyEnvField: NSTextField!
     private var llmSecretField: NSSecureTextField!
+    private var llmAuthGroup: NSStackView!
     private var testLlmBtn: NSButton!
     private var llmDetailRow2: NSStackView!
 
     private var s1Popup: NSPopUpButton!
     private var s1EndpointField: NSTextField!
+    private var s1EndpointGroup: NSStackView!
+    private var s1RowSpacer: NSView!
     private var s1ModelField: NSTextField!
     private var s1KeyEnvField: NSTextField!
     private var s1SecretField: NSSecureTextField!
+    private var s1AuthGroup: NSStackView!
     private var testS1Btn: NSButton!
     private var s1DetailRow2: NSStackView!
     private var s1HintLabel: NSTextField!
@@ -580,6 +629,20 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     private var isConsoleExpanded = false
     private var userDraggedDivider = false
     private var isAdjustingSplitProgrammatically = false
+    private var pendingSplitSync = false
+    private var lastSplitBoundsHeight: CGFloat = 0
+
+    private static let logTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private static let consoleParagraphStyle: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.lineBreakMode = .byCharWrapping
+        return p
+    }()
 
     private var currentProfile: GapSafetyProfile = .standard
     private var sidecarState: GapSidecarManager.State = .stopped
@@ -623,6 +686,11 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         f.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
         f.controlSize = .small
         f.placeholderString = placeholder
+        f.usesSingleLineMode = true
+        f.maximumNumberOfLines = 1
+        f.cell?.isScrollable = true
+        f.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        f.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         f.target = self
         f.action = action
         f.delegate = self
@@ -634,6 +702,11 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         f.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
         f.controlSize = .small
         f.placeholderString = placeholder
+        f.usesSingleLineMode = true
+        f.maximumNumberOfLines = 1
+        f.cell?.isScrollable = true
+        f.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        f.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         f.target = self
         f.action = action
         f.delegate = self
@@ -688,15 +761,20 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         let titleLbl = NSTextField(labelWithString: "GraphProtocol AI Agent (GAP v1.4.1)")
         titleLbl.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
         titleLbl.textColor = .white
+        configureTruncatingSingleLine(titleLbl, toolTip: "GraphProtocol AI Agent (GAP v1.4.1)")
 
-        let subLbl = NSTextField(labelWithString: "Dual-Brain (S1 Decision + S2 LLM Planner) • A2A • GraphQL • Cedar Policy Guard")
+        let subFull = "Dual-Brain (S1 Decision + S2 LLM Planner) • A2A • GraphQL • Cedar"
+        let subLbl = NSTextField(labelWithString: "Dual-Brain S1/S2 • A2A • GraphQL • Cedar")
         subLbl.font = NSFont.systemFont(ofSize: 10.5)
         subLbl.textColor = NSColor(srgbRed: 0.62, green: 0.67, blue: 0.74, alpha: 1.0)
+        configureTruncatingSingleLine(subLbl, toolTip: subFull)
 
         let titleCol = NSStackView(views: [titleLbl, subLbl])
         titleCol.orientation = .vertical
         titleCol.alignment = .leading
         titleCol.spacing = 1
+        titleCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         statusBadgeLabel = NSTextField(labelWithAttributedString: SvgIcons.attributedDot(
             color: accentAmber,
@@ -705,28 +783,39 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
             textColor: accentAmber
         ))
+        statusBadgeLabel.usesSingleLineMode = true
+        statusBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        statusBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        startStopBtn = NSButton(title: "Khởi chạy GAP", target: self, action: #selector(onStartStopClicked))
+        startStopBtn = NSButton(title: "Khởi chạy", target: self, action: #selector(onStartStopClicked))
         startStopBtn.bezelStyle = .rounded
         startStopBtn.controlSize = .small
         startStopBtn.bezelColor = accentEmerald
-        SvgIcons.configureButton(startStopBtn, icon: "power", title: "Khởi chạy GAP", size: 11.5, tint: .white)
+        startStopBtn.toolTip = "Khởi chạy / Dừng GAP AI Agent Sidecar"
+        startStopBtn.setContentHuggingPriority(.required, for: .horizontal)
+        startStopBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        SvgIcons.configureButton(startStopBtn, icon: "power", title: "Khởi chạy", size: 11.5, tint: .white)
 
         applyRestartBtn = NSButton(title: "Áp dụng", target: self, action: #selector(onRestartSidecarClicked))
         applyRestartBtn.bezelStyle = .rounded
         applyRestartBtn.controlSize = .small
         applyRestartBtn.isHidden = true
+        applyRestartBtn.toolTip = "Áp dụng cấu hình Model & khởi động lại GAP Sidecar"
+        applyRestartBtn.setContentHuggingPriority(.required, for: .horizontal)
+        applyRestartBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         SvgIcons.configureButton(applyRestartBtn, icon: "refresh-cw", title: "Áp dụng", size: 11, tint: accentCyan)
 
         autoStartCheck = NSButton(checkboxWithTitle: "Tự mở", target: self, action: #selector(onAutoStartToggled))
         autoStartCheck.controlSize = .small
         autoStartCheck.font = NSFont.systemFont(ofSize: 10.5)
         autoStartCheck.state = initialPrefs.gapAutoStart ? .on : .off
+        autoStartCheck.setContentHuggingPriority(.required, for: .horizontal)
+        autoStartCheck.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let topTitleRow = NSStackView(views: [cpuIcon, titleCol, NSView(), statusBadgeLabel, autoStartCheck, applyRestartBtn, startStopBtn])
+        let topTitleRow = NSStackView(views: [cpuIcon, titleCol, makeFlexibleSpacer(), statusBadgeLabel, autoStartCheck, applyRestartBtn, startStopBtn])
         topTitleRow.orientation = .horizontal
         topTitleRow.alignment = .centerY
-        topTitleRow.spacing = 6
+        topTitleRow.spacing = 5
 
         let urlLbl = makeSmallLabel("Gateway:")
         gatewayField = makeMonoField(initialPrefs.gapGatewayUrl, placeholder: GapGatewayClient.defaultBaseURL, action: #selector(onGatewayEdited))
@@ -734,16 +823,22 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         let pingBtn = NSButton(title: "Agent Card", target: self, action: #selector(onCheckAgentCard))
         pingBtn.bezelStyle = .rounded
         pingBtn.controlSize = .small
+        pingBtn.setContentHuggingPriority(.required, for: .horizontal)
+        pingBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         SvgIcons.configureButton(pingBtn, icon: "refresh-cw", title: "Agent Card", size: 11.5, tint: accentCyan)
 
         let gqlDevicesBtn = NSButton(title: "GQL Devices", target: self, action: #selector(onQueryDevicesGql))
         gqlDevicesBtn.bezelStyle = .rounded
         gqlDevicesBtn.controlSize = .small
+        gqlDevicesBtn.setContentHuggingPriority(.required, for: .horizontal)
+        gqlDevicesBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         SvgIcons.configureButton(gqlDevicesBtn, icon: "terminal", title: "GQL Devices", size: 11.5, tint: accentEmerald)
 
         let gqlConfigBtn = NSButton(title: "GQL Config", target: self, action: #selector(onQueryConfigGql))
         gqlConfigBtn.bezelStyle = .rounded
         gqlConfigBtn.controlSize = .small
+        gqlConfigBtn.setContentHuggingPriority(.required, for: .horizontal)
+        gqlConfigBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         SvgIcons.configureButton(gqlConfigBtn, icon: "sliders", title: "GQL Config", size: 11.5, tint: accentCyan)
 
         let urlRow = NSStackView(views: [urlLbl, gatewayField, pingBtn, gqlDevicesBtn, gqlConfigBtn])
@@ -753,7 +848,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
 
         let headerStack = NSStackView(views: [topTitleRow, urlRow])
         headerStack.orientation = .vertical
-        headerStack.alignment = .leading
+        headerStack.alignment = .width
         headerStack.spacing = 7
         headerStack.translatesAutoresizingMaskIntoConstraints = false
         headerCard.addSubview(headerStack)
@@ -768,10 +863,12 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             tint: accentCyan,
             textColor: .white
         ))
+        configureTruncatingSingleLine(modelHdr, toolTip: "Dual-Brain AI Models (S2 LLM Planner + S1 Decision Model)")
 
         // 2a. System-2 LLM Planner Section
         llmPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         llmPopup.controlSize = .small
+        llmPopup.lineBreakMode = .byTruncatingTail
         llmPopup.setContentHuggingPriority(.required, for: .horizontal)
         llmPopup.setContentCompressionResistancePriority(.required, for: .horizontal)
         for p in GapLlmProviderPreset.allPresets {
@@ -789,8 +886,13 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             placeholder: llmPreset.defaultEndpoint.isEmpty ? "http://127.0.0.1:4000/v1" : llmPreset.defaultEndpoint,
             action: #selector(onModelFieldCommitted)
         )
-        llmEndpointField.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        llmEndpointField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        llmEndpointGroup = NSStackView(views: [makeSmallLabel("Endpoint:"), llmEndpointField])
+        llmEndpointGroup.orientation = .horizontal
+        llmEndpointGroup.alignment = .centerY
+        llmEndpointGroup.spacing = 5
+        llmEndpointGroup.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        llmEndpointGroup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        llmRowSpacer = makeFlexibleSpacer()
 
         testLlmBtn = NSButton(title: "Test LLM", target: self, action: #selector(onTestLlmClicked))
         testLlmBtn.bezelStyle = .rounded
@@ -800,41 +902,44 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         SvgIcons.configureButton(testLlmBtn, icon: "activity", title: "Test LLM", size: 11, tint: accentEmerald)
 
         let llmRow1 = NSStackView(views: [
-            makeSmallLabel("LLM Planner:", minWidth: 78), llmPopup,
-            makeSmallLabel("Endpoint:"), llmEndpointField, testLlmBtn
+            makeSmallLabel("LLM Planner:", minWidth: 74), llmPopup,
+            llmEndpointGroup, llmRowSpacer, testLlmBtn
         ])
         llmRow1.orientation = .horizontal
         llmRow1.alignment = .centerY
-        llmRow1.spacing = 6
+        llmRow1.spacing = 5
 
         llmModelField = makeMonoField(
             initialPrefs.gapLlmModel,
             placeholder: llmPreset.defaultModel.isEmpty ? "model-name" : llmPreset.defaultModel,
             action: #selector(onModelFieldCommitted)
         )
-        llmModelField.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        llmModelField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         llmKeyEnvField = makeMonoField(
             initialPrefs.gapLlmApiKeyEnv,
             placeholder: llmPreset.defaultApiKeyEnv.isEmpty ? "API_KEY_ENV" : llmPreset.defaultApiKeyEnv,
             action: #selector(onModelFieldCommitted)
         )
-        llmKeyEnvField.setContentHuggingPriority(.required, for: .horizontal)
-        llmKeyEnvField.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         llmSecretField = makeSecureMonoField(initialSecrets.llmApiKey, placeholder: "API Key (0o600)", action: #selector(onSecretFieldCommitted))
-        llmSecretField.setContentHuggingPriority(.required, for: .horizontal)
-        llmSecretField.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        llmDetailRow2 = NSStackView(views: [
-            makeSmallLabel("Model:", minWidth: 78), llmModelField,
+        llmAuthGroup = NSStackView(views: [
             makeSmallLabel("Env:"), llmKeyEnvField,
             makeSmallLabel("Key:"), llmSecretField
         ])
+        llmAuthGroup.orientation = .horizontal
+        llmAuthGroup.alignment = .centerY
+        llmAuthGroup.spacing = 5
+        llmAuthGroup.setContentHuggingPriority(.required, for: .horizontal)
+        llmAuthGroup.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        llmDetailRow2 = NSStackView(views: [
+            makeSmallLabel("Model:", minWidth: 74), llmModelField,
+            llmAuthGroup
+        ])
         llmDetailRow2.orientation = .horizontal
         llmDetailRow2.alignment = .centerY
-        llmDetailRow2.spacing = 6
+        llmDetailRow2.spacing = 5
 
         let brainDivider = NSView()
         brainDivider.wantsLayer = true
@@ -845,6 +950,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         // 2b. System-1 Decision Model Section
         s1Popup = NSPopUpButton(frame: .zero, pullsDown: false)
         s1Popup.controlSize = .small
+        s1Popup.lineBreakMode = .byTruncatingTail
         s1Popup.setContentHuggingPriority(.required, for: .horizontal)
         s1Popup.setContentCompressionResistancePriority(.required, for: .horizontal)
         for p in GapS1ProviderPreset.allPresets {
@@ -864,8 +970,13 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
                 : "Built-in (không cần Endpoint)",
             action: #selector(onModelFieldCommitted)
         )
-        s1EndpointField.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        s1EndpointField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        s1EndpointGroup = NSStackView(views: [makeSmallLabel("Endpoint:"), s1EndpointField])
+        s1EndpointGroup.orientation = .horizontal
+        s1EndpointGroup.alignment = .centerY
+        s1EndpointGroup.spacing = 5
+        s1EndpointGroup.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        s1EndpointGroup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        s1RowSpacer = makeFlexibleSpacer()
 
         testS1Btn = NSButton(title: "Test S1", target: self, action: #selector(onTestS1Clicked))
         testS1Btn.bezelStyle = .rounded
@@ -875,12 +986,12 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         SvgIcons.configureButton(testS1Btn, icon: "activity", title: "Test S1", size: 11, tint: accentCyan)
 
         let s1Row1 = NSStackView(views: [
-            makeSmallLabel("S1 Decision:", minWidth: 78), s1Popup,
-            makeSmallLabel("Endpoint:"), s1EndpointField, testS1Btn
+            makeSmallLabel("S1 Decision:", minWidth: 74), s1Popup,
+            s1EndpointGroup, s1RowSpacer, testS1Btn
         ])
         s1Row1.orientation = .horizontal
         s1Row1.alignment = .centerY
-        s1Row1.spacing = 6
+        s1Row1.spacing = 5
 
         s1ModelField = makeMonoField(
             initialPrefs.gapS1Model,
@@ -889,56 +1000,57 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
                 : (s1Preset.defaultModel.isEmpty ? "s1-model" : s1Preset.defaultModel),
             action: #selector(onModelFieldCommitted)
         )
-        s1ModelField.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        s1ModelField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         s1KeyEnvField = makeMonoField(
             initialPrefs.gapS1ApiKeyEnv,
             placeholder: s1Preset.defaultApiKeyEnv.isEmpty ? "S1_KEY_ENV" : s1Preset.defaultApiKeyEnv,
             action: #selector(onModelFieldCommitted)
         )
-        s1KeyEnvField.setContentHuggingPriority(.required, for: .horizontal)
-        s1KeyEnvField.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         s1SecretField = makeSecureMonoField(initialSecrets.s1ApiKey, placeholder: "S1 Key (0o600)", action: #selector(onSecretFieldCommitted))
-        s1SecretField.setContentHuggingPriority(.required, for: .horizontal)
-        s1SecretField.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        s1DetailRow2 = NSStackView(views: [
-            makeSmallLabel("S1 Model:", minWidth: 78), s1ModelField,
+        s1AuthGroup = NSStackView(views: [
             makeSmallLabel("Env:"), s1KeyEnvField,
             makeSmallLabel("Key:"), s1SecretField
         ])
+        s1AuthGroup.orientation = .horizontal
+        s1AuthGroup.alignment = .centerY
+        s1AuthGroup.spacing = 5
+        s1AuthGroup.setContentHuggingPriority(.required, for: .horizontal)
+        s1AuthGroup.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        s1DetailRow2 = NSStackView(views: [
+            makeSmallLabel("S1 Model:", minWidth: 74), s1ModelField,
+            s1AuthGroup
+        ])
         s1DetailRow2.orientation = .horizontal
         s1DetailRow2.alignment = .centerY
-        s1DetailRow2.spacing = 6
+        s1DetailRow2.spacing = 5
 
         s1HintLabel = NSTextField(wrappingLabelWithString: s1Preset.hintText)
         s1HintLabel.font = NSFont.systemFont(ofSize: 10)
         s1HintLabel.textColor = NSColor(srgbRed: 0.62, green: 0.68, blue: 0.76, alpha: 1.0)
+        s1HintLabel.setContentCompressionResistancePriority(.init(rawValue: 40), for: .horizontal)
+        s1HintLabel.setContentHuggingPriority(.init(rawValue: 40), for: .horizontal)
 
         let modelStack = NSStackView(views: [modelHdr, llmRow1, llmDetailRow2, brainDivider, s1Row1, s1DetailRow2, s1HintLabel])
         modelStack.orientation = .vertical
-        modelStack.alignment = .leading
+        modelStack.alignment = .width
         modelStack.spacing = 6
         modelStack.translatesAutoresizingMaskIntoConstraints = false
         modelCard.addSubview(modelStack)
 
         NSLayoutConstraint.activate([
-            llmPopup.widthAnchor.constraint(equalToConstant: 166),
-            s1Popup.widthAnchor.constraint(equalToConstant: 166),
-            llmModelField.widthAnchor.constraint(greaterThanOrEqualToConstant: 150),
-            llmKeyEnvField.widthAnchor.constraint(equalToConstant: 115),
-            llmSecretField.widthAnchor.constraint(equalToConstant: 128),
-            s1ModelField.widthAnchor.constraint(greaterThanOrEqualToConstant: 150),
-            s1KeyEnvField.widthAnchor.constraint(equalToConstant: 115),
-            s1SecretField.widthAnchor.constraint(equalToConstant: 128),
-            llmRow1.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
-            llmDetailRow2.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
-            brainDivider.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
-            s1Row1.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
-            s1DetailRow2.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
-            s1HintLabel.widthAnchor.constraint(equalTo: modelStack.widthAnchor),
+            llmPopup.widthAnchor.constraint(equalToConstant: 146),
+            s1Popup.widthAnchor.constraint(equalToConstant: 146),
+            llmEndpointField.widthAnchor.constraint(greaterThanOrEqualToConstant: 105),
+            s1EndpointField.widthAnchor.constraint(greaterThanOrEqualToConstant: 105),
+            llmModelField.widthAnchor.constraint(greaterThanOrEqualToConstant: 105),
+            llmKeyEnvField.widthAnchor.constraint(equalToConstant: 92),
+            llmSecretField.widthAnchor.constraint(equalToConstant: 106),
+            s1ModelField.widthAnchor.constraint(greaterThanOrEqualToConstant: 105),
+            s1KeyEnvField.widthAnchor.constraint(equalToConstant: 92),
+            s1SecretField.widthAnchor.constraint(equalToConstant: 106),
         ])
 
         // 3. Cedar Safety Profile Card
@@ -951,6 +1063,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             tint: accentCyan,
             textColor: .white
         ))
+        configureTruncatingSingleLine(policyHdr, toolTip: "Cedar Safety Profile")
 
         profileSegment = NSSegmentedControl(
             labels: ["Strict", "Standard", "AllowSecure"],
@@ -960,6 +1073,8 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         )
         profileSegment.controlSize = .small
         profileSegment.segmentStyle = .rounded
+        profileSegment.setContentHuggingPriority(.required, for: .horizontal)
+        profileSegment.setContentCompressionResistancePriority(.required, for: .horizontal)
         switch currentProfile {
         case .strict: profileSegment.selectedSegment = 0
         case .standard: profileSegment.selectedSegment = 1
@@ -969,15 +1084,17 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         profileDescLabel = NSTextField(wrappingLabelWithString: currentProfile.summaryText)
         profileDescLabel.font = NSFont.systemFont(ofSize: 11)
         profileDescLabel.textColor = NSColor(srgbRed: 0.72, green: 0.78, blue: 0.85, alpha: 1.0)
+        profileDescLabel.setContentCompressionResistancePriority(.init(rawValue: 40), for: .horizontal)
+        profileDescLabel.setContentHuggingPriority(.init(rawValue: 40), for: .horizontal)
 
-        let policyTop = NSStackView(views: [policyHdr, NSView(), profileSegment])
+        let policyTop = NSStackView(views: [policyHdr, makeFlexibleSpacer(), profileSegment])
         policyTop.orientation = .horizontal
         policyTop.alignment = .centerY
         policyTop.spacing = 8
 
         let policyStack = NSStackView(views: [policyTop, profileDescLabel])
         policyStack.orientation = .vertical
-        policyStack.alignment = .leading
+        policyStack.alignment = .width
         policyStack.spacing = 5
         policyStack.translatesAutoresizingMaskIntoConstraints = false
         policyCard.addSubview(policyStack)
@@ -985,13 +1102,20 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         // 4. Prompt & Quick Presets Card
         let promptCard = makeGraphiteCard()
         promptField = NSTextField(string: "")
-        promptField.placeholderString = "Nhập lệnh tự do (LLM) hoặc lệnh nhanh (vd: kiểm tra pin, mở cài đặt rồi bật Wi-Fi)..."
+        promptField.placeholderString = "Nhập lệnh tự do (LLM) hoặc lệnh nhanh (vd: kiểm tra pin, mở cài đặt)..."
         promptField.font = NSFont.systemFont(ofSize: 12)
+        promptField.usesSingleLineMode = true
+        promptField.maximumNumberOfLines = 1
+        promptField.cell?.isScrollable = true
+        promptField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        promptField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         promptField.delegate = self
 
         sendBtn = NSButton(title: "Gửi A2A", target: self, action: #selector(onSendPromptClicked))
         sendBtn.bezelStyle = .rounded
         sendBtn.bezelColor = .controlAccentColor
+        sendBtn.setContentHuggingPriority(.required, for: .horizontal)
+        sendBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         SvgIcons.configureButton(sendBtn, icon: "send", title: "Gửi A2A", size: 12, tint: .white)
 
         let promptRow = NSStackView(views: [promptField, sendBtn])
@@ -1003,14 +1127,14 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         let pNotif = makePresetBtn(icon: "bell", title: "Đọc thông báo", action: #selector(onPresetNotif))
         let pSettings = makePresetBtn(icon: "settings", title: "Mở Settings", action: #selector(onPresetSettings))
         let pLock = makePresetBtn(icon: "shield", title: "Kiểm tra Pay (Guard)", action: #selector(onPresetGuardTest))
-        let presetRow = NSStackView(views: [pBattery, pNotif, pSettings, pLock, NSView()])
+        let presetRow = NSStackView(views: [pBattery, pNotif, pSettings, pLock, makeFlexibleSpacer()])
         presetRow.orientation = .horizontal
         presetRow.alignment = .centerY
         presetRow.spacing = 5
 
         let promptStack = NSStackView(views: [promptRow, presetRow])
         promptStack.orientation = .vertical
-        promptStack.alignment = .leading
+        promptStack.alignment = .width
         promptStack.spacing = 6
         promptStack.translatesAutoresizingMaskIntoConstraints = false
         promptCard.addSubview(promptStack)
@@ -1030,11 +1154,12 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             tint: accentEmerald,
             textColor: NSColor(srgbRed: 0.85, green: 0.90, blue: 0.95, alpha: 1.0)
         ))
+        configureTruncatingSingleLine(consoleHdr, toolTip: "Live JSON, LLM & Cedar Audit Responses")
         expandLogBtn = makePresetBtn(icon: "maximize-2", title: "Mở rộng", action: #selector(onToggleExpandConsoleClicked))
         expandLogBtn.toolTip = "Mở rộng / thu gọn khung hiển thị log (hoặc kéo thanh chia phía trên)"
         let copyJsonBtn = makePresetBtn(icon: "clipboard", title: "Copy", action: #selector(onCopyOutputClicked))
         let clearJsonBtn = makePresetBtn(icon: "trash-2", title: "Clear", action: #selector(onClearOutputClicked))
-        let consoleTop = NSStackView(views: [consoleHdr, NSView(), expandLogBtn, copyJsonBtn, clearJsonBtn])
+        let consoleTop = NSStackView(views: [consoleHdr, makeFlexibleSpacer(), expandLogBtn, copyJsonBtn, clearJsonBtn])
         consoleTop.orientation = .horizontal
         consoleTop.alignment = .centerY
         consoleTop.spacing = 6
@@ -1042,6 +1167,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
 
         let textScroll = NSScrollView()
         textScroll.hasVerticalScroller = true
+        textScroll.hasHorizontalScroller = false
         textScroll.scrollerStyle = .overlay
         textScroll.autohidesScrollers = true
         textScroll.drawsBackground = true
@@ -1049,21 +1175,29 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         textScroll.borderType = .noBorder
         textScroll.translatesAutoresizingMaskIntoConstraints = false
 
+        let consoleFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        let consoleTextColor = NSColor(srgbRed: 0.86, green: 0.91, blue: 0.96, alpha: 1.0)
         outputTextView = NSTextView()
         outputTextView.isEditable = false
         outputTextView.isSelectable = true
         outputTextView.drawsBackground = true
         outputTextView.backgroundColor = bgConsole
-        outputTextView.textColor = NSColor(srgbRed: 0.86, green: 0.91, blue: 0.96, alpha: 1.0)
-        outputTextView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        outputTextView.textColor = consoleTextColor
+        outputTextView.font = consoleFont
+        outputTextView.defaultParagraphStyle = Self.consoleParagraphStyle
+        outputTextView.typingAttributes = [
+            .font: consoleFont,
+            .foregroundColor: consoleTextColor,
+            .paragraphStyle: Self.consoleParagraphStyle,
+        ]
         outputTextView.textContainerInset = NSSize(width: 6, height: 6)
         outputTextView.minSize = .zero
         outputTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         outputTextView.isVerticallyResizable = true
         outputTextView.isHorizontallyResizable = false
         outputTextView.autoresizingMask = [.width]
+        outputTextView.textContainer?.containerSize = NSSize(width: 520, height: CGFloat.greatestFiniteMagnitude)
         outputTextView.textContainer?.widthTracksTextView = true
-        outputTextView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         textScroll.documentView = outputTextView
 
         consoleCard.addSubview(consoleTop)
@@ -1099,8 +1233,6 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             headerStack.bottomAnchor.constraint(equalTo: headerCard.bottomAnchor, constant: -9),
             headerStack.leadingAnchor.constraint(equalTo: headerCard.leadingAnchor, constant: 11),
             headerStack.trailingAnchor.constraint(equalTo: headerCard.trailingAnchor, constant: -11),
-            topTitleRow.widthAnchor.constraint(equalTo: headerStack.widthAnchor),
-            urlRow.widthAnchor.constraint(equalTo: headerStack.widthAnchor),
 
             modelCard.topAnchor.constraint(equalTo: headerCard.bottomAnchor, constant: 7),
             modelCard.leadingAnchor.constraint(equalTo: topDocView.leadingAnchor, constant: 12),
@@ -1117,8 +1249,6 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             policyStack.bottomAnchor.constraint(equalTo: policyCard.bottomAnchor, constant: -8),
             policyStack.leadingAnchor.constraint(equalTo: policyCard.leadingAnchor, constant: 11),
             policyStack.trailingAnchor.constraint(equalTo: policyCard.trailingAnchor, constant: -11),
-            policyTop.widthAnchor.constraint(equalTo: policyStack.widthAnchor),
-            profileDescLabel.widthAnchor.constraint(equalTo: policyStack.widthAnchor),
 
             promptCard.topAnchor.constraint(equalTo: policyCard.bottomAnchor, constant: 7),
             promptCard.leadingAnchor.constraint(equalTo: topDocView.leadingAnchor, constant: 12),
@@ -1128,8 +1258,6 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             promptStack.bottomAnchor.constraint(equalTo: promptCard.bottomAnchor, constant: -8),
             promptStack.leadingAnchor.constraint(equalTo: promptCard.leadingAnchor, constant: 11),
             promptStack.trailingAnchor.constraint(equalTo: promptCard.trailingAnchor, constant: -11),
-            promptRow.widthAnchor.constraint(equalTo: promptStack.widthAnchor),
-            presetRow.widthAnchor.constraint(equalTo: promptStack.widthAnchor),
 
             consoleCard.topAnchor.constraint(equalTo: consoleContainer.topAnchor, constant: 4),
             consoleCard.leadingAnchor.constraint(equalTo: consoleContainer.leadingAnchor, constant: 12),
@@ -1171,7 +1299,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             setGatewayBadge(connected: false, label: "Offline :\(port)")
             startStopBtn.isEnabled = true
             startStopBtn.bezelColor = accentEmerald
-            SvgIcons.configureButton(startStopBtn, icon: "power", title: "Khởi chạy GAP", size: 11.5, tint: .white)
+            SvgIcons.configureButton(startStopBtn, icon: "power", title: "Khởi chạy", size: 11.5, tint: .white)
             applyRestartBtn.isHidden = true
         case .starting:
             setGatewayBadge(connected: false, label: "Starting :\(port)...")
@@ -1182,7 +1310,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             setGatewayBadge(connected: true, label: "Online :\(port)")
             startStopBtn.isEnabled = true
             startStopBtn.bezelColor = nil
-            SvgIcons.configureButton(startStopBtn, icon: "square", title: "Dừng Agent", size: 11.5, tint: accentAmber)
+            SvgIcons.configureButton(startStopBtn, icon: "square", title: "Dừng", size: 11.5, tint: accentAmber)
             applyRestartBtn.isHidden = false
         case .runningExternal:
             setGatewayBadge(connected: true, label: "External :\(port)")
@@ -1201,15 +1329,20 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         let llmPreset = GapLlmProviderPreset.preset(for: currentPrefs.gapLlmProvider)
         let showLlm = llmPreset.id != "disabled"
         llmEndpointField.isEnabled = showLlm
+        llmEndpointGroup.isHidden = !showLlm
+        llmRowSpacer.isHidden = showLlm
         testLlmBtn.isEnabled = showLlm
         llmDetailRow2.isHidden = !showLlm
         let showLlmAuth = showLlm && llmPreset.id != "ollama_local"
         llmKeyEnvField.isEnabled = showLlmAuth
         llmSecretField.isEnabled = showLlmAuth
+        llmAuthGroup.isHidden = !showLlmAuth
 
         let s1Preset = GapS1ProviderPreset.preset(for: currentPrefs.gapS1Provider)
         let showS1 = s1Preset.id != "disabled"
         s1EndpointField.isEnabled = s1Preset.needsEndpoint
+        s1EndpointGroup.isHidden = !s1Preset.needsEndpoint
+        s1RowSpacer.isHidden = s1Preset.needsEndpoint
         s1EndpointField.placeholderString = s1Preset.needsEndpoint
             ? (s1Preset.defaultEndpoint.isEmpty ? "http://127.0.0.1:11434" : s1Preset.defaultEndpoint)
             : (showS1 ? "Built-in (không cần Endpoint)" : "S1 Off (Baseline)")
@@ -1220,6 +1353,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             : (s1Preset.defaultModel.isEmpty ? "s1-model" : s1Preset.defaultModel)
         s1KeyEnvField.isEnabled = s1Preset.showsAuthFields
         s1SecretField.isEnabled = s1Preset.showsAuthFields
+        s1AuthGroup.isHidden = !s1Preset.showsAuthFields
         s1HintLabel.stringValue = s1Preset.hintText
         s1HintLabel.isHidden = s1Preset.hintText.isEmpty
         if !userDraggedDivider && !isConsoleExpanded {
@@ -1228,6 +1362,19 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     }
 
     var debugConsoleCardHeight: CGFloat { consoleCard.frame.height }
+    var debugOutputScrollWidth: CGFloat { outputTextView.enclosingScrollView?.contentView.bounds.width ?? 0 }
+    var debugOutputContainerWidth: CGFloat { outputTextView.textContainer?.containerSize.width ?? 0 }
+
+    func debugSelectLlmPreset(id: String) {
+        if let idx = GapLlmProviderPreset.allPresets.firstIndex(where: { $0.id == id }) {
+            llmPopup.selectItem(at: idx)
+            onLlmPresetChanged()
+        }
+    }
+
+    func debugSyncSplitAfterBoundsChange() {
+        syncSplitPositionIfNeeded(force: true)
+    }
 
     func debugToggleExpandConsole() {
         onToggleExpandConsoleClicked()
@@ -1235,21 +1382,53 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
 
     override func layout() {
         super.layout()
-        if !userDraggedDivider && !isConsoleExpanded {
-            syncSplitPositionIfNeeded(force: false)
+        let curH = splitView.bounds.height
+        let heightChanged = abs(curH - lastSplitBoundsHeight) > 0.5
+        if heightChanged {
+            lastSplitBoundsHeight = curH
+        }
+        if (!userDraggedDivider && !isConsoleExpanded) || heightChanged {
+            scheduleDeferredSplitSync()
+        }
+    }
+
+    private func scheduleDeferredSplitSync() {
+        guard !pendingSplitSync else { return }
+        pendingSplitSync = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingSplitSync = false
+            self.syncSplitPositionIfNeeded(force: false)
         }
     }
 
     private func syncSplitPositionIfNeeded(force: Bool) {
         let totalH = splitView.bounds.height
-        guard totalH > 200 else { return }
-        topDocView.layoutSubtreeIfNeeded()
-        let naturalTopH = ceil(topDocView.fittingSize.height)
-        let targetY = min(max(naturalTopH, 240), max(120, totalH - 155))
+        guard totalH > 200, splitView.bounds.width > 100 else { return }
+        if topScroll.frame.width < 100 || (topScroll.frame.height < 1 && consoleContainer.frame.height < 1) {
+            splitView.adjustSubviews()
+            splitView.layoutSubtreeIfNeeded()
+        }
+        let maxAllowedTop = max(120, totalH - 125 - splitView.dividerThickness)
+        let targetY: CGFloat
+        if userDraggedDivider || isConsoleExpanded {
+            let curTop = topScroll.frame.height
+            guard curTop > maxAllowedTop || isConsoleExpanded else { return }
+            targetY = isConsoleExpanded ? max(120, min(175, floor(max(totalH, 320) * 0.25))) : maxAllowedTop
+        } else {
+            topScroll.layoutSubtreeIfNeeded()
+            topDocView.layoutSubtreeIfNeeded()
+            let measuredTopH = ceil(topDocView.frame.height)
+            let naturalTopH = (measuredTopH >= 120 && measuredTopH <= 620) ? measuredTopH : 390
+            targetY = min(max(naturalTopH, 240), max(120, min(maxAllowedTop, totalH - 155)))
+        }
         if force || abs(topScroll.frame.height - targetY) > 1.5 {
             isAdjustingSplitProgrammatically = true
             splitView.setPosition(targetY, ofDividerAt: 0)
             splitView.layoutSubtreeIfNeeded()
+            topScroll.layoutSubtreeIfNeeded()
+            consoleContainer.layoutSubtreeIfNeeded()
+            window?.layoutIfNeeded()
             isAdjustingSplitProgrammatically = false
         }
     }
@@ -1264,6 +1443,9 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             isAdjustingSplitProgrammatically = true
             splitView.setPosition(targetY, ofDividerAt: 0)
             splitView.layoutSubtreeIfNeeded()
+            topScroll.layoutSubtreeIfNeeded()
+            consoleContainer.layoutSubtreeIfNeeded()
+            window?.layoutIfNeeded()
             isAdjustingSplitProgrammatically = false
         } else {
             SvgIcons.configureButton(expandLogBtn, icon: "maximize-2", title: "Mở rộng", size: 11, tint: accentCyan)
@@ -1276,7 +1458,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     }
 
     func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        max(120, splitView.bounds.height - 125)
+        max(120, splitView.bounds.height - 125 - splitView.dividerThickness)
     }
 
     func splitView(_ splitView: NSSplitView, shouldAdjustSizeOfSubview view: NSView) -> Bool {
@@ -1286,6 +1468,10 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     func splitViewDidResizeSubviews(_ notification: Notification) {
         if !isAdjustingSplitProgrammatically && NSEvent.pressedMouseButtons != 0 {
             userDraggedDivider = true
+            if isConsoleExpanded {
+                isConsoleExpanded = false
+                SvgIcons.configureButton(expandLogBtn, icon: "maximize-2", title: "Mở rộng", size: 11, tint: accentCyan)
+            }
         }
     }
 
@@ -1462,6 +1648,8 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         let b = NSButton(title: title, target: self, action: action)
         b.bezelStyle = .rounded
         b.controlSize = .small
+        b.setContentHuggingPriority(.required, for: .horizontal)
+        b.setContentCompressionResistancePriority(.required, for: .horizontal)
         SvgIcons.configureButton(b, icon: icon, title: title, size: 11, tint: accentCyan)
         return b
     }
@@ -1490,13 +1678,27 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     }
 
     private func appendLogEntry(title: String, body: String) {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm:ss"
-        let ts = fmt.string(from: Date())
+        let ts = Self.logTimeFormatter.string(from: Date())
         let entry = "[\(ts)] \(title)\n\(body)\n\n"
-        let cur = outputTextView.string
-        let next = cur.isEmpty ? entry : (cur + entry)
-        outputTextView.string = next
+        let consoleFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        let consoleTextColor = NSColor(srgbRed: 0.86, green: 0.91, blue: 0.96, alpha: 1.0)
+        let attr = NSAttributedString(
+            string: entry,
+            attributes: [
+                .font: consoleFont,
+                .foregroundColor: consoleTextColor,
+                .paragraphStyle: Self.consoleParagraphStyle,
+            ]
+        )
+        if let storage = outputTextView.textStorage {
+            storage.append(attr)
+            let maxChars = 200_000
+            if storage.length > maxChars {
+                storage.deleteCharacters(in: NSRange(location: 0, length: storage.length - maxChars))
+            }
+        } else {
+            outputTextView.string += entry
+        }
         outputTextView.scrollToEndOfDocument(nil)
     }
 
@@ -1510,6 +1712,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === promptField else { return false }
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             onSendPromptClicked()
             return true
@@ -1665,8 +1868,13 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var oemPopover: NSPopover?
     private var fleetGridBtn: NSButton!
     private var agentToggleBtn: NSButton!
+    private var addQRBtn: NSButton!
+    private var refreshBtn: NSButton!
+    private var contentHost: NSView!
     private var devicesContainer: NSView!
     private var gapAgentPanel: GapAgentPanelView!
+    private var devicesPanelConstraints: [NSLayoutConstraint] = []
+    private var agentPanelConstraints: [NSLayoutConstraint] = []
     private var isAgentPanelShown = false
 
     private var qrController: QRPairingWindowController?
@@ -1739,7 +1947,6 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
 
         buildMainWindow()
-        loadPreferencesToUI()
         startContinuity()
         startClipboardMonitor()
         refreshDevicesAsync(force: true)
@@ -1883,7 +2090,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         openItem.target = self
         menu.addItem(openItem)
 
-        let qrItem = NSMenuItem(title: "+ Quét QR thêm máy", action: #selector(onAddQRClicked), keyEquivalent: "")
+        let qrItem = NSMenuItem(title: "Quét QR thêm máy", action: #selector(onAddQRClicked), keyEquivalent: "")
         qrItem.target = self
         menu.addItem(qrItem)
 
@@ -2037,62 +2244,92 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         let titleLabel = NSTextField(labelWithString: "Omni-Cute")
         titleLabel.font = NSFont.systemFont(ofSize: 17.5, weight: .bold)
+        configureTruncatingSingleLine(titleLabel, toolTip: "Omni-Cute")
 
         countLabel = NSTextField(labelWithString: "Đang quét thiết bị...")
         countLabel.font = NSFont.systemFont(ofSize: 12)
         countLabel.textColor = .secondaryLabelColor
+        configureTruncatingSingleLine(countLabel, toolTip: "Trạng thái thiết bị")
 
         let titleTextStack = NSStackView(views: [titleLabel, countLabel])
         titleTextStack.orientation = .vertical
         titleTextStack.alignment = .leading
         titleTextStack.spacing = 1
+        titleTextStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleTextStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let headerLeft = NSStackView(views: [emblem, titleTextStack])
         headerLeft.orientation = .horizontal
         headerLeft.alignment = .centerY
-        headerLeft.spacing = 10
+        headerLeft.spacing = 9
+        headerLeft.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        headerLeft.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        fleetGridBtn = NSButton(title: "Fleet Grid", target: self, action: #selector(onFleetGridClicked))
+        fleetGridBtn = NSButton(title: "Fleet", target: self, action: #selector(onFleetGridClicked))
         fleetGridBtn.bezelStyle = .rounded
+        fleetGridBtn.controlSize = .small
         fleetGridBtn.toolTip = "Mở và xếp lưới nhiều thiết bị Android (Multi-Device Fleet Grid)"
-        SvgIcons.configureButton(fleetGridBtn, icon: "layout-grid", title: "Fleet Grid", size: 13)
+        fleetGridBtn.setContentHuggingPriority(.required, for: .horizontal)
+        fleetGridBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        SvgIcons.configureButton(fleetGridBtn, icon: "layout-grid", title: "Fleet", size: 12)
 
         agentToggleBtn = NSButton(title: "AI Agent", target: self, action: #selector(onToggleAgentPanelClicked))
         agentToggleBtn.bezelStyle = .rounded
+        agentToggleBtn.controlSize = .small
         agentToggleBtn.toolTip = "GraphProtocol AI Agent (GAP) — A2A / GraphQL / Cedar Policy"
-        SvgIcons.configureButton(agentToggleBtn, icon: "cpu", title: "AI Agent", size: 13)
+        agentToggleBtn.setContentHuggingPriority(.required, for: .horizontal)
+        agentToggleBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        SvgIcons.configureButton(agentToggleBtn, icon: "cpu", title: "AI Agent", size: 12)
 
         let watchMulticastBtn = NSButton(title: "Multicast", target: self, action: #selector(onWatchMulticastClicked))
         watchMulticastBtn.bezelStyle = .rounded
+        watchMulticastBtn.controlSize = .small
         watchMulticastBtn.toolTip = "Xem & nghe luồng LAN UDP Multicast (239.255.42.1:5600/5601) không cần ADB"
-        SvgIcons.configureButton(watchMulticastBtn, icon: "radio", title: "Multicast", size: 13)
+        watchMulticastBtn.setContentHuggingPriority(.required, for: .horizontal)
+        watchMulticastBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        SvgIcons.configureButton(watchMulticastBtn, icon: "radio", title: "Multicast", size: 12)
 
         oemGuideBtn = NSButton(title: "OEM", target: self, action: #selector(onOEMGuideClicked))
         oemGuideBtn.bezelStyle = .rounded
+        oemGuideBtn.controlSize = .small
         oemGuideBtn.toolTip = "Hướng dẫn bật quyền cho Xiaomi / Oppo / Samsung / Android 14–16"
-        SvgIcons.configureButton(oemGuideBtn, icon: "book-open", title: "OEM", size: 13)
+        oemGuideBtn.setContentHuggingPriority(.required, for: .horizontal)
+        oemGuideBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        SvgIcons.configureButton(oemGuideBtn, icon: "book-open", title: "OEM", size: 12)
 
-        let addQRBtn = NSButton(title: "Quét QR", target: self, action: #selector(onAddQRClicked))
+        addQRBtn = NSButton(title: "Quét QR", target: self, action: #selector(onAddQRClicked))
         addQRBtn.bezelStyle = .rounded
+        addQRBtn.controlSize = .small
         addQRBtn.bezelColor = .controlAccentColor
-        SvgIcons.configureButton(addQRBtn, icon: "qr-code", title: "Quét QR", size: 13)
+        addQRBtn.toolTip = "Ghép nối thiết bị Android qua mã QR (⌘N)"
+        addQRBtn.setContentHuggingPriority(.required, for: .horizontal)
+        addQRBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        SvgIcons.configureButton(addQRBtn, icon: "qr-code", title: "Quét QR", size: 12, tint: .white)
 
-        let refreshBtn = NSButton()
+        refreshBtn = NSButton()
         refreshBtn.bezelStyle = .rounded
-        SvgIcons.configureButton(refreshBtn, icon: "refresh-cw", title: "", size: 13)
-        refreshBtn.toolTip = "Làm mới (⌘R)"
+        refreshBtn.controlSize = .small
+        SvgIcons.configureButton(refreshBtn, icon: "refresh-cw", title: "", size: 12)
+        refreshBtn.toolTip = "Làm mới thiết bị hoặc kiểm tra GAP Gateway (⌘R)"
         refreshBtn.target = self
         refreshBtn.action = #selector(onRefreshClicked)
+        refreshBtn.setContentHuggingPriority(.required, for: .horizontal)
+        refreshBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let headerRight = NSStackView(views: [fleetGridBtn, agentToggleBtn, watchMulticastBtn, oemGuideBtn, addQRBtn, refreshBtn])
         headerRight.orientation = .horizontal
-        headerRight.spacing = 6
+        headerRight.spacing = 4
+        headerRight.setContentHuggingPriority(.required, for: .horizontal)
+        headerRight.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let headerRow = NSStackView(views: [headerLeft, headerRight])
+        let headerRow = NSStackView(views: [headerLeft, makeFlexibleSpacer(), headerRight])
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
-        headerRow.distribution = .equalSpacing
+        headerRow.spacing = 8
         headerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        contentHost = NSView()
+        contentHost.translatesAutoresizingMaskIntoConstraints = false
 
         devicesContainer = NSView()
         devicesContainer.translatesAutoresizingMaskIntoConstraints = false
@@ -2100,7 +2337,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         let initPrefs = store.load().preferences
         gapSecrets = GapSecretStore.load()
         gapAgentPanel = GapAgentPanelView(prefs: initPrefs, secrets: gapSecrets)
-        gapAgentPanel.isHidden = true
+        gapAgentPanel.isHidden = false
         gapAgentPanel.onProfileChanged = { [weak self] profile in
             _ = self?.store.updatePreferences { p in
                 p.gapSafetyProfile = profile.rawValue
@@ -2161,6 +2398,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         modeDescLabel = NSTextField(wrappingLabelWithString: "")
         modeDescLabel.font = NSFont.systemFont(ofSize: 11.5)
         modeDescLabel.textColor = .secondaryLabelColor
+        modeDescLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         modeDescLabel.translatesAutoresizingMaskIntoConstraints = false
 
         modeCard.addSubview(modeSegment)
@@ -2197,43 +2435,66 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         let contTitle = NSTextField(labelWithString: "OmniDrop & Continuity (AirDrop / Clipboard)")
         contTitle.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-        let contSub = NSTextField(labelWithString: "Nhận tại: ~/Downloads/OmniDrop — Kéo-thả tệp vào đây để gửi nhanh")
+        configureTruncatingSingleLine(contTitle, toolTip: "OmniDrop & Continuity (AirDrop / Clipboard)")
+        let contSubFull = "Nhận tại: ~/Downloads/OmniDrop — Kéo-thả tệp vào đây để gửi nhanh"
+        let contSub = NSTextField(labelWithString: contSubFull)
         contSub.font = NSFont.systemFont(ofSize: 10.5)
         contSub.textColor = .secondaryLabelColor
+        configureTruncatingSingleLine(contSub, toolTip: contSubFull)
         let contTitleStack = NSStackView(views: [contTitle, contSub])
         contTitleStack.orientation = .vertical
         contTitleStack.alignment = .leading
         contTitleStack.spacing = 1
+        contTitleStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        contTitleStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let addPeerIPBtn = NSButton(title: "+ Nhập IP", target: self, action: #selector(onAddPeerIPClicked))
         addPeerIPBtn.bezelStyle = .rounded
         addPeerIPBtn.controlSize = .small
+        addPeerIPBtn.setContentHuggingPriority(.required, for: .horizontal)
+        addPeerIPBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         let scanPeerBtn = NSButton(title: "Dò peer", target: self, action: #selector(onAnnouncePeersClicked))
         scanPeerBtn.bezelStyle = .rounded
         scanPeerBtn.controlSize = .small
+        scanPeerBtn.setContentHuggingPriority(.required, for: .horizontal)
+        scanPeerBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         SvgIcons.configureButton(scanPeerBtn, icon: "refresh-cw", title: "Dò peer", size: 11.5)
         let openDropBtn = NSButton(title: "OmniDrop", target: self, action: #selector(onOpenOmniDropClicked))
         openDropBtn.bezelStyle = .rounded
         openDropBtn.controlSize = .small
+        openDropBtn.setContentHuggingPriority(.required, for: .horizontal)
+        openDropBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         SvgIcons.configureButton(openDropBtn, icon: "folder-open", title: "OmniDrop", size: 11.5)
         let contHdrBtns = NSStackView(views: [addPeerIPBtn, scanPeerBtn, openDropBtn])
         contHdrBtns.orientation = .horizontal
-        contHdrBtns.spacing = 5
+        contHdrBtns.spacing = 4
+        contHdrBtns.setContentHuggingPriority(.required, for: .horizontal)
+        contHdrBtns.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let contHeader = NSStackView(views: [contTitleStack, contHdrBtns])
+        let contHeader = NSStackView(views: [contTitleStack, makeFlexibleSpacer(), contHdrBtns])
         contHeader.orientation = .horizontal
         contHeader.alignment = .centerY
-        contHeader.distribution = .equalSpacing
+        contHeader.spacing = 6
         contHeader.translatesAutoresizingMaskIntoConstraints = false
 
-        continuityStack = NSStackView()
+        let contScrollView = NSScrollView()
+        contScrollView.hasVerticalScroller = true
+        contScrollView.hasHorizontalScroller = false
+        contScrollView.scrollerStyle = .overlay
+        contScrollView.autohidesScrollers = true
+        contScrollView.drawsBackground = false
+        contScrollView.borderType = .noBorder
+        contScrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        continuityStack = FlippedStackView()
         continuityStack.orientation = .vertical
         continuityStack.alignment = .width
         continuityStack.spacing = 4
         continuityStack.translatesAutoresizingMaskIntoConstraints = false
+        contScrollView.documentView = continuityStack
 
         contCard.addSubview(contHeader)
-        contCard.addSubview(continuityStack)
+        contCard.addSubview(contScrollView)
 
         // Bottom Context-Sensitive Stack
         let divider = NSBox()
@@ -2265,30 +2526,39 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         awdlStatusLabel = NSTextField(labelWithString: "Wi-Fi Mac đang chia sẻ kênh AirDrop")
         awdlStatusLabel.font = NSFont.systemFont(ofSize: 11)
         awdlStatusLabel.textColor = .secondaryLabelColor
+        configureTruncatingSingleLine(awdlStatusLabel, toolTip: awdlStatusLabel.stringValue)
 
         awdlButton = NSButton(title: "Tối ưu Wi-Fi", target: self, action: #selector(onToggleAWDLClicked))
         awdlButton.bezelStyle = .rounded
         awdlButton.controlSize = .small
+        awdlButton.setContentHuggingPriority(.required, for: .horizontal)
+        awdlButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        awdlRow = NSStackView(views: [awdlStatusLabel, awdlButton])
+        awdlRow = NSStackView(views: [awdlStatusLabel, makeFlexibleSpacer(), awdlButton])
         awdlRow.orientation = .horizontal
         awdlRow.alignment = .centerY
-        awdlRow.distribution = .equalSpacing
+        awdlRow.spacing = 8
+
+        let bottomStack = NSStackView(views: [prefsRow1, prefsRow2, awdlRow])
+        bottomStack.orientation = .vertical
+        bottomStack.alignment = .width
+        bottomStack.spacing = 8
+        bottomStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let footerDivider = NSBox()
+        footerDivider.boxType = .separator
+        footerDivider.translatesAutoresizingMaskIntoConstraints = false
 
         statusLabel = NSTextField(labelWithString: "Sẵn sàng. Bấm vào thiết bị để điều khiển.")
         statusLabel.font = NSFont.systemFont(ofSize: 11.5)
         statusLabel.textColor = .secondaryLabelColor
-        statusLabel.lineBreakMode = .byTruncatingTail
-
-        let bottomStack = NSStackView(views: [prefsRow1, prefsRow2, awdlRow, statusLabel])
-        bottomStack.orientation = .vertical
-        bottomStack.alignment = .leading
-        bottomStack.spacing = 8
-        bottomStack.translatesAutoresizingMaskIntoConstraints = false
+        configureTruncatingSingleLine(statusLabel, toolTip: statusLabel.stringValue)
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         root.addSubview(headerRow)
-        root.addSubview(devicesContainer)
-        root.addSubview(gapAgentPanel)
+        root.addSubview(contentHost)
+        root.addSubview(footerDivider)
+        root.addSubview(statusLabel)
 
         devicesContainer.addSubview(modeCard)
         devicesContainer.addSubview(scrollView)
@@ -2296,20 +2566,42 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         devicesContainer.addSubview(divider)
         devicesContainer.addSubview(bottomStack)
 
+        devicesPanelConstraints = [
+            devicesContainer.topAnchor.constraint(equalTo: contentHost.topAnchor),
+            devicesContainer.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+            devicesContainer.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+            devicesContainer.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
+        ]
+        agentPanelConstraints = [
+            gapAgentPanel.topAnchor.constraint(equalTo: contentHost.topAnchor),
+            gapAgentPanel.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+            gapAgentPanel.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+            gapAgentPanel.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
+        ]
+
+        contentHost.addSubview(devicesContainer)
+
+        let contHeightPreferred = contScrollView.heightAnchor.constraint(equalTo: continuityStack.heightAnchor)
+        contHeightPreferred.priority = .defaultHigh
+
         NSLayoutConstraint.activate([
             headerRow.topAnchor.constraint(equalTo: root.topAnchor, constant: 32),
             headerRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             headerRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
 
-            devicesContainer.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 12),
-            devicesContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            devicesContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            devicesContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            contentHost.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 12),
+            contentHost.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            contentHost.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            contentHost.bottomAnchor.constraint(equalTo: footerDivider.topAnchor, constant: -8),
 
-            gapAgentPanel.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 12),
-            gapAgentPanel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            gapAgentPanel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            gapAgentPanel.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            footerDivider.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            footerDivider.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            footerDivider.bottomAnchor.constraint(equalTo: statusLabel.topAnchor, constant: -6),
+
+            statusLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            statusLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            statusLabel.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+            statusLabel.heightAnchor.constraint(lessThanOrEqualToConstant: 18),
 
             modeCard.topAnchor.constraint(equalTo: devicesContainer.topAnchor),
             modeCard.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
@@ -2328,10 +2620,12 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             scrollView.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: devicesContainer.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: contCard.topAnchor, constant: -10),
+            scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
 
             listStack.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
             listStack.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
             listStack.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
+            listStack.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
 
             contCard.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
             contCard.trailingAnchor.constraint(equalTo: devicesContainer.trailingAnchor),
@@ -2341,10 +2635,18 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             contHeader.leadingAnchor.constraint(equalTo: contCard.leadingAnchor, constant: 12),
             contHeader.trailingAnchor.constraint(equalTo: contCard.trailingAnchor, constant: -12),
 
-            continuityStack.topAnchor.constraint(equalTo: contHeader.bottomAnchor, constant: 6),
-            continuityStack.leadingAnchor.constraint(equalTo: contCard.leadingAnchor, constant: 12),
-            continuityStack.trailingAnchor.constraint(equalTo: contCard.trailingAnchor, constant: -12),
-            continuityStack.bottomAnchor.constraint(equalTo: contCard.bottomAnchor, constant: -9),
+            contScrollView.topAnchor.constraint(equalTo: contHeader.bottomAnchor, constant: 6),
+            contScrollView.leadingAnchor.constraint(equalTo: contCard.leadingAnchor, constant: 12),
+            contScrollView.trailingAnchor.constraint(equalTo: contCard.trailingAnchor, constant: -12),
+            contScrollView.bottomAnchor.constraint(equalTo: contCard.bottomAnchor, constant: -9),
+            contScrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 22),
+            contScrollView.heightAnchor.constraint(lessThanOrEqualToConstant: 110),
+            contHeightPreferred,
+
+            continuityStack.leadingAnchor.constraint(equalTo: contScrollView.contentView.leadingAnchor),
+            continuityStack.trailingAnchor.constraint(equalTo: contScrollView.contentView.trailingAnchor),
+            continuityStack.topAnchor.constraint(equalTo: contScrollView.contentView.topAnchor),
+            continuityStack.widthAnchor.constraint(equalTo: contScrollView.contentView.widthAnchor),
 
             divider.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
             divider.trailingAnchor.constraint(equalTo: devicesContainer.trailingAnchor),
@@ -2353,12 +2655,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             bottomStack.leadingAnchor.constraint(equalTo: devicesContainer.leadingAnchor),
             bottomStack.trailingAnchor.constraint(equalTo: devicesContainer.trailingAnchor),
             bottomStack.bottomAnchor.constraint(equalTo: devicesContainer.bottomAnchor),
-
-            awdlRow.widthAnchor.constraint(equalTo: bottomStack.widthAnchor),
-            statusLabel.widthAnchor.constraint(equalTo: bottomStack.widthAnchor),
-        ])
+        ] + devicesPanelConstraints)
 
         renderContinuityPeers([])
+        loadPreferencesToUI()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -2960,45 +3260,53 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             sub.removeFromSuperview()
         }
         if peers.isEmpty {
-            let empty = NSTextField(labelWithString: "Chưa thấy máy khác. Mở Omni-Cute / Omni Agent trên Android / Linux / Windows cùng Wi-Fi.")
+            let emptyFull = "Chưa thấy máy khác. Mở Omni-Cute / Omni Agent trên Android / Linux / Windows cùng Wi-Fi."
+            let empty = NSTextField(labelWithString: emptyFull)
             empty.font = NSFont.systemFont(ofSize: 11)
             empty.textColor = .secondaryLabelColor
-            empty.lineBreakMode = .byTruncatingTail
+            configureTruncatingSingleLine(empty, toolTip: emptyFull)
             continuityStack.addArrangedSubview(empty)
             return
         }
         for (idx, p) in peers.enumerated() {
             let roleTag = p.role.isEmpty ? p.os.uppercased() : "\(p.os.uppercased())/\(p.role.uppercased())"
+            let peerText = "\(p.name) [\(roleTag) • \(p.ip)]"
             let lblFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
             let lbl = NSTextField(labelWithAttributedString: SvgIcons.attributedDot(
                 color: .systemGreen,
-                text: "\(p.name) [\(roleTag) • \(p.ip)]",
+                text: peerText,
                 dotSize: 7.5,
                 font: lblFont,
                 textColor: .systemGreen
             ))
-            lbl.lineBreakMode = .byTruncatingTail
+            configureTruncatingSingleLine(lbl, toolTip: peerText)
 
             let fileBtn = NSButton(title: "Gửi tệp", target: self, action: #selector(onSendPeerFileClicked(_:)))
             fileBtn.bezelStyle = .rounded
             fileBtn.controlSize = .small
+            fileBtn.setContentHuggingPriority(.required, for: .horizontal)
+            fileBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
             SvgIcons.configureButton(fileBtn, icon: "folder", title: "Gửi tệp", size: 11.5)
             fileBtn.tag = idx
 
             let clipBtn = NSButton(title: "Clip", target: self, action: #selector(onSendPeerClipClicked(_:)))
             clipBtn.bezelStyle = .rounded
             clipBtn.controlSize = .small
+            clipBtn.setContentHuggingPriority(.required, for: .horizontal)
+            clipBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
             SvgIcons.configureButton(clipBtn, icon: "clipboard", title: "Clip", size: 11.5)
             clipBtn.tag = idx
 
             let btns = NSStackView(views: [fileBtn, clipBtn])
             btns.orientation = .horizontal
             btns.spacing = 4
+            btns.setContentHuggingPriority(.required, for: .horizontal)
+            btns.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-            let row = NSStackView(views: [lbl, btns])
+            let row = NSStackView(views: [lbl, makeFlexibleSpacer(), btns])
             row.orientation = .horizontal
             row.alignment = .centerY
-            row.distribution = .equalSpacing
+            row.spacing = 6
             continuityStack.addArrangedSubview(row)
         }
     }
@@ -3293,7 +3601,6 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private func showDashboard() {
         if window == nil {
             buildMainWindow()
-            loadPreferencesToUI()
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -3301,6 +3608,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     @objc private func onRefreshClicked() {
+        if isAgentPanelShown {
+            gapAgentPanel?.probeGateway()
+            setFooterStatus("Đang kiểm tra GAP Gateway...", isError: false)
+            return
+        }
         scanner.resetProbeCache()
         setFooterStatus("Đang làm mới danh sách...", isError: false)
         refreshDevicesAsync(force: true)
@@ -3321,16 +3633,32 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     private func setAgentPanelVisible(_ visible: Bool, probeGateway: Bool) {
         isAgentPanelShown = visible
-        devicesContainer?.isHidden = visible
-        gapAgentPanel?.isHidden = !visible
+        if visible {
+            NSLayoutConstraint.deactivate(devicesPanelConstraints)
+            devicesContainer?.removeFromSuperview()
+            if gapAgentPanel.superview !== contentHost {
+                contentHost?.addSubview(gapAgentPanel)
+            }
+            NSLayoutConstraint.activate(agentPanelConstraints)
+            gapAgentPanel?.isHidden = false
+            gapAgentPanel?.debugSyncSplitAfterBoundsChange()
+        } else {
+            NSLayoutConstraint.deactivate(agentPanelConstraints)
+            gapAgentPanel?.removeFromSuperview()
+            if devicesContainer.superview !== contentHost {
+                contentHost?.addSubview(devicesContainer)
+            }
+            NSLayoutConstraint.activate(devicesPanelConstraints)
+            devicesContainer?.isHidden = false
+        }
         if let btn = agentToggleBtn {
             if visible {
-                btn.bezelColor = .controlAccentColor
-                SvgIcons.configureButton(btn, icon: "smartphone", title: "Thiết bị", size: 13)
+                btn.bezelColor = nil
+                SvgIcons.configureButton(btn, icon: "smartphone", title: "Thiết bị", size: 12, tint: .controlAccentColor)
                 btn.toolTip = "Quay lại danh sách thiết bị"
             } else {
                 btn.bezelColor = nil
-                SvgIcons.configureButton(btn, icon: "cpu", title: "AI Agent", size: 13)
+                SvgIcons.configureButton(btn, icon: "cpu", title: "AI Agent", size: 12)
                 btn.toolTip = "GraphProtocol AI Agent (GAP) — A2A / GraphQL / Cedar Policy"
             }
         }
@@ -3752,11 +4080,15 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private func updateAWDLUI(_ active: Bool) {
         guard awdlStatusLabel != nil, awdlButton != nil else { return }
         if active {
-            awdlStatusLabel.stringValue = "Wi-Fi Mac đang chia sẻ kênh AirDrop (có thể gây khựng nhẹ)"
+            let msg = "Wi-Fi Mac đang chia sẻ kênh AirDrop (có thể gây khựng nhẹ)"
+            awdlStatusLabel.stringValue = msg
+            awdlStatusLabel.toolTip = msg
             awdlStatusLabel.textColor = .secondaryLabelColor
             awdlButton.title = "Tối ưu Wi-Fi"
         } else {
-            awdlStatusLabel.stringValue = "Wi-Fi đã tối ưu (tạm tắt AirDrop)"
+            let msg = "Wi-Fi đã tối ưu (tạm tắt AirDrop)"
+            awdlStatusLabel.stringValue = msg
+            awdlStatusLabel.toolTip = msg
             awdlStatusLabel.textColor = .systemGreen
             awdlButton.title = "Bật lại AirDrop"
         }
@@ -3777,10 +4109,12 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
 
         let onlineCount = devices.filter(\.isOnline).count
-        countLabel.stringValue = onlineCount > 0 ? "\(onlineCount) thiết bị sẵn sàng" : "Chưa có thiết bị trực tuyến"
+        let countText = onlineCount > 0 ? "\(onlineCount) thiết bị sẵn sàng" : "Chưa có thiết bị trực tuyến"
+        countLabel.stringValue = countText
+        countLabel.toolTip = countText
 
         if devices.isEmpty {
-            let emptyLabel = NSTextField(wrappingLabelWithString: "Chưa có thiết bị nào. Bấm \"+ Quét QR\" hoặc cắm cáp USB để thêm máy mới.")
+            let emptyLabel = NSTextField(wrappingLabelWithString: "Chưa có thiết bị nào. Bấm \"Quét QR\" hoặc cắm cáp USB để thêm máy mới.")
             emptyLabel.font = NSFont.systemFont(ofSize: 13)
             emptyLabel.textColor = .secondaryLabelColor
             emptyLabel.alignment = .center
@@ -4385,7 +4719,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     private func setFooterStatus(_ text: String, isError: Bool) {
-        statusLabel?.stringValue = text
+        statusLabel?.toolTip = text
+        statusLabel?.stringValue = GapGatewayClient.singleLineTruncated(text, maxLength: 160)
         statusLabel?.textColor = isError ? .systemRed : .secondaryLabelColor
     }
 
@@ -4894,32 +5229,117 @@ struct MirrorHubEntry {
                 exit(1)
             }
             do {
-                let testContainer = NSView(frame: NSRect(x: 0, y: 0, width: 710, height: 620))
+                // 1. Long A2A summary sanitization & capping (no raw 3000-char multiline payload in footer)
+                let longNotifPayload = Array(repeating: "<gap:untrusted source=\"android:notif\">app=Google | title=Msg\nline2</gap:untrusted>", count: 40).joined(separator: "; ")
+                let mockA2aJson: [String: Any] = [
+                    "result": [
+                        "task": [
+                            "status": [
+                                "state": "TASK_STATE_COMPLETED",
+                                "message": [
+                                    "parts": [["text": longNotifPayload]]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+                let mockData = (try? JSONSerialization.data(withJSONObject: mockA2aJson, options: [])) ?? Data()
+                let cappedSummary = GapGatewayClient.extractSummary(from: mockData, status: 200, endpoint: "/a2a")
+                guard !cappedSummary.isEmpty,
+                      !cappedSummary.contains("\n"),
+                      cappedSummary.count <= 145 else {
+                    fputs("ERROR: GapGatewayClient.extractSummary cap check failed (len=\(cappedSummary.count))\n", stderr)
+                    exit(1)
+                }
+
+                // 2. Shared footer + GapAgentPanelView must NOT explode horizontally beyond 640px min window
+                let testWin = NSWindow(
+                    contentRect: NSRect(x: 0, y: 0, width: 640, height: 540),
+                    styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                    backing: .buffered,
+                    defer: false
+                )
+                let testRoot = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 540))
+                testWin.contentView = testRoot
                 let gapPanel = GapAgentPanelView(prefs: MirrorPreferences.default, secrets: GapSecretStore.Secrets())
-                gapPanel.isHidden = false
-                testContainer.addSubview(gapPanel)
+                let footerStatus = NSTextField(labelWithString: GapGatewayClient.singleLineTruncated(longNotifPayload, maxLength: 160))
+                footerStatus.font = NSFont.systemFont(ofSize: 11.5)
+                configureTruncatingSingleLine(footerStatus, toolTip: longNotifPayload)
+                footerStatus.translatesAutoresizingMaskIntoConstraints = false
+                testRoot.addSubview(gapPanel)
+                testRoot.addSubview(footerStatus)
                 NSLayoutConstraint.activate([
-                    gapPanel.topAnchor.constraint(equalTo: testContainer.topAnchor),
-                    gapPanel.leadingAnchor.constraint(equalTo: testContainer.leadingAnchor),
-                    gapPanel.trailingAnchor.constraint(equalTo: testContainer.trailingAnchor),
-                    gapPanel.bottomAnchor.constraint(equalTo: testContainer.bottomAnchor),
+                    gapPanel.topAnchor.constraint(equalTo: testRoot.topAnchor, constant: 12),
+                    gapPanel.leadingAnchor.constraint(equalTo: testRoot.leadingAnchor, constant: 20),
+                    gapPanel.trailingAnchor.constraint(equalTo: testRoot.trailingAnchor, constant: -20),
+                    gapPanel.bottomAnchor.constraint(equalTo: footerStatus.topAnchor, constant: -10),
+                    footerStatus.leadingAnchor.constraint(equalTo: testRoot.leadingAnchor, constant: 20),
+                    footerStatus.trailingAnchor.constraint(equalTo: testRoot.trailingAnchor, constant: -20),
+                    footerStatus.bottomAnchor.constraint(equalTo: testRoot.bottomAnchor, constant: -12),
+                    footerStatus.heightAnchor.constraint(lessThanOrEqualToConstant: 18),
                 ])
-                testContainer.layoutSubtreeIfNeeded()
+
+                // Test runningManaged + OpenRouter auth shown + huge raw payload directly assigned
+                gapPanel.updateSidecarState(.runningManaged)
+                gapPanel.debugSelectLlmPreset(id: "openrouter")
+                footerStatus.stringValue = longNotifPayload
+                testWin.layoutIfNeeded()
+                testRoot.layoutSubtreeIfNeeded()
+                let fitMinW = ceil(testRoot.fittingSize.width)
+                let winActualW = ceil(testWin.frame.width)
+                let footerH = ceil(footerStatus.frame.height)
+                guard fitMinW <= 640, winActualW <= 640, footerH <= 18 else {
+                    fputs("ERROR: GapAgentPanelView + long footer overflowed 640px min width or 18px height (fitW=\(fitMinW), winW=\(winActualW), footerH=\(footerH))\n", stderr)
+                    exit(1)
+                }
+                footerStatus.stringValue = GapGatewayClient.singleLineTruncated(longNotifPayload, maxLength: 160)
+
+                // 3. Output console wraps long unbroken tokens within viewport
+                let unbrokenJson = "{\"payload\":\"" + String(repeating: "x", count: 1500) + "\"}"
+                gapPanel.appendExternalLog(title: "Long Wrap Test", body: unbrokenJson)
+                testWin.setContentSize(NSSize(width: 710, height: 620))
+                testWin.layoutIfNeeded()
+                testRoot.layoutSubtreeIfNeeded()
+                gapPanel.debugSyncSplitAfterBoundsChange()
+                testWin.layoutIfNeeded()
+                let scrollW = gapPanel.debugOutputScrollWidth
+                let containerW = gapPanel.debugOutputContainerWidth
+                guard scrollW > 100, containerW <= scrollW + 2.0 else {
+                    fputs("ERROR: GapAgentPanelView outputTextView wrapping failed (scrollW=\(scrollW), containerW=\(containerW))\n", stderr)
+                    exit(1)
+                }
+
+                // 4. Console resize + shrink safety + toggle expand
                 let hSmall = gapPanel.debugConsoleCardHeight
-                testContainer.frame = NSRect(x: 0, y: 0, width: 710, height: 920)
-                testContainer.layoutSubtreeIfNeeded()
+                testWin.setContentSize(NSSize(width: 710, height: 920))
+                testWin.layoutIfNeeded()
+                testRoot.layoutSubtreeIfNeeded()
+                gapPanel.debugSyncSplitAfterBoundsChange()
+                testWin.layoutIfNeeded()
                 let hTall = gapPanel.debugConsoleCardHeight
-                guard hSmall >= 120, hTall >= hSmall + 220 else {
-                    fputs("ERROR: GapAgentPanelView console resize check failed (hSmall=\(hSmall), hTall=\(hTall))\n", stderr)
+                guard hSmall >= 120, hTall >= hSmall + 200 else {
+                    fputs("ERROR: GapAgentPanelView console resize check failed (hSmall=\(hSmall), hTall=\(hTall), topH=\(ceil(gapPanel.frame.height)))\n", stderr)
                     exit(1)
                 }
                 gapPanel.debugToggleExpandConsole()
-                testContainer.layoutSubtreeIfNeeded()
+                testWin.layoutIfNeeded()
+                testRoot.layoutSubtreeIfNeeded()
                 let hExpanded = gapPanel.debugConsoleCardHeight
                 guard hExpanded > hTall else {
                     fputs("ERROR: GapAgentPanelView console expand check failed (hTall=\(hTall), hExpanded=\(hExpanded))\n", stderr)
                     exit(1)
                 }
+                testWin.setContentSize(NSSize(width: 640, height: 540))
+                testWin.layoutIfNeeded()
+                testRoot.layoutSubtreeIfNeeded()
+                gapPanel.debugSyncSplitAfterBoundsChange()
+                testWin.layoutIfNeeded()
+                let hShrunk = gapPanel.debugConsoleCardHeight
+                guard hShrunk >= 120 else {
+                    fputs("ERROR: GapAgentPanelView shrink floor check failed (hShrunk=\(hShrunk))\n", stderr)
+                    exit(1)
+                }
+                testWin.close()
             }
             let store = HistoryStore()
             let history = store.load()

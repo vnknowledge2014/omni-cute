@@ -871,6 +871,8 @@ pub struct PixelMirrorApp {
     pub(crate) force_quit: bool,
     pub(crate) show_gap_modal: bool,
     pub(crate) gap_prompt_draft: String,
+    pub(crate) gap_split_ratio: f32,
+    pub(crate) gap_console_expanded: bool,
     #[cfg(feature = "gap-agent")]
     pub(crate) gap_host: GapHost,
     pub(crate) gap_secrets: GapSecrets,
@@ -1240,6 +1242,8 @@ impl PixelMirrorApp {
             force_quit: false,
             show_gap_modal,
             gap_prompt_draft: String::new(),
+            gap_split_ratio: 0.58,
+            gap_console_expanded: false,
             #[cfg(feature = "gap-agent")]
             gap_host,
             gap_secrets,
@@ -1252,14 +1256,27 @@ impl PixelMirrorApp {
         app
     }
 
+    pub(crate) fn close_dashboard_modals(&mut self) {
+        self.show_qr_modal = false;
+        self.qr_poll_active.store(false, Ordering::SeqCst);
+        self.show_manual_code_modal = false;
+        self.show_peer_ip_modal = false;
+        self.show_add_dialog = false;
+        self.show_oem_guide = false;
+        self.show_advanced_settings = false;
+        self.show_notif_hub = false;
+        self.show_gap_modal = false;
+    }
+
     #[allow(dead_code)]
     pub(crate) fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
-        self.status_msg = msg.into();
+        let s = single_line_capped(&msg.into(), 160);
+        self.status_msg = s;
         self.status_is_error = is_error;
     }
 
     pub(crate) fn set_toast(&mut self, msg: impl Into<String>) {
-        let s = msg.into();
+        let s = single_line_capped(&msg.into(), 140);
         self.status_msg = s.clone();
         self.status_is_error = s.starts_with("Lỗi") || s.contains("Không ");
         self.toast = Some((s, Instant::now()));
@@ -2141,8 +2158,14 @@ impl PixelMirrorApp {
             gamepad: GamepadState::default(),
             last_gap_shot_sync: Instant::now(),
         });
+        let (mon_w, mon_h) = ctx
+            .input(|i| i.viewport().monitor_size.map(|s| (s.x, s.y)))
+            .unwrap_or((1512.0, 982.0));
+        let (target_w, target_h) =
+            crate::ui_mirror::compute_mirror_target_inner_size(9.0 / 19.5, mon_w, mon_h);
+        self.close_dashboard_modals();
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(380.0, 380.0)));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(456.0, 896.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(target_w, target_h)));
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
             "Omni-Cute — Multicast {group}"
         )));
@@ -2500,8 +2523,9 @@ impl PixelMirrorApp {
             ORIENT_FORCE_LANDSCAPE | ORIENT_FORCE_REV_LANDSCAPE => {
                 crate::ui_mirror::compute_mirror_target_inner_size(16.0 / 9.0, mon_w, mon_h)
             }
-            _ => (456.0, 896.0),
+            _ => crate::ui_mirror::compute_mirror_target_inner_size(9.0 / 19.5, mon_w, mon_h),
         };
+        self.close_dashboard_modals();
         let ppp = ctx.pixels_per_point();
         let init_w = (((target_win_w - 4.0) * ppp).round() as i32).clamp(480, 2560) & !1;
         let init_h = (((target_win_h - 36.0) * ppp).round() as i32).clamp(480, 2560) & !1;
@@ -4922,6 +4946,20 @@ pub(crate) fn display_omnidrop_dir() -> String {
     s
 }
 
+pub(crate) fn single_line_capped(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = collapsed.trim();
+    if max_chars <= 1 || trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
 pub(crate) fn draw_dashboard_pill(
     ui: &mut egui::Ui,
     dot_color: Option<egui::Color32>,
@@ -4929,15 +4967,24 @@ pub(crate) fn draw_dashboard_pill(
     text_color: egui::Color32,
     bg_color: egui::Color32,
 ) {
-    let galley = ui.painter().layout_no_wrap(
-        text.to_string(),
-        font_semibold(10.5),
-        text_color,
-    );
+    let avail_w = ui.available_width().max(24.0);
     let pad_x = 7.0_f32;
     let dot_w = if dot_color.is_some() { 10.0 } else { 0.0 };
-    let w = pad_x * 2.0 + dot_w + galley.size().x;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 18.0), egui::Sense::hover());
+    let max_text_w = (avail_w - pad_x * 2.0 - dot_w).max(12.0);
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat {
+            font_id: font_semibold(10.5),
+            color: text_color,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = max_text_w;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    let w = (pad_x * 2.0 + dot_w + galley.size().x).min(avail_w);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 18.0), egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter().rect_filled(rect, 9.0, bg_color);
         let mut x = rect.min.x + pad_x;
@@ -4945,12 +4992,14 @@ pub(crate) fn draw_dashboard_pill(
             ui.painter().circle_filled(egui::pos2(x + 3.0, rect.center().y), 3.0, dc);
             x += dot_w;
         }
-        ui.painter().galley(
+        let clipped = ui.painter_at(rect.intersect(ui.clip_rect()));
+        clipped.galley(
             egui::pos2(x, rect.center().y - galley.size().y * 0.5),
             galley,
             text_color,
         );
     }
+    resp.on_hover_text(text);
 }
 
 #[cfg(test)]

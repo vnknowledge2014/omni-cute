@@ -224,26 +224,24 @@ impl PixelMirrorApp {
         let notif_n = self.notifications.len();
         let show_top_chrome = !m.is_fullscreen || m.toolbar_alpha > 0.05;
         if show_top_chrome {
+            let is_fs = m.is_fullscreen;
+            let screen_w = ctx.screen_rect().width();
             let hud_btn_count = if watch_only { 6.0_f32 } else { 11.0_f32 };
             let hud_stack_w = hud_btn_count * 20.0 + (hud_btn_count - 1.0) * 1.5;
+            let top_frame = egui::Frame::none()
+                .fill(BG_MIRROR_CHROME)
+                .inner_margin(egui::Margin {
+                    left: if cfg!(target_os = "macos") && !is_fs {
+                        78.0
+                    } else {
+                        10.0
+                    },
+                    right: 8.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                });
 
-            egui::TopBottomPanel::top("mirror_unified_topbar")
-                .exact_height(32.0)
-                .frame(
-                    egui::Frame::none()
-                        .fill(BG_MIRROR_CHROME)
-                        .inner_margin(egui::Margin {
-                            left: if cfg!(target_os = "macos") && !m.is_fullscreen {
-                                78.0
-                            } else {
-                                10.0
-                            },
-                            right: 8.0,
-                            top: 0.0,
-                            bottom: 0.0,
-                        }),
-                )
-                .show(ctx, |ui| {
+            let mut draw_topbar_body = |ui: &mut egui::Ui| {
                     if m.is_fullscreen {
                         ui.set_opacity(m.toolbar_alpha);
                     }
@@ -373,53 +371,60 @@ impl PixelMirrorApp {
                             let _ = lbl_resp;
 
                             if let Some(dh) = m.device_health {
-                                let health_str = if avail_left_w >= 235.0 && dh.wifi_rssi > -120 {
-                                    let chg = if dh.charging { "+" } else { "" };
-                                    Some(format!(
+                                let rem_for_pill =
+                                    (ui.available_width() - if haptic_active { 16.0 } else { 0.0 })
+                                        .max(0.0);
+                                let h_col = if dh.battery_pct <= 15 {
+                                    ACCENT_RED
+                                } else if dh.charging {
+                                    ACCENT_GREEN
+                                } else {
+                                    TEXT_SECONDARY
+                                };
+                                let chg = if dh.charging { "+" } else { "" };
+                                let mut candidates: Vec<String> = Vec::with_capacity(3);
+                                if dh.wifi_rssi > -120 {
+                                    candidates.push(format!(
                                         "{}%{chg} • {:.0}°C • {}dBm",
                                         dh.battery_pct,
                                         dh.temp_celsius(),
                                         dh.wifi_rssi
-                                    ))
-                                } else if avail_left_w >= 130.0 {
-                                    let chg = if dh.charging { "+" } else { "" };
-                                    Some(format!("{}%{chg} • {:.0}°C", dh.battery_pct, dh.temp_celsius()))
-                                } else if avail_left_w >= 105.0 {
-                                    Some(format!("{}%", dh.battery_pct))
-                                } else {
-                                    None
-                                };
-                                if let Some(h_txt) = health_str {
-                                    let h_col = if dh.battery_pct <= 15 {
-                                        ACCENT_RED
-                                    } else if dh.charging {
-                                        ACCENT_GREEN
-                                    } else {
-                                        TEXT_SECONDARY
-                                    };
+                                    ));
+                                }
+                                candidates.push(format!(
+                                    "{}%{chg} • {:.0}°C",
+                                    dh.battery_pct,
+                                    dh.temp_celsius()
+                                ));
+                                candidates.push(format!("{}%", dh.battery_pct));
+
+                                for cand in candidates {
                                     let galley = ui.painter().layout_no_wrap(
-                                        h_txt,
+                                        cand,
                                         font_semibold(10.0),
                                         h_col,
                                     );
                                     let pill_w = galley.size().x + 12.0;
-                                    let (pr, _) = ui.allocate_exact_size(
-                                        egui::vec2(pill_w, 16.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(
-                                        pr,
-                                        7.0,
-                                        egui::Color32::from_white_alpha(20),
-                                    );
-                                    ui.painter().galley(
-                                        egui::pos2(
-                                            pr.min.x + 6.0,
-                                            pr.center().y - galley.size().y * 0.5,
-                                        ),
-                                        galley,
-                                        h_col,
-                                    );
+                                    if pill_w <= rem_for_pill {
+                                        let (pr, _) = ui.allocate_exact_size(
+                                            egui::vec2(pill_w, 16.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            pr,
+                                            7.0,
+                                            egui::Color32::from_white_alpha(20),
+                                        );
+                                        ui.painter().galley(
+                                            egui::pos2(
+                                                pr.min.x + 6.0,
+                                                pr.center().y - galley.size().y * 0.5,
+                                            ),
+                                            galley,
+                                            h_col,
+                                        );
+                                        break;
+                                    }
                                 }
                             }
 
@@ -683,7 +688,26 @@ impl PixelMirrorApp {
                             }
                         },
                     );
-                });
+            };
+
+            if is_fs {
+                egui::Area::new(egui::Id::new("mirror_fullscreen_topbar"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(egui::pos2(0.0, 0.0))
+                    .show(ctx, |ui| {
+                        top_frame.show(ui, |ui| {
+                            let inner_w = (screen_w - 18.0).max(100.0);
+                            ui.set_min_size(egui::vec2(inner_w, 32.0));
+                            ui.set_max_size(egui::vec2(inner_w, 32.0));
+                            draw_topbar_body(ui);
+                        });
+                    });
+            } else {
+                egui::TopBottomPanel::top("mirror_unified_topbar")
+                    .exact_height(32.0)
+                    .frame(top_frame)
+                    .show(ctx, |ui| draw_topbar_body(ui));
+            }
         }
 
         // 2. Central Video Canvas Stage (`2px` bezel in windowed, `0` in fullscreen; 22px rounded video frame mask)
@@ -1235,6 +1259,7 @@ impl PixelMirrorApp {
                                 });
                             });
                         }
+                        if !over_overlay {
                         for ev in events {
                             match ev {
                                 egui::Event::Paste(text) if !watch_only && !m.gamepad.active && !text.is_empty() => {
@@ -1316,6 +1341,7 @@ impl PixelMirrorApp {
                                 _ => {}
                             }
                         }
+                        }
                     }
                 }
             });
@@ -1332,11 +1358,9 @@ impl PixelMirrorApp {
 
         if locked_now {
             egui::Area::new(egui::Id::new("mirror_unlock_pill"))
+                .constrain(true)
                 .order(egui::Order::Foreground)
-                .fixed_pos(egui::pos2(
-                    (avail_rect.center().x - 96.0).max(avail_rect.min.x + 8.0),
-                    avail_rect.min.y + 10.0,
-                ))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, avail_rect.min.y + 10.0))
                 .show(ctx, |ui| {
                     if icons::icon_text_button(
                         ui,
@@ -1450,7 +1474,12 @@ impl PixelMirrorApp {
                             );
                             ui.add_space(6.0);
 
-                            let canvas_h = (ov_h - 165.0).max(150.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("secure_ui_scroll")
+                                .auto_shrink([false, true])
+                                .max_height((ov_h - 90.0).max(150.0))
+                                .show(ui, |ui| {
+                            let canvas_h = (ov_h - 195.0).clamp(130.0, 360.0);
                             if let Some(snap) = m.secure_ui.clone() {
                                 let aspect = (snap.w.max(1) as f32) / (snap.h.max(1) as f32);
                                 let aw = ui.available_width().max(140.0);
@@ -1599,8 +1628,8 @@ impl PixelMirrorApp {
                             }
 
                             ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                                 if icons::icon_text_button(
                                     ui,
                                     Icon::Lock,
@@ -1636,12 +1665,13 @@ impl PixelMirrorApp {
                             });
 
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                                 let edit_resp = ui.add(
                                     egui::TextEdit::singleline(&mut m.secure_secret_draft)
                                         .password(true)
                                         .hint_text("PIN / Mật khẩu (ẩn cục bộ)...")
-                                        .desired_width((ui.available_width() - 216.0).clamp(96.0, 200.0)),
+                                        .desired_width((ui.available_width() - 184.0).clamp(96.0, 220.0)),
                                 );
                                 let enter_submit = edit_resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1684,6 +1714,7 @@ impl PixelMirrorApp {
                                     action_type_secret = Some(secret);
                                 }
                             });
+                                });
                         });
                 });
         }

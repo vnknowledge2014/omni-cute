@@ -321,6 +321,35 @@ pub fn icon_heading(
     });
 }
 
+pub fn icon_label_truncated(
+    ui: &mut Ui,
+    icon: Icon,
+    icon_color: Color32,
+    icon_size: f32,
+    text: &str,
+    text_color: Color32,
+    font_size: f32,
+) -> Response {
+    let mut lbl_resp_opt: Option<Response> = None;
+    let outer = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(icon_size), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            draw_icon(ui.painter(), rect, icon, icon_color);
+        }
+        let r = ui.add(
+            egui::Label::new(
+                egui::RichText::new(text)
+                    .font(fonts::font_semibold(font_size))
+                    .color(text_color),
+            )
+            .truncate(),
+        );
+        lbl_resp_opt = Some(r);
+    });
+    lbl_resp_opt.unwrap_or(outer.response).on_hover_text(text)
+}
+
 pub fn split_row(
     ui: &mut Ui,
     height: f32,
@@ -328,13 +357,41 @@ pub fn split_row(
     add_left: impl FnOnce(&mut Ui),
     add_right: impl FnOnce(&mut Ui),
 ) -> Rect {
-    let avail_w = ui.available_width().max(right_width + 32.0);
-    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, height), Sense::hover());
     let id = ui.next_auto_id();
+    split_row_with_id(ui, id, height, right_width, add_left, add_right)
+}
+
+pub fn split_row_id(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    height: f32,
+    right_width: f32,
+    add_left: impl FnOnce(&mut Ui),
+    add_right: impl FnOnce(&mut Ui),
+) -> Rect {
+    let id = ui.make_persistent_id(id_salt);
+    split_row_with_id(ui, id, height, right_width, add_left, add_right)
+}
+
+fn split_row_with_id(
+    ui: &mut Ui,
+    id: egui::Id,
+    height: f32,
+    right_width: f32,
+    add_left: impl FnOnce(&mut Ui),
+    add_right: impl FnOnce(&mut Ui),
+) -> Rect {
+    let avail_w = ui.available_width().max(1.0);
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, height), Sense::hover());
     let prev_w: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(right_width);
-    let eff_right_w = prev_w.min((avail_w - 40.0).max(24.0));
-    let gap = 8.0_f32;
-    let left_max_x = (row_rect.max.x - eff_right_w - gap).max(row_rect.min.x + 16.0);
+    let max_right = if avail_w > 64.0 {
+        avail_w - 40.0
+    } else {
+        avail_w * 0.55
+    };
+    let eff_right_w = prev_w.min(max_right).max(0.0);
+    let gap = if eff_right_w > 0.5 { 8.0_f32 } else { 0.0_f32 };
+    let left_max_x = (row_rect.max.x - eff_right_w - gap).max(row_rect.min.x + 8.0);
     let left_rect = Rect::from_min_max(row_rect.min, Pos2::new(left_max_x, row_rect.max.y));
     let right_rect = Rect::from_min_max(
         Pos2::new(row_rect.max.x - eff_right_w, row_rect.min.y),
@@ -356,9 +413,10 @@ pub fn split_row(
     );
     right_ui.set_clip_rect(row_rect.intersect(ui.clip_rect()));
     add_right(&mut right_ui);
-    let actual_w = right_ui.min_rect().width().ceil();
-    if actual_w > 1.0 && (actual_w - prev_w).abs() > 0.5 {
-        ui.ctx().data_mut(|d| d.insert_temp(id, actual_w));
+    let measured_w = right_ui.min_rect().width().ceil();
+    let next_w = if measured_w <= 1.0 { 0.0 } else { measured_w };
+    if (next_w - prev_w).abs() > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(id, next_w));
         ui.ctx().request_repaint();
     }
 
@@ -382,13 +440,17 @@ pub fn macos_text_button(
     primary: bool,
     min_width: f32,
 ) -> Response {
-    let txt_col = TEXT_PRIMARY;
+    let enabled = ui.is_enabled();
+    let txt_col = if enabled {
+        TEXT_PRIMARY
+    } else {
+        TEXT_TERTIARY
+    };
     let font_id = fonts::font_semibold(font_size);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, txt_col);
     let desired_w = (galley.size().x + 22.0).max(min_width);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(desired_w, height), Sense::click());
     if ui.is_rect_visible(rect) {
-        let enabled = ui.is_enabled();
         let (fill, stroke) = if primary {
             let base = if !enabled {
                 Color32::from_rgb(50, 82, 128)
@@ -423,14 +485,13 @@ pub fn macos_text_button(
                 Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
             );
         }
-        let text_col = if enabled { txt_col } else { TEXT_TERTIARY };
         ui.painter().galley(
             Pos2::new(
                 rect.center().x - galley.size().x * 0.5,
                 rect.center().y - galley.size().y * 0.5,
             ),
             galley,
-            text_col,
+            txt_col,
         );
     }
     resp
@@ -448,11 +509,16 @@ pub fn icon_text_button(
 ) -> Response {
     let enabled = ui.is_enabled();
     let default_text_color = if enabled { TEXT_PRIMARY } else { TEXT_TERTIARY };
+    let resolved_text_color = match text_color_override {
+        Some(c) if enabled => c,
+        Some(c) => c.linear_multiply(0.55),
+        None => default_text_color,
+    };
     let font_id = fonts::font_semibold(font_size);
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         font_id,
-        text_color_override.unwrap_or(default_text_color),
+        resolved_text_color,
     );
     let icon_sz = (font_size + 1.0).clamp(11.0, 17.0);
     let (desired_w, pad_x, gap) = if label.is_empty() {
@@ -611,15 +677,23 @@ pub fn ghost_icon_button(
 }
 
 pub fn macos_checkbox(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
+    let enabled = ui.is_enabled();
+    let txt_col = if enabled { TEXT_PRIMARY } else { TEXT_TERTIARY };
     let font_id = egui::FontId::proportional(12.0);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, TEXT_PRIMARY);
     let box_sz = 15.0_f32;
     let gap = 6.0_f32;
+    let max_text_w = (ui.max_rect().width() - box_sz - gap).clamp(60.0, 600.0);
+    let galley = ui
+        .painter()
+        .layout(label.to_string(), font_id, txt_col, max_text_w);
     let total_w = box_sz + gap + galley.size().x;
     let h = 20.0_f32.max(galley.size().y);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(total_w, h),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
     let mut changed = false;
-    if resp.clicked() {
+    if enabled && resp.clicked() {
         *value = !*value;
         changed = true;
     }
@@ -629,16 +703,24 @@ pub fn macos_checkbox(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
             Vec2::splat(box_sz),
         );
         if *value {
-            let fill = if resp.hovered() { ACCENT_BLUE_HOVER } else { ACCENT_BLUE };
+            let fill = if !enabled {
+                ACCENT_BLUE.linear_multiply(0.45)
+            } else if resp.hovered() {
+                ACCENT_BLUE_HOVER
+            } else {
+                ACCENT_BLUE
+            };
             ui.painter().rect_filled(box_rect, Rounding::same(4.0), fill);
             draw_icon(
                 ui.painter(),
                 box_rect.shrink(2.2),
                 Icon::Check,
-                Color32::WHITE,
+                if enabled { Color32::WHITE } else { TEXT_TERTIARY },
             );
         } else {
-            let fill = if resp.hovered() {
+            let fill = if !enabled {
+                Color32::from_rgb(32, 33, 36)
+            } else if resp.hovered() {
                 Color32::from_rgb(50, 52, 58)
             } else {
                 Color32::from_rgb(38, 39, 43)
@@ -647,7 +729,10 @@ pub fn macos_checkbox(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
                 box_rect,
                 Rounding::same(4.0),
                 fill,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 52)),
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if enabled { 52 } else { 24 }),
+                ),
             );
         }
         ui.painter().galley(
@@ -656,7 +741,7 @@ pub fn macos_checkbox(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
                 rect.center().y - galley.size().y * 0.5,
             ),
             galley,
-            TEXT_PRIMARY,
+            txt_col,
         );
     }
     changed
@@ -771,35 +856,47 @@ pub fn draw_segmented_bar<T: Copy + PartialEq>(
                         }
                         let txt_col = if active { Color32::WHITE } else { TEXT_PRIMARY };
                         let ico_col = if active { Color32::WHITE } else { TEXT_SECONDARY };
-                        let galley = ui.painter().layout_no_wrap(
+                        let inner_clip = rect.shrink2(Vec2::new(4.0, 0.0)).intersect(ui.clip_rect());
+                        let clipped_painter = ui.painter_at(inner_clip);
+                        let ico_sz = (font_size + 1.0).clamp(11.0, 14.0);
+                        let ico_gap = if opt_ico.is_some() { 5.0_f32 } else { 0.0_f32 };
+                        let reserved_ico = if opt_ico.is_some() { ico_sz + ico_gap } else { 0.0 };
+                        let max_lbl_w = (rect.width() - 8.0 - reserved_ico).max(16.0);
+                        let mut job = egui::text::LayoutJob::single_section(
                             lbl.to_string(),
-                            fonts::font_semibold(font_size),
-                            txt_col,
+                            egui::TextFormat {
+                                font_id: fonts::font_semibold(font_size),
+                                color: txt_col,
+                                ..Default::default()
+                            },
                         );
+                        job.wrap.max_width = max_lbl_w;
+                        job.wrap.max_rows = 1;
+                        job.wrap.break_anywhere = true;
+                        let galley = ui.painter().layout_job(job);
                         if let Some(ico) = opt_ico {
-                            let ico_sz = (font_size + 1.0).clamp(11.0, 14.0);
-                            let ico_gap = 5.0_f32;
-                            let total_w = ico_sz + ico_gap + galley.size().x;
+                            let total_w = (ico_sz + ico_gap + galley.size().x).min(rect.width() - 6.0);
                             let start_x = rect.center().x - total_w * 0.5;
                             let ico_rect = Rect::from_center_size(
                                 Pos2::new(start_x + ico_sz * 0.5, rect.center().y),
                                 Vec2::splat(ico_sz),
                             );
-                            draw_icon(ui.painter(), ico_rect, ico, ico_col);
-                            ui.painter().galley(
+                            draw_icon(&clipped_painter, ico_rect, ico, ico_col);
+                            clipped_painter.galley(
                                 Pos2::new(start_x + ico_sz + ico_gap, rect.center().y - galley.size().y * 0.5),
                                 galley,
                                 txt_col,
                             );
                         } else {
-                            ui.painter().galley(
+                            clipped_painter.galley(
                                 Pos2::new(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
                                 galley,
                                 txt_col,
                             );
                         }
                     }
-                    if resp.clicked() {
+                    let clicked = resp.on_hover_text(lbl).clicked();
+                    if clicked {
                         picked = Some(val);
                     }
                 }
@@ -1307,5 +1404,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn split_row_never_exceeds_available_width_and_resets_empty_right() {
+        let ctx = egui::Context::default();
+        crate::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(220.0, 120.0));
+        let mut show_right = true;
+        let mut row_rect = egui::Rect::NOTHING;
+        let mut right_btn_rect = egui::Rect::NOTHING;
+        let mut left_lbl_rect = egui::Rect::NOTHING;
+        let mut panel_right = 0.0_f32;
+
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        panel_right = ui.max_rect().right();
+                        split_row_id(
+                            ui,
+                            "test_narrow_row",
+                            24.0,
+                            72.0,
+                            |ui| {
+                                let r = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("Very Long Device Name That Must Truncate Cleanly")
+                                            .size(12.0),
+                                    )
+                                    .truncate(),
+                                );
+                                left_lbl_rect = r.rect;
+                            },
+                            |ui| {
+                                if show_right {
+                                    let b = macos_text_button(ui, "Action", 20.0, 11.0, false, 58.0);
+                                    right_btn_rect = b.rect;
+                                }
+                            },
+                        );
+                        row_rect = ui.min_rect();
+                    });
+                },
+            );
+        }
+        assert!(
+            right_btn_rect.right() <= panel_right + 1.0,
+            "right button overflowed narrow panel: right_btn={:?} vs panel_right={panel_right}",
+            right_btn_rect
+        );
+        assert!(
+            row_rect.width() <= 220.0,
+            "split_row expanded beyond screen width: {}",
+            row_rect.width()
+        );
+
+        // Now hide right side: cached right width must reset to 0.0 so left reclaims space
+        show_right = false;
+        let mut avail_w = 0.0_f32;
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        avail_w = ui.available_width();
+                        split_row_id(
+                            ui,
+                            "test_narrow_row",
+                            24.0,
+                            72.0,
+                            |ui| {
+                                let r = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 20.0),
+                                    egui::Sense::hover(),
+                                );
+                                left_lbl_rect = r.0;
+                            },
+                            |ui| {
+                                if show_right {
+                                    let b = macos_text_button(ui, "Action", 20.0, 11.0, false, 58.0);
+                                    right_btn_rect = b.rect;
+                                }
+                            },
+                        );
+                    });
+                },
+            );
+        }
+        assert!(
+            left_lbl_rect.width() >= avail_w - 4.0,
+            "expected empty right closure to reset cached width: left_w={} vs avail_w={avail_w}",
+            left_lbl_rect.width()
+        );
     }
 }

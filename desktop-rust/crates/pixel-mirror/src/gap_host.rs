@@ -8,11 +8,14 @@ mod imp {
         LlmHealthCheck, MockDeviceBridge, S1ProviderPreset, SecureUiTree, SharedDeviceBridge,
         canonical_s1_provider_id, test_s1_connection_blocking,
     };
-    use std::net::SocketAddr;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
     use std::path::PathBuf;
     use std::sync::{mpsc, Arc};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     pub struct AsyncPromptOutcome {
+        pub title: String,
         pub output: String,
         pub allowed: Option<bool>,
         pub error: Option<String>,
@@ -30,6 +33,18 @@ mod imp {
         pub last_prompt_output: String,
         pub last_prompt_allowed: Option<bool>,
         pub last_llm_health: Option<LlmHealthCheck>,
+        pub console_log: String,
+    }
+
+    fn hhmmss_utc() -> String {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() % 86_400)
+            .unwrap_or(0);
+        let h = secs / 3_600;
+        let m = (secs % 3_600) / 60;
+        let s = secs % 60;
+        format!("{h:02}:{m:02}:{s:02} UTC")
     }
 
     impl GapHost {
@@ -48,7 +63,28 @@ mod imp {
                 last_prompt_output: String::new(),
                 last_prompt_allowed: None,
                 last_llm_health: None,
+                console_log: String::new(),
             }
+        }
+
+        pub fn append_log(&mut self, title: &str, body: &str) {
+            let ts = hhmmss_utc();
+            let entry = format!("[{ts}] {title}\n{}\n\n", body.trim_end());
+            self.console_log.push_str(&entry);
+            const MAX_CONSOLE_BYTES: usize = 200_000;
+            if self.console_log.len() > MAX_CONSOLE_BYTES {
+                let mut drop_at = self.console_log.len() - MAX_CONSOLE_BYTES;
+                while drop_at < self.console_log.len() && !self.console_log.is_char_boundary(drop_at) {
+                    drop_at += 1;
+                }
+                self.console_log.drain(..drop_at);
+            }
+        }
+
+        pub fn clear_log(&mut self) {
+            self.console_log.clear();
+            self.last_prompt_output.clear();
+            self.last_error = None;
         }
 
         pub fn is_running(&self) -> bool {
@@ -79,18 +115,39 @@ mod imp {
             if !secrets.s1_api_key.trim().is_empty() {
                 // SAFETY: called on UI thread before background spawn reads OMNI_CUTE_S1_API_KEY.
                 std::env::set_var("OMNI_CUTE_S1_API_KEY", secrets.s1_api_key.trim());
+            } else {
+                std::env::remove_var("OMNI_CUTE_S1_API_KEY");
             }
             let cfg = build_config_from_prefs_with_secrets(prefs, secrets)?;
             match GapAgentRuntime::spawn(cfg, self.shared_bridge.clone()) {
                 Ok(rt) => {
                     let st = rt.status();
                     self.last_error = None;
+                    self.last_prompt_allowed = Some(true);
+                    let log_body = serde_json::to_string_pretty(&serde_json::json!({
+                        "running": st.running,
+                        "httpEndpoint": st.http_endpoint,
+                        "ipcEndpoint": st.ipc_endpoint,
+                        "lanPqcEndpoint": st.lan_pqc_endpoint,
+                        "safetyProfile": prefs.gap_safety_profile,
+                        "s1Router": st.router_id,
+                        "llmProvider": st.llm_provider,
+                        "llmEnabled": st.llm_enabled,
+                    }))
+                    .unwrap_or_else(|_| "started".to_string());
+                    self.append_log("GAP Sidecar Started", &log_body);
                     self.runtime = Some(Arc::new(rt));
                     Ok(st)
                 }
                 Err(e) => {
                     let msg = e.to_string();
                     self.last_error = Some(msg.clone());
+                    self.last_prompt_allowed = Some(false);
+                    let log_body = serde_json::to_string_pretty(&serde_json::json!({
+                        "error": msg
+                    }))
+                    .unwrap_or_else(|_| msg.clone());
+                    self.append_log("GAP Sidecar Start Failed", &log_body);
                     Err(msg)
                 }
             }
@@ -99,6 +156,7 @@ mod imp {
         pub fn stop(&mut self) {
             if let Some(rt) = self.runtime.take() {
                 rt.shutdown();
+                self.append_log("GAP Sidecar Stopped", "{\"status\":\"stopped\"}");
             }
         }
 
@@ -158,9 +216,10 @@ mod imp {
                 return;
             }
             let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
+                let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
                 self.last_prompt_allowed = Some(false);
-                self.last_error =
-                    Some("GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string());
+                self.last_error = Some(msg.clone());
+                self.append_log("POST /a2a skipped", &format!("{{\"error\":\"{msg}\"}}"));
                 return;
             };
             let prompt_owned = prompt.to_string();
@@ -173,44 +232,51 @@ mod imp {
                 .spawn(move || {
                     let outcome = match rt.send_prompt(&prompt_owned) {
                         Ok(res) => {
-                            let mode_tag = res
-                                .planner_mode
-                                .as_deref()
-                                .map(|m| match res.llm_model.as_deref() {
-                                    Some(mdl) if !mdl.is_empty() => format!(" ({m}: {mdl})"),
-                                    _ => format!(" ({m})"),
+                            let steps_json: Vec<serde_json::Value> = res
+                                .steps
+                                .iter()
+                                .map(|st| {
+                                    serde_json::json!({
+                                        "step": st.step_index + 1,
+                                        "action": st.action,
+                                        "target": st.target,
+                                        "status": if st.blocked { "BLOCKED" } else if st.ok { "OK" } else { "ERR" },
+                                        "auditHash": &st.audit_hash[..st.audit_hash.len().min(12)],
+                                    })
                                 })
-                                .unwrap_or_default();
-                            let mut out = format!("[{}]{} {}", res.state, mode_tag, res.summary);
-                            for st in &res.steps {
-                                out.push_str(&format!(
-                                    "\n  #{} {} ({}) -> {} [hash:{}]",
-                                    st.step_index + 1,
-                                    st.action,
-                                    st.target,
-                                    if st.blocked {
-                                        "BLOCKED"
-                                    } else if st.ok {
-                                        "OK"
-                                    } else {
-                                        "ERR"
-                                    },
-                                    &st.audit_hash[..st.audit_hash.len().min(12)]
-                                ));
-                            }
+                                .collect();
+                            let out = serde_json::to_string_pretty(&serde_json::json!({
+                                "state": format!("{}", res.state),
+                                "allowed": res.allowed,
+                                "plannerMode": res.planner_mode,
+                                "llmModel": res.llm_model,
+                                "summary": res.summary,
+                                "steps": steps_json,
+                            }))
+                            .unwrap_or_else(|_| format!("[{}] {}", res.state, res.summary));
                             AsyncPromptOutcome {
+                                title: format!("POST /a2a \"{}\" -> {}", prompt_owned, res.state),
                                 output: out,
                                 allowed: Some(res.allowed),
                                 error: None,
                                 health: None,
                             }
                         }
-                        Err(e) => AsyncPromptOutcome {
-                            output: e.to_string(),
-                            allowed: Some(false),
-                            error: Some(e.to_string()),
-                            health: None,
-                        },
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let out = serde_json::to_string_pretty(&serde_json::json!({
+                                "prompt": prompt_owned,
+                                "error": msg,
+                            }))
+                            .unwrap_or_else(|_| msg.clone());
+                            AsyncPromptOutcome {
+                                title: "POST /a2a failed".to_string(),
+                                output: out,
+                                allowed: Some(false),
+                                error: Some(msg),
+                                health: None,
+                            }
+                        }
                     };
                     let _ = tx.send(outcome);
                 })
@@ -222,10 +288,21 @@ mod imp {
                 return;
             }
             let Some(llm_cfg) = build_llm_config_from_prefs(prefs, secrets) else {
+                let msg = "Chọn LLM Provider khác Off trước khi Test LLM.".to_string();
                 self.last_prompt_allowed = Some(false);
-                self.last_error = Some("Chọn LLM Provider khác Off trước khi Test LLM.".to_string());
+                self.last_error = Some(msg.clone());
+                self.append_log("Test LLM skipped", &format!("{{\"error\":\"{msg}\"}}"));
                 return;
             };
+            self.append_log(
+                "Probing LLM Connection",
+                &serde_json::to_string(&serde_json::json!({
+                    "provider": prefs.gap_llm_provider,
+                    "model": prefs.gap_llm_model,
+                    "endpoint": prefs.gap_llm_endpoint,
+                }))
+                .unwrap_or_default(),
+            );
             let (tx, rx) = mpsc::sync_channel(1);
             self.async_rx = Some(rx);
             self.prompt_in_flight = true;
@@ -235,23 +312,39 @@ mod imp {
                 .spawn(move || {
                     let outcome = match LlmClient.test_connection_blocking(&llm_cfg) {
                         Ok(chk) => {
-                            let msg = format!(
+                            let msg = serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "provider": chk.provider,
+                                "model": chk.model,
+                                "latencyMs": chk.latency_ms,
+                                "replyPreview": chk.reply_preview,
+                            }))
+                            .unwrap_or_else(|_| format!(
                                 "[LLM OK] {} ({}) {}ms -> {}",
                                 chk.provider, chk.model, chk.latency_ms, chk.reply_preview
-                            );
+                            ));
                             AsyncPromptOutcome {
+                                title: format!("Test LLM OK ({}ms)", chk.latency_ms),
                                 output: msg,
                                 allowed: Some(true),
                                 error: None,
                                 health: Some(chk),
                             }
                         }
-                        Err(err) => AsyncPromptOutcome {
-                            output: err.clone(),
-                            allowed: Some(false),
-                            error: Some(err),
-                            health: None,
-                        },
+                        Err(err) => {
+                            let pretty = serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": false,
+                                "error": err,
+                            }))
+                            .unwrap_or_else(|_| err.clone());
+                            AsyncPromptOutcome {
+                                title: "Test LLM Failed".to_string(),
+                                output: pretty,
+                                allowed: Some(false),
+                                error: Some(err),
+                                health: None,
+                            }
+                        }
                     };
                     let _ = tx.send(outcome);
                 })
@@ -265,7 +358,18 @@ mod imp {
             if !secrets.s1_api_key.trim().is_empty() {
                 // SAFETY: set before spawning worker thread below.
                 std::env::set_var("OMNI_CUTE_S1_API_KEY", secrets.s1_api_key.trim());
+            } else {
+                std::env::remove_var("OMNI_CUTE_S1_API_KEY");
             }
+            self.append_log(
+                "Probing S1 Decision Model",
+                &serde_json::to_string(&serde_json::json!({
+                    "s1Provider": prefs.gap_s1_provider,
+                    "model": prefs.gap_s1_model,
+                    "endpoint": prefs.gap_s1_endpoint,
+                }))
+                .unwrap_or_default(),
+            );
             let router_cfg = build_router_config_from_prefs(prefs).unwrap_or_default();
             let (tx, rx) = mpsc::sync_channel(1);
             self.async_rx = Some(rx);
@@ -276,19 +380,194 @@ mod imp {
                 .spawn(move || {
                     let outcome = match test_s1_connection_blocking(&router_cfg) {
                         Ok(chk) => {
-                            let msg = format!(
+                            let msg = serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "provider": chk.provider,
+                                "model": chk.model,
+                                "latencyMs": chk.latency_ms,
+                                "message": chk.message,
+                            }))
+                            .unwrap_or_else(|_| format!(
                                 "[S1 OK] {} ({}) {}ms -> {}",
                                 chk.provider, chk.model, chk.latency_ms, chk.message
-                            );
+                            ));
                             AsyncPromptOutcome {
+                                title: format!("Test S1 OK ({}ms)", chk.latency_ms),
                                 output: msg,
                                 allowed: Some(true),
                                 error: None,
                                 health: None,
                             }
                         }
+                        Err(err) => {
+                            let pretty = serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": false,
+                                "error": err,
+                            }))
+                            .unwrap_or_else(|_| err.clone());
+                            AsyncPromptOutcome {
+                                title: "Test S1 Failed".to_string(),
+                                output: pretty,
+                                allowed: Some(false),
+                                error: Some(err),
+                                health: None,
+                            }
+                        }
+                    };
+                    let _ = tx.send(outcome);
+                })
+                .ok();
+        }
+
+        pub fn query_gql_devices_async(&mut self) {
+            self.query_graphql_async(
+                "POST /graphql devices",
+                "{ devices { serial name model ip port online batteryPct tempTenthsC freeRamMb codec fps } }",
+            );
+        }
+
+        pub fn query_gql_config_async(&mut self) {
+            self.query_graphql_async(
+                "POST /graphql agentConfig",
+                "{ agentConfig { safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled } }",
+            );
+        }
+
+        fn query_graphql_async(&mut self, title: &'static str, query: &'static str) {
+            if self.prompt_in_flight {
+                return;
+            }
+            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
+                let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
+                self.last_prompt_allowed = Some(false);
+                self.last_error = Some(msg.clone());
+                self.append_log(title, &format!("{{\"error\":\"{msg}\"}}"));
+                return;
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.async_rx = Some(rx);
+            self.prompt_in_flight = true;
+            self.last_error = None;
+            std::thread::Builder::new()
+                .name("gap-ui-gql".to_string())
+                .spawn(move || {
+                    let outcome = match rt.execute_graphql(query, serde_json::Value::Null) {
+                        Ok(resp) => {
+                            let ok = resp.errors.is_empty();
+                            let out = serde_json::to_string_pretty(&resp)
+                                .unwrap_or_else(|_| "ok".to_string());
+                            AsyncPromptOutcome {
+                                title: title.to_string(),
+                                output: out,
+                                allowed: Some(ok),
+                                error: if ok { None } else { Some("GraphQL returned errors".to_string()) },
+                                health: None,
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            AsyncPromptOutcome {
+                                title: format!("{title} error"),
+                                output: serde_json::to_string_pretty(&serde_json::json!({ "error": msg }))
+                                    .unwrap_or_else(|_| msg.clone()),
+                                allowed: Some(false),
+                                error: Some(msg),
+                                health: None,
+                            }
+                        }
+                    };
+                    let _ = tx.send(outcome);
+                })
+                .ok();
+        }
+
+        pub fn fetch_agent_card_async(&mut self, fallback_addr: &str) {
+            if self.prompt_in_flight {
+                return;
+            }
+            let hp = self
+                .runtime
+                .as_ref()
+                .and_then(|rt| rt.status().http_endpoint)
+                .map(|ep| {
+                    ep.trim_start_matches("http://")
+                        .trim_start_matches("https://")
+                        .split('/')
+                        .next()
+                        .unwrap_or("127.0.0.1:5577")
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let t = fallback_addr
+                        .trim()
+                        .trim_start_matches("http://")
+                        .trim_start_matches("https://")
+                        .split('/')
+                        .next()
+                        .unwrap_or("127.0.0.1:5577");
+                    if t.is_empty() {
+                        "127.0.0.1:5577".to_string()
+                    } else {
+                        t.to_string()
+                    }
+                });
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.async_rx = Some(rx);
+            self.prompt_in_flight = true;
+            self.last_error = None;
+            std::thread::Builder::new()
+                .name("gap-ui-agent-card".to_string())
+                .spawn(move || {
+                    let req = format!(
+                        "GET /.well-known/agent-card.json HTTP/1.1\r\nHost: {hp}\r\nAccept: application/json\r\na2a-version: 1.0\r\nConnection: close\r\n\r\n"
+                    );
+                    let res = (|| -> Result<String, String> {
+                        let addr: SocketAddr = hp
+                            .to_socket_addrs()
+                            .map_err(|e| format!("Invalid address `{hp}`: {e}"))?
+                            .next()
+                            .ok_or_else(|| format!("Cannot resolve `{hp}`"))?;
+                        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+                            .map_err(|e| format!("Cannot connect to {hp}: {e}"))?;
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        stream
+                            .write_all(req.as_bytes())
+                            .map_err(|e| format!("Write failed: {e}"))?;
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        while buf.len() < 262_144 {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => break,
+                                Err(e) => return Err(format!("Read failed: {e}")),
+                            }
+                        }
+                        let raw = String::from_utf8_lossy(&buf);
+                        let body = raw
+                            .split_once("\r\n\r\n")
+                            .map(|(_, b)| b.trim())
+                            .unwrap_or_else(|| raw.trim());
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+                            Ok(serde_json::to_string_pretty(&val).unwrap_or_else(|_| body.to_string()))
+                        } else {
+                            Ok(body.to_string())
+                        }
+                    })();
+                    let outcome = match res {
+                        Ok(body) => AsyncPromptOutcome {
+                            title: format!("GET /.well-known/agent-card.json ({hp})"),
+                            output: body,
+                            allowed: Some(true),
+                            error: None,
+                            health: None,
+                        },
                         Err(err) => AsyncPromptOutcome {
-                            output: err.clone(),
+                            title: "GET /.well-known/agent-card.json failed".to_string(),
+                            output: serde_json::to_string_pretty(&serde_json::json!({ "gateway": hp, "error": err }))
+                                .unwrap_or_else(|_| err.clone()),
                             allowed: Some(false),
                             error: Some(err),
                             health: None,
@@ -312,7 +591,8 @@ mod imp {
                     }
                     self.last_prompt_allowed = outcome.allowed;
                     if !outcome.output.is_empty() {
-                        self.last_prompt_output = outcome.output;
+                        self.last_prompt_output = outcome.output.clone();
+                        self.append_log(&outcome.title, &outcome.output);
                     }
                     self.last_error = outcome.error;
                     true
@@ -321,7 +601,9 @@ mod imp {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.prompt_in_flight = false;
                     self.async_rx = None;
-                    self.last_error = Some("Background AI worker exited unexpectedly".to_string());
+                    let msg = "Background AI worker exited unexpectedly".to_string();
+                    self.last_error = Some(msg.clone());
+                    self.append_log("Worker Error", &format!("{{\"error\":\"{msg}\"}}"));
                     true
                 }
             }
