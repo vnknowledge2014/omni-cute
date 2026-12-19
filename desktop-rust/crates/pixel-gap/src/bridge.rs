@@ -223,9 +223,64 @@ impl UiNodeInfo {
         .collect()
     }
 
+    /// Returns `true` when this node represents a password, OTP, PIN, or secure secret field (`CUA-005`).
+    #[must_use]
+    pub fn is_sensitive(&self) -> bool {
+        const SENSITIVE_MARKERS: &[&str] = &[
+            "password",
+            "passcode",
+            "pin",
+            "otp",
+            "cvv",
+            "secret",
+            "securetextfield",
+            "passwordbox",
+            "axsecuretextfield",
+        ];
+        [
+            self.kind.as_str(),
+            self.res_id.as_str(),
+            self.hint.as_str(),
+            self.desc.as_str(),
+        ]
+        .into_iter()
+        .any(|field| {
+            let lower = field.to_ascii_lowercase();
+            SENSITIVE_MARKERS.iter().any(|m| lower.contains(m))
+        })
+    }
+
+    /// Returns bounds normalized to `[x, y, w, h]` inside `[0..=1000]` (`CUA-007`, `CUA-013`).
+    #[must_use]
+    pub fn normalized_bounds(&self, viewport_w: i32, viewport_h: i32) -> [i32; 4] {
+        if viewport_w <= 0 || viewport_h <= 0 {
+            return [0, 0, 0, 0];
+        }
+        let norm = |val: i32, max: i32| -> i32 {
+            let clamped = i64::from(val).clamp(0, i64::from(max));
+            ((clamped * 1000) / i64::from(max)).clamp(0, 1000) as i32
+        };
+        let x1 = norm(self.bounds[0], viewport_w);
+        let y1 = norm(self.bounds[1], viewport_h);
+        let x2 = norm(self.bounds[2], viewport_w).max(x1);
+        let y2 = norm(self.bounds[3], viewport_h).max(y1);
+        [x1, y1, (x2 - x1).min(1000 - x1), (y2 - y1).min(1000 - y1)]
+    }
+
     /// Converts into a JSON object map matching the GAP-QL `UiNode` schema.
     #[must_use]
     pub fn to_graphql_map(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.to_graphql_map_with_viewport(1080, 1924, false)
+    }
+
+    /// Converts into a JSON object map including CUA `sensitive`, `masked`, and `normBounds` (`CUA-005`, `CUA-013`).
+    #[must_use]
+    pub fn to_graphql_map_with_viewport(
+        &self,
+        viewport_w: i32,
+        viewport_h: i32,
+        masked: bool,
+    ) -> serde_json::Map<String, serde_json::Value> {
         let mut map = serde_json::Map::new();
         map.insert("id".to_owned(), serde_json::json!(self.id));
         map.insert("kind".to_owned(), serde_json::json!(self.kind));
@@ -238,6 +293,12 @@ impl UiNodeInfo {
         map.insert("editable".to_owned(), serde_json::json!(self.editable));
         map.insert("checked".to_owned(), serde_json::json!(self.checked));
         map.insert("bounds".to_owned(), serde_json::json!(self.bounds));
+        map.insert("sensitive".to_owned(), serde_json::json!(self.is_sensitive()));
+        map.insert("masked".to_owned(), serde_json::json!(masked));
+        map.insert(
+            "normBounds".to_owned(),
+            serde_json::json!(self.normalized_bounds(viewport_w, viewport_h)),
+        );
         map
     }
 }
@@ -412,6 +473,53 @@ impl SecureUiTree {
         })
     }
 
+    /// Returns a copy with sensitive field values replaced by `"[REDACTED_SECURE_FIELD]"` (`CUA-005`).
+    #[must_use]
+    pub fn sanitized_for_cua(&self, mask_sensitive: bool) -> Self {
+        let mut copy = self.clone();
+        if mask_sensitive {
+            for node in &mut copy.nodes {
+                if node.is_sensitive() && !node.text.is_empty() {
+                    node.text = "[REDACTED_SECURE_FIELD]".to_owned();
+                }
+            }
+        }
+        copy
+    }
+
+    /// Derives deterministic Set-of-Mark overlays for interactive nodes sorted by `node_id` (`CUA-007`).
+    #[must_use]
+    pub fn derive_set_of_mark(&self) -> Vec<SetOfMarkEntry> {
+        let mut interactive: Vec<&UiNodeInfo> = self
+            .nodes
+            .iter()
+            .filter(|n| n.clickable || n.editable)
+            .collect();
+        interactive.sort_by_key(|n| n.id);
+        interactive
+            .into_iter()
+            .enumerate()
+            .map(|(idx, n)| SetOfMarkEntry {
+                mark_id: u32::try_from(idx + 1).unwrap_or(u32::MAX),
+                node_id: n.id,
+                kind: n
+                    .kind
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(n.kind.as_str())
+                    .to_owned(),
+                label: if !n.desc.trim().is_empty() {
+                    n.desc.trim().to_owned()
+                } else if !n.text.trim().is_empty() {
+                    n.text.trim().to_owned()
+                } else {
+                    n.hint.trim().to_owned()
+                },
+                norm_bounds: n.normalized_bounds(self.width, self.height),
+            })
+            .collect()
+    }
+
     /// Converts into a JSON object map matching the GAP-QL `ScreenTree` schema.
     #[must_use]
     pub fn to_graphql_map(&self) -> serde_json::Map<String, serde_json::Value> {
@@ -437,10 +545,152 @@ impl SecureUiTree {
         let nodes: Vec<serde_json::Value> = self
             .nodes
             .iter()
-            .map(|n| serde_json::Value::Object(n.to_graphql_map()))
+            .map(|n| {
+                let masked = n.text == "[REDACTED_SECURE_FIELD]";
+                serde_json::Value::Object(n.to_graphql_map_with_viewport(
+                    self.width,
+                    self.height,
+                    masked,
+                ))
+            })
             .collect();
         map.insert("nodes".to_owned(), serde_json::Value::Array(nodes));
         map
+    }
+}
+
+/// Deterministic Set-of-Mark overlay entry anchored to an interactive Android UI node (`CUA-007`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetOfMarkEntry {
+    pub mark_id: u32,
+    pub node_id: i32,
+    pub kind: String,
+    pub label: String,
+    pub norm_bounds: [i32; 4],
+}
+
+impl SetOfMarkEntry {
+    #[must_use]
+    pub fn to_graphql_map(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        m.insert("markId".to_owned(), serde_json::json!(i32::try_from(self.mark_id).unwrap_or(i32::MAX)));
+        m.insert("nodeId".to_owned(), serde_json::json!(self.node_id));
+        m.insert("kind".to_owned(), serde_json::json!(self.kind));
+        m.insert("label".to_owned(), serde_json::json!(self.label));
+        m.insert("normBounds".to_owned(), serde_json::json!(self.norm_bounds));
+        m
+    }
+}
+
+/// Compact incremental accessibility UI diff keyed by stable `node_id` (`CUA-013`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiTreeDiff {
+    pub device_id: String,
+    pub package_name: String,
+    pub base_seq: i64,
+    pub next_seq: i64,
+    pub width: i32,
+    pub height: i32,
+    pub added: Vec<UiNodeInfo>,
+    pub updated: Vec<UiNodeInfo>,
+    pub removed: Vec<i32>,
+}
+
+impl UiTreeDiff {
+    #[must_use]
+    pub fn to_graphql_map(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        m.insert("deviceId".to_owned(), serde_json::json!(self.device_id));
+        m.insert("packageName".to_owned(), serde_json::json!(self.package_name));
+        m.insert(
+            "baseSeq".to_owned(),
+            serde_json::json!(i32::try_from(self.base_seq.clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX)),
+        );
+        m.insert(
+            "nextSeq".to_owned(),
+            serde_json::json!(i32::try_from(self.next_seq.clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX)),
+        );
+        m.insert(
+            "added".to_owned(),
+            serde_json::Value::Array(
+                self.added
+                    .iter()
+                    .map(|n| {
+                        let masked = n.text == "[REDACTED_SECURE_FIELD]";
+                        serde_json::Value::Object(n.to_graphql_map_with_viewport(
+                            self.width,
+                            self.height,
+                            masked,
+                        ))
+                    })
+                    .collect(),
+            ),
+        );
+        m.insert(
+            "updated".to_owned(),
+            serde_json::Value::Array(
+                self.updated
+                    .iter()
+                    .map(|n| {
+                        let masked = n.text == "[REDACTED_SECURE_FIELD]";
+                        serde_json::Value::Object(n.to_graphql_map_with_viewport(
+                            self.width,
+                            self.height,
+                            masked,
+                        ))
+                    })
+                    .collect(),
+            ),
+        );
+        m.insert("removed".to_owned(), serde_json::json!(self.removed));
+        m
+    }
+}
+
+/// Computes an incremental diff between two sanitized [`SecureUiTree`] snapshots (`CUA-013`).
+#[must_use]
+pub fn compute_ui_tree_diff(prev: Option<&SecureUiTree>, next: &SecureUiTree) -> UiTreeDiff {
+    let Some(prev) = prev else {
+        return UiTreeDiff {
+            device_id: next.device_id.clone(),
+            package_name: next.package_name.clone(),
+            base_seq: 0,
+            next_seq: next.seq,
+            width: next.width,
+            height: next.height,
+            added: next.nodes.clone(),
+            updated: Vec::new(),
+            removed: Vec::new(),
+        };
+    };
+    let prev_map: BTreeMap<i32, &UiNodeInfo> = prev.nodes.iter().map(|n| (n.id, n)).collect();
+    let next_map: BTreeMap<i32, &UiNodeInfo> = next.nodes.iter().map(|n| (n.id, n)).collect();
+    let mut added = Vec::new();
+    let mut updated = Vec::new();
+    for (&id, &node) in &next_map {
+        match prev_map.get(&id) {
+            None => added.push(node.clone()),
+            Some(&old) if old != node => updated.push(node.clone()),
+            Some(_) => {}
+        }
+    }
+    let removed = prev_map
+        .keys()
+        .filter(|id| !next_map.contains_key(id))
+        .copied()
+        .collect();
+    UiTreeDiff {
+        device_id: next.device_id.clone(),
+        package_name: next.package_name.clone(),
+        base_seq: prev.seq,
+        next_seq: next.seq,
+        width: next.width,
+        height: next.height,
+        added,
+        updated,
+        removed,
     }
 }
 
@@ -555,10 +805,11 @@ pub struct ScreenshotData {
     pub bytes: Vec<u8>,
     pub base64: String,
     pub secure_screen: bool,
+    pub blake3_digest: String,
 }
 
 impl ScreenshotData {
-    /// Builds a [`ScreenshotData`] from raw image bytes and encodes base64 automatically.
+    /// Builds a [`ScreenshotData`] from raw image bytes, computes BLAKE3 digest, and encodes base64 automatically.
     #[must_use]
     pub fn from_bytes(
         device_id: impl Into<String>,
@@ -568,6 +819,7 @@ impl ScreenshotData {
         bytes: Vec<u8>,
         secure_screen: bool,
     ) -> Self {
+        let blake3_digest = blake3::hash(&bytes).to_hex().to_string();
         let base64 = encode_base64(&bytes);
         Self {
             device_id: device_id.into(),
@@ -577,12 +829,22 @@ impl ScreenshotData {
             bytes,
             base64,
             secure_screen,
+            blake3_digest,
         }
     }
 
     /// Converts into a JSON object map matching the GAP-QL `ScreenshotResult` schema.
     #[must_use]
     pub fn to_graphql_map(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.to_graphql_map_with_marks(&[])
+    }
+
+    /// Converts into a JSON object map including CUA BLAKE3 digest, `no-store`, and Set-of-Mark overlays (`CUA-007`, `CUA-014`).
+    #[must_use]
+    pub fn to_graphql_map_with_marks(
+        &self,
+        marks: &[SetOfMarkEntry],
+    ) -> serde_json::Map<String, serde_json::Value> {
         let mut map = serde_json::Map::new();
         map.insert("deviceId".to_owned(), serde_json::json!(self.device_id));
         map.insert("mimeType".to_owned(), serde_json::json!(self.mime_type));
@@ -596,6 +858,22 @@ impl ScreenshotData {
         map.insert(
             "secureScreen".to_owned(),
             serde_json::json!(self.secure_screen),
+        );
+        map.insert(
+            "blake3Digest".to_owned(),
+            serde_json::json!(self.blake3_digest),
+        );
+        map.insert("coordSpaceMax".to_owned(), serde_json::json!(1000));
+        map.insert("cacheable".to_owned(), serde_json::json!(false));
+        map.insert("cacheControl".to_owned(), serde_json::json!("no-store"));
+        map.insert(
+            "marks".to_owned(),
+            serde_json::Value::Array(
+                marks
+                    .iter()
+                    .map(|m| serde_json::Value::Object(m.to_graphql_map()))
+                    .collect(),
+            ),
         );
         map
     }
@@ -1723,5 +2001,86 @@ mod tests {
         assert_eq!(tree.best_tap_point_for_node(12), Some((1000, 1096)));
         assert_eq!(tree.best_tap_point_for_node(9), Some((545, 984)));
         assert_eq!(tree.best_tap_point_for_node(20), Some((300, 300)));
+    }
+
+    #[test]
+    fn cua_masking_diff_som_and_screenshot_metadata() {
+        let mut tree = SecureUiTree {
+            device_id: "pixel-demo-01".to_owned(),
+            package_name: "com.example.login".to_owned(),
+            title: "Login".to_owned(),
+            secure_screen: false,
+            keyguard_locked: false,
+            width: 1080,
+            height: 2000,
+            seq: 1,
+            nodes: vec![
+                UiNodeInfo {
+                    id: 1,
+                    kind: "android.widget.EditText".to_owned(),
+                    text: "SuperSecret!".to_owned(),
+                    hint: "Password".to_owned(),
+                    desc: String::new(),
+                    res_id: "com.example.login:id/password".to_owned(),
+                    focused: true,
+                    clickable: true,
+                    editable: true,
+                    checked: false,
+                    bounds: [108, 400, 972, 600],
+                },
+                UiNodeInfo {
+                    id: 2,
+                    kind: "android.widget.Button".to_owned(),
+                    text: "Sign In".to_owned(),
+                    hint: String::new(),
+                    desc: String::new(),
+                    res_id: String::new(),
+                    focused: false,
+                    clickable: true,
+                    editable: false,
+                    checked: false,
+                    bounds: [270, 800, 810, 900],
+                },
+            ],
+        };
+        assert!(tree.nodes[0].is_sensitive());
+        assert!(!tree.nodes[1].is_sensitive());
+        assert_eq!(tree.nodes[0].normalized_bounds(1080, 2000), [100, 200, 800, 100]);
+
+        let san = tree.sanitized_for_cua(true);
+        assert_eq!(san.nodes[0].text, "[REDACTED_SECURE_FIELD]");
+        let marks = san.derive_set_of_mark();
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0].mark_id, 1);
+        assert_eq!(marks[0].node_id, 1);
+        assert_eq!(marks[1].mark_id, 2);
+        assert_eq!(marks[1].node_id, 2);
+
+        let mut next = san.clone();
+        next.seq = 2;
+        next.nodes[1].text = "Continue".to_owned();
+        let diff = compute_ui_tree_diff(Some(&san), &next);
+        assert_eq!(diff.base_seq, 1);
+        assert_eq!(diff.next_seq, 2);
+        assert!(diff.added.is_empty());
+        assert_eq!(diff.updated.len(), 1);
+        assert_eq!(diff.updated[0].id, 2);
+        assert!(diff.removed.is_empty());
+
+        let shot = ScreenshotData::from_bytes(
+            "pixel-demo-01",
+            "image/png",
+            1080,
+            2000,
+            b"png-bytes".to_vec(),
+            false,
+        );
+        assert_eq!(shot.blake3_digest.len(), 64);
+        let map = shot.to_graphql_map_with_marks(&marks);
+        assert_eq!(map["cacheable"], serde_json::json!(false));
+        assert_eq!(map["cacheControl"], serde_json::json!("no-store"));
+        assert_eq!(map["coordSpaceMax"], serde_json::json!(1000));
+        assert_eq!(map["marks"].as_array().unwrap().len(), 2);
+        tree.nodes.clear();
     }
 }

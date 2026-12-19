@@ -3068,7 +3068,7 @@ fn render_gap_agent_modal(
                         ui,
                         Icon::Cpu,
                         ACCENT_GREEN,
-                        "GraphProtocol AI Agent (GAP v1.4.1)",
+                        "GraphProtocol AI Agent (GAP v1.5.0)",
                         close,
                     );
 
@@ -3778,6 +3778,185 @@ pub(crate) fn render_gap_agent_body(
                                     )
                                     .wrap(),
                                 );
+                            });
+
+                            // 3b. Computer Use (GAP v1.5.0 CUA: Browser AX/WebMCP • Desktop AX • KillSwitch • Doctor • Decide • Macro)
+                            gap_well_frame().show(ui, |ui| {
+                                ui.set_width(frame_inner_w);
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                let ks_triggered = status_snap
+                                    .as_ref()
+                                    .is_some_and(|s| s.kill_switch_triggered);
+                                let cua_used = status_snap.as_ref().map_or(0, |s| s.cua_actions_used);
+                                let cua_max = status_snap
+                                    .as_ref()
+                                    .map_or(v7_prefs.gap_cua_max_actions, |s| s.cua_max_actions);
+                                icons::split_row_id(
+                                    ui,
+                                    "gap_cua_hdr_row",
+                                    22.0,
+                                    138.0,
+                                    |ui| {
+                                        icons::icon_label_truncated(
+                                            ui,
+                                            Icon::Cpu,
+                                            ACCENT_BLUE,
+                                            13.0,
+                                            &format!(
+                                                "Computer Use v1.5 (AX/WebMCP • {cua_used}/{cua_max})"
+                                            ),
+                                            TEXT_PRIMARY,
+                                            11.0,
+                                        );
+                                    },
+                                    |ui| {
+                                        let ks_lbl = if ks_triggered {
+                                            "Mở lại"
+                                        } else {
+                                            "Dừng khẩn cấp"
+                                        };
+                                        let ks_fill = if ks_triggered {
+                                            ACCENT_GREEN
+                                        } else {
+                                            ACCENT_RED
+                                        };
+                                        if icons::icon_text_button(
+                                            ui,
+                                            Icon::Shield,
+                                            egui::Color32::WHITE,
+                                            ks_lbl,
+                                            20.0,
+                                            10.0,
+                                            Some(ks_fill),
+                                            Some(egui::Color32::WHITE),
+                                        )
+                                        .on_hover_text("CUA-010 KillSwitch: dừng tức thì / mở lại mọi thao tác tự động")
+                                        .clicked()
+                                        {
+                                            gap_host.toggle_kill_switch();
+                                        }
+                                    },
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
+                                    if icons::macos_checkbox(
+                                        ui,
+                                        &mut v7_prefs.gap_browser_cua_enabled,
+                                        "Browser CUA",
+                                    ) {
+                                        *v7_changed = true;
+                                    }
+                                    let cdp_w = (frame_inner_w - 190.0).clamp(86.0, 220.0);
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut v7_prefs.gap_browser_cdp_endpoint,
+                                            )
+                                            .hint_text("ws://127.0.0.1:9222/devtools/browser")
+                                            .desired_width(cdp_w),
+                                        )
+                                        .changed()
+                                    {
+                                        *v7_changed = true;
+                                    }
+                                    if icons::macos_checkbox(
+                                        ui,
+                                        &mut v7_prefs.gap_browser_webmcp_enabled,
+                                        "WebMCP",
+                                    ) {
+                                        *v7_changed = true;
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
+                                    if icons::macos_checkbox(
+                                        ui,
+                                        &mut v7_prefs.gap_computer_cua_enabled,
+                                        "Desktop CUA",
+                                    ) {
+                                        *v7_changed = true;
+                                    }
+                                    let app_w = (frame_inner_w - 260.0).clamp(70.0, 150.0);
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut v7_prefs.gap_computer_allowed_apps,
+                                            )
+                                            .hint_text("Notes")
+                                            .desired_width(app_w),
+                                        )
+                                        .changed()
+                                    {
+                                        *v7_changed = true;
+                                    }
+                                    if icons::macos_checkbox(
+                                        ui,
+                                        &mut v7_prefs.gap_cua_set_of_mark,
+                                        "Set-of-Mark",
+                                    ) {
+                                        *v7_changed = true;
+                                    }
+                                    if icons::macos_checkbox(
+                                        ui,
+                                        &mut v7_prefs.gap_cua_allow_screenshots,
+                                        "Ảnh CUA",
+                                    ) {
+                                        *v7_changed = true;
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
+                                    ui.add_enabled_ui(!busy, |ui| {
+                                        if icons::macos_text_button(
+                                            ui,
+                                            "Doctor (CUA)",
+                                            20.0,
+                                            10.0,
+                                            false,
+                                            0.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            gap_host.run_doctor_async();
+                                        }
+                                        if icons::macos_text_button(
+                                            ui,
+                                            "S1 Decide",
+                                            20.0,
+                                            10.0,
+                                            false,
+                                            0.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            gap_host.run_decide_async(prompt_draft);
+                                        }
+                                        if icons::macos_text_button(
+                                            ui,
+                                            "Compile Macro",
+                                            20.0,
+                                            10.0,
+                                            false,
+                                            0.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            gap_host.compile_macro_async();
+                                        }
+                                        if icons::macos_text_button(
+                                            ui,
+                                            "GQL Diff",
+                                            20.0,
+                                            10.0,
+                                            false,
+                                            0.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            gap_host.query_screen_tree_diff_async();
+                                        }
+                                    });
+                                });
                             });
 
                             // 4. Interactive Vi/En Prompt + Quick Chips Card

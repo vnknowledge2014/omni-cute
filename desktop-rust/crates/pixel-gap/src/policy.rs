@@ -599,6 +599,20 @@ impl SensitiveActionGuard {
         Ok(hash)
     }
 
+    /// Records an immutable BLAKE3 audit entry for control-plane events (`killSwitch`,
+    /// `resetKillSwitch`, `typeSecret` reference checks). Never pass secret values here.
+    pub fn record_control_audit(&self, action: &str, target: &str, reason: &str) -> String {
+        let profile = self.profile();
+        self.record(
+            profile,
+            action,
+            "control-plane",
+            target,
+            GuardDecision::Allow,
+            reason,
+        )
+    }
+
     /// Returns a point-in-time snapshot of all BLAKE3-chained audit entries.
     #[must_use]
     pub fn audit_log(&self) -> Vec<AuditRecord> {

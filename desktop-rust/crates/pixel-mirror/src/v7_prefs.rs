@@ -37,6 +37,16 @@ pub struct V7Prefs {
     pub gap_llm_endpoint: String,
     pub gap_llm_model: String,
     pub gap_llm_api_key_env: String,
+    pub gap_browser_cua_enabled: bool,
+    pub gap_browser_cdp_endpoint: String,
+    pub gap_browser_allowed_hosts: String,
+    pub gap_browser_webmcp_enabled: bool,
+    pub gap_computer_cua_enabled: bool,
+    pub gap_computer_isolation: String,
+    pub gap_computer_allowed_apps: String,
+    pub gap_cua_allow_screenshots: bool,
+    pub gap_cua_set_of_mark: bool,
+    pub gap_cua_max_actions: u32,
     pub tray_enabled: bool,
 }
 
@@ -70,6 +80,16 @@ impl Default for V7Prefs {
             gap_llm_endpoint: String::new(),
             gap_llm_model: String::new(),
             gap_llm_api_key_env: String::new(),
+            gap_browser_cua_enabled: false,
+            gap_browser_cdp_endpoint: "ws://127.0.0.1:9222/devtools/browser".to_string(),
+            gap_browser_allowed_hosts: String::new(),
+            gap_browser_webmcp_enabled: true,
+            gap_computer_cua_enabled: false,
+            gap_computer_isolation: "sandboxed".to_string(),
+            gap_computer_allowed_apps: "Notes".to_string(),
+            gap_cua_allow_screenshots: false,
+            gap_cua_set_of_mark: false,
+            gap_cua_max_actions: 100,
             tray_enabled: true,
         }
     }

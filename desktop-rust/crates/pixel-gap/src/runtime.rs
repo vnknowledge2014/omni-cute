@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
 use std::net::SocketAddr;
@@ -6,8 +7,12 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use gap_core::config::GapConfig;
+use gap_core::config::{DEFAULT_CUA_DENIED_APPS, GapConfig};
 use gap_core::context::{Budget, Principal, PrincipalKind, RequestContext, TraceCtx};
+use gap_core::decision::{
+    DecideBatchRequest, DecisionBatchView, DecisionCriterionInput, DecisionQuestionInput,
+    DecisionQuestionKind,
+};
 use gap_core::ids::TenantId;
 use gap_core::snapshot::TrustTier;
 use gap_core::traits::GraphqlResponse;
@@ -18,11 +23,16 @@ use gap_sec::authz::{DEFAULT_CEDAR_SCHEMA, PolicyStore};
 use gap_sec::crypto::{Ed25519SigningKey, blake3_hash, hex_encode};
 use gap_server::{EmbeddedGateway, EmbeddedGatewayBuilder, LanPqcServerMaterial, Uuid};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::a2a_agent::{A2aPromptResult, OmniCuteA2aAgent};
 use crate::bridge::SharedDeviceBridge;
 use crate::connector::{AgentConfigSnapshot, OmniCuteDeviceConnector};
+use crate::cua::{
+    CompiledAndroidMacro, CuaMacroStep, CuaSessionControl, DEFAULT_CUA_MAX_ACTIONS,
+    GAP_PROTOCOL_VERSION, GapBrowserCuaConfig, GapComputerCuaConfig, GapDoctorReport,
+    compile_android_macro, run_gap_doctor,
+};
 use crate::llm::{GapLlmConfig, LlmHealthCheck};
 use crate::policy::{AuditRecord, GapSafetyProfile, SensitiveActionGuard};
 use crate::s1_bridge::{
@@ -117,10 +127,22 @@ pub struct GapAgentConfig {
     pub api_key: Option<String>,
     /// Optional explicit TLS certificate/key material for `offline_lan`.
     pub lan_tls_material: Option<LanPqcServerMaterial>,
-    /// Optional GAP `v1.4.1` System-1 Decision Router v2 configuration (`[router]`).
+    /// Optional GAP `v1.5.0` System-1 Decision Router v2 configuration (`[router]`).
     pub router: Option<GapRouterConfig>,
     /// Optional System-2 LLM Planner configuration (LiteLLM, OpenRouter, 9Router, Anthropic, OpenAI, Ollama, Gemini).
     pub llm: Option<GapLlmConfig>,
+    /// Enables LMAX `[gateway.fast_path]` Cedar-isolated `OperationCache` (`true` default, `RUN-107`).
+    pub enable_fast_path: bool,
+    /// Enables LMAX `[exec.micro_batch]` read coalescing (`true` default, `RUN-105`).
+    pub enable_micro_batch: bool,
+    /// Enables `[gateway.response_cache]` (`false` default so live T1 Android queries are never stale; T2/CUA always excluded per `CUA-014`).
+    pub enable_response_cache: bool,
+    /// Bounded max mutating actions allowed per CUA session (`CUA-010`).
+    pub cua_max_actions: u32,
+    /// Optional embedded `gap-ngc-browser` branch configuration (`CUA-001`..`CUA-007`).
+    pub browser_cua: Option<GapBrowserCuaConfig>,
+    /// Optional embedded `gap-ngc-computer` branch configuration (`CUA-001`..`CUA-010`).
+    pub computer_cua: Option<GapComputerCuaConfig>,
 }
 
 impl fmt::Debug for GapAgentConfig {
@@ -138,6 +160,12 @@ impl fmt::Debug for GapAgentConfig {
             .field("has_lan_tls_material", &self.lan_tls_material.is_some())
             .field("router", &self.router)
             .field("llm", &self.llm)
+            .field("enable_fast_path", &self.enable_fast_path)
+            .field("enable_micro_batch", &self.enable_micro_batch)
+            .field("enable_response_cache", &self.enable_response_cache)
+            .field("cua_max_actions", &self.cua_max_actions)
+            .field("browser_cua", &self.browser_cua)
+            .field("computer_cua", &self.computer_cua)
             .finish()
     }
 }
@@ -157,6 +185,12 @@ impl Default for GapAgentConfig {
             lan_tls_material: None,
             router: None,
             llm: None,
+            enable_fast_path: true,
+            enable_micro_batch: true,
+            enable_response_cache: false,
+            cua_max_actions: DEFAULT_CUA_MAX_ACTIONS,
+            browser_cua: None,
+            computer_cua: None,
         }
     }
 }
@@ -165,6 +199,7 @@ impl Default for GapAgentConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GapAgentStatus {
+    pub gap_version: String,
     pub running: bool,
     pub safety_profile: GapSafetyProfile,
     pub http_endpoint: Option<String>,
@@ -181,19 +216,35 @@ pub struct GapAgentStatus {
     pub llm_model: String,
     pub llm_endpoint: String,
     pub llm_enabled: bool,
+    pub browser_cua_enabled: bool,
+    pub computer_cua_enabled: bool,
+    pub kill_switch_triggered: bool,
+    pub cua_actions_used: u32,
+    pub cua_max_actions: u32,
+    pub fast_path_enabled: bool,
+    pub micro_batch_enabled: bool,
+    pub response_cache_enabled: bool,
 }
 
 /// Isolated background Tokio runtime hosting an embedded GAP gateway for Omni-Cute.
 pub struct GapAgentRuntime {
     rt_handle: tokio::runtime::Handle,
     gateway: Arc<EmbeddedGateway>,
+    gap_cfg: Arc<GapConfig>,
     bridge: SharedDeviceBridge,
     guard: SensitiveActionGuard,
     policy_store: Arc<PolicyStore>,
     a2a_agent: OmniCuteA2aAgent,
+    cua_ctrl: CuaSessionControl,
+    macro_traces: Arc<Mutex<HashMap<String, Vec<CuaMacroStep>>>>,
     llm_config: Option<GapLlmConfig>,
     router_config: Option<GapRouterConfig>,
     config_snapshot: Arc<RwLock<AgentConfigSnapshot>>,
+    browser_cua_enabled: bool,
+    computer_cua_enabled: bool,
+    fast_path_enabled: bool,
+    micro_batch_enabled: bool,
+    response_cache_enabled: bool,
     warnings: Vec<String>,
     shutdown_tx: Mutex<Option<mpsc::Sender<()>>>,
     host_thread: Mutex<Option<JoinHandle<()>>>,
@@ -212,6 +263,7 @@ impl fmt::Debug for GapAgentRuntime {
 struct SpawnReady {
     rt_handle: tokio::runtime::Handle,
     gateway: Arc<EmbeddedGateway>,
+    gap_cfg: Arc<GapConfig>,
     warnings: Vec<String>,
 }
 
@@ -259,6 +311,15 @@ impl GapAgentRuntime {
             }
         }
 
+        let browser_cua_enabled = config.browser_cua.as_ref().is_some_and(|b| b.enabled);
+        let computer_cua_enabled = config.computer_cua.as_ref().is_some_and(|c| c.enabled);
+        let fast_path_enabled = config.enable_fast_path;
+        let micro_batch_enabled = config.enable_micro_batch;
+        let response_cache_enabled = config.enable_response_cache;
+        let cua_ctrl = CuaSessionControl::new(config.cua_max_actions);
+        let macro_traces: Arc<Mutex<HashMap<String, Vec<CuaMacroStep>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
         let llm_enabled = config.llm.as_ref().is_some_and(GapLlmConfig::is_enabled);
         let init_s1_provider = orig_router
             .as_ref()
@@ -266,6 +327,7 @@ impl GapAgentRuntime {
             .filter(|s| s != "disabled")
             .unwrap_or_else(|| "disabled".to_owned());
         let init_snapshot = AgentConfigSnapshot {
+            gap_version: GAP_PROTOCOL_VERSION.to_owned(),
             s1_provider: init_s1_provider.clone(),
             s1_router_id: "baseline".to_owned(),
             using_s1: false,
@@ -297,19 +359,31 @@ impl GapAgentRuntime {
                 String::new()
             },
             llm_enabled,
+            browser_cua_enabled,
+            computer_cua_enabled,
+            fast_path_enabled,
+            micro_batch_enabled,
+            response_cache_enabled,
         };
         let config_snapshot = Arc::new(RwLock::new(init_snapshot));
 
-        let connector = OmniCuteDeviceConnector::with_config_snapshot(
+        let connector = OmniCuteDeviceConnector::with_cua_runtime(
             bridge.clone(),
             guard.clone(),
             Arc::clone(&config_snapshot),
+            cua_ctrl.clone(),
+            Arc::clone(&macro_traces),
         );
-        let a2a_agent = OmniCuteA2aAgent::with_brains(
+        let a2a_agent = OmniCuteA2aAgent::with_cua_runtime(
             bridge.clone(),
             guard.clone(),
             config.llm.clone(),
             init_s1_provider.as_str(),
+            cua_ctrl.clone(),
+            Arc::clone(&macro_traces),
+            fast_path_enabled,
+            micro_batch_enabled,
+            response_cache_enabled,
         )
         .with_router_config(orig_router.clone());
         // Pre-validate base config cleanly before spawning background runtime thread.
@@ -349,7 +423,7 @@ impl GapAgentRuntime {
                 };
                 let rt_handle = rt.handle().clone();
 
-                let boot_res: Result<(Arc<EmbeddedGateway>, Option<OllamaS1Bridge>, Vec<String>), RuntimeError> = rt
+                let boot_res: Result<(Arc<EmbeddedGateway>, Arc<GapConfig>, Option<OllamaS1Bridge>, Vec<String>), RuntimeError> = rt
                     .block_on(async move {
                         let mut ollama_bridge: Option<OllamaS1Bridge> = None;
                         let mut router_override: Option<GapRouterConfig> = None;
@@ -396,6 +470,7 @@ impl GapAgentRuntime {
                             &state_dir_clone,
                             router_override.as_ref(),
                         )?;
+                        let gap_cfg_arc = Arc::new(gap_cfg.clone());
 
                         let gw = EmbeddedGatewayBuilder::from_config(gap_cfg)
                             .with_base_dir(&state_dir_clone)
@@ -408,9 +483,11 @@ impl GapAgentRuntime {
                             .build()
                             .await
                             .map_err(|e| RuntimeError::Gateway(e.to_string()))?;
+                        let gw_arc = Arc::new(gw);
+                        a2a_clone.attach_runtime_handles(Arc::clone(&gw_arc), Arc::clone(&gap_cfg_arc));
 
                         {
-                            let discovery = &gw.assembled().discovery;
+                            let discovery = &gw_arc.assembled().discovery;
                             let live_rid = if let Some(ref r) = orig_router_clone {
                                 let canon = canonical_s1_provider_id(&r.provider);
                                 if (canon == "ollama_local" || canon == "ollama_cloud")
@@ -438,7 +515,7 @@ impl GapAgentRuntime {
                             s.using_s1 = discovery.using_s1;
                         }
 
-                        let warnings: Vec<String> = gw
+                        let warnings: Vec<String> = gw_arc
                             .warnings()
                             .iter()
                             .map(|w| format!("[{}] {}: {}", w.branch_id, w.code, w.message))
@@ -449,7 +526,7 @@ impl GapAgentRuntime {
                                 Some(m) => m,
                                 None => generate_dev_lan_tls_material(&cfg_clone.node_id)?,
                             };
-                            gw.transport_controller().set_lan_tls_material(mat);
+                            gw_arc.transport_controller().set_lan_tls_material(mat);
                         }
 
                         let mut modes = TransportModesConfig {
@@ -486,20 +563,21 @@ impl GapAgentRuntime {
                             };
                         }
 
-                        gw.set_transport_modes(modes)
+                        gw_arc.set_transport_modes(modes)
                             .await
                             .map_err(|e| RuntimeError::Transport(e.to_string()))?;
 
-                        Ok((Arc::new(gw), ollama_bridge, warnings))
+                        Ok((gw_arc, gap_cfg_arc, ollama_bridge, warnings))
                     });
 
                 match boot_res {
-                    Ok((gateway, ollama_bridge, warnings)) => {
+                    Ok((gateway, gap_cfg, ollama_bridge, warnings)) => {
                         let gw_for_shutdown = Arc::clone(&gateway);
                         if ready_tx
                             .send(Ok(SpawnReady {
                                 rt_handle,
                                 gateway,
+                                gap_cfg,
                                 warnings,
                             }))
                             .is_err()
@@ -548,13 +626,21 @@ impl GapAgentRuntime {
         Ok(Self {
             rt_handle: ready.rt_handle,
             gateway: ready.gateway,
+            gap_cfg: ready.gap_cfg,
             bridge,
             guard,
             policy_store,
             a2a_agent,
+            cua_ctrl,
+            macro_traces,
             llm_config: config.llm,
             router_config: orig_router,
             config_snapshot: snap_for_self,
+            browser_cua_enabled,
+            computer_cua_enabled,
+            fast_path_enabled,
+            micro_batch_enabled,
+            response_cache_enabled,
             warnings: ready.warnings,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             host_thread: Mutex::new(Some(host_thread)),
@@ -583,6 +669,7 @@ impl GapAgentRuntime {
         };
         let llm_enabled = self.llm_config.as_ref().is_some_and(GapLlmConfig::is_enabled);
         GapAgentStatus {
+            gap_version: GAP_PROTOCOL_VERSION.to_owned(),
             running,
             safety_profile: self.guard.profile(),
             http_endpoint: t_status.http_server.bound_endpoint,
@@ -620,6 +707,14 @@ impl GapAgentRuntime {
                 String::new()
             },
             llm_enabled,
+            browser_cua_enabled: self.browser_cua_enabled,
+            computer_cua_enabled: self.computer_cua_enabled,
+            kill_switch_triggered: self.cua_ctrl.is_triggered(),
+            cua_actions_used: self.cua_ctrl.actions_used(),
+            cua_max_actions: self.cua_ctrl.max_actions(),
+            fast_path_enabled: self.fast_path_enabled,
+            micro_batch_enabled: self.micro_batch_enabled,
+            response_cache_enabled: self.response_cache_enabled,
         }
     }
 
@@ -651,6 +746,122 @@ impl GapAgentRuntime {
     #[must_use]
     pub const fn policy_store(&self) -> &Arc<PolicyStore> {
         &self.policy_store
+    }
+
+    /// Borrows the shared CUA v1.5.0 [`CuaSessionControl`] (`KillSwitch` + action budget).
+    #[must_use]
+    pub const fn cua_control(&self) -> &CuaSessionControl {
+        &self.cua_ctrl
+    }
+
+    /// Triggers the cooperative CUA KillSwitch and appends a BLAKE3 audit entry (`CUA-010`).
+    pub fn trigger_kill_switch(&self, reason: &str) -> String {
+        self.cua_ctrl.trigger(reason);
+        self.guard.record_control_audit("killSwitch", "cua", reason)
+    }
+
+    /// Resets the cooperative CUA KillSwitch and action counter, appending a BLAKE3 audit entry.
+    pub fn reset_kill_switch(&self) -> String {
+        self.cua_ctrl.reset();
+        self.guard
+            .record_control_audit("resetKillSwitch", "cua", "operator reset kill switch")
+    }
+
+    /// Evaluates a bounded non-generative System-1 decision batch via `EmbeddedGateway::decide` (`GQL-025`).
+    pub fn decide(
+        &self,
+        prompt: &str,
+        options: Vec<String>,
+    ) -> Result<DecisionBatchView, RuntimeError> {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeError::Stopped(
+                "cannot run decide after shutdown".to_owned(),
+            ));
+        }
+        let q = if options.len() >= 2 {
+            DecisionQuestionInput {
+                key: "decision".to_owned(),
+                kind: DecisionQuestionKind::Choice,
+                instructions: prompt.trim().to_owned(),
+                criteria: options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, opt)| DecisionCriterionInput {
+                        key: format!("opt_{i}"),
+                        description: opt.clone(),
+                    })
+                    .collect(),
+            }
+        } else {
+            DecisionQuestionInput {
+                key: "decision".to_owned(),
+                kind: DecisionQuestionKind::Noul,
+                instructions: prompt.trim().to_owned(),
+                criteria: vec![
+                    DecisionCriterionInput {
+                        key: "true".to_owned(),
+                        description: "Yes / matches condition".to_owned(),
+                    },
+                    DecisionCriterionInput {
+                        key: "false".to_owned(),
+                        description: "No / does not match condition".to_owned(),
+                    },
+                ],
+            }
+        };
+        let req = DecideBatchRequest {
+            state_jcs: serde_json::to_string(&json!({ "prompt": prompt.trim() }))
+                .unwrap_or_else(|_| "{}".to_owned()),
+            questions: vec![q],
+        };
+        let gw = Arc::clone(&self.gateway);
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.rt_handle.spawn(async move {
+            let ctx = build_in_process_context(&gw);
+            let res = gw.decide(&ctx, req).await;
+            let _ = tx.send(res);
+        });
+        match rx.recv() {
+            Ok(Ok(view)) => Ok(view),
+            Ok(Err(e)) => Err(RuntimeError::Execution(e.to_string())),
+            Err(_) => Err(RuntimeError::Execution(
+                "background runtime dropped decide response".to_owned(),
+            )),
+        }
+    }
+
+    /// Runs GAP `v1.5.0` doctor diagnostics across CUA branches, LMAX engine, S1 router, KillSwitch, and BLAKE3 audit (`CUA-016`).
+    #[must_use]
+    pub fn doctor_report(&self) -> GapDoctorReport {
+        let audit_ok = self.guard.verify_chain().is_ok();
+        let audit_entries = self.guard.audit_log().len();
+        let st = self.status();
+        run_gap_doctor(
+            &self.gap_cfg,
+            &self.cua_ctrl,
+            audit_ok,
+            audit_entries,
+            &st.router_id,
+            st.using_s1,
+            self.fast_path_enabled,
+            self.micro_batch_enabled,
+            self.response_cache_enabled,
+        )
+    }
+
+    /// Compiles recorded non-secret mutations for `device_id` into a deterministic BLAKE3 macro (`CUA-012`).
+    pub fn compile_macro(
+        &self,
+        device_id: &str,
+        name: &str,
+    ) -> Result<CompiledAndroidMacro, RuntimeError> {
+        let trace = self
+            .macro_traces
+            .lock()
+            .ok()
+            .and_then(|s| s.get(device_id).cloned())
+            .unwrap_or_default();
+        compile_android_macro(device_id, name, &trace).map_err(RuntimeError::Config)
     }
 
     /// Atomically updates [`GapSafetyProfile`] for both [`SensitiveActionGuard`] and Cedar [`PolicyStore`].
@@ -961,12 +1172,145 @@ shutdown_grace_ms = 2000
 [limits]
 request_deadline_ms = 120000
 
+[gateway.fast_path]
+operation_cache_enabled = {}
+operation_cache_max_entries = 4096
+pre_parse_response_cache = true
+
+[gateway.response_cache]
+enabled = {}
+max_entries = 2048
+ttl_secs = 15
+max_entry_bytes = 262144
+
+[exec.micro_batch]
+enabled = {}
+window_us = 150
+max_batch = 32
+ring_capacity = 512
+
 [federation]
 node_id = "{escaped_node}"
 max_hops = 4
 "#,
-        config.http_addr
+        config.http_addr,
+        config.enable_fast_path,
+        config.enable_response_cache,
+        config.enable_micro_batch
     );
+
+    if let Some(ref browser) = config.browser_cua
+        && browser.enabled
+    {
+        let hosts = browser
+            .allowed_hosts
+            .iter()
+            .map(|h| h.trim())
+            .filter(|h| !h.is_empty())
+            .map(|h| format!("\"{}\"", toml_escape(h)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        toml.push_str(&format!(
+            r#"
+[[branches]]
+id = "browser"
+protocol = "browser"
+[branches.browser]
+cdp_endpoint = "{}"
+allowed_hosts = [{hosts}]
+webmcp_enabled = {}
+allow_screenshots = {}
+max_screenshot_bytes = {}
+max_actions_per_session = {}
+allow_set_of_mark = {}
+require_approval_for_destructive = {}
+mask_sensitive_fields = {}
+session_timeout_ms = {}
+"#,
+            toml_escape(browser.cdp_endpoint.trim()),
+            browser.webmcp_enabled,
+            browser.allow_screenshots,
+            browser.max_screenshot_bytes,
+            browser.max_actions_per_session,
+            browser.allow_set_of_mark,
+            browser.require_approval_for_destructive,
+            browser.mask_sensitive_fields,
+            browser.session_timeout_ms,
+        ));
+    }
+
+    if let Some(ref computer) = config.computer_cua
+        && computer.enabled
+    {
+        let apps = computer
+            .allowed_apps
+            .iter()
+            .map(|a| a.trim())
+            .filter(|a| !a.is_empty())
+            .map(|a| format!("\"{}\"", toml_escape(a)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let iso = match computer.isolation.trim().to_ascii_lowercase().as_str() {
+            "local_desktop" | "local-desktop" | "localdesktop" => "local_desktop",
+            _ => "sandboxed",
+        };
+        let drv = match computer.driver.trim().to_ascii_lowercase().as_str() {
+            "mac_os_ax" | "macos_ax" | "macos-ax" => "mac_os_ax",
+            "linux_at_spi" | "linux-at-spi" => "linux_at_spi",
+            "windows_uia" | "windows-uia" => "windows_uia",
+            _ => "sandboxed",
+        };
+        toml.push_str(&format!(
+            r#"
+[[branches]]
+id = "computer"
+protocol = "computer"
+[branches.computer]
+isolation = "{iso}"
+driver = "{drv}"
+allow_local_desktop = {}
+allowed_apps = [{apps}]
+allow_screenshots = {}
+max_screenshot_bytes = {}
+max_actions_per_session = {}
+allow_set_of_mark = {}
+require_approval_for_destructive = {}
+mask_sensitive_fields = {}
+session_timeout_ms = {}
+"#,
+            computer.allow_local_desktop,
+            computer.allow_screenshots,
+            computer.max_screenshot_bytes,
+            computer.max_actions_per_session,
+            computer.allow_set_of_mark,
+            computer.require_approval_for_destructive,
+            computer.mask_sensitive_fields,
+            computer.session_timeout_ms,
+        ));
+        if let Some(ref ep) = computer.sandbox_endpoint
+            && !ep.trim().is_empty()
+        {
+            toml.push_str(&format!("sandbox_endpoint = \"{}\"\n", toml_escape(ep.trim())));
+        }
+        if !computer.denied_apps.is_empty() {
+            let mut merged: BTreeSet<String> = DEFAULT_CUA_DENIED_APPS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            for d in &computer.denied_apps {
+                let t = d.trim();
+                if !t.is_empty() {
+                    merged.insert(t.to_owned());
+                }
+            }
+            let denied_list = merged
+                .iter()
+                .map(|d| format!("\"{}\"", toml_escape(d)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            toml.push_str(&format!("denied_apps = [{denied_list}]\n"));
+        }
+    }
 
     if let Some(ref raw_key) = config.api_key {
         let key_hash = hex_encode(&blake3_hash(raw_key.as_bytes()));
@@ -1240,5 +1584,72 @@ mod tests {
         .expect("build_gap_config should accept 120s request_deadline_ms");
         cfg.validate().expect("GapConfig should validate");
         assert_eq!(cfg.limits.request_deadline_ms, 120_000);
+        assert!(cfg.gateway.fast_path.operation_cache_enabled);
+        assert!(cfg.exec.micro_batch.enabled);
+        assert!(!cfg.gateway.response_cache.enabled);
+    }
+
+    #[test]
+    fn gap_v150_browser_and_computer_cua_validation() {
+        let dir = std::path::Path::new("/tmp/pixel-gap-cua-check");
+
+        // Valid browser + computer branches default to TrustTier::T2.
+        let ok_cfg = GapAgentConfig {
+            browser_cua: Some(GapBrowserCuaConfig {
+                enabled: true,
+                cdp_endpoint: "ws://127.0.0.1:9222/devtools/browser".to_owned(),
+                allowed_hosts: vec!["example.com".to_owned()],
+                ..GapBrowserCuaConfig::default()
+            }),
+            computer_cua: Some(GapComputerCuaConfig {
+                enabled: true,
+                allowed_apps: vec!["Notes".to_owned()],
+                ..GapComputerCuaConfig::default()
+            }),
+            ..GapAgentConfig::default()
+        };
+        let built = build_gap_config(&ok_cfg, dir).expect("valid CUA v1.5.0 config");
+        assert_eq!(built.branches.len(), 2);
+        assert_eq!(built.branches[0].trust_tier(), TrustTier::T2);
+        assert_eq!(built.branches[1].trust_tier(), TrustTier::T2);
+
+        // Forbidden browser URL scheme must fail validation (CUA-003).
+        for bad_url in ["file:///etc/passwd", "javascript:alert(1)"] {
+            let bad_browser = GapAgentConfig {
+                browser_cua: Some(GapBrowserCuaConfig {
+                    enabled: true,
+                    cdp_endpoint: bad_url.to_owned(),
+                    ..GapBrowserCuaConfig::default()
+                }),
+                ..GapAgentConfig::default()
+            };
+            assert!(build_gap_config(&bad_browser, dir).is_err(), "expected {bad_url} rejected");
+        }
+
+        // Denied secret managers / shells in allowed_apps must fail validation (CUA-008).
+        for bad_app in ["1Password", "bash", "Terminal"] {
+            let bad_comp = GapAgentConfig {
+                computer_cua: Some(GapComputerCuaConfig {
+                    enabled: true,
+                    allowed_apps: vec![bad_app.to_owned()],
+                    ..GapComputerCuaConfig::default()
+                }),
+                ..GapAgentConfig::default()
+            };
+            assert!(build_gap_config(&bad_comp, dir).is_err(), "expected {bad_app} rejected");
+        }
+
+        // local_desktop without allow_local_desktop must fail validation (CUA-008).
+        let bad_local = GapAgentConfig {
+            computer_cua: Some(GapComputerCuaConfig {
+                enabled: true,
+                isolation: "local_desktop".to_owned(),
+                allow_local_desktop: false,
+                allowed_apps: vec!["Notes".to_owned()],
+                ..GapComputerCuaConfig::default()
+            }),
+            ..GapAgentConfig::default()
+        };
+        assert!(build_gap_config(&bad_local, dir).is_err());
     }
 }

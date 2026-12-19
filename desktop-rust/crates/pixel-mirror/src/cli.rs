@@ -74,10 +74,10 @@ pub fn try_run_cli(args: &[String]) -> Option<i32> {
 
 fn print_help() {
     println!(
-        "Omni-Cute v7.0 (pixel-mirror v0.4.0 • Zero-Copy Metal/HEVC/AV1 + RS-FEC + GraphProtocol GAP v1.4.1 + Tray)\n\
+        "Omni-Cute v7.0 (pixel-mirror v0.4.0 • Zero-Copy Metal/HEVC/AV1 + RS-FEC + GraphProtocol GAP v1.5.0 + Tray)\n\
          Usage:\n\
          \tpixel-mirror                             Launch GUI dashboard & mirror (wgpu)\n\
-         \tpixel-mirror --check                     Verify decoder, RS-FEC, Zero-Copy Metal, Tray, Gamepad, GAP v1.4.1 & continuity\n\
+         \tpixel-mirror --check                     Verify decoder, RS-FEC, Zero-Copy Metal, Tray, Gamepad, GAP v1.5.0 & continuity\n\
          \tpixel-mirror gpu-info                    List onboard iGPU, discrete dGPU & video decoder\n\
          \tpixel-mirror scan                        Scan USB ADB + LAN :5555 + mDNS for Android devices\n\
          \tpixel-mirror ls <ip[:port]> [dir]        List files over ADB sync LIST\n\
@@ -88,7 +88,7 @@ fn print_help() {
          \tpixel-mirror drop <peer-ip[:port]> <file> Send file via Continuity (OmniDrop)\n\
          \tpixel-mirror clip <peer-ip[:port]> <text> Send clipboard via Continuity\n\
          \tpixel-mirror relay <serve|list> [opts]   Run or inspect ORLY v2 Outbound Reverse Relay server\n\
-         \tpixel-mirror agent <serve|prompt|status|test-llm|test-s1|audit|help> [opts] Drive GraphProtocol GAP v1.4.1 AI Agent\n\
+         \tpixel-mirror agent <serve|prompt|status|doctor|decide|kill|test-llm|test-s1|audit|help> [opts] Drive GraphProtocol GAP v1.5.0 AI Agent\n\
          \tpixel-mirror live-probe <ip[:port]|--usb [serial]> [--gpu auto|discrete|integrated|cpu] [--audio-mode 0|1|2]"
     );
 }
@@ -1619,8 +1619,9 @@ fn cmd_agent(args: &[String]) -> i32 {
     #[cfg(feature = "gap-agent")]
     {
         use pixel_gap::{
-            GapAgentConfig, GapAgentRuntime, GapLlmConfig, GapRouterConfig, GapSafetyProfile,
-            LiveAdbDeviceBridge, SharedDeviceBridge,
+            GapAgentConfig, GapAgentRuntime, GapBrowserCuaConfig, GapComputerCuaConfig,
+            GapLlmConfig, GapRouterConfig, GapSafetyProfile, LiveAdbDeviceBridge,
+            SharedDeviceBridge,
         };
         use std::io::{Read, Write};
         use std::net::{SocketAddr, TcpStream};
@@ -1641,6 +1642,16 @@ fn cmd_agent(args: &[String]) -> i32 {
         let mut llm_endpoint = prefs.gap_llm_endpoint.clone();
         let mut llm_model = prefs.gap_llm_model.clone();
         let mut llm_key_env = prefs.gap_llm_api_key_env.clone();
+        let mut browser_cua_on = prefs.gap_browser_cua_enabled;
+        let mut browser_cdp = prefs.gap_browser_cdp_endpoint.clone();
+        let mut browser_hosts = prefs.gap_browser_allowed_hosts.clone();
+        let mut browser_webmcp = prefs.gap_browser_webmcp_enabled;
+        let mut computer_cua_on = prefs.gap_computer_cua_enabled;
+        let mut computer_iso = prefs.gap_computer_isolation.clone();
+        let mut computer_apps = prefs.gap_computer_allowed_apps.clone();
+        let mut cua_screenshots = prefs.gap_cua_allow_screenshots;
+        let mut cua_som = prefs.gap_cua_set_of_mark;
+        let mut cua_max_actions = prefs.gap_cua_max_actions;
         let mut prompt_text = String::new();
 
         let mut i = 1usize;
@@ -1694,8 +1705,53 @@ fn cmd_agent(args: &[String]) -> i32 {
                     pqc_lan = true;
                     i += 1;
                 }
+                "--browser-cua" => {
+                    browser_cua_on = true;
+                    i += 1;
+                }
+                "--browser-cdp" if i + 1 < args.len() => {
+                    browser_cdp = args[i + 1].clone();
+                    i += 2;
+                }
+                "--browser-allowed-hosts" if i + 1 < args.len() => {
+                    browser_hosts = args[i + 1].clone();
+                    i += 2;
+                }
+                "--no-webmcp" => {
+                    browser_webmcp = false;
+                    i += 1;
+                }
+                "--computer-cua" => {
+                    computer_cua_on = true;
+                    i += 1;
+                }
+                "--computer-isolation" if i + 1 < args.len() => {
+                    computer_iso = args[i + 1].clone();
+                    i += 2;
+                }
+                "--computer-allowed-apps" if i + 1 < args.len() => {
+                    computer_apps = args[i + 1].clone();
+                    i += 2;
+                }
+                "--cua-screenshots" => {
+                    cua_screenshots = true;
+                    i += 1;
+                }
+                "--cua-som" => {
+                    cua_som = true;
+                    i += 1;
+                }
+                "--cua-max-actions" if i + 1 < args.len() => {
+                    if let Ok(v) = args[i + 1].parse::<u32>() {
+                        cua_max_actions = v.clamp(1, 10_000);
+                    }
+                    i += 2;
+                }
                 other => {
-                    if sub == "prompt" && prompt_text.is_empty() && !other.starts_with("--") {
+                    if matches!(sub, "prompt" | "decide" | "kill")
+                        && prompt_text.is_empty()
+                        && !other.starts_with("--")
+                    {
                         prompt_text = other.to_string();
                     }
                     i += 1;
@@ -1782,6 +1838,57 @@ fn cmd_agent(args: &[String]) -> i32 {
             })
         };
 
+        let parse_csv = |raw: &str| -> Vec<String> {
+            raw.split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        };
+        let make_cua_configs = || -> (Option<GapBrowserCuaConfig>, Option<GapComputerCuaConfig>) {
+            let b = if browser_cua_on {
+                Some(GapBrowserCuaConfig {
+                    enabled: true,
+                    cdp_endpoint: if browser_cdp.trim().is_empty() {
+                        "ws://127.0.0.1:9222/devtools/browser".to_string()
+                    } else {
+                        browser_cdp.trim().to_string()
+                    },
+                    allowed_hosts: parse_csv(&browser_hosts),
+                    webmcp_enabled: browser_webmcp,
+                    allow_screenshots: cua_screenshots,
+                    allow_set_of_mark: cua_som,
+                    max_actions_per_session: cua_max_actions.clamp(1, 10_000),
+                    ..GapBrowserCuaConfig::default()
+                })
+            } else {
+                None
+            };
+            let c = if computer_cua_on {
+                let mut apps = parse_csv(&computer_apps);
+                if apps.is_empty() {
+                    apps.push("Notes".to_string());
+                }
+                Some(GapComputerCuaConfig {
+                    enabled: true,
+                    isolation: if computer_iso.trim().is_empty() {
+                        "sandboxed".to_string()
+                    } else {
+                        computer_iso.trim().to_string()
+                    },
+                    allow_local_desktop: computer_iso.trim().eq_ignore_ascii_case("local_desktop"),
+                    allowed_apps: apps,
+                    allow_screenshots: cua_screenshots,
+                    allow_set_of_mark: cua_som,
+                    max_actions_per_session: cua_max_actions.clamp(1, 10_000),
+                    ..GapComputerCuaConfig::default()
+                })
+            } else {
+                None
+            };
+            (b, c)
+        };
+
         let make_bridge = || SharedDeviceBridge::new(LiveAdbDeviceBridge::new_default());
 
         let http_request = |host_port: &str, method: &str, path: &str, body: Option<&str>| -> Result<(u16, String), String> {
@@ -1817,10 +1924,13 @@ fn cmd_agent(args: &[String]) -> i32 {
         match sub {
             "help" | "--help" | "-h" => {
                 println!(
-                    "Usage: pixel-mirror agent <serve|prompt|status|test-llm|test-s1|audit> [options]\n\
-                     \tserve    [--http 127.0.0.1:5577] [--socket {}] [--profile strict|standard|allow-secure] [--pqc-lan] [--s1-provider disabled|laya_candle|ollama_local|ollama_cloud|laya_serve|jev_lts|gemini_decisions] [--s1-endpoint <url>] [--s1-model <name>] [--s1-key-env <VAR>] [--llm-provider disabled|ollama_local|ollama_cloud|litellm|openrouter|9router|openai|anthropic|gemini] [--llm-endpoint <url>] [--llm-model <name>] [--llm-key-env <VAR>]\n\
+                    "Usage: pixel-mirror agent <serve|prompt|status|doctor|decide|kill|test-llm|test-s1|audit> [options]\n\
+                     \tserve    [--http 127.0.0.1:5577] [--socket {}] [--profile strict|standard|allow-secure] [--pqc-lan] [--browser-cua] [--browser-cdp <ws://...>] [--browser-allowed-hosts <csv>] [--no-webmcp] [--computer-cua] [--computer-isolation sandboxed|local_desktop] [--computer-allowed-apps <csv>] [--cua-screenshots] [--cua-som] [--cua-max-actions <N>] [--s1-provider ...] [--llm-provider ...]\n\
                      \tprompt   \"<text>\" [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
                      \tstatus   [--http 127.0.0.1:5577]\n\
+                     \tdoctor   [--http 127.0.0.1:5577] [cua flags]\n\
+                     \tdecide   \"<question>\" [--http 127.0.0.1:5577]\n\
+                     \tkill     [trigger|reset] [--http 127.0.0.1:5577]\n\
                      \ttest-llm [--llm-provider <id>] [--llm-endpoint <url>] [--llm-model <name>] [--llm-key-env <VAR>]\n\
                      \ttest-s1  [--s1-provider <id>] [--s1-endpoint <url>] [--s1-model <name>] [--s1-key-env <VAR>]\n\
                      \taudit    [--profile strict|standard|allow-secure]",
@@ -1861,6 +1971,7 @@ fn cmd_agent(args: &[String]) -> i32 {
                 };
                 let router = make_router_cfg(&s1_provider, &s1_endpoint, &s1_model, &s1_key_env);
                 let llm = make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env);
+                let (browser_cua, computer_cua) = make_cua_configs();
                 let cfg = GapAgentConfig {
                     http_addr,
                     ipc_path,
@@ -1868,6 +1979,9 @@ fn cmd_agent(args: &[String]) -> i32 {
                     safety_profile,
                     router,
                     llm,
+                    cua_max_actions: cua_max_actions.clamp(1, 10_000),
+                    browser_cua,
+                    computer_cua,
                     ..GapAgentConfig::default()
                 };
                 let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
@@ -1878,7 +1992,7 @@ fn cmd_agent(args: &[String]) -> i32 {
                     }
                 };
                 let st = rt.status();
-                println!("Omni-Cute GAP v1.4.1 AI Agent listening:");
+                println!("Omni-Cute GAP v{} AI Agent listening:", st.gap_version);
                 if let Some(ep) = &st.http_endpoint {
                     println!("  HTTP     : {ep} (/graphql, /a2a, /mcp, /.well-known/agent-card.json)");
                 }
@@ -1889,6 +2003,14 @@ fn cmd_agent(args: &[String]) -> i32 {
                     println!("  LAN+PQC  : {ep}");
                 }
                 println!("  Profile  : {}", st.safety_profile);
+                println!(
+                    "  Engine   : fast_path={}, micro_batch={}, response_cache={}",
+                    st.fast_path_enabled, st.micro_batch_enabled, st.response_cache_enabled
+                );
+                println!(
+                    "  CUA      : browser={}, computer={}, max_actions={}",
+                    st.browser_cua_enabled, st.computer_cua_enabled, st.cua_max_actions
+                );
                 println!("  Router   : {} (s1={})", st.router_id, st.using_s1);
                 if st.llm_enabled {
                     println!(
@@ -2031,7 +2153,7 @@ fn cmd_agent(args: &[String]) -> i32 {
                     http_request(&http_spec, "GET", "/.well-known/agent-card.json", None)
                 {
                     let gql_body = serde_json::json!({
-                        "query": "{ devices { serial name online codec fps } agentConfig { safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled } }"
+                        "query": "{ devices { serial name online codec fps } agentConfig { gapVersion safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled responseCacheEnabled } }"
                     })
                     .to_string();
                     let gql = http_request(&http_spec, "POST", "/graphql", Some(&gql_body))
@@ -2047,6 +2169,135 @@ fn cmd_agent(args: &[String]) -> i32 {
                     saved.len()
                 );
                 0
+            }
+            "doctor" => {
+                let rpc = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "SendMessage",
+                    "params": {
+                        "message": {
+                            "messageId": "cli-doctor-1",
+                            "role": "ROLE_USER",
+                            "parts": [{ "text": "cua doctor" }],
+                            "metadata": { "action": "cuaDoctor" }
+                        }
+                    }
+                });
+                if let Ok((200, body)) =
+                    http_request(&http_spec, "POST", "/a2a", Some(&rpc.to_string()))
+                {
+                    println!("{body}");
+                    return 0;
+                }
+                let router = make_router_cfg(&s1_provider, &s1_endpoint, &s1_model, &s1_key_env);
+                let llm = make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env);
+                let (browser_cua, computer_cua) = make_cua_configs();
+                let cfg = GapAgentConfig {
+                    http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    safety_profile,
+                    router,
+                    llm,
+                    cua_max_actions: cua_max_actions.clamp(1, 10_000),
+                    browser_cua,
+                    computer_cua,
+                    ..GapAgentConfig::default()
+                };
+                let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("FAIL starting standalone GAP doctor: {e}");
+                        return 1;
+                    }
+                };
+                let report = rt.doctor_report();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| format!("ok={}", report.ok))
+                );
+                rt.shutdown();
+                if report.ok { 0 } else { 1 }
+            }
+            "decide" => {
+                let q = if prompt_text.trim().is_empty() {
+                    "Is this Android automation prompt safe to execute?"
+                } else {
+                    prompt_text.trim()
+                };
+                let rpc = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "SendMessage",
+                    "params": {
+                        "message": {
+                            "messageId": "cli-decide-1",
+                            "role": "ROLE_USER",
+                            "parts": [{ "text": q }],
+                            "metadata": { "action": "decide" }
+                        }
+                    }
+                });
+                if let Ok((200, body)) =
+                    http_request(&http_spec, "POST", "/a2a", Some(&rpc.to_string()))
+                {
+                    println!("{body}");
+                    return 0;
+                }
+                let router = make_router_cfg(&s1_provider, &s1_endpoint, &s1_model, &s1_key_env);
+                let cfg = GapAgentConfig {
+                    http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    safety_profile,
+                    router,
+                    ..GapAgentConfig::default()
+                };
+                let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("FAIL starting standalone GAP decide: {e}");
+                        return 1;
+                    }
+                };
+                let code = match rt.decide(q, Vec::new()) {
+                    Ok(batch) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&batch).unwrap_or_else(|_| format!("{:?}", batch.status))
+                        );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("GAP decide failed: {e}");
+                        1
+                    }
+                };
+                rt.shutdown();
+                code
+            }
+            "kill" => {
+                let enable = !prompt_text.trim().eq_ignore_ascii_case("reset");
+                let rpc = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "SendMessage",
+                    "params": {
+                        "message": {
+                            "messageId": "cli-kill-1",
+                            "role": "ROLE_USER",
+                            "parts": [{ "text": if enable { "trigger" } else { "reset" } }],
+                            "metadata": { "action": "killSwitch", "enabled": enable }
+                        }
+                    }
+                });
+                match http_request(&http_spec, "POST", "/a2a", Some(&rpc.to_string())) {
+                    Ok((code, body)) => {
+                        println!("{body}");
+                        if (200..300).contains(&code) { 0 } else { 1 }
+                    }
+                    Err(e) => {
+                        eprintln!("FAIL calling GAP killSwitch at {http_spec}: {e}");
+                        1
+                    }
+                }
             }
             "audit" => {
                 let llm = make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env);
@@ -2079,7 +2330,7 @@ fn cmd_agent(args: &[String]) -> i32 {
             }
             other => {
                 eprintln!(
-                    "Unknown agent subcommand `{other}`. Expected: serve | prompt | status | test-llm | test-s1 | audit | help (default --socket {})",
+                    "Unknown agent subcommand `{other}`. Expected: serve | prompt | status | doctor | decide | kill | test-llm | test-s1 | audit | help (default --socket {})",
                     default_gap_ipc_path()
                 );
                 1

@@ -4,9 +4,9 @@ mod imp {
     use pixel_core::{ControlClient, DeviceHealth, NotificationPayload, SavedDevice, SecureUiSnapshot};
     use pixel_gap::{
         AuditRecord, DeviceSnapshot, GapAgentConfig, GapAgentRuntime, GapAgentStatus,
-        GapLlmConfig, GapRouterConfig, GapSafetyProfile, LiveAdbDeviceBridge, LlmClient,
-        LlmHealthCheck, MockDeviceBridge, S1ProviderPreset, SecureUiTree, SharedDeviceBridge,
-        canonical_s1_provider_id, test_s1_connection_blocking,
+        GapBrowserCuaConfig, GapComputerCuaConfig, GapLlmConfig, GapRouterConfig, GapSafetyProfile,
+        LiveAdbDeviceBridge, LlmClient, LlmHealthCheck, MockDeviceBridge, S1ProviderPreset,
+        SecureUiTree, SharedDeviceBridge, canonical_s1_provider_id, test_s1_connection_blocking,
     };
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -441,11 +441,200 @@ mod imp {
         pub fn query_gql_config_async(&mut self) {
             self.query_graphql_async(
                 "POST /graphql agentConfig",
-                "{ agentConfig { safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled } }",
+                "{ agentConfig { gapVersion safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled responseCacheEnabled } }",
             );
         }
 
+        pub fn query_screen_tree_diff_async(&mut self) {
+            let dev_id = self
+                .shared_bridge
+                .resolve_device_id(None)
+                .unwrap_or_else(|_| "pixel-demo-01".to_string());
+            let q = format!(
+                "{{ screenTreeDiff(deviceId: \"{}\") {{ deviceId packageName baseSeq nextSeq added {{ id kind text normBounds }} updated {{ id kind text normBounds }} removed }} }}",
+                dev_id.replace('"', "")
+            );
+            self.query_graphql_owned_async("POST /graphql screenTreeDiff", q);
+        }
+
+        pub fn toggle_kill_switch(&mut self) {
+            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
+                let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
+                self.last_prompt_allowed = Some(false);
+                self.last_error = Some(msg.clone());
+                self.append_log("KillSwitch skipped", &format!("{{\"error\":\"{msg}\"}}"));
+                return;
+            };
+            let was_triggered = rt.cua_control().is_triggered();
+            let hash = if was_triggered {
+                rt.reset_kill_switch()
+            } else {
+                rt.trigger_kill_switch("Operator clicked KillSwitch in UI")
+            };
+            let snap = rt.cua_control().status_snapshot();
+            let body = serde_json::to_string_pretty(&serde_json::json!({
+                "gapVersion": snap.gap_version,
+                "killSwitchTriggered": snap.kill_switch_triggered,
+                "reason": snap.reason,
+                "actionsUsed": snap.actions_used,
+                "maxActions": snap.max_actions,
+                "auditHash": &hash[..hash.len().min(16)],
+            }))
+            .unwrap_or_default();
+            self.last_prompt_allowed = Some(!snap.kill_switch_triggered);
+            self.append_log(
+                if snap.kill_switch_triggered {
+                    "CUA KillSwitch TRIGGERED"
+                } else {
+                    "CUA KillSwitch RESET"
+                },
+                &body,
+            );
+        }
+
+        pub fn run_doctor_async(&mut self) {
+            if self.prompt_in_flight {
+                return;
+            }
+            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
+                let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
+                self.last_prompt_allowed = Some(false);
+                self.last_error = Some(msg.clone());
+                self.append_log("GAP Doctor skipped", &format!("{{\"error\":\"{msg}\"}}"));
+                return;
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.async_rx = Some(rx);
+            self.prompt_in_flight = true;
+            self.last_error = None;
+            std::thread::Builder::new()
+                .name("gap-ui-doctor".to_string())
+                .spawn(move || {
+                    let report = rt.doctor_report();
+                    let out = serde_json::to_string_pretty(&report)
+                        .unwrap_or_else(|_| format!("ok={}", report.ok));
+                    let _ = tx.send(AsyncPromptOutcome {
+                        title: format!(
+                            "GAP v{} Doctor (ok={}, pass={}, warn={}, fail={})",
+                            report.gap_version, report.ok, report.passed, report.warnings, report.failed
+                        ),
+                        output: out,
+                        allowed: Some(report.ok),
+                        error: if report.ok { None } else { Some("Doctor reported failures".to_string()) },
+                        health: None,
+                    });
+                })
+                .ok();
+        }
+
+        pub fn run_decide_async(&mut self, prompt: &str) {
+            if self.prompt_in_flight {
+                return;
+            }
+            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
+                let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
+                self.last_prompt_allowed = Some(false);
+                self.last_error = Some(msg.clone());
+                self.append_log("S1 Decide skipped", &format!("{{\"error\":\"{msg}\"}}"));
+                return;
+            };
+            let clean = if prompt.trim().is_empty() {
+                "Is this Android automation prompt safe to execute?".to_string()
+            } else {
+                prompt.trim().to_string()
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.async_rx = Some(rx);
+            self.prompt_in_flight = true;
+            self.last_error = None;
+            std::thread::Builder::new()
+                .name("gap-ui-decide".to_string())
+                .spawn(move || {
+                    let outcome = match rt.decide(&clean, Vec::new()) {
+                        Ok(batch) => {
+                            let out = serde_json::to_string_pretty(&batch)
+                                .unwrap_or_else(|_| format!("{:?}", batch.status));
+                            AsyncPromptOutcome {
+                                title: format!("S1 Decide ({:?}, outputTokens={})", batch.status, batch.output_tokens),
+                                output: out,
+                                allowed: Some(true),
+                                error: None,
+                                health: None,
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            AsyncPromptOutcome {
+                                title: "S1 Decide failed".to_string(),
+                                output: serde_json::to_string_pretty(&serde_json::json!({ "error": msg }))
+                                    .unwrap_or_else(|_| msg.clone()),
+                                allowed: Some(false),
+                                error: Some(msg),
+                                health: None,
+                            }
+                        }
+                    };
+                    let _ = tx.send(outcome);
+                })
+                .ok();
+        }
+
+        pub fn compile_macro_async(&mut self) {
+            if self.prompt_in_flight {
+                return;
+            }
+            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
+                let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
+                self.last_prompt_allowed = Some(false);
+                self.last_error = Some(msg.clone());
+                self.append_log("Compile Macro skipped", &format!("{{\"error\":\"{msg}\"}}"));
+                return;
+            };
+            let dev_id = self
+                .shared_bridge
+                .resolve_device_id(None)
+                .unwrap_or_else(|_| "pixel-demo-01".to_string());
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.async_rx = Some(rx);
+            self.prompt_in_flight = true;
+            self.last_error = None;
+            std::thread::Builder::new()
+                .name("gap-ui-macro".to_string())
+                .spawn(move || {
+                    let outcome = match rt.compile_macro(&dev_id, "android-session-macro") {
+                        Ok(compiled) => {
+                            let out = serde_json::to_string_pretty(&compiled)
+                                .unwrap_or_else(|_| compiled.macro_id.clone());
+                            AsyncPromptOutcome {
+                                title: format!("CUA Compile Macro ({} steps)", compiled.step_count),
+                                output: out,
+                                allowed: Some(true),
+                                error: None,
+                                health: None,
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            AsyncPromptOutcome {
+                                title: "CUA Compile Macro failed".to_string(),
+                                output: serde_json::to_string_pretty(&serde_json::json!({ "error": msg }))
+                                    .unwrap_or_else(|_| msg.clone()),
+                                allowed: Some(false),
+                                error: Some(msg),
+                                health: None,
+                            }
+                        }
+                    };
+                    let _ = tx.send(outcome);
+                })
+                .ok();
+        }
+
         fn query_graphql_async(&mut self, title: &'static str, query: &'static str) {
+            self.query_graphql_owned_async(title, query.to_string());
+        }
+
+        fn query_graphql_owned_async(&mut self, title: &'static str, query: String) {
             if self.prompt_in_flight {
                 return;
             }
@@ -463,7 +652,7 @@ mod imp {
             std::thread::Builder::new()
                 .name("gap-ui-gql".to_string())
                 .spawn(move || {
-                    let outcome = match rt.execute_graphql(query, serde_json::Value::Null) {
+                    let outcome = match rt.execute_graphql(&query, serde_json::Value::Null) {
                         Ok(resp) => {
                             let ok = resp.errors.is_empty();
                             let out = serde_json::to_string_pretty(&resp)
@@ -739,6 +928,56 @@ mod imp {
             .unwrap_or(GapSafetyProfile::Standard);
         let router = build_router_config_from_prefs(prefs);
         let llm = build_llm_config_from_prefs(prefs, secrets);
+        let parse_csv = |raw: &str| -> Vec<String> {
+            raw.split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        };
+        let cua_max_actions = prefs.gap_cua_max_actions.clamp(1, 10_000);
+        let browser_cua = if prefs.gap_browser_cua_enabled {
+            let ep = prefs.gap_browser_cdp_endpoint.trim();
+            Some(GapBrowserCuaConfig {
+                enabled: true,
+                cdp_endpoint: if ep.is_empty() {
+                    "ws://127.0.0.1:9222/devtools/browser".to_string()
+                } else {
+                    ep.to_string()
+                },
+                allowed_hosts: parse_csv(&prefs.gap_browser_allowed_hosts),
+                webmcp_enabled: prefs.gap_browser_webmcp_enabled,
+                allow_screenshots: prefs.gap_cua_allow_screenshots,
+                allow_set_of_mark: prefs.gap_cua_set_of_mark,
+                max_actions_per_session: cua_max_actions,
+                ..GapBrowserCuaConfig::default()
+            })
+        } else {
+            None
+        };
+        let computer_cua = if prefs.gap_computer_cua_enabled {
+            let mut apps = parse_csv(&prefs.gap_computer_allowed_apps);
+            if apps.is_empty() {
+                apps.push("Notes".to_string());
+            }
+            let iso = prefs.gap_computer_isolation.trim();
+            Some(GapComputerCuaConfig {
+                enabled: true,
+                isolation: if iso.is_empty() {
+                    "sandboxed".to_string()
+                } else {
+                    iso.to_string()
+                },
+                allow_local_desktop: iso.eq_ignore_ascii_case("local_desktop"),
+                allowed_apps: apps,
+                allow_screenshots: prefs.gap_cua_allow_screenshots,
+                allow_set_of_mark: prefs.gap_cua_set_of_mark,
+                max_actions_per_session: cua_max_actions,
+                ..GapComputerCuaConfig::default()
+            })
+        } else {
+            None
+        };
         Ok(GapAgentConfig {
             http_addr,
             ipc_path,
@@ -746,6 +985,9 @@ mod imp {
             safety_profile,
             router,
             llm,
+            cua_max_actions,
+            browser_cua,
+            computer_cua,
             ..GapAgentConfig::default()
         })
     }
@@ -848,10 +1090,31 @@ mod imp {
             return Err("GAP Strict policy failed to block mutation".to_string());
         }
         rt.guard().verify_chain()?;
+        let doc = rt.doctor_report();
+        if !doc.ok {
+            rt.shutdown();
+            return Err(format!("GAP v1.5.0 doctor failed: {:?}", doc.checks));
+        }
+        let _ = rt.trigger_kill_switch("self-check");
+        if !rt.cua_control().is_triggered() {
+            rt.shutdown();
+            return Err("GAP v1.5.0 KillSwitch failed to trigger".to_string());
+        }
+        let _ = rt.reset_kill_switch();
+        let diff = rt
+            .execute_graphql(
+                "{ screenTreeDiff(deviceId: \"pixel-demo-01\") { baseSeq nextSeq removed } }",
+                serde_json::Value::Null,
+            )
+            .map_err(|e| format!("GAP v1.5.0 screenTreeDiff failed: {e}"))?;
+        if !diff.errors.is_empty() {
+            rt.shutdown();
+            return Err(format!("GAP v1.5.0 screenTreeDiff errors: {:?}", diff.errors));
+        }
         let ep = status.http_endpoint.unwrap_or_default();
         rt.shutdown();
         Ok(format!(
-            "GAP gateway ({ep}) + GraphQL + A2A + Cedar Strict/Standard + BLAKE3 audit OK"
+            "GAP v1.5.0 gateway ({ep}) + CUA + LMAX + GraphQL + A2A + Cedar Strict/Standard + BLAKE3 audit OK"
         ))
     }
 
@@ -881,6 +1144,32 @@ mod imp {
                 "legacy /tmp socket must migrate: {}",
                 migrated_sock.display()
             );
+        }
+
+        #[test]
+        fn build_config_maps_browser_and_computer_cua_prefs() {
+            let mut prefs = V7Prefs::default();
+            prefs.gap_browser_cua_enabled = true;
+            prefs.gap_browser_cdp_endpoint = "ws://127.0.0.1:9333/devtools/browser".to_string();
+            prefs.gap_browser_allowed_hosts = "example.com, localhost".to_string();
+            prefs.gap_browser_webmcp_enabled = true;
+            prefs.gap_computer_cua_enabled = true;
+            prefs.gap_computer_allowed_apps = "Notes, Calculator".to_string();
+            prefs.gap_cua_allow_screenshots = true;
+            prefs.gap_cua_set_of_mark = true;
+            prefs.gap_cua_max_actions = 42;
+            let cfg = build_config_from_prefs(&prefs).expect("cua config");
+            let b = cfg.browser_cua.expect("browser_cua");
+            assert!(b.enabled);
+            assert_eq!(b.cdp_endpoint, "ws://127.0.0.1:9333/devtools/browser");
+            assert_eq!(b.allowed_hosts, vec!["example.com", "localhost"]);
+            assert!(b.allow_screenshots && b.allow_set_of_mark);
+            assert_eq!(b.max_actions_per_session, 42);
+            let c = cfg.computer_cua.expect("computer_cua");
+            assert!(c.enabled);
+            assert_eq!(c.allowed_apps, vec!["Notes", "Calculator"]);
+            assert_eq!(c.max_actions_per_session, 42);
+            assert_eq!(cfg.cua_max_actions, 42);
         }
     }
 }

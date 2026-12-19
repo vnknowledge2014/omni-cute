@@ -450,6 +450,24 @@ final class GapSidecarManager {
             let kenv = prefs.gapLlmApiKeyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
             if !kenv.isEmpty { args += ["--llm-key-env", kenv] }
         }
+        if prefs.gapBrowserCuaEnabled {
+            args.append("--browser-cua")
+            let cdp = prefs.gapBrowserCdpEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cdp.isEmpty { args += ["--browser-cdp", cdp] }
+            let hosts = prefs.gapBrowserAllowedHosts.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !hosts.isEmpty { args += ["--browser-allowed-hosts", hosts] }
+            if !prefs.gapBrowserWebmcpEnabled { args.append("--no-webmcp") }
+        }
+        if prefs.gapComputerCuaEnabled {
+            args.append("--computer-cua")
+            let iso = prefs.gapComputerIsolation.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !iso.isEmpty { args += ["--computer-isolation", iso] }
+            let apps = prefs.gapComputerAllowedApps.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !apps.isEmpty { args += ["--computer-allowed-apps", apps] }
+        }
+        if prefs.gapCuaAllowScreenshots { args.append("--cua-screenshots") }
+        if prefs.gapCuaSetOfMark { args.append("--cua-som") }
+        args += ["--cua-max-actions", "\(max(1, min(10_000, prefs.gapCuaMaxActions)))"]
         return args
     }
 

@@ -4,6 +4,7 @@
 pub mod a2a_agent;
 pub mod bridge;
 pub mod connector;
+pub mod cua;
 pub mod live_adb;
 pub mod llm;
 pub mod policy;
@@ -13,10 +14,17 @@ pub mod s1_bridge;
 pub use a2a_agent::{A2aPromptResult, A2aStepReport, OmniCuteA2aAgent};
 pub use bridge::{
     ActionOutcome, BridgeAction, BridgeError, BridgeResult, DeviceBridge, DeviceSnapshot,
-    MockDeviceBridge, OrientationMode, ScreenshotData, SecureUiTree, SharedDeviceBridge,
-    TaintedNotification, UiNodeInfo, escape_untrusted_tags, wrap_untrusted_text,
+    MockDeviceBridge, OrientationMode, ScreenshotData, SecureUiTree, SetOfMarkEntry,
+    SharedDeviceBridge, TaintedNotification, UiNodeInfo, UiTreeDiff, compute_ui_tree_diff,
+    escape_untrusted_tags, wrap_untrusted_text,
 };
 pub use connector::{AgentConfigSnapshot, OMNI_CUTE_SCHEMA_SDL, OmniCuteDeviceConnector};
+pub use cua::{
+    CompiledAndroidMacro, CuaMacroStep, CuaSessionControl, CuaStatusSnapshot,
+    DEFAULT_CUA_MAX_ACTIONS, DEFAULT_CUA_SCREENSHOT_BYTES, GAP_PROTOCOL_VERSION,
+    GapBrowserCuaConfig, GapComputerCuaConfig, GapDoctorCheck, GapDoctorReport,
+    compile_android_macro, resolve_secret_ref, run_gap_doctor,
+};
 pub use live_adb::LiveAdbDeviceBridge;
 pub use llm::{
     GapLlmConfig, LLM_PROVIDER_PRESETS, LlmClient, LlmHealthCheck, LlmPlanOutput, LlmPlannedAction,

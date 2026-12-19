@@ -14,7 +14,11 @@ use gap_proto::ngc::v1::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::bridge::{BridgeError, OrientationMode, SharedDeviceBridge};
+use crate::bridge::{BridgeError, OrientationMode, SecureUiTree, SharedDeviceBridge, compute_ui_tree_diff};
+use crate::cua::{
+    CuaMacroStep, CuaSessionControl, DEFAULT_CUA_SCREENSHOT_BYTES, GAP_PROTOCOL_VERSION,
+    compile_android_macro, resolve_secret_ref,
+};
 use crate::policy::SensitiveActionGuard;
 
 /// GraphQL SDL exposed by [`OmniCuteDeviceConnector`] under branch `"omni_cute"`.
@@ -48,6 +52,51 @@ type UiNode {
   editable: Boolean!
   checked: Boolean!
   bounds: [Int!]!
+  sensitive: Boolean!
+  masked: Boolean!
+  normBounds: [Int!]!
+}
+
+type SetOfMarkEntry {
+  markId: Int!
+  nodeId: Int!
+  kind: String!
+  label: String!
+  normBounds: [Int!]!
+}
+
+type UiTreeDiff {
+  deviceId: String!
+  packageName: String!
+  baseSeq: Int!
+  nextSeq: Int!
+  added: [UiNode!]!
+  updated: [UiNode!]!
+  removed: [Int!]!
+}
+
+type CuaStatusInfo {
+  gapVersion: String!
+  killSwitchTriggered: Boolean!
+  reason: String!
+  actionsUsed: Int!
+  maxActions: Int!
+}
+
+type CompiledMacroStepInfo {
+  action: String!
+  target: String!
+  value: String
+}
+
+type CompiledMacroInfo {
+  macroId: String!
+  name: String!
+  deviceId: String!
+  blake3Digest: String!
+  stepCount: Int!
+  secretFree: Boolean!
+  steps: [CompiledMacroStepInfo!]!
 }
 
 type ScreenTree {
@@ -82,6 +131,11 @@ type ScreenshotResult {
   base64: String!
   byteLen: Int!
   secureScreen: Boolean!
+  blake3Digest: String!
+  coordSpaceMax: Int!
+  cacheable: Boolean!
+  cacheControl: String!
+  marks: [SetOfMarkEntry!]!
 }
 
 type ActionReceipt {
@@ -109,6 +163,7 @@ type WorkflowReceipt {
 }
 
 type AgentConfigInfo {
+  gapVersion: String!
   safetyProfile: String!
   s1Provider: String!
   s1RouterId: String!
@@ -117,6 +172,14 @@ type AgentConfigInfo {
   llmModel: String!
   llmEndpoint: String!
   llmEnabled: Boolean!
+  browserCuaEnabled: Boolean!
+  computerCuaEnabled: Boolean!
+  killSwitchTriggered: Boolean!
+  cuaActionsUsed: Int!
+  cuaMaxActions: Int!
+  fastPathEnabled: Boolean!
+  microBatchEnabled: Boolean!
+  responseCacheEnabled: Boolean!
 }
 
 input WorkflowStepInput {
@@ -140,11 +203,13 @@ type Query {
   devices: [DeviceInfo!]! @cost(weight: 1)
   deviceHealth(deviceId: String!): DeviceInfo! @cost(weight: 1)
   screenTree(deviceId: String!, approved: Boolean): ScreenTree! @cost(weight: 2)
+  screenTreeDiff(deviceId: String!, sinceSeq: Int, approved: Boolean): UiTreeDiff! @cost(weight: 2)
   notifications(deviceId: String!): [DeviceNotification!]! @cost(weight: 1)
   installedApps(deviceId: String!): [String!]! @cost(weight: 1)
   clipboard(deviceId: String!, approved: Boolean): String! @cost(weight: 1)
-  screenshot(deviceId: String!, approved: Boolean): ScreenshotResult! @cost(weight: 3)
+  screenshot(deviceId: String!, approved: Boolean, includeSetOfMark: Boolean): ScreenshotResult! @cost(weight: 3)
   agentConfig: AgentConfigInfo! @cost(weight: 1)
+  cuaStatus: CuaStatusInfo! @cost(weight: 1)
 }
 
 type Mutation {
@@ -152,20 +217,28 @@ type Mutation {
   tapNode(deviceId: String!, nodeId: Int!, approved: Boolean): ActionReceipt! @cost(weight: 1)
   swipe(deviceId: String!, x1: Int!, y1: Int!, x2: Int!, y2: Int!, durationMs: Int): ActionReceipt! @cost(weight: 1)
   typeText(deviceId: String!, text: String!): ActionReceipt! @cost(weight: 1)
+  typeSecret(deviceId: String!, nodeId: Int, secretRef: String!, approved: Boolean): ActionReceipt! @cost(weight: 1)
   pressKey(deviceId: String!, keycode: Int!): ActionReceipt! @cost(weight: 1)
   launchApp(deviceId: String!, pkg: String!): ActionReceipt! @cost(weight: 1)
   setOrientation(deviceId: String!, mode: String!): ActionReceipt! @cost(weight: 1)
   setClipboard(deviceId: String!, text: String!): ActionReceipt! @cost(weight: 1)
   dismissNotification(deviceId: String!, notifKey: String!): ActionReceipt! @cost(weight: 1)
   runWorkflow(deviceId: String!, steps: [WorkflowStepInput!]!, approved: Boolean): WorkflowReceipt! @cost(weight: 3)
+  triggerKillSwitch(reason: String): CuaStatusInfo! @cost(weight: 1)
+  resetKillSwitch: CuaStatusInfo! @cost(weight: 1)
+  compileMacro(deviceId: String!, name: String!): CompiledMacroInfo! @cost(weight: 1)
 }
 "#;
 
 const MAX_REPLAY_CACHE: usize = 256;
 
+type UiTreeCache = Arc<Mutex<HashMap<String, SecureUiTree>>>;
+type MacroTraceStore = Arc<Mutex<HashMap<String, Vec<CuaMacroStep>>>>;
+
 /// Read-only runtime metadata snapshot exposed safely over GraphQL `agentConfig` (no secrets).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentConfigSnapshot {
+    pub gap_version: String,
     pub s1_provider: String,
     pub s1_router_id: String,
     pub using_s1: bool,
@@ -173,6 +246,31 @@ pub struct AgentConfigSnapshot {
     pub llm_model: String,
     pub llm_endpoint: String,
     pub llm_enabled: bool,
+    pub browser_cua_enabled: bool,
+    pub computer_cua_enabled: bool,
+    pub fast_path_enabled: bool,
+    pub micro_batch_enabled: bool,
+    pub response_cache_enabled: bool,
+}
+
+impl Default for AgentConfigSnapshot {
+    fn default() -> Self {
+        Self {
+            gap_version: GAP_PROTOCOL_VERSION.to_owned(),
+            s1_provider: "disabled".to_owned(),
+            s1_router_id: "baseline".to_owned(),
+            using_s1: false,
+            llm_provider: "disabled".to_owned(),
+            llm_model: String::new(),
+            llm_endpoint: String::new(),
+            llm_enabled: false,
+            browser_cua_enabled: false,
+            computer_cua_enabled: false,
+            fast_path_enabled: true,
+            micro_batch_enabled: true,
+            response_cache_enabled: false,
+        }
+    }
 }
 
 /// Native Graph Connector (`gap_ngc_sdk::connector::Connector`) exposing Omni-Cute Android
@@ -184,6 +282,9 @@ pub struct OmniCuteDeviceConnector {
     spec_hash: String,
     replay_cache: Arc<Mutex<ReplayCache>>,
     config_snapshot: Arc<RwLock<AgentConfigSnapshot>>,
+    cua_ctrl: CuaSessionControl,
+    last_trees: UiTreeCache,
+    macro_traces: MacroTraceStore,
 }
 
 #[derive(Debug, Default)]
@@ -229,6 +330,24 @@ impl OmniCuteDeviceConnector {
         guard: SensitiveActionGuard,
         config_snapshot: Arc<RwLock<AgentConfigSnapshot>>,
     ) -> Self {
+        Self::with_cua_runtime(
+            bridge,
+            guard,
+            config_snapshot,
+            CuaSessionControl::default(),
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+    }
+
+    /// Creates a new [`OmniCuteDeviceConnector`] sharing CUA kill switch, action budget, and macro traces.
+    #[must_use]
+    pub fn with_cua_runtime(
+        bridge: SharedDeviceBridge,
+        guard: SensitiveActionGuard,
+        config_snapshot: Arc<RwLock<AgentConfigSnapshot>>,
+        cua_ctrl: CuaSessionControl,
+        macro_traces: Arc<Mutex<HashMap<String, Vec<CuaMacroStep>>>>,
+    ) -> Self {
         let spec_hash = blake3::hash(OMNI_CUTE_SCHEMA_SDL.as_bytes())
             .to_hex()
             .to_string();
@@ -238,6 +357,23 @@ impl OmniCuteDeviceConnector {
             spec_hash,
             replay_cache: Arc::new(Mutex::new(ReplayCache::default())),
             config_snapshot,
+            cua_ctrl,
+            last_trees: Arc::new(Mutex::new(HashMap::new())),
+            macro_traces,
+        }
+    }
+
+    fn record_macro_step(&self, device_id: &str, action: &str, target: &str, value: Option<&str>) {
+        if let Ok(mut store) = self.macro_traces.lock() {
+            let list = store.entry(device_id.to_owned()).or_default();
+            if list.len() >= 128 {
+                list.remove(0);
+            }
+            list.push(CuaMacroStep {
+                action: action.to_owned(),
+                target: target.to_owned(),
+                value: value.map(ToOwned::to_owned),
+            });
         }
     }
 
@@ -303,7 +439,45 @@ impl OmniCuteDeviceConnector {
                 self.guard
                     .check_read("screenTree", device_id, &tree.package_name, secure, approved)
                     .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
-                Ok(vec![tree.to_graphql_map()])
+                let sanitized = tree.sanitized_for_cua(true);
+                if let Ok(mut cache) = self.last_trees.lock() {
+                    cache.insert(device_id.to_owned(), sanitized.clone());
+                }
+                Ok(vec![sanitized.to_graphql_map()])
+            }
+            "screenTreeDiff" => {
+                let device_id = required_str(args, "deviceId")?;
+                let approved = optional_bool(args, "approved").unwrap_or(false);
+                let tree = self
+                    .bridge
+                    .screen_tree(device_id)
+                    .map_err(Self::map_bridge_err)?;
+                let device_secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map(|d| d.secure_screen)
+                    .unwrap_or(false);
+                let secure = tree.secure_screen || device_secure;
+                self.guard
+                    .check_read(
+                        "screenTreeDiff",
+                        device_id,
+                        &tree.package_name,
+                        secure,
+                        approved,
+                    )
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                let sanitized = tree.sanitized_for_cua(true);
+                let prev = self
+                    .last_trees
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.get(device_id).cloned());
+                let diff = compute_ui_tree_diff(prev.as_ref(), &sanitized);
+                if let Ok(mut cache) = self.last_trees.lock() {
+                    cache.insert(device_id.to_owned(), sanitized);
+                }
+                Ok(vec![diff.to_graphql_map()])
             }
             "notifications" => {
                 let device_id = required_str(args, "deviceId")?;
@@ -350,6 +524,7 @@ impl OmniCuteDeviceConnector {
             "screenshot" => {
                 let device_id = required_str(args, "deviceId")?;
                 let approved = optional_bool(args, "approved").unwrap_or(false);
+                let include_som = optional_bool(args, "includeSetOfMark").unwrap_or(false);
                 let shot = self
                     .bridge
                     .screenshot(device_id)
@@ -363,8 +538,27 @@ impl OmniCuteDeviceConnector {
                 self.guard
                     .check_read("screenshot", device_id, "screenshot", secure, approved)
                     .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
-                Ok(vec![shot.to_graphql_map()])
+                if shot.bytes.len() > DEFAULT_CUA_SCREENSHOT_BYTES as usize {
+                    return Err(NgcErrorInfo::new(
+                        NgcErrorCode::ResourceExhausted,
+                        format!(
+                            "screenshot size ({} bytes) exceeds CUA cap ({DEFAULT_CUA_SCREENSHOT_BYTES} bytes, CUA-007)",
+                            shot.bytes.len()
+                        ),
+                    ));
+                }
+                let marks = if include_som {
+                    self.bridge
+                        .screen_tree(device_id)
+                        .ok()
+                        .map(|t| t.sanitized_for_cua(true).derive_set_of_mark())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                Ok(vec![shot.to_graphql_map_with_marks(&marks)])
             }
+            "cuaStatus" => Ok(vec![cua_status_map(&self.cua_ctrl)]),
             "agentConfig" => {
                 let snap = self
                     .config_snapshot
@@ -372,6 +566,14 @@ impl OmniCuteDeviceConnector {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
                 let mut m = Map::new();
+                m.insert(
+                    "gapVersion".to_owned(),
+                    Value::String(if snap.gap_version.is_empty() {
+                        GAP_PROTOCOL_VERSION.to_owned()
+                    } else {
+                        snap.gap_version
+                    }),
+                );
                 m.insert(
                     "safetyProfile".to_owned(),
                     Value::String(self.guard.profile().as_str().to_owned()),
@@ -404,6 +606,38 @@ impl OmniCuteDeviceConnector {
                 m.insert("llmModel".to_owned(), Value::String(snap.llm_model));
                 m.insert("llmEndpoint".to_owned(), Value::String(snap.llm_endpoint));
                 m.insert("llmEnabled".to_owned(), Value::Bool(snap.llm_enabled));
+                m.insert(
+                    "browserCuaEnabled".to_owned(),
+                    Value::Bool(snap.browser_cua_enabled),
+                );
+                m.insert(
+                    "computerCuaEnabled".to_owned(),
+                    Value::Bool(snap.computer_cua_enabled),
+                );
+                m.insert(
+                    "killSwitchTriggered".to_owned(),
+                    Value::Bool(self.cua_ctrl.is_triggered()),
+                );
+                m.insert(
+                    "cuaActionsUsed".to_owned(),
+                    json!(i32::try_from(self.cua_ctrl.actions_used()).unwrap_or(i32::MAX)),
+                );
+                m.insert(
+                    "cuaMaxActions".to_owned(),
+                    json!(i32::try_from(self.cua_ctrl.max_actions()).unwrap_or(i32::MAX)),
+                );
+                m.insert(
+                    "fastPathEnabled".to_owned(),
+                    Value::Bool(snap.fast_path_enabled),
+                );
+                m.insert(
+                    "microBatchEnabled".to_owned(),
+                    Value::Bool(snap.micro_batch_enabled),
+                );
+                m.insert(
+                    "responseCacheEnabled".to_owned(),
+                    Value::Bool(snap.response_cache_enabled),
+                );
                 Ok(vec![m])
             }
             other => Err(NgcErrorInfo::new(
@@ -788,12 +1022,77 @@ impl Connector for OmniCuteDeviceConnector {
             Some(st) => prost_struct_to_json_map_strict(st)?,
             None => Map::new(),
         };
-        let device_id = required_str(&args, "deviceId")?;
-
         let op = request
             .operation
             .strip_prefix("omni_cute.")
             .unwrap_or(request.operation.as_str());
+
+        if op == "triggerKillSwitch" {
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("GraphQL triggerKillSwitch");
+            self.cua_ctrl.trigger(reason);
+            let _ = self
+                .guard
+                .record_control_audit("killSwitch", "cua", reason);
+            let map = cua_status_map(&self.cua_ctrl);
+            return Ok(MutateResponse {
+                result: Some(json_map_to_prost_struct(&map)),
+                outcome: MutationOutcome::OutcomeApplied as i32,
+                was_replayed: false,
+                compensation_token: String::new(),
+                error: None,
+                dry_run_report: None,
+            });
+        }
+        if op == "resetKillSwitch" {
+            self.cua_ctrl.reset();
+            let _ = self.guard.record_control_audit(
+                "resetKillSwitch",
+                "cua",
+                "operator reset kill switch",
+            );
+            let map = cua_status_map(&self.cua_ctrl);
+            return Ok(MutateResponse {
+                result: Some(json_map_to_prost_struct(&map)),
+                outcome: MutationOutcome::OutcomeApplied as i32,
+                was_replayed: false,
+                compensation_token: String::new(),
+                error: None,
+                dry_run_report: None,
+            });
+        }
+
+        let device_id = required_str(&args, "deviceId")?;
+
+        if op == "compileMacro" {
+            let name = required_str(&args, "name")?;
+            let trace = self
+                .macro_traces
+                .lock()
+                .ok()
+                .and_then(|s| s.get(device_id).cloned())
+                .unwrap_or_default();
+            let compiled = compile_android_macro(device_id, name, &trace)
+                .map_err(|e| NgcErrorInfo::new(NgcErrorCode::InvalidArgument, e))?;
+            let map = compiled_macro_map(&compiled);
+            return Ok(MutateResponse {
+                result: Some(json_map_to_prost_struct(&map)),
+                outcome: MutationOutcome::OutcomeApplied as i32,
+                was_replayed: false,
+                compensation_token: String::new(),
+                error: None,
+                dry_run_report: None,
+            });
+        }
+
+        if !request.dry_run {
+            self.cua_ctrl.consume_action().map_err(|e| {
+                NgcErrorInfo::new(NgcErrorCode::Cancelled, e)
+            })?;
+        }
+
         let result_map = match op {
             "tap" => {
                 let x = required_i32(&args, "x")?;
@@ -826,6 +1125,7 @@ impl Connector for OmniCuteDeviceConnector {
                     .bridge
                     .tap(device_id, x, y)
                     .map_err(Self::map_bridge_err)?;
+                self.record_macro_step(device_id, "tap", &format!("({x},{y})"), None);
                 receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
             }
             "tapNode" => {
@@ -868,6 +1168,7 @@ impl Connector for OmniCuteDeviceConnector {
                     .bridge
                     .tap_node(device_id, node_id)
                     .map_err(Self::map_bridge_err)?;
+                self.record_macro_step(device_id, "tapNode", &target, None);
                 receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
             }
             "swipe" => {
@@ -938,7 +1239,51 @@ impl Connector for OmniCuteDeviceConnector {
                     .bridge
                     .type_text(device_id, text)
                     .map_err(Self::map_bridge_err)?;
+                self.record_macro_step(device_id, "typeText", "focused", Some(text));
                 receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+            }
+            "typeSecret" => {
+                let secret_ref = required_str(&args, "secretRef")?;
+                let node_id = optional_i32(&args, "nodeId");
+                let approved = optional_bool(&args, "approved").unwrap_or(false);
+                let (var_name, secret_val) = resolve_secret_ref(secret_ref)
+                    .map_err(|e| NgcErrorInfo::new(NgcErrorCode::InvalidArgument, e))?;
+                let ref_label = format!("env://{var_name}");
+                let device_secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map_err(Self::map_bridge_err)?
+                    .secure_screen;
+                let tree_secure = self
+                    .bridge
+                    .screen_tree(device_id)
+                    .map(|t| t.secure_screen)
+                    .unwrap_or(false);
+                let audit_hash = self
+                    .guard
+                    .check_action(
+                        "typeSecret",
+                        device_id,
+                        &ref_label,
+                        std::iter::empty::<&str>(),
+                        device_secure || tree_secure,
+                        approved,
+                    )
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                if request.dry_run {
+                    return Ok(dry_run_response("typeSecret", device_id, &audit_hash));
+                }
+                if let Some(nid) = node_id {
+                    self.bridge
+                        .tap_node(device_id, nid)
+                        .map_err(Self::map_bridge_err)?;
+                }
+                let out = self
+                    .bridge
+                    .type_text(device_id, &secret_val)
+                    .map_err(Self::map_bridge_err)?;
+                let safe_msg = format!("Injected secret from {ref_label} on `{device_id}`");
+                receipt_map(out.ok, &out.device_id, "typeSecret", &safe_msg, &audit_hash)
             }
             "pressKey" => {
                 let keycode = required_i32(&args, "keycode")?;
@@ -988,6 +1333,7 @@ impl Connector for OmniCuteDeviceConnector {
                     .bridge
                     .launch_app(device_id, pkg)
                     .map_err(Self::map_bridge_err)?;
+                self.record_macro_step(device_id, "launchApp", pkg, None);
                 receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
             }
             "setOrientation" => {
@@ -1014,6 +1360,7 @@ impl Connector for OmniCuteDeviceConnector {
                     .bridge
                     .set_orientation(device_id, mode)
                     .map_err(Self::map_bridge_err)?;
+                self.record_macro_step(device_id, "setOrientation", mode.as_str(), None);
                 receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
             }
             "setClipboard" => {
@@ -1544,6 +1891,92 @@ fn dry_run_response(action: &str, device_id: &str, audit_hash: &str) -> MutateRe
     }
 }
 
+fn cua_status_map(ctrl: &CuaSessionControl) -> Map<String, Value> {
+    let snap = ctrl.status_snapshot();
+    let mut map = Map::new();
+    map.insert("gapVersion".to_owned(), json!(snap.gap_version));
+    map.insert(
+        "killSwitchTriggered".to_owned(),
+        json!(snap.kill_switch_triggered),
+    );
+    map.insert("reason".to_owned(), json!(snap.reason));
+    map.insert(
+        "actionsUsed".to_owned(),
+        json!(i32::try_from(snap.actions_used).unwrap_or(i32::MAX)),
+    );
+    map.insert(
+        "maxActions".to_owned(),
+        json!(i32::try_from(snap.max_actions).unwrap_or(i32::MAX)),
+    );
+    map
+}
+
+fn compiled_macro_map(m: &crate::cua::CompiledAndroidMacro) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("macroId".to_owned(), json!(m.macro_id));
+    map.insert("name".to_owned(), json!(m.name));
+    map.insert("deviceId".to_owned(), json!(m.device_id));
+    map.insert("blake3Digest".to_owned(), json!(m.blake3_digest));
+    map.insert(
+        "stepCount".to_owned(),
+        json!(i32::try_from(m.step_count).unwrap_or(i32::MAX)),
+    );
+    map.insert("secretFree".to_owned(), json!(m.secret_free));
+    map.insert(
+        "steps".to_owned(),
+        Value::Array(
+            m.steps
+                .iter()
+                .map(|s| {
+                    json!({
+                        "action": s.action,
+                        "target": s.target,
+                        "value": s.value,
+                    })
+                })
+                .collect(),
+        ),
+    );
+    map
+}
+
+fn mk_op_annotated(
+    name: &str,
+    kind: OpKind,
+    description: &str,
+    cost_weight: u32,
+    idempotent_hint: bool,
+    intent: &str,
+    gapql: &str,
+    cacheable: bool,
+    untrusted_content: bool,
+) -> OperationDescriptor {
+    let mut annotations = HashMap::new();
+    annotations.insert(
+        "gap.cacheable".to_owned(),
+        if cacheable { "true" } else { "false" }.to_owned(),
+    );
+    if untrusted_content {
+        annotations.insert("gap.untrustedContent".to_owned(), "true".to_owned());
+    }
+    OperationDescriptor {
+        name: name.to_owned(),
+        kind: kind as i32,
+        description: description.to_owned(),
+        side_effect_hint: SideEffectHint::SeNone as i32,
+        idempotent_hint,
+        supports_dry_run: kind == OpKind::Mutation,
+        cost_weight,
+        annotations,
+        examples: vec![Example {
+            intent: intent.to_owned(),
+            gapql: gapql.to_owned(),
+            negative: false,
+        }],
+        ..OperationDescriptor::default()
+    }
+}
+
 fn mk_op(
     name: &str,
     kind: OpKind,
@@ -1553,21 +1986,7 @@ fn mk_op(
     intent: &str,
     gapql: &str,
 ) -> OperationDescriptor {
-    OperationDescriptor {
-        name: name.to_owned(),
-        kind: kind as i32,
-        description: description.to_owned(),
-        side_effect_hint: SideEffectHint::SeNone as i32,
-        idempotent_hint,
-        supports_dry_run: kind == OpKind::Mutation,
-        cost_weight,
-        examples: vec![Example {
-            intent: intent.to_owned(),
-            gapql: gapql.to_owned(),
-            negative: false,
-        }],
-        ..OperationDescriptor::default()
-    }
+    mk_op_annotated(name, kind, description, cost_weight, idempotent_hint, intent, gapql, false, false)
 }
 
 fn build_operation_descriptors() -> Vec<OperationDescriptor> {
@@ -1590,14 +2009,27 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "check device battery and health",
             "{ deviceHealth(deviceId: \"pixel-demo-01\") { serial batteryPct tempTenthsC freeRamMb secureScreen } }",
         ),
-        mk_op(
+        mk_op_annotated(
             "screenTree",
             OpKind::Query,
-            "Read latest accessibility UI hierarchy (blocked on FLAG_SECURE unless allowed)",
+            "Read latest sanitized accessibility UI hierarchy (sensitive fields masked, blocked on FLAG_SECURE unless allowed)",
             2,
             true,
             "inspect active screen ui nodes",
-            "{ screenTree(deviceId: \"pixel-demo-01\") { packageName secureScreen nodes { id text bounds } } }",
+            "{ screenTree(deviceId: \"pixel-demo-01\") { packageName secureScreen nodes { id text sensitive masked normBounds } } }",
+            false,
+            true,
+        ),
+        mk_op_annotated(
+            "screenTreeDiff",
+            OpKind::Query,
+            "Compute incremental UI tree diff keyed by node_id against last snapshot (CUA-013)",
+            2,
+            true,
+            "diff active android ui tree",
+            "{ screenTreeDiff(deviceId: \"pixel-demo-01\") { baseSeq nextSeq added { id text } updated { id text } removed } }",
+            false,
+            true,
         ),
         mk_op(
             "notifications",
@@ -1626,23 +2058,34 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "read device clipboard",
             "{ clipboard(deviceId: \"pixel-demo-01\") }",
         ),
-        mk_op(
+        mk_op_annotated(
             "screenshot",
             OpKind::Query,
-            "Capture latest Android screen image base64 (blocked on FLAG_SECURE unless allowed)",
+            "Capture bounded non-cacheable Android screenshot with BLAKE3 digest and optional Set-of-Mark overlays (CUA-007)",
             3,
             true,
             "take android screenshot",
-            "{ screenshot(deviceId: \"pixel-demo-01\") { mimeType width height byteLen base64 } }",
+            "{ screenshot(deviceId: \"pixel-demo-01\", includeSetOfMark: true) { mimeType width height byteLen blake3Digest cacheControl marks { markId nodeId normBounds } } }",
+            false,
+            true,
         ),
         mk_op(
             "agentConfig",
             OpKind::Query,
-            "Inspect active S1 Decision Router and S2 LLM Planner configuration (redacted, zero secrets)",
+            "Inspect active GAP v1.5.0, CUA, LMAX fast_path/micro_batch, S1 Decision Router, and S2 LLM configuration (redacted, zero secrets)",
             1,
             true,
             "inspect agent model config",
-            "{ agentConfig { safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled } }",
+            "{ agentConfig { gapVersion safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled } }",
+        ),
+        mk_op(
+            "cuaStatus",
+            OpKind::Query,
+            "Inspect GAP v1.5.0 CUA KillSwitch and bounded action counter (CUA-010)",
+            1,
+            true,
+            "check cua kill switch status",
+            "{ cuaStatus { gapVersion killSwitchTriggered reason actionsUsed maxActions } }",
         ),
         mk_op(
             "tap",
@@ -1679,6 +2122,15 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             false,
             "type text on device",
             "mutation { typeText(deviceId: \"pixel-demo-01\", text: \"hello\") { ok message } }",
+        ),
+        mk_op(
+            "typeSecret",
+            OpKind::Mutation,
+            "Inject an env://<VAR> SecretRef into a sensitive Android field without echoing secret material (CUA-005)",
+            1,
+            false,
+            "type secret reference into password field",
+            "mutation { typeSecret(deviceId: \"pixel-demo-01\", nodeId: 1, secretRef: \"env://MY_SECRET\") { ok message auditHash } }",
         ),
         mk_op(
             "pressKey",
@@ -1733,6 +2185,33 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             false,
             "run multi-step android workflow",
             "mutation { runWorkflow(deviceId: \"pixel-demo-01\", steps: [{ action: \"launchApp\", pkg: \"com.android.settings\" }]) { ok completedSteps } }",
+        ),
+        mk_op(
+            "triggerKillSwitch",
+            OpKind::Mutation,
+            "Trigger cooperative CUA KillSwitch halting mutations (CUA-010)",
+            1,
+            true,
+            "trigger cua kill switch",
+            "mutation { triggerKillSwitch(reason: \"manual stop\") { killSwitchTriggered reason } }",
+        ),
+        mk_op(
+            "resetKillSwitch",
+            OpKind::Mutation,
+            "Reset cooperative CUA KillSwitch and action counter (CUA-010)",
+            1,
+            true,
+            "reset cua kill switch",
+            "mutation { resetKillSwitch { killSwitchTriggered actionsUsed maxActions } }",
+        ),
+        mk_op(
+            "compileMacro",
+            OpKind::Mutation,
+            "Compile recorded non-secret Android actions into a deterministic BLAKE3 macro (CUA-012)",
+            1,
+            true,
+            "compile android macro",
+            "mutation { compileMacro(deviceId: \"pixel-demo-01\", name: \"login-flow\") { macroId blake3Digest stepCount secretFree } }",
         ),
     ]
 }

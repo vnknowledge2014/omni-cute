@@ -1169,6 +1169,16 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
 
     private var profileSegment: OmniSegmentedBar!
     private var profileDescLabel: NSTextField!
+    private var cuaTitleLabel: NSTextField!
+    private var killSwitchBtn: OmniButton!
+    private var browserCuaCheck: OmniCheckbox!
+    private var browserCdpField: NSTextField!
+    private var browserWebmcpCheck: OmniCheckbox!
+    private var computerCuaCheck: OmniCheckbox!
+    private var computerAppsField: NSTextField!
+    private var cuaSomCheck: OmniCheckbox!
+    private var cuaShotsCheck: OmniCheckbox!
+    private var cuaKillSwitchActive = false
     private var promptField: NSTextField!
     private var sendBtn: OmniButton!
     private var outputTextView: NSTextView!
@@ -1309,13 +1319,13 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         cpuIcon.widthAnchor.constraint(equalToConstant: 22).isActive = true
         cpuIcon.heightAnchor.constraint(equalToConstant: 22).isActive = true
 
-        let titleLbl = NSTextField(labelWithString: "GraphProtocol AI Agent (GAP v1.4.1)")
+        let titleLbl = NSTextField(labelWithString: "GraphProtocol AI Agent (GAP v1.5.0)")
         titleLbl.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
         titleLbl.textColor = .white
-        configureTruncatingSingleLine(titleLbl, toolTip: "GraphProtocol AI Agent (GAP v1.4.1)")
+        configureTruncatingSingleLine(titleLbl, toolTip: "GraphProtocol AI Agent (GAP v1.5.0)")
 
-        let subFull = "Dual-Brain (S1 Decision + S2 LLM Planner) • A2A • GraphQL • Cedar"
-        let subLbl = NSTextField(labelWithString: "Dual-Brain S1/S2 • A2A • GraphQL • Cedar")
+        let subFull = "Dual-Brain (S1 Decision + S2 LLM Planner) • CUA v1.5 Browser/Desktop • A2A • GraphQL • Cedar"
+        let subLbl = NSTextField(labelWithString: "Dual-Brain S1/S2 • CUA Browser/Desktop • A2A • GraphQL • Cedar")
         subLbl.font = NSFont.systemFont(ofSize: 10.5)
         subLbl.textColor = NSColor(srgbRed: 0.62, green: 0.67, blue: 0.74, alpha: 1.0)
         configureTruncatingSingleLine(subLbl, toolTip: subFull)
@@ -1634,6 +1644,101 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         policyStack.translatesAutoresizingMaskIntoConstraints = false
         policyCard.addSubview(policyStack)
 
+        // 3b. Computer Use (GAP v1.5.0 CUA: Browser AX/WebMCP • Desktop AX • KillSwitch • Doctor • Decide • Macro)
+        let cuaCard = makeGraphiteCard()
+        cuaTitleLabel = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "cpu",
+            text: "Computer Use v1.5 (AX/WebMCP • 0/\(initialPrefs.gapCuaMaxActions))",
+            size: 12,
+            font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            tint: accentCyan,
+            textColor: .white
+        ))
+        configureTruncatingSingleLine(cuaTitleLabel, toolTip: "Computer Use v1.5 (Browser AX/WebMCP • Desktop AX)")
+
+        killSwitchBtn = OmniButton.iconText(
+            "shield",
+            title: "Dừng khẩn cấp",
+            iconTint: .white,
+            height: 20,
+            fontSize: 10,
+            fillOverride: OmniTheme.accentRed,
+            textColorOverride: .white,
+            toolTip: "CUA-010 KillSwitch: dừng tức thì / mở lại mọi thao tác tự động",
+            target: self,
+            action: #selector(onKillSwitchClicked)
+        )
+        let cuaTop = NSStackView(views: [cuaTitleLabel, makeFlexibleSpacer(), killSwitchBtn])
+        cuaTop.orientation = .horizontal
+        cuaTop.alignment = .centerY
+        cuaTop.spacing = 6
+
+        browserCuaCheck = OmniCheckbox(
+            title: "Browser CUA",
+            checked: initialPrefs.gapBrowserCuaEnabled,
+            target: self,
+            action: #selector(onCuaPrefChanged)
+        )
+        browserCdpField = makeMonoField(
+            initialPrefs.gapBrowserCdpEndpoint,
+            placeholder: "ws://127.0.0.1:9222/devtools/browser",
+            action: #selector(onModelFieldCommitted)
+        )
+        browserWebmcpCheck = OmniCheckbox(
+            title: "WebMCP",
+            checked: initialPrefs.gapBrowserWebmcpEnabled,
+            target: self,
+            action: #selector(onCuaPrefChanged)
+        )
+        let cuaBrowserRow = NSStackView(views: [browserCuaCheck, browserCdpField, browserWebmcpCheck])
+        cuaBrowserRow.orientation = .horizontal
+        cuaBrowserRow.alignment = .centerY
+        cuaBrowserRow.spacing = 6
+
+        computerCuaCheck = OmniCheckbox(
+            title: "Desktop CUA",
+            checked: initialPrefs.gapComputerCuaEnabled,
+            target: self,
+            action: #selector(onCuaPrefChanged)
+        )
+        computerAppsField = makeMonoField(
+            initialPrefs.gapComputerAllowedApps,
+            placeholder: "Notes",
+            action: #selector(onModelFieldCommitted)
+        )
+        cuaSomCheck = OmniCheckbox(
+            title: "Set-of-Mark",
+            checked: initialPrefs.gapCuaSetOfMark,
+            target: self,
+            action: #selector(onCuaPrefChanged)
+        )
+        cuaShotsCheck = OmniCheckbox(
+            title: "Ảnh CUA",
+            checked: initialPrefs.gapCuaAllowScreenshots,
+            target: self,
+            action: #selector(onCuaPrefChanged)
+        )
+        let cuaDesktopRow = NSStackView(views: [computerCuaCheck, computerAppsField, cuaSomCheck, cuaShotsCheck])
+        cuaDesktopRow.orientation = .horizontal
+        cuaDesktopRow.alignment = .centerY
+        cuaDesktopRow.spacing = 6
+
+        let docBtn = OmniButton.text("Doctor (CUA)", height: 20, fontSize: 10, minWidth: 78, target: self, action: #selector(onCuaDoctorClicked))
+        let decideBtn = OmniButton.text("S1 Decide", height: 20, fontSize: 10, minWidth: 66, target: self, action: #selector(onS1DecideClicked))
+        let macroBtn = OmniButton.text("Compile Macro", height: 20, fontSize: 10, minWidth: 88, target: self, action: #selector(onCompileMacroClicked))
+        let diffBtn = OmniButton.text("GQL Diff", height: 20, fontSize: 10, minWidth: 62, target: self, action: #selector(onQueryDiffClicked))
+        let cuaBtnRow = NSStackView(views: [docBtn, decideBtn, macroBtn, diffBtn, makeFlexibleSpacer()])
+        cuaBtnRow.orientation = .horizontal
+        cuaBtnRow.alignment = .centerY
+        cuaBtnRow.spacing = 5
+
+        let cuaStack = NSStackView(views: [cuaTop, cuaBrowserRow, cuaDesktopRow, cuaBtnRow])
+        cuaStack.orientation = .vertical
+        cuaStack.alignment = .width
+        cuaStack.spacing = 5
+        cuaStack.translatesAutoresizingMaskIntoConstraints = false
+        cuaCard.addSubview(cuaStack)
+
         // 4. Prompt & Quick Presets Card
         let promptCard = makeGraphiteCard()
         promptField = NSTextField(string: "")
@@ -1747,6 +1852,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         topDocView.addSubview(headerCard)
         topDocView.addSubview(modelCard)
         topDocView.addSubview(policyCard)
+        topDocView.addSubview(cuaCard)
         topDocView.addSubview(promptCard)
 
         splitView.addArrangedSubview(topScroll)
@@ -1790,7 +1896,17 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             policyStack.leadingAnchor.constraint(equalTo: policyCard.leadingAnchor, constant: 11),
             policyStack.trailingAnchor.constraint(equalTo: policyCard.trailingAnchor, constant: -11),
 
-            promptCard.topAnchor.constraint(equalTo: policyCard.bottomAnchor, constant: 7),
+            cuaCard.topAnchor.constraint(equalTo: policyCard.bottomAnchor, constant: 7),
+            cuaCard.leadingAnchor.constraint(equalTo: topDocView.leadingAnchor, constant: 12),
+            cuaCard.trailingAnchor.constraint(equalTo: topDocView.trailingAnchor, constant: -12),
+            cuaStack.topAnchor.constraint(equalTo: cuaCard.topAnchor, constant: 8),
+            cuaStack.bottomAnchor.constraint(equalTo: cuaCard.bottomAnchor, constant: -8),
+            cuaStack.leadingAnchor.constraint(equalTo: cuaCard.leadingAnchor, constant: 11),
+            cuaStack.trailingAnchor.constraint(equalTo: cuaCard.trailingAnchor, constant: -11),
+            browserCdpField.widthAnchor.constraint(greaterThanOrEqualToConstant: 110),
+            computerAppsField.widthAnchor.constraint(greaterThanOrEqualToConstant: 70),
+
+            promptCard.topAnchor.constraint(equalTo: cuaCard.bottomAnchor, constant: 7),
             promptCard.leadingAnchor.constraint(equalTo: topDocView.leadingAnchor, constant: 12),
             promptCard.trailingAnchor.constraint(equalTo: topDocView.trailingAnchor, constant: -12),
             promptCard.bottomAnchor.constraint(equalTo: topDocView.bottomAnchor, constant: -6),
@@ -2042,12 +2158,16 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         let s1Ep = s1EndpointField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let s1Mdl = s1ModelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let s1Env = s1KeyEnvField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bCdp = browserCdpField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cApps = computerAppsField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         currentPrefs.gapLlmEndpoint = llmEp
         currentPrefs.gapLlmModel = llmMdl
         currentPrefs.gapLlmApiKeyEnv = llmEnv
         currentPrefs.gapS1Endpoint = s1Ep
         currentPrefs.gapS1Model = s1Mdl
         currentPrefs.gapS1ApiKeyEnv = s1Env
+        currentPrefs.gapBrowserCdpEndpoint = bCdp.isEmpty ? "ws://127.0.0.1:9222/devtools/browser" : bCdp
+        currentPrefs.gapComputerAllowedApps = cApps.isEmpty ? "Notes" : cApps
         onPrefsMutated? { p in
             p.gapLlmEndpoint = llmEp
             p.gapLlmModel = llmMdl
@@ -2055,6 +2175,8 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             p.gapS1Endpoint = s1Ep
             p.gapS1Model = s1Mdl
             p.gapS1ApiKeyEnv = s1Env
+            p.gapBrowserCdpEndpoint = bCdp.isEmpty ? "ws://127.0.0.1:9222/devtools/browser" : bCdp
+            p.gapComputerAllowedApps = cApps.isEmpty ? "Notes" : cApps
         }
     }
 
@@ -2071,7 +2193,8 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         } else if tf === llmSecretField || tf === s1SecretField {
             commitSecretsToStore()
         } else if tf === llmEndpointField || tf === llmModelField || tf === llmKeyEnvField
-               || tf === s1EndpointField || tf === s1ModelField || tf === s1KeyEnvField {
+               || tf === s1EndpointField || tf === s1ModelField || tf === s1KeyEnvField
+               || tf === browserCdpField || tf === computerAppsField {
             commitModelFieldsToStore()
         }
     }
@@ -2196,6 +2319,115 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             case .failure(let err):
                 self.setGatewayBadge(connected: false, label: "Offline")
                 self.appendLogEntry(title: "POST /graphql agentConfig error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+            }
+        }
+    }
+
+    @objc private func onCuaPrefChanged() {
+        let bOn = (browserCuaCheck.state == .on)
+        let wOn = (browserWebmcpCheck.state == .on)
+        let cOn = (computerCuaCheck.state == .on)
+        let sOn = (cuaSomCheck.state == .on)
+        let shOn = (cuaShotsCheck.state == .on)
+        currentPrefs.gapBrowserCuaEnabled = bOn
+        currentPrefs.gapBrowserWebmcpEnabled = wOn
+        currentPrefs.gapComputerCuaEnabled = cOn
+        currentPrefs.gapCuaSetOfMark = sOn
+        currentPrefs.gapCuaAllowScreenshots = shOn
+        onPrefsMutated? { p in
+            p.gapBrowserCuaEnabled = bOn
+            p.gapBrowserWebmcpEnabled = wOn
+            p.gapComputerCuaEnabled = cOn
+            p.gapCuaSetOfMark = sOn
+            p.gapCuaAllowScreenshots = shOn
+        }
+        commitModelFieldsToStore()
+        if sidecarState == .runningManaged {
+            onStatusFooter?("Đã đổi cấu hình CUA v1.5.0. Bấm 'Áp dụng' để khởi động lại GAP.", false)
+        }
+    }
+
+    private func refreshKillSwitchButton() {
+        if cuaKillSwitchActive {
+            killSwitchBtn.title = "Mở lại"
+            killSwitchBtn.fillOverride = accentEmerald
+        } else {
+            killSwitchBtn.title = "Dừng khẩn cấp"
+            killSwitchBtn.fillOverride = OmniTheme.accentRed
+        }
+    }
+
+    @objc private func onKillSwitchClicked() {
+        let enable = !cuaKillSwitchActive
+        GapGatewayClient.sendCuaKillSwitch(
+            baseURL: currentBaseUrl,
+            enabled: enable,
+            safetyProfile: currentProfile,
+            reason: enable ? "Operator clicked KillSwitch in Swift UI" : "Operator reset KillSwitch in Swift UI"
+        ) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                let ok = (200...299).contains(snap.httpStatus)
+                if ok {
+                    self.cuaKillSwitchActive = enable
+                    self.refreshKillSwitchButton()
+                }
+                self.appendLogEntry(
+                    title: enable ? "CUA KillSwitch TRIGGERED" : "CUA KillSwitch RESET",
+                    body: snap.bodyPrettyJson
+                )
+            case .failure(let err):
+                self.appendLogEntry(title: "CUA KillSwitch error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+            }
+        }
+    }
+
+    @objc private func onCuaDoctorClicked() {
+        GapGatewayClient.runCuaDoctor(baseURL: currentBaseUrl, safetyProfile: currentProfile) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                self.appendLogEntry(title: "GAP v1.5.0 Doctor (CUA)", body: snap.bodyPrettyJson)
+            case .failure(let err):
+                self.appendLogEntry(title: "GAP v1.5.0 Doctor error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+            }
+        }
+    }
+
+    @objc private func onS1DecideClicked() {
+        let prompt = promptField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        GapGatewayClient.runS1Decide(baseURL: currentBaseUrl, prompt: prompt, safetyProfile: currentProfile) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                self.appendLogEntry(title: "S1 Decide (Query.gap.decide)", body: snap.bodyPrettyJson)
+            case .failure(let err):
+                self.appendLogEntry(title: "S1 Decide error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+            }
+        }
+    }
+
+    @objc private func onCompileMacroClicked() {
+        GapGatewayClient.compileMacro(baseURL: currentBaseUrl, safetyProfile: currentProfile) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                self.appendLogEntry(title: "CUA Compile Macro", body: snap.bodyPrettyJson)
+            case .failure(let err):
+                self.appendLogEntry(title: "CUA Compile Macro error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+            }
+        }
+    }
+
+    @objc private func onQueryDiffClicked() {
+        GapGatewayClient.queryScreenTreeDiff(baseURL: currentBaseUrl, safetyProfile: currentProfile) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                self.appendLogEntry(title: "POST /graphql screenTreeDiff", body: snap.bodyPrettyJson)
+            case .failure(let err):
+                self.appendLogEntry(title: "POST /graphql screenTreeDiff error", body: "{\"error\":\"\(err.localizedDescription)\"}")
             }
         }
     }

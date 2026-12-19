@@ -528,6 +528,7 @@ async fn e_live_http_graphql_a2a_agent_card_mcp_uds_and_lan_pqc() {
         lan_tls_material: None,
         router: None,
         llm: None,
+        ..GapAgentConfig::default()
     };
 
     let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::demo()).expect("spawn 3/3 runtime");
@@ -1989,4 +1990,327 @@ async fn j_react_send_verification_prevents_duplicate_and_allows_retry_on_miss()
     rt_b.shutdown();
 
     let _ = stop_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decide() {
+    use pixel_gap::{GapBrowserCuaConfig, GapComputerCuaConfig};
+
+    let mut cfg = ephemeral_http_config(GapSafetyProfile::AllowSecure);
+    cfg.enable_response_cache = true;
+    cfg.browser_cua = Some(GapBrowserCuaConfig {
+        enabled: true,
+        cdp_endpoint: "ws://127.0.0.1:9222/devtools/browser/test".to_owned(),
+        allowed_hosts: vec!["example.com".to_owned()],
+        webmcp_enabled: true,
+        ..GapBrowserCuaConfig::default()
+    });
+    cfg.computer_cua = Some(GapComputerCuaConfig {
+        enabled: true,
+        isolation: "sandboxed".to_owned(),
+        allowed_apps: vec!["Notes".to_owned()],
+        ..GapComputerCuaConfig::default()
+    });
+
+    let mock = MockDeviceBridge::with_demo_device();
+    let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::new(mock.clone()))
+        .expect("spawn GAP v1.5.0 runtime with browser + computer CUA");
+    let st = rt.status();
+    assert_eq!(st.gap_version, "1.5.0");
+    assert!(st.browser_cua_enabled);
+    assert!(st.computer_cua_enabled);
+    assert!(st.fast_path_enabled);
+    assert!(st.micro_batch_enabled);
+    assert!(st.response_cache_enabled);
+
+    // 1. Verify mounted T2 browser & computer branches alongside omni_cute.
+    let base_http = st.http_endpoint.clone().expect("http endpoint");
+    let client = loopback_http_client(&base_http);
+    let snap = rt.gateway().assembled().snapshot_handle.pin();
+    let br_desc = snap
+        .branches
+        .values()
+        .find(|b| b.id.as_str() == "browser")
+        .expect("browser branch mounted");
+    assert_eq!(br_desc.trust, gap_core::snapshot::TrustTier::T2);
+    assert!(br_desc.operations.iter().any(|op| op.id.name() == "browserSnapshotTree"));
+    assert!(br_desc.operations.iter().any(|op| op.id.name() == "webmcpListTools"));
+    let cmp_desc = snap
+        .branches
+        .values()
+        .find(|b| b.id.as_str() == "computer")
+        .expect("computer branch mounted");
+    assert_eq!(cmp_desc.trust, gap_core::snapshot::TrustTier::T2);
+    assert!(cmp_desc.operations.iter().any(|op| op.id.name() == "computerSnapshotTree"));
+    assert!(cmp_desc.operations.iter().any(|op| op.id.name() == "computerTypeSecret"));
+
+    // 2. Verify GraphQL agentConfig v1.5.0 fields.
+    let cfg_gql = rt
+        .execute_graphql(
+            "{ agentConfig { gapVersion browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled responseCacheEnabled } }",
+            json!(null),
+        )
+        .expect("agentConfig");
+    assert!(cfg_gql.errors.is_empty(), "agentConfig errors: {:?}", cfg_gql.errors);
+    let cfg_data = cfg_gql.data.expect("agentConfig data");
+    assert_eq!(cfg_data["agentConfig"]["gapVersion"], "1.5.0");
+    assert_eq!(cfg_data["agentConfig"]["browserCuaEnabled"], true);
+    assert_eq!(cfg_data["agentConfig"]["computerCuaEnabled"], true);
+    assert_eq!(cfg_data["agentConfig"]["fastPathEnabled"], true);
+    assert_eq!(cfg_data["agentConfig"]["microBatchEnabled"], true);
+    assert_eq!(cfg_data["agentConfig"]["responseCacheEnabled"], true);
+
+    // 3. Password masking (CUA-005), normalized bounds & incremental AX diff (CUA-013).
+    let login_tree = SecureUiTree {
+        device_id: "pixel-demo-01".to_owned(),
+        package_name: "com.example.login".to_owned(),
+        title: "Sign in".to_owned(),
+        secure_screen: false,
+        keyguard_locked: false,
+        width: 1080,
+        height: 2000,
+        seq: 1,
+        nodes: vec![
+            UiNodeInfo {
+                id: 1,
+                kind: "android.widget.EditText".to_owned(),
+                text: "SuperSecret123".to_owned(),
+                hint: "Password".to_owned(),
+                desc: String::new(),
+                res_id: "com.example.login:id/password".to_owned(),
+                focused: true,
+                clickable: true,
+                editable: true,
+                checked: false,
+                bounds: [108, 400, 972, 600],
+            },
+            UiNodeInfo {
+                id: 2,
+                kind: "android.widget.Button".to_owned(),
+                text: "Login".to_owned(),
+                hint: String::new(),
+                desc: String::new(),
+                res_id: String::new(),
+                focused: false,
+                clickable: true,
+                editable: false,
+                checked: false,
+                bounds: [270, 800, 810, 900],
+            },
+        ],
+    };
+    mock.set_screen_tree("pixel-demo-01", login_tree.clone());
+    let tree_resp = rt
+        .execute_graphql(
+            "{ screenTree(deviceId: \"pixel-demo-01\") { nodes { id text sensitive masked normBounds } } }",
+            json!(null),
+        )
+        .expect("screenTree");
+    assert!(tree_resp.errors.is_empty(), "screenTree errors: {:?}", tree_resp.errors);
+    let nodes = tree_resp.data.unwrap()["screenTree"]["nodes"].clone();
+    assert_eq!(nodes[0]["text"], "[REDACTED_SECURE_FIELD]");
+    assert_eq!(nodes[0]["sensitive"], true);
+    assert_eq!(nodes[0]["masked"], true);
+    assert_eq!(nodes[0]["normBounds"], json!([100, 200, 800, 100]));
+
+    let mut next_tree = login_tree;
+    next_tree.seq = 2;
+    next_tree.nodes[1].text = "Continue".to_owned();
+    mock.set_screen_tree("pixel-demo-01", next_tree);
+    let diff_resp = rt
+        .execute_graphql(
+            "{ screenTreeDiff(deviceId: \"pixel-demo-01\") { baseSeq nextSeq added { id } updated { id text } removed } }",
+            json!(null),
+        )
+        .expect("screenTreeDiff");
+    assert!(diff_resp.errors.is_empty(), "diff errors: {:?}", diff_resp.errors);
+    let diff_data = diff_resp.data.unwrap()["screenTreeDiff"].clone();
+    assert_eq!(diff_data["baseSeq"], 1);
+    assert_eq!(diff_data["nextSeq"], 2);
+    assert_eq!(diff_data["updated"][0]["id"], 2);
+    assert_eq!(diff_data["updated"][0]["text"], "Continue");
+
+    // 4. Non-cacheable screenshot with BLAKE3 digest & Set-of-Mark overlays (CUA-007, CUA-014).
+    mock.set_screenshot_bytes("pixel-demo-01", "image/png", 1080, 2000, b"\x89PNGmock".to_vec());
+    let shot_resp = rt
+        .execute_graphql(
+            "{ screenshot(deviceId: \"pixel-demo-01\", includeSetOfMark: true) { blake3Digest coordSpaceMax cacheable cacheControl marks { markId nodeId normBounds } } }",
+            json!(null),
+        )
+        .expect("screenshot");
+    assert!(shot_resp.errors.is_empty(), "screenshot errors: {:?}", shot_resp.errors);
+    let shot_data = shot_resp.data.unwrap()["screenshot"].clone();
+    assert_eq!(shot_data["blake3Digest"].as_str().unwrap().len(), 64);
+    assert_eq!(shot_data["coordSpaceMax"], 1000);
+    assert_eq!(shot_data["cacheable"], false);
+    assert_eq!(shot_data["cacheControl"], "no-store");
+    assert_eq!(shot_data["marks"].as_array().unwrap().len(), 2);
+
+    // 5. typeSecret: plaintext rejected, env:// resolved without leaking secret value (CUA-005).
+    let bad_sec = rt
+        .execute_graphql(
+            "mutation { typeSecret(deviceId: \"pixel-demo-01\", secretRef: \"SuperSecret123\") { ok message } }",
+            json!(null),
+        )
+        .expect("bad typeSecret");
+    assert!(
+        bad_sec.errors.iter().any(|e| e.message().contains("env://")),
+        "plaintext secretRef must be rejected by env:// guard, got: {:?}",
+        bad_sec.errors
+    );
+
+    const ENV_VAR: &str = "OMNI_CUTE_V150_TEST_SECRET";
+    const ENV_VAL: &str = "top-secret-pw-9988";
+    unsafe { std::env::set_var(ENV_VAR, ENV_VAL) };
+    let ok_sec = rt
+        .execute_graphql(
+            "mutation { typeSecret(deviceId: \"pixel-demo-01\", nodeId: 1, secretRef: \"env://OMNI_CUTE_V150_TEST_SECRET\") { ok message auditHash } }",
+            json!(null),
+        )
+        .expect("env typeSecret");
+    unsafe { std::env::remove_var(ENV_VAR) };
+    assert!(ok_sec.errors.is_empty(), "env typeSecret errors: {:?}", ok_sec.errors);
+    let sec_json = serde_json::to_string(&ok_sec.data).unwrap();
+    assert!(!sec_json.contains(ENV_VAL), "response must NEVER leak secret value");
+    let audit_json = serde_json::to_string(&rt.audit_log()).unwrap();
+    assert!(!audit_json.contains(ENV_VAL), "audit log must NEVER leak secret value");
+
+    // 6. Execute safe mutation & compile deterministic secret-free macro (CUA-012).
+    let _ = rt.execute_graphql(
+        "mutation { launchApp(deviceId: \"pixel-demo-01\", pkg: \"com.android.settings\") { ok } }",
+        json!(null),
+    );
+    let macro_gql = rt
+        .execute_graphql(
+            "mutation { compileMacro(deviceId: \"pixel-demo-01\", name: \"login-macro\") { macroId blake3Digest stepCount secretFree steps { action target } } }",
+            json!(null),
+        )
+        .expect("compileMacro GQL");
+    assert!(macro_gql.errors.is_empty(), "compileMacro errors: {:?}", macro_gql.errors);
+    let m_data = macro_gql.data.unwrap()["compileMacro"].clone();
+    assert_eq!(m_data["secretFree"], true);
+    assert_eq!(m_data["blake3Digest"].as_str().unwrap().len(), 64);
+    let step_count = m_data["stepCount"]
+        .as_u64()
+        .or_else(|| m_data["stepCount"].as_f64().map(|v| v as u64))
+        .expect("stepCount numeric");
+    assert!(step_count >= 1, "expected >= 1 step, got {m_data}");
+    assert!(!serde_json::to_string(&m_data).unwrap().contains(ENV_VAL));
+
+    let post_a2a = |action: &str, text: &str, extra: Value, id: u64| {
+        let client = client.clone();
+        let base_http = base_http.clone();
+        let mut md = json!({ "action": action });
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                md[k] = v.clone();
+            }
+        }
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": format!("m-v150-{id}"),
+                    "role": "ROLE_USER",
+                    "parts": [{ "text": text }],
+                    "metadata": md
+                }
+            }
+        });
+        async move {
+            let req = HttpRequest::post(format!("{base_http}/a2a"), serde_json::to_vec(&body).unwrap())
+                .with_header_str("content-type", "application/json")
+                .unwrap()
+                .with_header_str("a2a-version", "1.0")
+                .unwrap();
+            let resp = client.send(req).await.expect("POST /a2a");
+            assert_eq!(resp.status.as_u16(), 200);
+            serde_json::from_slice::<Value>(&resp.body).expect("A2A JSON")
+        }
+    };
+
+    // 7. A2A compileMacro returns matching deterministic digest.
+    let macro_a2a = post_a2a("compileMacro", "compile", json!({ "name": "login-macro" }), 10).await;
+    assert_eq!(
+        macro_a2a["result"]["task"]["artifacts"][0]["parts"][1]["data"]["blake3Digest"],
+        m_data["blake3Digest"]
+    );
+
+    // 8. KillSwitch trigger cancels prompts & reset restores execution (CUA-010).
+    let ks_on = post_a2a("killSwitch", "trigger", json!({ "enabled": true, "reason": "test stop" }), 11).await;
+    assert_eq!(
+        ks_on["result"]["task"]["artifacts"][0]["parts"][1]["data"]["killSwitchTriggered"],
+        true
+    );
+    let stopped_res = rt.send_prompt("nhấn nút Home").expect("prompt while killed");
+    assert_eq!(stopped_res.state, "TASK_STATE_CANCELED");
+    let ks_off = post_a2a("killSwitch", "reset", json!({ "enabled": false }), 12).await;
+    assert_eq!(
+        ks_off["result"]["task"]["artifacts"][0]["parts"][1]["data"]["killSwitchTriggered"],
+        false
+    );
+    let resumed_res = rt.send_prompt("nhấn nút Home").expect("prompt after reset");
+    assert_eq!(resumed_res.state, "TASK_STATE_COMPLETED");
+
+    // 9. Non-generative S1 decide (`outputTokens == 0`, GQL-025).
+    let dec = rt.decide("Is Home safe?", Vec::new()).expect("decide direct");
+    assert_eq!(dec.output_tokens, 0);
+    let dec_a2a = post_a2a("decide", "Is Home safe?", json!({}), 13).await;
+    assert_eq!(
+        dec_a2a["result"]["task"]["artifacts"][0]["parts"][1]["data"]["outputTokens"],
+        0
+    );
+
+    // 10. CUA Doctor diagnostics (`CUA-016`).
+    let doc = rt.doctor_report();
+    assert!(doc.ok, "doctor checks failed: {:?}", doc.checks);
+    assert_eq!(doc.gap_version, "1.5.0");
+    let doc_a2a = post_a2a("cuaDoctor", "doctor", json!({}), 14).await;
+    assert_eq!(
+        doc_a2a["result"]["task"]["artifacts"][0]["parts"][1]["data"]["ok"],
+        true
+    );
+    assert!(rt.guard().verify_chain().is_ok());
+
+    // 11. Query T2 computerSnapshotTree after T1 mutations so FLOW-008 taint latching
+    // does not gate earlier steps; verify subsequent mutation requires approval.
+    let cmp_snap = rt
+        .execute_graphql(
+            "{ computerSnapshotTree(windowId: \"win-notes-1\") }",
+            json!(null),
+        )
+        .expect("computerSnapshotTree");
+    assert!(
+        cmp_snap.errors.is_empty(),
+        "computerSnapshotTree errors: {:?}",
+        cmp_snap.errors
+    );
+    let cmp_snap_val = cmp_snap
+        .data
+        .expect("computerSnapshotTree data")["computerSnapshotTree"]
+        .clone();
+    assert_eq!(cmp_snap_val["protocol"], "computer");
+    assert_eq!(cmp_snap_val["trust"], "T2");
+    assert_eq!(cmp_snap_val["untrusted"], true);
+    assert_eq!(cmp_snap_val["cacheable"], false);
+    assert_eq!(cmp_snap_val["mode"], "full");
+
+    let tainted_mut = rt
+        .execute_graphql(
+            "mutation { launchApp(deviceId: \"pixel-demo-01\", pkg: \"com.android.settings\") { ok } }",
+            json!(null),
+        )
+        .expect("tainted launchApp");
+    assert!(
+        tainted_mut
+            .errors
+            .iter()
+            .any(|e| e.extensions.code == gap_core::error::ErrorCode::ApprovalRequired),
+        "expected FLOW-008 taint to require approval after T2 read, got: {:?}",
+        tainted_mut.errors
+    );
+
+    rt.shutdown();
 }

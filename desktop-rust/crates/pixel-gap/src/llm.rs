@@ -403,6 +403,10 @@ pub enum LlmPlannedAction {
     TapNodeId { node_id: i32 },
     TapCoords { x: i32, y: i32 },
     TypeText { text: String },
+    TypeSecret {
+        node_id: Option<i32>,
+        secret_ref: String,
+    },
     SetOrientation { mode: String },
     SetClipboard { text: String },
     PressKey { keycode: i32 },
@@ -480,6 +484,8 @@ struct RawLlmStep {
     direction: Option<String>,
     #[serde(default, alias = "notif_key")]
     notif_key: Option<String>,
+    #[serde(default, alias = "secret_ref")]
+    secret_ref: Option<String>,
     #[serde(default, alias = "duration_ms")]
     ms: Option<u64>,
 }
@@ -562,6 +568,16 @@ impl RawLlmStep {
             "type_text" | "typetext" | "input_text" | "type" => {
                 let text = Self::first_non_empty(&[self.text.as_deref(), self.target.as_deref()])?;
                 Some(LlmPlannedAction::TypeText { text })
+            }
+            "type_secret" | "typesecret" => {
+                let secret_ref = Self::first_non_empty(&[
+                    self.secret_ref.as_deref(),
+                    self.target.as_deref(),
+                ])?;
+                Some(LlmPlannedAction::TypeSecret {
+                    node_id: self.node_id,
+                    secret_ref,
+                })
             }
             "set_orientation" | "setorientation" | "rotate" => {
                 let mode = Self::first_non_empty(&[self.mode.as_deref(), self.target.as_deref()])?;

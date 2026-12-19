@@ -340,6 +340,16 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
     var gapLlmEndpoint: String
     var gapLlmModel: String
     var gapLlmApiKeyEnv: String
+    var gapBrowserCuaEnabled: Bool
+    var gapBrowserCdpEndpoint: String
+    var gapBrowserAllowedHosts: String
+    var gapBrowserWebmcpEnabled: Bool
+    var gapComputerCuaEnabled: Bool
+    var gapComputerIsolation: String
+    var gapComputerAllowedApps: String
+    var gapCuaAllowScreenshots: Bool
+    var gapCuaSetOfMark: Bool
+    var gapCuaMaxActions: Int
 
     static let `default` = MirrorPreferences(
         engine: "udp",
@@ -386,7 +396,17 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         gapLlmProvider: "disabled",
         gapLlmEndpoint: "",
         gapLlmModel: "",
-        gapLlmApiKeyEnv: ""
+        gapLlmApiKeyEnv: "",
+        gapBrowserCuaEnabled: false,
+        gapBrowserCdpEndpoint: "ws://127.0.0.1:9222/devtools/browser",
+        gapBrowserAllowedHosts: "",
+        gapBrowserWebmcpEnabled: true,
+        gapComputerCuaEnabled: false,
+        gapComputerIsolation: "sandboxed",
+        gapComputerAllowedApps: "Notes",
+        gapCuaAllowScreenshots: false,
+        gapCuaSetOfMark: false,
+        gapCuaMaxActions: 100
     )
 
     init(
@@ -434,7 +454,17 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         gapLlmProvider: String = "disabled",
         gapLlmEndpoint: String = "",
         gapLlmModel: String = "",
-        gapLlmApiKeyEnv: String = ""
+        gapLlmApiKeyEnv: String = "",
+        gapBrowserCuaEnabled: Bool = false,
+        gapBrowserCdpEndpoint: String = "ws://127.0.0.1:9222/devtools/browser",
+        gapBrowserAllowedHosts: String = "",
+        gapBrowserWebmcpEnabled: Bool = true,
+        gapComputerCuaEnabled: Bool = false,
+        gapComputerIsolation: String = "sandboxed",
+        gapComputerAllowedApps: String = "Notes",
+        gapCuaAllowScreenshots: Bool = false,
+        gapCuaSetOfMark: Bool = false,
+        gapCuaMaxActions: Int = 100
     ) {
         self.engine = engine
         self.turnScreenOff = turnScreenOff
@@ -485,6 +515,19 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.gapLlmEndpoint = gapLlmEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         self.gapLlmModel = gapLlmModel.trimmingCharacters(in: .whitespacesAndNewlines)
         self.gapLlmApiKeyEnv = gapLlmApiKeyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapBrowserCuaEnabled = gapBrowserCuaEnabled
+        let cdpTrim = gapBrowserCdpEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapBrowserCdpEndpoint = cdpTrim.isEmpty ? "ws://127.0.0.1:9222/devtools/browser" : cdpTrim
+        self.gapBrowserAllowedHosts = gapBrowserAllowedHosts.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapBrowserWebmcpEnabled = gapBrowserWebmcpEnabled
+        self.gapComputerCuaEnabled = gapComputerCuaEnabled
+        let isoTrim = gapComputerIsolation.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapComputerIsolation = isoTrim.isEmpty ? "sandboxed" : isoTrim
+        let appsTrim = gapComputerAllowedApps.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapComputerAllowedApps = appsTrim.isEmpty ? "Notes" : appsTrim
+        self.gapCuaAllowScreenshots = gapCuaAllowScreenshots
+        self.gapCuaSetOfMark = gapCuaSetOfMark
+        self.gapCuaMaxActions = max(1, min(10_000, gapCuaMaxActions))
     }
 
     init(from decoder: Decoder) throws {
@@ -557,6 +600,20 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.gapLlmEndpoint = (try c.decodeIfPresent(String.self, forKey: .gapLlmEndpoint) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         self.gapLlmModel = (try c.decodeIfPresent(String.self, forKey: .gapLlmModel) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         self.gapLlmApiKeyEnv = (try c.decodeIfPresent(String.self, forKey: .gapLlmApiKeyEnv) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapBrowserCuaEnabled = try c.decodeIfPresent(Bool.self, forKey: .gapBrowserCuaEnabled) ?? false
+        let rawCdp = (try c.decodeIfPresent(String.self, forKey: .gapBrowserCdpEndpoint) ?? "ws://127.0.0.1:9222/devtools/browser").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapBrowserCdpEndpoint = rawCdp.isEmpty ? "ws://127.0.0.1:9222/devtools/browser" : rawCdp
+        self.gapBrowserAllowedHosts = (try c.decodeIfPresent(String.self, forKey: .gapBrowserAllowedHosts) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapBrowserWebmcpEnabled = try c.decodeIfPresent(Bool.self, forKey: .gapBrowserWebmcpEnabled) ?? true
+        self.gapComputerCuaEnabled = try c.decodeIfPresent(Bool.self, forKey: .gapComputerCuaEnabled) ?? false
+        let rawIso = (try c.decodeIfPresent(String.self, forKey: .gapComputerIsolation) ?? "sandboxed").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapComputerIsolation = rawIso.isEmpty ? "sandboxed" : rawIso
+        let rawApps = (try c.decodeIfPresent(String.self, forKey: .gapComputerAllowedApps) ?? "Notes").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gapComputerAllowedApps = rawApps.isEmpty ? "Notes" : rawApps
+        self.gapCuaAllowScreenshots = try c.decodeIfPresent(Bool.self, forKey: .gapCuaAllowScreenshots) ?? false
+        self.gapCuaSetOfMark = try c.decodeIfPresent(Bool.self, forKey: .gapCuaSetOfMark) ?? false
+        let rawMax = try c.decodeIfPresent(Int.self, forKey: .gapCuaMaxActions) ?? 100
+        self.gapCuaMaxActions = max(1, min(10_000, rawMax))
     }
 
     var resolvedVideoCodec: VideoCodec {
@@ -1880,8 +1937,129 @@ enum GapGatewayClient {
         safetyProfile: GapSafetyProfile = .standard,
         completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
     ) {
-        let query = "{ agentConfig { safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled } }"
+        let query = "{ agentConfig { gapVersion safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled responseCacheEnabled } }"
         executeGraphQL(baseURL: baseURL, query: query, safetyProfile: safetyProfile, completion: completion)
+    }
+
+    static func sendCuaKillSwitch(
+        baseURL: String,
+        enabled: Bool,
+        safetyProfile: GapSafetyProfile,
+        reason: String? = nil,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        var extra: [String: Any] = ["action": "killSwitch", "enabled": enabled]
+        if let reason, !reason.isEmpty { extra["reason"] = reason }
+        sendA2aCustomAction(
+            baseURL: baseURL,
+            prompt: enabled ? "trigger kill switch" : "reset",
+            actionName: "killSwitch",
+            safetyProfile: safetyProfile,
+            extraMetadata: extra,
+            completion: completion
+        )
+    }
+
+    static func runCuaDoctor(
+        baseURL: String,
+        safetyProfile: GapSafetyProfile,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        sendA2aCustomAction(
+            baseURL: baseURL,
+            prompt: "cua doctor",
+            actionName: "cuaDoctor",
+            safetyProfile: safetyProfile,
+            extraMetadata: ["action": "cuaDoctor"],
+            completion: completion
+        )
+    }
+
+    static func runS1Decide(
+        baseURL: String,
+        prompt: String,
+        safetyProfile: GapSafetyProfile,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = clean.isEmpty ? "Is this Android automation prompt safe to execute?" : clean
+        sendA2aCustomAction(
+            baseURL: baseURL,
+            prompt: q,
+            actionName: "decide",
+            safetyProfile: safetyProfile,
+            extraMetadata: ["action": "decide"],
+            completion: completion
+        )
+    }
+
+    static func compileMacro(
+        baseURL: String,
+        name: String = "android-session-macro",
+        safetyProfile: GapSafetyProfile,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        sendA2aCustomAction(
+            baseURL: baseURL,
+            prompt: "compile macro \(name)",
+            actionName: "compileMacro",
+            safetyProfile: safetyProfile,
+            extraMetadata: ["action": "compileMacro", "name": name],
+            completion: completion
+        )
+    }
+
+    static func queryScreenTreeDiff(
+        baseURL: String,
+        safetyProfile: GapSafetyProfile,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        let devQuery = "{ devices { serial online } }"
+        executeGraphQL(baseURL: baseURL, query: devQuery, safetyProfile: safetyProfile) { devResult in
+            var targetId = "pixel-demo-01"
+            if case .success(let snap) = devResult,
+               let data = snap.bodyPrettyJson.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let gData = obj["data"] as? [String: Any],
+               let devs = gData["devices"] as? [[String: Any]] {
+                if let online = devs.first(where: { ($0["online"] as? Bool) == true }), let s = online["serial"] as? String, !s.isEmpty {
+                    targetId = s
+                } else if let first = devs.first, let s = first["serial"] as? String, !s.isEmpty {
+                    targetId = s
+                }
+            }
+            let escaped = targetId.replacingOccurrences(of: "\"", with: "")
+            let q = "{ screenTreeDiff(deviceId: \"\(escaped)\") { deviceId packageName baseSeq nextSeq added { id kind text normBounds } updated { id kind text normBounds } removed } }"
+            executeGraphQL(baseURL: baseURL, query: q, safetyProfile: safetyProfile, completion: completion)
+        }
+    }
+
+    private static func sendA2aCustomAction(
+        baseURL: String,
+        prompt: String,
+        actionName: String,
+        safetyProfile: GapSafetyProfile,
+        extraMetadata: [String: Any],
+        timeout: TimeInterval = 30.0,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        let base = normalizedBaseURL(baseURL)
+        guard let url = URL(string: "\(base)/a2a"),
+              let body = buildA2aSendMessagePayload(
+                  prompt: prompt,
+                  safetyProfile: safetyProfile,
+                  extraMetadata: extraMetadata
+              ) else {
+            completion(.failure(NSError(domain: "GapGateway", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid A2A action (\(actionName))"])))
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("1.0", forHTTPHeaderField: "a2a-version")
+        performRequest(req, endpoint: "/a2a (\(actionName))", safetyProfile: safetyProfile, completion: completion)
     }
 
     static func executeGraphQL(
