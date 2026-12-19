@@ -1747,3 +1747,246 @@ async fn i_multi_turn_react_action_flow_launches_app_observes_new_screen_and_com
     rt.shutdown();
     let _ = stop_tx.send(());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn j_react_send_verification_prevents_duplicate_and_allows_retry_on_miss() {
+    use axum::{Router, extract::Request, response::IntoResponse, routing::post};
+    use pixel_gap::{ActionOutcome, BridgeResult, DeviceSnapshot, GapLlmConfig, ScreenshotData};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug, Clone)]
+    struct SendClearingBridge {
+        inner: MockDeviceBridge,
+        tap_count: Arc<AtomicUsize>,
+        clear_on_tap: usize,
+    }
+
+    impl DeviceBridge for SendClearingBridge {
+        fn list_devices(&self) -> BridgeResult<Vec<DeviceSnapshot>> {
+            self.inner.list_devices()
+        }
+        fn device_health(&self, device_id: &str) -> BridgeResult<DeviceSnapshot> {
+            self.inner.device_health(device_id)
+        }
+        fn screen_tree(&self, device_id: &str) -> BridgeResult<SecureUiTree> {
+            self.inner.screen_tree(device_id)
+        }
+        fn notifications(&self, device_id: &str) -> BridgeResult<Vec<NotificationPayload>> {
+            self.inner.notifications(device_id)
+        }
+        fn installed_apps(&self, device_id: &str) -> BridgeResult<Vec<String>> {
+            self.inner.installed_apps(device_id)
+        }
+        fn clipboard(&self, device_id: &str) -> BridgeResult<String> {
+            self.inner.clipboard(device_id)
+        }
+        fn screenshot(&self, device_id: &str) -> BridgeResult<ScreenshotData> {
+            self.inner.screenshot(device_id)
+        }
+        fn tap(&self, device_id: &str, x: i32, y: i32) -> BridgeResult<ActionOutcome> {
+            self.inner.tap(device_id, x, y)
+        }
+        fn tap_node(&self, device_id: &str, node_id: i32) -> BridgeResult<ActionOutcome> {
+            let out = self.inner.tap_node(device_id, node_id)?;
+            if node_id == 12 {
+                let n = self.tap_count.fetch_add(1, Ordering::SeqCst) + 1;
+                if n >= self.clear_on_tap {
+                    let mut tree = self.inner.screen_tree(device_id)?;
+                    for node in &mut tree.nodes {
+                        if node.id == 9 {
+                            node.text = "Message".to_owned();
+                        }
+                    }
+                    self.inner.set_screen_tree(device_id, tree);
+                }
+            }
+            Ok(out)
+        }
+        fn swipe(
+            &self,
+            device_id: &str,
+            x1: i32,
+            y1: i32,
+            x2: i32,
+            y2: i32,
+            duration_ms: u32,
+        ) -> BridgeResult<ActionOutcome> {
+            self.inner.swipe(device_id, x1, y1, x2, y2, duration_ms)
+        }
+        fn type_text(&self, device_id: &str, text: &str) -> BridgeResult<ActionOutcome> {
+            self.inner.type_text(device_id, text)
+        }
+        fn press_key(&self, device_id: &str, keycode: i32) -> BridgeResult<ActionOutcome> {
+            self.inner.press_key(device_id, keycode)
+        }
+        fn launch_app(&self, device_id: &str, pkg: &str) -> BridgeResult<ActionOutcome> {
+            self.inner.launch_app(device_id, pkg)
+        }
+        fn set_orientation(
+            &self,
+            device_id: &str,
+            mode: OrientationMode,
+        ) -> BridgeResult<ActionOutcome> {
+            self.inner.set_orientation(device_id, mode)
+        }
+        fn set_clipboard(&self, device_id: &str, text: &str) -> BridgeResult<ActionOutcome> {
+            self.inner.set_clipboard(device_id, text)
+        }
+        fn dismiss_notification(&self, device_id: &str, key: &str) -> BridgeResult<ActionOutcome> {
+            self.inner.dismiss_notification(device_id, key)
+        }
+    }
+
+    let make_draft_tree = || SecureUiTree {
+        device_id: "pixel-demo-01".to_owned(),
+        package_name: "org.telegram.messenger".to_owned(),
+        title: "Anna".to_owned(),
+        secure_screen: false,
+        keyguard_locked: false,
+        width: 1080,
+        height: 1924,
+        seq: 5,
+        nodes: vec![
+            UiNodeInfo {
+                id: 9,
+                kind: "android.widget.EditText".to_owned(),
+                text: "Đúng zậy, xin chào Anna!".to_owned(),
+                hint: "Message".to_owned(),
+                desc: String::new(),
+                res_id: String::new(),
+                focused: true,
+                clickable: true,
+                editable: true,
+                checked: false,
+                bounds: [151, 819, 939, 1150],
+            },
+            UiNodeInfo {
+                id: 12,
+                kind: "android.widget.ImageView".to_owned(),
+                text: String::new(),
+                hint: String::new(),
+                desc: "Send".to_owned(),
+                res_id: "org.telegram.messenger:id/send".to_owned(),
+                focused: false,
+                clickable: true,
+                editable: false,
+                checked: false,
+                bounds: [798, 1038, 1061, 1154],
+            },
+        ],
+    };
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_srv = Arc::clone(&call_count);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |_req: Request| {
+            let call_count_srv = Arc::clone(&call_count_srv);
+            async move {
+                let n = call_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let plan = if n == 1 {
+                    json!({
+                        "done": false,
+                        "reply": "Đang nhấn nút gửi cho Anna.",
+                        "steps": [{ "action": "tap_node", "node_id": 12 }]
+                    })
+                } else {
+                    // Would cause a duplicate send if Scenario A failed to short-circuit!
+                    json!({
+                        "done": false,
+                        "reply": "Thử gửi lại.",
+                        "steps": [{ "action": "tap_node", "node_id": 12 }]
+                    })
+                };
+                let resp_json = json!({
+                    "choices": [{
+                        "message": { "content": serde_json::to_string(&plan).unwrap() }
+                    }]
+                });
+                (axum::http::StatusCode::OK, axum::Json(resp_json)).into_response()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock Send-verify server");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    // Scenario A: draft clears on first tap_node(12) -> completes immediately in 1 LLM call, zero duplicate.
+    let mock_a = MockDeviceBridge::with_demo_device();
+    mock_a.set_screen_tree("pixel-demo-01", make_draft_tree());
+    let bridge_a = SendClearingBridge {
+        inner: mock_a.clone(),
+        tap_count: Arc::new(AtomicUsize::new(0)),
+        clear_on_tap: 1,
+    };
+    let mut cfg_a = ephemeral_http_config(GapSafetyProfile::AllowSecure);
+    cfg_a.llm = Some(GapLlmConfig {
+        provider: "openai".to_owned(),
+        endpoint: Some(format!("http://{addr}/v1")),
+        model: Some("mock-send-verify".to_owned()),
+        api_key: Some("sk-test".to_owned()),
+        ..GapLlmConfig::default()
+    });
+    let rt_a = GapAgentRuntime::spawn(cfg_a, SharedDeviceBridge::new(bridge_a))
+        .expect("spawn rt_a");
+    let res_a = rt_a
+        .send_prompt("Mở telegram, nhập tin nhắn cho Anna rồi gửi đi")
+        .expect("scenario A");
+    assert_eq!(res_a.state, "TASK_STATE_COMPLETED", "got: {:?}", res_a);
+    assert_eq!(call_count.load(Ordering::SeqCst), 1, "must not call LLM Turn 2 after verified Send");
+    assert_eq!(res_a.steps.len(), 1);
+    assert_eq!(res_a.steps[0].target, "node#12 (Send)");
+    assert!(
+        res_a.steps[0].message.contains("xác nhận đã gửi"),
+        "expected send verification note, got: {}",
+        res_a.steps[0].message
+    );
+    rt_a.shutdown();
+
+    // Scenario B: first tap misses (EditText stays populated), second tap clears -> retries once and completes.
+    call_count.store(0, Ordering::SeqCst);
+    let mock_b = MockDeviceBridge::with_demo_device();
+    mock_b.set_screen_tree("pixel-demo-01", make_draft_tree());
+    let bridge_b = SendClearingBridge {
+        inner: mock_b.clone(),
+        tap_count: Arc::new(AtomicUsize::new(0)),
+        clear_on_tap: 2,
+    };
+    let mut cfg_b = ephemeral_http_config(GapSafetyProfile::AllowSecure);
+    cfg_b.llm = Some(GapLlmConfig {
+        provider: "openai".to_owned(),
+        endpoint: Some(format!("http://{addr}/v1")),
+        model: Some("mock-send-verify".to_owned()),
+        api_key: Some("sk-test".to_owned()),
+        ..GapLlmConfig::default()
+    });
+    let rt_b = GapAgentRuntime::spawn(cfg_b, SharedDeviceBridge::new(bridge_b))
+        .expect("spawn rt_b");
+    let res_b = rt_b
+        .send_prompt("Mở telegram, nhập tin nhắn cho Anna rồi gửi đi")
+        .expect("scenario B");
+    assert_eq!(res_b.state, "TASK_STATE_COMPLETED", "got: {:?}", res_b);
+    assert_eq!(call_count.load(Ordering::SeqCst), 2, "must retry once when first Send tap misses");
+    assert_eq!(res_b.steps.len(), 2);
+    assert_eq!(res_b.steps[0].target, "node#12 (Send)");
+    assert!(!res_b.steps[0].message.contains("xác nhận đã gửi"));
+    assert!(
+        res_b.steps[1].message.contains("xác nhận đã gửi"),
+        "expected send verification note on turn 2, got: {}",
+        res_b.steps[1].message
+    );
+    rt_b.shutdown();
+
+    let _ = stop_tx.send(());
+}

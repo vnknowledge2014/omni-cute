@@ -870,7 +870,7 @@ fn build_in_process_context(gw: &EmbeddedGateway) -> RequestContext {
         Uuid::now_v7(),
         tenant,
         principal,
-        Instant::now() + Duration::from_secs(30),
+        Instant::now() + Duration::from_secs(120),
         Budget::new(10_000),
         TraceCtx::generate_root(true),
         0,
@@ -957,6 +957,9 @@ sqlite_path = "{escaped_sqlite}"
 [server]
 listen = "{}"
 shutdown_grace_ms = 2000
+
+[limits]
+request_deadline_ms = 120000
 
 [federation]
 node_id = "{escaped_node}"
@@ -1222,4 +1225,20 @@ fn build_ed25519_self_signed_cert(
 #[allow(dead_code)]
 fn _assert_cedar_schema_compiles() {
     let _ = DEFAULT_CEDAR_SCHEMA;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gap_config_sets_request_deadline_to_120s() {
+        let cfg = build_gap_config(
+            &GapAgentConfig::default(),
+            std::path::Path::new("/tmp/pixel-gap-deadline-check"),
+        )
+        .expect("build_gap_config should accept 120s request_deadline_ms");
+        cfg.validate().expect("GapConfig should validate");
+        assert_eq!(cfg.limits.request_deadline_ms, 120_000);
+    }
 }
