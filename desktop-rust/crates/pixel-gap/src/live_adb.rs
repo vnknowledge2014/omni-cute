@@ -931,7 +931,9 @@ impl DeviceBridge for LiveAdbDeviceBridge {
             let node = tree
                 .find_node_by_id(node_id)
                 .ok_or_else(|| BridgeError::NotFound(format!("ui node `{node_id}`")))?;
-            let (cx, cy) = node.center();
+            let (cx, cy) = tree
+                .best_tap_point_for_node(node_id)
+                .unwrap_or_else(|| node.center());
             let cmd = format!("input tap {} {}", cx.max(0), cy.max(0));
             self.exec_shell_for(&canonical, &cmd, SHELL_TIMEOUT)
                 .map_err(BridgeError::Unavailable)?;
@@ -985,7 +987,9 @@ impl DeviceBridge for LiveAdbDeviceBridge {
                 if !has_focused_editable
                     && let Some(edit_node) = tree.nodes.iter().find(|n| n.editable)
                 {
-                    let (cx, cy) = edit_node.center();
+                    let (cx, cy) = tree
+                        .best_tap_point_for_node(edit_node.id)
+                        .unwrap_or_else(|| edit_node.center());
                     if cx > 0 && cy > 0 {
                         let _ = self.exec_shell_for(
                             &canonical,

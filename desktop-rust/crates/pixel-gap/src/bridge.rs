@@ -280,6 +280,101 @@ impl SecureUiTree {
         self.nodes.iter().find(|n| n.id == node_id)
     }
 
+    /// Returns a tap coordinate inside `node_id` that avoids partially-overlapping interactive
+    /// sibling nodes (for example Telegram's `EditText` overlapping the left half of `Send`).
+    #[must_use]
+    pub fn best_tap_point_for_node(&self, node_id: i32) -> Option<(i32, i32)> {
+        let target = self.find_node_by_id(node_id)?;
+        let tb = target.bounds;
+        let (cx, cy) = target.center();
+        if tb[2] <= tb[0] || tb[3] <= tb[1] {
+            return Some((cx, cy));
+        }
+
+        let rect_contains = |outer: [i32; 4], inner: [i32; 4]| {
+            outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3]
+        };
+        let point_in_rect = |x: i32, y: i32, r: [i32; 4]| {
+            x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]
+        };
+        let rect_area = |r: [i32; 4]| {
+            let w = i64::from((r[2] - r[0]).max(0));
+            let h = i64::from((r[3] - r[1]).max(0));
+            w * h
+        };
+
+        let blockers: Vec<[i32; 4]> = self
+            .nodes
+            .iter()
+            .filter(|other| {
+                if other.id == target.id || !(other.editable || other.clickable) {
+                    return false;
+                }
+                let ob = other.bounds;
+                if ob[2] <= ob[0] || ob[3] <= ob[1] {
+                    return false;
+                }
+                let inter_l = tb[0].max(ob[0]);
+                let inter_t = tb[1].max(ob[1]);
+                let inter_r = tb[2].min(ob[2]);
+                let inter_b = tb[3].min(ob[3]);
+                if inter_l >= inter_r || inter_t >= inter_b {
+                    return false;
+                }
+                !rect_contains(tb, ob) && !rect_contains(ob, tb)
+            })
+            .map(|other| other.bounds)
+            .collect();
+
+        if !blockers.iter().any(|&ob| point_in_rect(cx, cy, ob)) {
+            return Some((cx, cy));
+        }
+
+        let mut uncovered: Vec<[i32; 4]> = vec![tb];
+        for ob in blockers {
+            let mut next = Vec::with_capacity(uncovered.len().saturating_mul(2));
+            for r in uncovered {
+                let inter_l = r[0].max(ob[0]);
+                let inter_t = r[1].max(ob[1]);
+                let inter_r = r[2].min(ob[2]);
+                let inter_b = r[3].min(ob[3]);
+                if inter_l >= inter_r || inter_t >= inter_b {
+                    next.push(r);
+                    continue;
+                }
+                let candidates = [
+                    [r[0], r[1], inter_l, r[3]],
+                    [inter_r, r[1], r[2], r[3]],
+                    [r[0], r[1], r[2], inter_t],
+                    [r[0], inter_b, r[2], r[3]],
+                ];
+                for c in candidates {
+                    if c[2] > c[0] && c[3] > c[1] {
+                        next.push(c);
+                    }
+                }
+            }
+            if next.len() > 32 {
+                next.sort_by_key(|&r| std::cmp::Reverse(rect_area(r)));
+                next.truncate(32);
+            }
+            uncovered = next;
+            if uncovered.is_empty() {
+                break;
+            }
+        }
+
+        let best = uncovered.into_iter().max_by_key(|&r| {
+            let min_dim = (r[2] - r[0]).min(r[3] - r[1]);
+            (min_dim >= 16, rect_area(r))
+        });
+        if let Some(b) = best {
+            Some((b[0].saturating_add(b[2]) / 2, b[1].saturating_add(b[3]) / 2))
+        } else {
+            Some((cx, cy))
+        }
+    }
+
     /// Looks up the best matching node by label (`text`, `desc`, `hint`, or `res_id`),
     /// preferring clickable exact matches before substring matches.
     #[must_use]
@@ -1550,4 +1645,83 @@ pub fn encode_base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn best_tap_point_avoids_overlapping_telegram_edittext() {
+        let tree = SecureUiTree {
+            device_id: "192.168.1.196:5555".to_owned(),
+            package_name: "org.telegram.messenger".to_owned(),
+            title: "Anna".to_owned(),
+            secure_screen: false,
+            keyguard_locked: false,
+            width: 1080,
+            height: 1924,
+            seq: 1,
+            nodes: vec![
+                UiNodeInfo {
+                    id: 9,
+                    kind: "android.widget.EditText".to_owned(),
+                    text: "Đúng zậy...".to_owned(),
+                    hint: String::new(),
+                    desc: String::new(),
+                    res_id: String::new(),
+                    focused: true,
+                    clickable: true,
+                    editable: true,
+                    checked: false,
+                    bounds: [151, 819, 939, 1150],
+                },
+                UiNodeInfo {
+                    id: 12,
+                    kind: "android.view.View".to_owned(),
+                    text: String::new(),
+                    hint: String::new(),
+                    desc: "Send".to_owned(),
+                    res_id: String::new(),
+                    focused: false,
+                    clickable: true,
+                    editable: false,
+                    checked: false,
+                    bounds: [798, 1038, 1061, 1154],
+                },
+                // Contained child inside clickable container must not shift container center.
+                UiNodeInfo {
+                    id: 20,
+                    kind: "android.widget.FrameLayout".to_owned(),
+                    text: String::new(),
+                    hint: String::new(),
+                    desc: "Button Container".to_owned(),
+                    res_id: String::new(),
+                    focused: false,
+                    clickable: true,
+                    editable: false,
+                    checked: false,
+                    bounds: [100, 200, 500, 400],
+                },
+                UiNodeInfo {
+                    id: 21,
+                    kind: "android.widget.TextView".to_owned(),
+                    text: "OK".to_owned(),
+                    hint: String::new(),
+                    desc: String::new(),
+                    res_id: String::new(),
+                    focused: false,
+                    clickable: true,
+                    editable: false,
+                    checked: false,
+                    bounds: [220, 260, 380, 340],
+                },
+            ],
+        };
+
+        // Naive center (929, 1096) would hit EditText (x <= 939); uncovered right strip [939,1038,1061,1154] centers at (1000, 1096).
+        assert_eq!(tree.best_tap_point_for_node(12), Some((1000, 1096)));
+        assert_eq!(tree.best_tap_point_for_node(9), Some((545, 984)));
+        assert_eq!(tree.best_tap_point_for_node(20), Some((300, 300)));
+    }
 }
