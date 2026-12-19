@@ -163,8 +163,20 @@ mod imp {
         pub fn set_profile(&mut self, profile_str: &str) {
             if let Ok(profile) = GapSafetyProfile::parse(profile_str) {
                 if let Some(rt) = &self.runtime {
-                    if let Err(e) = rt.set_safety_profile(profile) {
-                        self.last_error = Some(e.to_string());
+                    match rt.set_safety_profile(profile) {
+                        Ok(()) => {
+                            let body = serde_json::to_string_pretty(&serde_json::json!({
+                                "safetyProfile": profile.as_str(),
+                            }))
+                            .unwrap_or_default();
+                            self.append_log(
+                                &format!("Cedar Policy Switched -> {profile}"),
+                                &body,
+                            );
+                        }
+                        Err(e) => {
+                            self.last_error = Some(e.to_string());
+                        }
                     }
                 }
             }

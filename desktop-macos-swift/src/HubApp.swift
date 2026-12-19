@@ -1198,6 +1198,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     }()
 
     private var currentProfile: GapSafetyProfile = .standard
+    private var lastSyncedServerProfile: GapSafetyProfile? = nil
     private var sidecarState: GapSidecarManager.State = .stopped
     private var currentPrefs: MirrorPreferences
     private var currentSecrets: GapSecretStore.Secrets
@@ -1613,7 +1614,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             target: self,
             action: #selector(onProfileSegmentChanged)
         )
-        profileSegment.widthAnchor.constraint(equalToConstant: 214).isActive = true
+        profileSegment.widthAnchor.constraint(equalToConstant: 246).isActive = true
 
         profileDescLabel = NSTextField(wrappingLabelWithString: currentProfile.summaryText)
         profileDescLabel.font = NSFont.systemFont(ofSize: 11)
@@ -1835,6 +1836,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         let port = URL(string: currentBaseUrl)?.port ?? 5577
         switch newState {
         case .stopped:
+            lastSyncedServerProfile = nil
             setGatewayBadge(connected: false, label: "Offline :\(port)")
             startStopBtn.isEnabled = true
             startStopBtn.iconName = "power"
@@ -1844,6 +1846,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             startStopBtn.textColorOverride = .white
             applyRestartBtn.isHidden = true
         case .starting:
+            lastSyncedServerProfile = nil
             setGatewayBadge(connected: false, label: "Starting :\(port)...")
             startStopBtn.isEnabled = false
             startStopBtn.iconName = "refresh-cw"
@@ -1853,6 +1856,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             startStopBtn.textColorOverride = .white
             applyRestartBtn.isHidden = true
         case .runningManaged:
+            lastSyncedServerProfile = currentProfile
             setGatewayBadge(connected: true, label: "Online :\(port)")
             startStopBtn.isEnabled = true
             startStopBtn.iconName = "square"
@@ -1862,6 +1866,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             startStopBtn.textColorOverride = nil
             applyRestartBtn.isHidden = false
         case .runningExternal:
+            lastSyncedServerProfile = nil
             setGatewayBadge(connected: true, label: "External :\(port)")
             startStopBtn.isEnabled = true
             startStopBtn.iconName = "refresh-cw"
@@ -2270,19 +2275,53 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     }
 
     @objc private func onGatewayEdited() {
+        lastSyncedServerProfile = nil
         onGatewayUrlChanged?(currentBaseUrl)
     }
 
     @objc private func onProfileSegmentChanged() {
         let profiles: [GapSafetyProfile] = [.strict, .standard, .allowSecure]
         let idx = max(0, min(profiles.count - 1, profileSegment.selectedSegment))
-        currentProfile = profiles[idx]
+        let target = profiles[idx]
+        currentProfile = target
+        lastSyncedServerProfile = nil
         refreshPolicyUI()
-        onProfileChanged?(currentProfile)
-        appendLogEntry(
-            title: "Cedar Policy Switched -> \(currentProfile.rawValue)",
-            body: "{\"safetyProfile\":\"\(currentProfile.rawValue)\",\"rule\":\"\(currentProfile.summaryText)\"}"
-        )
+        onProfileChanged?(target)
+        let base = currentBaseUrl
+        GapGatewayClient.setSafetyProfileViaA2a(baseURL: base, safetyProfile: target) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                let ok = GapGatewayClient.parsePolicySwitchOk(from: snap, expected: target)
+                if ok {
+                    if self.currentProfile == target {
+                        self.lastSyncedServerProfile = target
+                    }
+                    if !self.isManagedOrExternal(ok: true) {
+                        self.setGatewayBadge(connected: true, label: "Connected")
+                    }
+                    self.appendLogEntry(
+                        title: "Cedar Policy Switched (Live) -> \(target.rawValue)",
+                        body: snap.bodyPrettyJson
+                    )
+                    self.onStatusFooter?("Đã chuyển Cedar Safety Profile -> \(target.rawValue)", false)
+                } else {
+                    self.appendLogEntry(
+                        title: "Cedar Policy Sync Warning -> \(target.rawValue)",
+                        body: snap.bodyPrettyJson
+                    )
+                    self.onStatusFooter?(
+                        "GAP sidecar cũ chưa hỗ trợ đổi Cedar nóng — hãy bấm Áp dụng để khởi động lại GAP",
+                        true
+                    )
+                }
+            case .failure:
+                self.appendLogEntry(
+                    title: "Cedar Policy Saved (Offline) -> \(target.rawValue)",
+                    body: "{\"safetyProfile\":\"\(target.rawValue)\",\"rule\":\"\(target.summaryText)\",\"note\":\"Sẽ tự áp dụng khi khởi chạy GAP.\"}"
+                )
+            }
+        }
     }
 
     @objc private func onCheckAgentCard() {
@@ -2325,26 +2364,60 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         }
     }
 
-    private func sendPrompt(_ prompt: String) {
-        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let base = currentBaseUrl
-        onGatewayUrlChanged?(base)
-        GapGatewayClient.sendA2aPrompt(baseURL: base, prompt: trimmed, safetyProfile: currentProfile) { [weak self] result in
+    private func dispatchA2aPrompt(base: String, prompt: String, profile: GapSafetyProfile) {
+        GapGatewayClient.sendA2aPrompt(baseURL: base, prompt: prompt, safetyProfile: profile) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success(let snap):
                 let ok = (200...299).contains(snap.httpStatus)
                 self.setGatewayBadge(connected: ok, label: ok ? "Connected" : "HTTP \(snap.httpStatus)")
                 self.appendLogEntry(
-                    title: "POST /a2a [\(self.currentProfile.rawValue)] \"\(trimmed)\" -> \(snap.summary)",
+                    title: "POST /a2a [\(profile.rawValue)] \"\(prompt)\" -> \(snap.summary)",
                     body: snap.bodyPrettyJson
                 )
                 self.onStatusFooter?(snap.summary, !ok)
             case .failure(let err):
                 self.setGatewayBadge(connected: false, label: "Offline")
                 self.appendLogEntry(
-                    title: "POST /a2a failed [\(self.currentProfile.rawValue)]",
+                    title: "POST /a2a failed [\(profile.rawValue)]",
+                    body: "{\"prompt\":\"\(prompt)\",\"error\":\"\(err.localizedDescription)\"}"
+                )
+                self.onStatusFooter?("GAP A2A lỗi: \(err.localizedDescription)", true)
+            }
+        }
+    }
+
+    private func sendPrompt(_ prompt: String) {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let base = currentBaseUrl
+        let target = currentProfile
+        onGatewayUrlChanged?(base)
+        if lastSyncedServerProfile == target {
+            dispatchA2aPrompt(base: base, prompt: trimmed, profile: target)
+            return
+        }
+        GapGatewayClient.setSafetyProfileViaA2a(baseURL: base, safetyProfile: target) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                if GapGatewayClient.parsePolicySwitchOk(from: snap, expected: target) {
+                    if self.currentProfile == target {
+                        self.lastSyncedServerProfile = target
+                    }
+                    self.dispatchA2aPrompt(base: base, prompt: trimmed, profile: target)
+                } else {
+                    let msg = "GAP sidecar cũ chưa hỗ trợ đổi Cedar Policy nóng — hãy bấm Áp dụng để khởi động lại GAP"
+                    self.appendLogEntry(
+                        title: "Cedar Policy Sync Warning -> \(target.rawValue)",
+                        body: snap.bodyPrettyJson
+                    )
+                    self.onStatusFooter?(msg, true)
+                }
+            case .failure(let err):
+                self.setGatewayBadge(connected: false, label: "Offline")
+                self.appendLogEntry(
+                    title: "POST /a2a failed [\(target.rawValue)]",
                     body: "{\"prompt\":\"\(trimmed)\",\"error\":\"\(err.localizedDescription)\"}"
                 )
                 self.onStatusFooter?("GAP A2A lỗi: \(err.localizedDescription)", true)
@@ -6264,6 +6337,31 @@ struct MirrorHubEntry {
                 let bannerCheck = EcosystemOverlayManager.debugVerifyBannerLayout()
                 guard bannerCheck.ok else {
                     fputs("ERROR: EcosystemOverlayManager layout check failed: \(bannerCheck.detail)\n", stderr)
+                    exit(1)
+                }
+
+                // 7. Live Cedar policy switch response parser
+                let okPolicyJson = """
+                {"jsonrpc":"2.0","id":1,"result":{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"name":"omni-cute-policy-switch","parts":[{"text":"ok"},{"data":{"ok":true,"previousProfile":"Strict","safetyProfile":"AllowSecure","auditHash":"abc"}}]}]}}}
+                """
+                let okPolicySnap = GapResponseSnapshot(
+                    endpoint: "/a2a (setSafetyProfile)",
+                    httpStatus: 200,
+                    safetyProfile: .allowSecure,
+                    bodyPrettyJson: okPolicyJson,
+                    summary: "ok"
+                )
+                let wrongArtSnap = GapResponseSnapshot(
+                    endpoint: "/a2a (setSafetyProfile)",
+                    httpStatus: 200,
+                    safetyProfile: .allowSecure,
+                    bodyPrettyJson: okPolicyJson.replacingOccurrences(of: "omni-cute-policy-switch", with: "omni-cute-device-result"),
+                    summary: "wrong"
+                )
+                guard GapGatewayClient.parsePolicySwitchOk(from: okPolicySnap, expected: .allowSecure),
+                      !GapGatewayClient.parsePolicySwitchOk(from: okPolicySnap, expected: .standard),
+                      !GapGatewayClient.parsePolicySwitchOk(from: wrongArtSnap, expected: .allowSecure) else {
+                    fputs("ERROR: GapGatewayClient.parsePolicySwitchOk check failed\n", stderr)
                     exit(1)
                 }
             }

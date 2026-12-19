@@ -467,6 +467,33 @@ impl SensitiveActionGuard {
         Ok(())
     }
 
+    /// Atomically updates [`GapSafetyProfile`], reloads any attached Cedar [`PolicyStore`],
+    /// and appends an immutable BLAKE3 audit record describing the policy transition.
+    /// Returns `(previous_profile, audit_hash)`.
+    pub fn set_profile_audited(
+        &self,
+        profile: GapSafetyProfile,
+        source: &str,
+    ) -> GapResult<(GapSafetyProfile, String)> {
+        let prev = self.profile();
+        self.set_profile(profile)?;
+        let src = if source.trim().is_empty() {
+            "operator"
+        } else {
+            source.trim()
+        };
+        let reason = format!("switched Cedar safety profile from `{prev}` to `{profile}`");
+        let hash = self.record(
+            profile,
+            "setSafetyProfile",
+            src,
+            profile.as_str(),
+            GuardDecision::Allow,
+            &reason,
+        );
+        Ok((prev, hash))
+    }
+
     /// Evaluates a read operation (such as `screenTree`, `screenshot`, or `clipboard`),
     /// blocking `FLAG_SECURE` reads unless explicitly approved or under `AllowSecure`.
     /// Returns the recorded BLAKE3 audit hash on allow.

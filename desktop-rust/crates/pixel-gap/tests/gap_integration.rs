@@ -1394,3 +1394,164 @@ async fn h_s1_ollama_native_decision_and_chat_fallback_rules() {
 
     let _ = stop_tx.send(());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h_live_http_a2a_set_safety_profile_switches_strict_to_standard_and_allow_secure() {
+    let mock = MockDeviceBridge::with_demo_device();
+    let mut tree = mock.screen_tree("pixel-demo-01").unwrap();
+    tree.nodes.push(UiNodeInfo {
+        id: 99,
+        kind: "android.widget.Button".to_owned(),
+        text: "Thanh toán".to_owned(),
+        hint: String::new(),
+        desc: "Thanh toán".to_owned(),
+        res_id: "com.bank:id/btn_pay".to_owned(),
+        focused: false,
+        clickable: true,
+        editable: false,
+        checked: false,
+        bounds: [200, 2400, 800, 2550],
+    });
+    mock.set_screen_tree("pixel-demo-01", tree);
+
+    let rt = GapAgentRuntime::spawn(
+        ephemeral_http_config(GapSafetyProfile::Strict),
+        SharedDeviceBridge::new(mock.clone()),
+    )
+    .expect("spawn GapAgentRuntime in Strict");
+    let base_http = rt.status().http_endpoint.expect("http endpoint");
+    let client = loopback_http_client(&base_http);
+
+    let send_a2a = |text: String, meta: Value, id: u64| {
+        let client = client.clone();
+        let base_http = base_http.clone();
+        async move {
+            let rpc = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "SendMessage",
+                "params": {
+                    "message": {
+                        "messageId": format!("m-pol-{id}"),
+                        "role": "ROLE_USER",
+                        "parts": [{ "text": text }],
+                        "metadata": meta
+                    }
+                }
+            });
+            let req = HttpRequest::post(
+                format!("{base_http}/a2a"),
+                serde_json::to_vec(&rpc).unwrap(),
+            )
+            .with_header_str("content-type", "application/json")
+            .unwrap()
+            .with_header_str("a2a-version", "1.0")
+            .unwrap();
+            let resp = client.send(req).await.expect("POST /a2a");
+            assert_eq!(resp.status.as_u16(), 200);
+            serde_json::from_slice::<Value>(&resp.body).expect("A2A JSON")
+        }
+    };
+
+    let gql_query = |query: &str| {
+        let client = client.clone();
+        let base_http = base_http.clone();
+        let query = query.to_owned();
+        async move {
+            let req = HttpRequest::post(
+                format!("{base_http}/graphql"),
+                serde_json::to_vec(&json!({ "query": query })).unwrap(),
+            )
+            .with_header_str("content-type", "application/json")
+            .unwrap();
+            let resp = client.send(req).await.expect("POST /graphql");
+            assert_eq!(resp.status.as_u16(), 200);
+            serde_json::from_slice::<Value>(&resp.body).expect("GQL JSON")
+        }
+    };
+
+    // 1. Starts in Strict: mutating launchApp is rejected.
+    let r1 = send_a2a("mở com.android.settings".to_owned(), json!({}), 1).await;
+    assert_eq!(r1["result"]["task"]["status"]["state"], "TASK_STATE_REJECTED");
+    assert_eq!(
+        r1["result"]["task"]["artifacts"][0]["parts"][1]["data"]["safetyProfile"],
+        "Strict"
+    );
+
+    // 2. Switch Strict -> Standard via audited A2A action.
+    let sw_std = send_a2a(
+        "set safety profile Standard".to_owned(),
+        json!({ "action": "setSafetyProfile", "safetyProfile": "Standard", "client": "test-swift" }),
+        2,
+    )
+    .await;
+    assert_eq!(sw_std["result"]["task"]["status"]["state"], "TASK_STATE_COMPLETED");
+    let sw_std_art = &sw_std["result"]["task"]["artifacts"][0];
+    assert_eq!(sw_std_art["name"], "omni-cute-policy-switch");
+    assert_eq!(sw_std_art["parts"][1]["data"]["ok"], true);
+    assert_eq!(sw_std_art["parts"][1]["data"]["previousProfile"], "Strict");
+    assert_eq!(sw_std_art["parts"][1]["data"]["safetyProfile"], "Standard");
+    assert!(
+        sw_std_art["parts"][1]["data"]["auditHash"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+
+    // 3. GraphQL reflects Standard; launchApp succeeds; payment tap still blocked.
+    let cfg_std = gql_query("{ agentConfig { safetyProfile } }").await;
+    assert_eq!(cfg_std["data"]["agentConfig"]["safetyProfile"], "Standard");
+    let r2 = send_a2a("mở com.android.settings".to_owned(), json!({}), 3).await;
+    assert_eq!(r2["result"]["task"]["status"]["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(
+        r2["result"]["task"]["artifacts"][0]["parts"][1]["data"]["safetyProfile"],
+        "Standard"
+    );
+    let r3 = send_a2a("bấm Thanh toán".to_owned(), json!({}), 4).await;
+    assert_eq!(r3["result"]["task"]["status"]["state"], "TASK_STATE_REJECTED");
+
+    // 4. Switch Standard -> AllowSecure and enable FLAG_SECURE.
+    let sw_allow = send_a2a(
+        "set safety profile AllowSecure".to_owned(),
+        json!({ "action": "setSafetyProfile", "safetyProfile": "AllowSecure", "client": "test-swift" }),
+        5,
+    )
+    .await;
+    assert_eq!(sw_allow["result"]["task"]["status"]["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(
+        sw_allow["result"]["task"]["artifacts"][0]["parts"][1]["data"]["safetyProfile"],
+        "AllowSecure"
+    );
+    mock.set_secure_screen("pixel-demo-01", true);
+
+    let cfg_allow = gql_query("{ agentConfig { safetyProfile } }").await;
+    assert_eq!(cfg_allow["data"]["agentConfig"]["safetyProfile"], "AllowSecure");
+    let r4 = send_a2a("bấm Thanh toán".to_owned(), json!({}), 6).await;
+    assert_eq!(r4["result"]["task"]["status"]["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(
+        r4["result"]["task"]["artifacts"][0]["parts"][1]["data"]["safetyProfile"],
+        "AllowSecure"
+    );
+    let st_allow = gql_query("{ screenTree(deviceId: \"pixel-demo-01\") { secureScreen } }").await;
+    assert!(st_allow["errors"].is_null(), "unexpected errors: {st_allow}");
+    assert_eq!(st_allow["data"]["screenTree"]["secureScreen"], true);
+
+    // 5. Switch back AllowSecure -> Strict and confirm mutating action is blocked again.
+    let sw_strict = send_a2a(
+        "set safety profile Strict".to_owned(),
+        json!({ "action": "setSafetyProfile", "safetyProfile": "Strict", "client": "test-swift" }),
+        7,
+    )
+    .await;
+    assert_eq!(sw_strict["result"]["task"]["status"]["state"], "TASK_STATE_COMPLETED");
+    let r5 = send_a2a("mở com.android.settings".to_owned(), json!({}), 8).await;
+    assert_eq!(r5["result"]["task"]["status"]["state"], "TASK_STATE_REJECTED");
+    assert_eq!(
+        r5["result"]["task"]["artifacts"][0]["parts"][1]["data"]["safetyProfile"],
+        "Strict"
+    );
+
+    // 6. Full BLAKE3 audit chain integrity verified.
+    assert!(rt.guard().verify_chain().is_ok());
+
+    rt.shutdown();
+}

@@ -1808,11 +1808,52 @@ enum GapGatewayClient {
         )
     }
 
+    static func setSafetyProfileViaA2a(
+        baseURL: String,
+        safetyProfile: GapSafetyProfile,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        sendA2aProbeAction(
+            baseURL: baseURL,
+            prompt: "set safety profile \(safetyProfile.rawValue)",
+            actionName: "setSafetyProfile",
+            safetyProfile: safetyProfile,
+            timeout: 6.0,
+            completion: completion
+        )
+    }
+
+    static func parsePolicySwitchOk(from snapshot: GapResponseSnapshot, expected: GapSafetyProfile) -> Bool {
+        guard (200...299).contains(snapshot.httpStatus),
+              let data = snapshot.bodyPrettyJson.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let result = obj["result"] as? [String: Any],
+              let task = result["task"] as? [String: Any],
+              let status = task["status"] as? [String: Any],
+              (status["state"] as? String) == "TASK_STATE_COMPLETED",
+              let artifacts = task["artifacts"] as? [[String: Any]] else {
+            return false
+        }
+        for art in artifacts where (art["name"] as? String) == "omni-cute-policy-switch" {
+            guard let parts = art["parts"] as? [[String: Any]] else { continue }
+            for part in parts {
+                if let payload = part["data"] as? [String: Any],
+                   (payload["ok"] as? Bool) == true,
+                   let actual = payload["safetyProfile"] as? String,
+                   actual.caseInsensitiveCompare(expected.rawValue) == .orderedSame {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private static func sendA2aProbeAction(
         baseURL: String,
         prompt: String,
         actionName: String,
         safetyProfile: GapSafetyProfile,
+        timeout: TimeInterval = 35.0,
         completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
     ) {
         let base = normalizedBaseURL(baseURL)
@@ -1825,7 +1866,7 @@ enum GapGatewayClient {
             completion(.failure(NSError(domain: "GapGateway", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid A2A probe request (\(actionName))"])))
             return
         }
-        var req = URLRequest(url: url, timeoutInterval: 35.0)
+        var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = "POST"
         req.httpBody = body
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")

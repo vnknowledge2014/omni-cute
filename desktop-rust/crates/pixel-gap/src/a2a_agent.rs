@@ -1540,6 +1540,82 @@ impl A2aTextAgentHandler for OmniCuteA2aAgent {
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false);
 
+            if action_meta == Some("setSafetyProfile") {
+                let raw_profile = req
+                    .message
+                    .metadata
+                    .get("safetyProfile")
+                    .or_else(|| req.message.metadata.get("profile"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_else(|| intent.trim());
+                let client_id = req
+                    .message
+                    .metadata
+                    .get("client")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("a2a-operator");
+                let n = self.seq.fetch_add(1, Ordering::AcqRel);
+                let task_id = format!("omni-cute-policy-{n}");
+                let (state, summary_txt, payload_json) = match GapSafetyProfile::parse(raw_profile) {
+                    Ok(target_profile) => {
+                        match self.guard.set_profile_audited(target_profile, client_id) {
+                            Ok((prev, audit_hash)) => {
+                                let summary_txt = format!(
+                                    "Cedar Safety Profile switched: {prev} -> {target_profile}"
+                                );
+                                let data_str = serde_json::to_string(&json!({
+                                    "ok": true,
+                                    "previousProfile": prev.as_str(),
+                                    "safetyProfile": target_profile.as_str(),
+                                    "auditHash": audit_hash
+                                }))
+                                .map_err(|e| GapError::new(ErrorCode::Internal, e.to_string()))?;
+                                (
+                                    A2aTaskState::Completed,
+                                    summary_txt,
+                                    JsonValue::parse(&data_str)?,
+                                )
+                            }
+                            Err(e) => {
+                                let data_str = serde_json::to_string(&json!({
+                                    "ok": false,
+                                    "error": e.to_string()
+                                }))
+                                .map_err(|err| {
+                                    GapError::new(ErrorCode::Internal, err.to_string())
+                                })?;
+                                (
+                                    A2aTaskState::Failed,
+                                    format!("Failed to reload Cedar policy: {e}"),
+                                    JsonValue::parse(&data_str)?,
+                                )
+                            }
+                        }
+                    }
+                    Err(parse_err) => {
+                        let data_str = serde_json::to_string(&json!({
+                            "ok": false,
+                            "error": parse_err
+                        }))
+                        .map_err(|e| GapError::new(ErrorCode::Internal, e.to_string()))?;
+                        (
+                            A2aTaskState::Failed,
+                            format!("Invalid safety profile: {parse_err}"),
+                            JsonValue::parse(&data_str)?,
+                        )
+                    }
+                };
+                return Ok(Some(build_probe_health_task(
+                    task_id,
+                    "omni-cute-policy-switch",
+                    "Omni-Cute GAP live Cedar safety profile switch",
+                    &req.message,
+                    state,
+                    summary_txt,
+                    payload_json,
+                )));
+            }
+
             if action_meta == Some("testLlm") || action_meta == Some("testS1") {
                 let is_s1 = action_meta == Some("testS1");
                 let n = self.seq.fetch_add(1, Ordering::AcqRel);

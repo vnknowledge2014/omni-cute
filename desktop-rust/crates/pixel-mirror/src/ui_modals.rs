@@ -3754,7 +3754,11 @@ pub(crate) fn render_gap_agent_body(
                                                 lbl,
                                                 20.0,
                                                 10.0,
-                                                v7_prefs.gap_safety_profile == pid,
+                                                pixel_gap::GapSafetyProfile::parse(
+                                                    &v7_prefs.gap_safety_profile,
+                                                )
+                                                .ok()
+                                                    == pixel_gap::GapSafetyProfile::parse(pid).ok(),
                                                 42.0,
                                             )
                                             .clicked()
