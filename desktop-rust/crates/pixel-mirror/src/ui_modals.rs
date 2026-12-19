@@ -2140,20 +2140,9 @@ impl PixelMirrorApp {
                 self.store.save_prefs(&self.prefs);
             }
             if clear_all {
-                let keys: Vec<String> = self
-                    .notifications
-                    .iter()
-                    .filter(|n| !n.payload.notif_key.is_empty())
-                    .map(|n| n.payload.notif_key.clone())
-                    .collect();
-                for k in keys {
-                    self.dismiss_mirrored_notif(&k);
-                }
-                self.notifications.clear();
+                self.clear_all_mirrored_notifs();
             } else if let Some(idx) = dismiss_empty_idx {
-                if idx < self.notifications.len() {
-                    self.notifications.remove(idx);
-                }
+                self.remove_notif_at(idx);
             }
             if let Some(otp) = copy_otp_val {
                 self.last_synced_clip = otp.clone();
@@ -2227,9 +2216,7 @@ impl PixelMirrorApp {
                     }
                 });
             if let Some(idx) = dismiss_empty_idx {
-                if idx < self.notifications.len() {
-                    self.notifications.remove(idx);
-                }
+                self.remove_notif_at(idx);
             }
             if let Some(otp) = copy_otp_val {
                 self.last_synced_clip = otp.clone();
@@ -2393,7 +2380,7 @@ impl PixelMirrorApp {
                         self.set_toast("Đã copy URL");
                     }
                     if close_card {
-                        self.omnidrop_cards.pop_front();
+                        self.pop_front_omnidrop_card();
                     }
                 }
             }
@@ -4529,5 +4516,138 @@ mod tests {
         }
         assert!(body_out.0.is_some(), "expected inline GAP send_btn_rect");
         assert!(body_out.1.is_some(), "expected inline GAP console_card_rect");
+    }
+
+    #[test]
+    fn clearing_notifs_with_icon_texture_does_not_free_texture_on_painted_frame() {
+        let ctx = egui::Context::default();
+        crate::fonts::configure_vietnamese_fonts(&ctx);
+        let tex_handle = ctx.load_texture(
+            "notif_test_icon",
+            egui::ColorImage::new([4, 4], egui::Color32::LIGHT_BLUE),
+            egui::TextureOptions::LINEAR,
+        );
+        let tex_id = tex_handle.id();
+
+        let mut notifs = std::collections::VecDeque::from([MirroredNotif {
+            payload: NotificationPayload {
+                id: "dev1".into(),
+                name: "Pixel 3 XL".into(),
+                os: "android".into(),
+                notif_key: "0|com.example|1".into(),
+                pkg: "com.example".into(),
+                app_name: "Messages".into(),
+                title: "OTP".into(),
+                text: "Code 123456".into(),
+                sub_text: String::new(),
+                post_time: 1,
+                can_reply: false,
+                otp: "123456".into(),
+                vibrate: true,
+                category: String::new(),
+                adb_host: "192.168.1.196".into(),
+                adb_port: 5555,
+                icon_png: Vec::new(),
+                from_name: "Pixel 3 XL".into(),
+                from_ip: "192.168.1.196".into(),
+            },
+            received_at: Instant::now(),
+            icon_tex: Some(tex_handle),
+            reply_draft: String::new(),
+            reply_open: false,
+            banner_dismissed: false,
+        }]);
+        let mut retired_textures: Vec<(egui::TextureHandle, u8)> = Vec::new();
+        let tick = |graveyard: &mut Vec<(egui::TextureHandle, u8)>| {
+            graveyard.retain_mut(|(_, ttl)| {
+                if *ttl == 0 {
+                    false
+                } else {
+                    *ttl -= 1;
+                    true
+                }
+            });
+        };
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 540.0));
+        // Frame 0: render notif icon AND click "Xoa het" (clear + retire) in the exact same frame
+        let out_clear = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                tick(&mut retired_textures);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut c_otp = None;
+                    let mut o_app = None;
+                    let mut d_key = None;
+                    let mut d_no_key = false;
+                    let mut r_sub = None;
+                    for n in notifs.iter_mut() {
+                        render_notif_card_graphite(
+                            ui,
+                            n,
+                            false,
+                            &mut c_otp,
+                            &mut o_app,
+                            &mut d_key,
+                            &mut d_no_key,
+                            &mut r_sub,
+                        );
+                    }
+                });
+                for mut n in std::mem::take(&mut notifs) {
+                    if let Some(t) = n.icon_tex.take() {
+                        retired_textures.push((t, 2));
+                    }
+                }
+            },
+        );
+        let primitives_clear = ctx.tessellate(out_clear.shapes, out_clear.pixels_per_point);
+        let drawn_in_clear_frame = primitives_clear.iter().any(|cp| match &cp.primitive {
+            egui::epaint::Primitive::Mesh(mesh) => mesh.texture_id == tex_id,
+            _ => false,
+        });
+        assert!(
+            drawn_in_clear_frame,
+            "expected notification icon texture to be referenced in painted frame meshes"
+        );
+        assert!(
+            !out_clear.textures_delta.free.contains(&tex_id),
+            "regression: TextureId freed in same frame it was painted (would panic in wgpu queue.submit): {:?}",
+            out_clear.textures_delta.free
+        );
+
+        // Follow-up frames (3 ticks: ttl 2 -> 1 -> 0 -> drop) eventually free the retired texture
+        let mut freed_later = false;
+        for _ in 0..3 {
+            let out_next = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    tick(&mut retired_textures);
+                    egui::CentralPanel::default().show(ctx, |_ui| {});
+                },
+            );
+            let primitives_next = ctx.tessellate(out_next.shapes, out_next.pixels_per_point);
+            let drawn_next = primitives_next.iter().any(|cp| match &cp.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => mesh.texture_id == tex_id,
+                _ => false,
+            });
+            assert!(
+                !drawn_next,
+                "retired notification texture should no longer be drawn on follow-up frames"
+            );
+            if out_next.textures_delta.free.contains(&tex_id) {
+                freed_later = true;
+            }
+        }
+        assert!(
+            freed_later && retired_textures.is_empty(),
+            "expected retired texture to be freed cleanly after deferred frames"
+        );
     }
 }

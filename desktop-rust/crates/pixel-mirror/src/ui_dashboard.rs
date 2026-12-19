@@ -212,7 +212,7 @@ impl PixelMirrorApp {
                             }
                         });
                     if let Some(id) = remove_card_id {
-                        self.omnidrop_cards.retain(|c| c.id != id);
+                        self.remove_omnidrop_card_by_id(id);
                     }
                     if let Some(msg) = toast_after {
                         self.set_toast(msg);

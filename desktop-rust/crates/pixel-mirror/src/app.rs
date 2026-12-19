@@ -863,6 +863,7 @@ pub struct PixelMirrorApp {
     pub(crate) qa_panel_pending: Option<String>,
     pub(crate) last_applied_window_top: Option<bool>,
     pub(crate) app_icon_tex: Option<egui::TextureHandle>,
+    pub(crate) retired_textures: Vec<(egui::TextureHandle, u8)>,
     pub(crate) v7_prefs: V7Prefs,
     pub(crate) fleet_grid_mode: bool,
     pub(crate) usb_direct_ips: Vec<String>,
@@ -1234,6 +1235,7 @@ impl PixelMirrorApp {
             qa_panel_pending,
             last_applied_window_top: None,
             app_icon_tex,
+            retired_textures: Vec::new(),
             add_relay_spec: v7_prefs.relay_target.clone(),
             v7_prefs,
             fleet_grid_mode,
@@ -3104,6 +3106,105 @@ impl PixelMirrorApp {
         id
     }
 
+    pub(crate) fn retire_texture(&mut self, tex: Option<egui::TextureHandle>) {
+        if let Some(t) = tex {
+            self.retired_textures.push((t, 2));
+        }
+    }
+
+    pub(crate) fn retire_notif(&mut self, mut n: MirroredNotif) {
+        self.retire_texture(n.icon_tex.take());
+    }
+
+    pub(crate) fn retire_omnidrop_card(&mut self, card: &mut OmniDropCard) {
+        match &mut card.kind {
+            OmniDropKind::File { thumb, .. } | OmniDropKind::ImageClip { thumb, .. } => {
+                self.retire_texture(thumb.take());
+            }
+            OmniDropKind::Url { .. } => {}
+        }
+    }
+
+    pub(crate) fn tick_retired_textures(&mut self) {
+        self.retired_textures.retain_mut(|(_, ttl)| {
+            if *ttl == 0 {
+                false
+            } else {
+                *ttl -= 1;
+                true
+            }
+        });
+    }
+
+    pub(crate) fn retain_notifs_except_key(&mut self, notif_key: &str) {
+        let old = std::mem::take(&mut self.notifications);
+        for n in old {
+            if n.payload.notif_key == notif_key {
+                self.retire_notif(n);
+            } else {
+                self.notifications.push_back(n);
+            }
+        }
+    }
+
+    pub(crate) fn remove_notif_at(&mut self, idx: usize) {
+        if let Some(n) = self.notifications.remove(idx) {
+            self.retire_notif(n);
+        }
+    }
+
+    pub(crate) fn clear_all_mirrored_notifs(&mut self) {
+        let old = std::mem::take(&mut self.notifications);
+        let mut dismiss_targets: Vec<(String, Option<(String, u16)>)> = Vec::new();
+        for mut n in old {
+            if !n.payload.notif_key.is_empty() {
+                let key = n.payload.notif_key.clone();
+                if let Some(m) = &self.active {
+                    if let Some(cc) = &m.ctrl {
+                        cc.send_dismiss_notif(&key);
+                    }
+                }
+                let matched = self.resolve_peer_for_notif(&n.payload);
+                dismiss_targets.push((key, matched));
+            }
+            self.retire_texture(n.icon_tex.take());
+        }
+        if !dismiss_targets.is_empty() {
+            if let Some(cp) = &self.continuity {
+                let cp = Arc::clone(cp);
+                std::thread::spawn(move || {
+                    let fallback_peers = cp.get_peers();
+                    for (key, matched) in dismiss_targets {
+                        if let Some((ip, port)) = matched {
+                            let _ = cp.send_notif_remove(&ip, port, &key);
+                        } else {
+                            for p in &fallback_peers {
+                                let _ = cp.send_notif_remove(&p.ip, p.tcp_port, &key);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    pub(crate) fn remove_omnidrop_card_by_id(&mut self, id: u64) {
+        let old = std::mem::take(&mut self.omnidrop_cards);
+        for mut c in old {
+            if c.id == id {
+                self.retire_omnidrop_card(&mut c);
+            } else {
+                self.omnidrop_cards.push_back(c);
+            }
+        }
+    }
+
+    pub(crate) fn pop_front_omnidrop_card(&mut self) {
+        if let Some(mut c) = self.omnidrop_cards.pop_front() {
+            self.retire_omnidrop_card(&mut c);
+        }
+    }
+
     fn push_omnidrop_card(&mut self, from_name: String, kind: OmniDropKind) {
         let id = self.next_omnidrop_id();
         self.omnidrop_cards.push_front(OmniDropCard {
@@ -3113,7 +3214,9 @@ impl PixelMirrorApp {
             kind,
         });
         while self.omnidrop_cards.len() > 20 {
-            self.omnidrop_cards.pop_back();
+            if let Some(mut old) = self.omnidrop_cards.pop_back() {
+                self.retire_omnidrop_card(&mut old);
+            }
         }
     }
 
@@ -3252,7 +3355,7 @@ impl PixelMirrorApp {
             .find(|n| n.payload.notif_key == notif_key)
             .map(|n| self.resolve_peer_for_notif(&n.payload))
             .flatten();
-        self.notifications.retain(|n| n.payload.notif_key != notif_key);
+        self.retain_notifs_except_key(notif_key);
         if let Some(m) = &self.active {
             if let Some(cc) = &m.ctrl {
                 cc.send_dismiss_notif(notif_key);
@@ -3622,7 +3725,7 @@ impl PixelMirrorApp {
                 }
                 UiEvent::NotifReplyResult { notif_key, ok, msg } => {
                     if ok {
-                        self.notifications.retain(|n| n.payload.notif_key != notif_key);
+                        self.retain_notifs_except_key(&notif_key);
                     }
                     self.set_toast(msg);
                 }
@@ -3933,8 +4036,8 @@ impl PixelMirrorApp {
                     let tex_id = format!("notif_ico_{}_{}", payload.pkg, self.next_omnidrop_id());
                     let icon_tex = png_to_egui_texture(ctx, &tex_id, &payload.icon_png);
                     if !payload.notif_key.is_empty() {
-                        self.notifications
-                            .retain(|n| n.payload.notif_key != payload.notif_key);
+                        let dup_key = payload.notif_key.clone();
+                        self.retain_notifs_except_key(&dup_key);
                     }
                     #[cfg(feature = "gap-agent")]
                     {
@@ -3955,12 +4058,13 @@ impl PixelMirrorApp {
                         banner_dismissed: false,
                     });
                     while self.notifications.len() > 30 {
-                        self.notifications.pop_back();
+                        if let Some(old) = self.notifications.pop_back() {
+                            self.retire_notif(old);
+                        }
                     }
                 }
                 UiEvent::ContinuityNotifRemoved { notif_key } => {
-                    self.notifications
-                        .retain(|n| n.payload.notif_key != notif_key);
+                    self.retain_notifs_except_key(&notif_key);
                 }
                 UiEvent::DevicesRefreshed(mut devs, usb_devs, lip) => {
                     for d in &mut devs {
@@ -4711,7 +4815,11 @@ fn yuv_frame_to_scaled_png(
 
 impl eframe::App for PixelMirrorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick_retired_textures();
         self.drain_events(ctx);
+        if !self.retired_textures.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(32));
+        }
         #[cfg(feature = "gap-agent")]
         {
             let completed = self.gap_host.poll_async_result();
