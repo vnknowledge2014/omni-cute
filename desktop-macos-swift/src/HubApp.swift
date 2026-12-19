@@ -510,7 +510,27 @@ private final class GapFlippedClipContentView: NSView {
     override var isFlipped: Bool { true }
 }
 
-private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
+private final class GapSplitView: NSSplitView {
+    override var dividerThickness: CGFloat { 7 }
+
+    override var dividerColor: NSColor {
+        NSColor(srgbRed: 0.22, green: 0.26, blue: 0.33, alpha: 1.0)
+    }
+
+    override func drawDivider(in rect: NSRect) {
+        let midY = rect.midY.rounded()
+        NSColor(srgbRed: 0.19, green: 0.22, blue: 0.27, alpha: 0.9).setFill()
+        NSRect(x: rect.minX + 12, y: midY - 0.5, width: max(0, rect.width - 24), height: 1).fill()
+
+        let pillW: CGFloat = min(36, max(16, rect.width - 40))
+        let pillRect = NSRect(x: (rect.width - pillW) * 0.5, y: midY - 1.5, width: pillW, height: 3)
+        let path = NSBezierPath(roundedRect: pillRect, xRadius: 1.5, yRadius: 1.5)
+        NSColor(srgbRed: 0.38, green: 0.44, blue: 0.54, alpha: 0.85).setFill()
+        path.fill()
+    }
+}
+
+private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewDelegate {
     var onProfileChanged: ((GapSafetyProfile) -> Void)?
     var onGatewayUrlChanged: ((String) -> Void)?
     var onPrefsMutated: ((@escaping (inout MirrorPreferences) -> Void) -> Void)?
@@ -550,6 +570,16 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
     private var promptField: NSTextField!
     private var sendBtn: NSButton!
     private var outputTextView: NSTextView!
+
+    private var splitView: GapSplitView!
+    private var topScroll: NSScrollView!
+    private var topDocView: GapFlippedClipContentView!
+    private var consoleContainer: NSView!
+    private var consoleCard: NSView!
+    private var expandLogBtn: NSButton!
+    private var isConsoleExpanded = false
+    private var userDraggedDivider = false
+    private var isAdjustingSplitProgrammatically = false
 
     private var currentProfile: GapSafetyProfile = .standard
     private var sidecarState: GapSidecarManager.State = .stopped
@@ -630,17 +660,23 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         layer?.borderColor = borderGraphite.cgColor
         translatesAutoresizingMaskIntoConstraints = false
 
-        let panelScroll = NSScrollView()
-        panelScroll.hasVerticalScroller = true
-        panelScroll.scrollerStyle = .overlay
-        panelScroll.autohidesScrollers = true
-        panelScroll.drawsBackground = false
-        panelScroll.borderType = .noBorder
-        panelScroll.translatesAutoresizingMaskIntoConstraints = false
+        splitView = GapSplitView()
+        splitView.isVertical = false
+        splitView.dividerStyle = .thin
+        splitView.delegate = self
+        splitView.translatesAutoresizingMaskIntoConstraints = false
 
-        let docView = GapFlippedClipContentView()
-        docView.translatesAutoresizingMaskIntoConstraints = false
-        panelScroll.documentView = docView
+        topScroll = NSScrollView()
+        topScroll.hasVerticalScroller = true
+        topScroll.scrollerStyle = .overlay
+        topScroll.autohidesScrollers = true
+        topScroll.drawsBackground = false
+        topScroll.borderType = .noBorder
+        topScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        topDocView = GapFlippedClipContentView()
+        topDocView.translatesAutoresizingMaskIntoConstraints = false
+        topScroll.documentView = topDocView
 
         // 1. Header + Sidecar Control Card
         let headerCard = makeGraphiteCard()
@@ -979,8 +1015,11 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         promptStack.translatesAutoresizingMaskIntoConstraints = false
         promptCard.addSubview(promptStack)
 
-        // 5. Live JSON / Audit Console
-        let consoleCard = makeGraphiteCard()
+        // 5. Live JSON / Audit Console (resizable bottom split pane)
+        consoleContainer = NSView()
+        consoleContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        consoleCard = makeGraphiteCard()
         consoleCard.layer?.backgroundColor = bgConsole.cgColor
 
         let consoleHdr = NSTextField(labelWithAttributedString: SvgIcons.attributed(
@@ -991,9 +1030,11 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
             tint: accentEmerald,
             textColor: NSColor(srgbRed: 0.85, green: 0.90, blue: 0.95, alpha: 1.0)
         ))
+        expandLogBtn = makePresetBtn(icon: "maximize-2", title: "Mở rộng", action: #selector(onToggleExpandConsoleClicked))
+        expandLogBtn.toolTip = "Mở rộng / thu gọn khung hiển thị log (hoặc kéo thanh chia phía trên)"
         let copyJsonBtn = makePresetBtn(icon: "clipboard", title: "Copy", action: #selector(onCopyOutputClicked))
         let clearJsonBtn = makePresetBtn(icon: "trash-2", title: "Clear", action: #selector(onClearOutputClicked))
-        let consoleTop = NSStackView(views: [consoleHdr, NSView(), copyJsonBtn, clearJsonBtn])
+        let consoleTop = NSStackView(views: [consoleHdr, NSView(), expandLogBtn, copyJsonBtn, clearJsonBtn])
         consoleTop.orientation = .horizontal
         consoleTop.alignment = .centerY
         consoleTop.spacing = 6
@@ -1003,7 +1044,8 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         textScroll.hasVerticalScroller = true
         textScroll.scrollerStyle = .overlay
         textScroll.autohidesScrollers = true
-        textScroll.drawsBackground = false
+        textScroll.drawsBackground = true
+        textScroll.backgroundColor = bgConsole
         textScroll.borderType = .noBorder
         textScroll.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1015,36 +1057,44 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         outputTextView.textColor = NSColor(srgbRed: 0.86, green: 0.91, blue: 0.96, alpha: 1.0)
         outputTextView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
         outputTextView.textContainerInset = NSSize(width: 6, height: 6)
+        outputTextView.minSize = .zero
+        outputTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         outputTextView.isVerticallyResizable = true
         outputTextView.isHorizontallyResizable = false
         outputTextView.autoresizingMask = [.width]
+        outputTextView.textContainer?.widthTracksTextView = true
+        outputTextView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         textScroll.documentView = outputTextView
 
         consoleCard.addSubview(consoleTop)
         consoleCard.addSubview(textScroll)
-        consoleCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 175).isActive = true
+        consoleContainer.addSubview(consoleCard)
 
-        docView.addSubview(headerCard)
-        docView.addSubview(modelCard)
-        docView.addSubview(policyCard)
-        docView.addSubview(promptCard)
-        docView.addSubview(consoleCard)
-        addSubview(panelScroll)
+        topDocView.addSubview(headerCard)
+        topDocView.addSubview(modelCard)
+        topDocView.addSubview(policyCard)
+        topDocView.addSubview(promptCard)
+
+        splitView.addArrangedSubview(topScroll)
+        splitView.addArrangedSubview(consoleContainer)
+        splitView.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
+        splitView.setHoldingPriority(.defaultLow, forSubviewAt: 1)
+        addSubview(splitView)
 
         NSLayoutConstraint.activate([
-            panelScroll.topAnchor.constraint(equalTo: topAnchor),
-            panelScroll.leadingAnchor.constraint(equalTo: leadingAnchor),
-            panelScroll.trailingAnchor.constraint(equalTo: trailingAnchor),
-            panelScroll.bottomAnchor.constraint(equalTo: bottomAnchor),
+            splitView.topAnchor.constraint(equalTo: topAnchor),
+            splitView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            splitView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            splitView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            docView.topAnchor.constraint(equalTo: panelScroll.contentView.topAnchor),
-            docView.leadingAnchor.constraint(equalTo: panelScroll.contentView.leadingAnchor),
-            docView.trailingAnchor.constraint(equalTo: panelScroll.contentView.trailingAnchor),
-            docView.widthAnchor.constraint(equalTo: panelScroll.contentView.widthAnchor),
+            topDocView.topAnchor.constraint(equalTo: topScroll.contentView.topAnchor),
+            topDocView.leadingAnchor.constraint(equalTo: topScroll.contentView.leadingAnchor),
+            topDocView.trailingAnchor.constraint(equalTo: topScroll.contentView.trailingAnchor),
+            topDocView.widthAnchor.constraint(equalTo: topScroll.contentView.widthAnchor),
 
-            headerCard.topAnchor.constraint(equalTo: docView.topAnchor, constant: 10),
-            headerCard.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 12),
-            headerCard.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -12),
+            headerCard.topAnchor.constraint(equalTo: topDocView.topAnchor, constant: 10),
+            headerCard.leadingAnchor.constraint(equalTo: topDocView.leadingAnchor, constant: 12),
+            headerCard.trailingAnchor.constraint(equalTo: topDocView.trailingAnchor, constant: -12),
             headerStack.topAnchor.constraint(equalTo: headerCard.topAnchor, constant: 9),
             headerStack.bottomAnchor.constraint(equalTo: headerCard.bottomAnchor, constant: -9),
             headerStack.leadingAnchor.constraint(equalTo: headerCard.leadingAnchor, constant: 11),
@@ -1053,16 +1103,16 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
             urlRow.widthAnchor.constraint(equalTo: headerStack.widthAnchor),
 
             modelCard.topAnchor.constraint(equalTo: headerCard.bottomAnchor, constant: 7),
-            modelCard.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 12),
-            modelCard.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -12),
+            modelCard.leadingAnchor.constraint(equalTo: topDocView.leadingAnchor, constant: 12),
+            modelCard.trailingAnchor.constraint(equalTo: topDocView.trailingAnchor, constant: -12),
             modelStack.topAnchor.constraint(equalTo: modelCard.topAnchor, constant: 8),
             modelStack.bottomAnchor.constraint(equalTo: modelCard.bottomAnchor, constant: -8),
             modelStack.leadingAnchor.constraint(equalTo: modelCard.leadingAnchor, constant: 11),
             modelStack.trailingAnchor.constraint(equalTo: modelCard.trailingAnchor, constant: -11),
 
             policyCard.topAnchor.constraint(equalTo: modelCard.bottomAnchor, constant: 7),
-            policyCard.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 12),
-            policyCard.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -12),
+            policyCard.leadingAnchor.constraint(equalTo: topDocView.leadingAnchor, constant: 12),
+            policyCard.trailingAnchor.constraint(equalTo: topDocView.trailingAnchor, constant: -12),
             policyStack.topAnchor.constraint(equalTo: policyCard.topAnchor, constant: 8),
             policyStack.bottomAnchor.constraint(equalTo: policyCard.bottomAnchor, constant: -8),
             policyStack.leadingAnchor.constraint(equalTo: policyCard.leadingAnchor, constant: 11),
@@ -1071,8 +1121,9 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
             profileDescLabel.widthAnchor.constraint(equalTo: policyStack.widthAnchor),
 
             promptCard.topAnchor.constraint(equalTo: policyCard.bottomAnchor, constant: 7),
-            promptCard.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 12),
-            promptCard.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -12),
+            promptCard.leadingAnchor.constraint(equalTo: topDocView.leadingAnchor, constant: 12),
+            promptCard.trailingAnchor.constraint(equalTo: topDocView.trailingAnchor, constant: -12),
+            promptCard.bottomAnchor.constraint(equalTo: topDocView.bottomAnchor, constant: -6),
             promptStack.topAnchor.constraint(equalTo: promptCard.topAnchor, constant: 8),
             promptStack.bottomAnchor.constraint(equalTo: promptCard.bottomAnchor, constant: -8),
             promptStack.leadingAnchor.constraint(equalTo: promptCard.leadingAnchor, constant: 11),
@@ -1080,10 +1131,10 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
             promptRow.widthAnchor.constraint(equalTo: promptStack.widthAnchor),
             presetRow.widthAnchor.constraint(equalTo: promptStack.widthAnchor),
 
-            consoleCard.topAnchor.constraint(equalTo: promptCard.bottomAnchor, constant: 7),
-            consoleCard.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 12),
-            consoleCard.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -12),
-            consoleCard.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: -10),
+            consoleCard.topAnchor.constraint(equalTo: consoleContainer.topAnchor, constant: 4),
+            consoleCard.leadingAnchor.constraint(equalTo: consoleContainer.leadingAnchor, constant: 12),
+            consoleCard.trailingAnchor.constraint(equalTo: consoleContainer.trailingAnchor, constant: -12),
+            consoleCard.bottomAnchor.constraint(equalTo: consoleContainer.bottomAnchor, constant: -10),
 
             consoleTop.topAnchor.constraint(equalTo: consoleCard.topAnchor, constant: 7),
             consoleTop.leadingAnchor.constraint(equalTo: consoleCard.leadingAnchor, constant: 10),
@@ -1171,6 +1222,71 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate {
         s1SecretField.isEnabled = s1Preset.showsAuthFields
         s1HintLabel.stringValue = s1Preset.hintText
         s1HintLabel.isHidden = s1Preset.hintText.isEmpty
+        if !userDraggedDivider && !isConsoleExpanded {
+            syncSplitPositionIfNeeded(force: true)
+        }
+    }
+
+    var debugConsoleCardHeight: CGFloat { consoleCard.frame.height }
+
+    func debugToggleExpandConsole() {
+        onToggleExpandConsoleClicked()
+    }
+
+    override func layout() {
+        super.layout()
+        if !userDraggedDivider && !isConsoleExpanded {
+            syncSplitPositionIfNeeded(force: false)
+        }
+    }
+
+    private func syncSplitPositionIfNeeded(force: Bool) {
+        let totalH = splitView.bounds.height
+        guard totalH > 200 else { return }
+        topDocView.layoutSubtreeIfNeeded()
+        let naturalTopH = ceil(topDocView.fittingSize.height)
+        let targetY = min(max(naturalTopH, 240), max(120, totalH - 155))
+        if force || abs(topScroll.frame.height - targetY) > 1.5 {
+            isAdjustingSplitProgrammatically = true
+            splitView.setPosition(targetY, ofDividerAt: 0)
+            splitView.layoutSubtreeIfNeeded()
+            isAdjustingSplitProgrammatically = false
+        }
+    }
+
+    @objc private func onToggleExpandConsoleClicked() {
+        isConsoleExpanded.toggle()
+        userDraggedDivider = false
+        let totalH = splitView.bounds.height
+        if isConsoleExpanded {
+            SvgIcons.configureButton(expandLogBtn, icon: "minimize-2", title: "Thu gọn", size: 11, tint: accentCyan)
+            let targetY = max(120, min(175, floor(max(totalH, 320) * 0.25)))
+            isAdjustingSplitProgrammatically = true
+            splitView.setPosition(targetY, ofDividerAt: 0)
+            splitView.layoutSubtreeIfNeeded()
+            isAdjustingSplitProgrammatically = false
+        } else {
+            SvgIcons.configureButton(expandLogBtn, icon: "maximize-2", title: "Mở rộng", size: 11, tint: accentCyan)
+            syncSplitPositionIfNeeded(force: true)
+        }
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        120
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        max(120, splitView.bounds.height - 125)
+    }
+
+    func splitView(_ splitView: NSSplitView, shouldAdjustSizeOfSubview view: NSView) -> Bool {
+        view === consoleContainer
+    }
+
+    func splitViewDidResizeSubviews(_ notification: Notification) {
+        if !isAdjustingSplitProgrammatically && NSEvent.pressedMouseButtons != 0 {
+            userDraggedDivider = true
+        }
     }
 
     private func commitModelFieldsToStore() {
@@ -4776,6 +4892,34 @@ struct MirrorHubEntry {
             guard verifyLanRelaySelfTest() else {
                 fputs("ERROR: LanRelayServer self-check failed\n", stderr)
                 exit(1)
+            }
+            do {
+                let testContainer = NSView(frame: NSRect(x: 0, y: 0, width: 710, height: 620))
+                let gapPanel = GapAgentPanelView(prefs: MirrorPreferences.default, secrets: GapSecretStore.Secrets())
+                gapPanel.isHidden = false
+                testContainer.addSubview(gapPanel)
+                NSLayoutConstraint.activate([
+                    gapPanel.topAnchor.constraint(equalTo: testContainer.topAnchor),
+                    gapPanel.leadingAnchor.constraint(equalTo: testContainer.leadingAnchor),
+                    gapPanel.trailingAnchor.constraint(equalTo: testContainer.trailingAnchor),
+                    gapPanel.bottomAnchor.constraint(equalTo: testContainer.bottomAnchor),
+                ])
+                testContainer.layoutSubtreeIfNeeded()
+                let hSmall = gapPanel.debugConsoleCardHeight
+                testContainer.frame = NSRect(x: 0, y: 0, width: 710, height: 920)
+                testContainer.layoutSubtreeIfNeeded()
+                let hTall = gapPanel.debugConsoleCardHeight
+                guard hSmall >= 120, hTall >= hSmall + 220 else {
+                    fputs("ERROR: GapAgentPanelView console resize check failed (hSmall=\(hSmall), hTall=\(hTall))\n", stderr)
+                    exit(1)
+                }
+                gapPanel.debugToggleExpandConsole()
+                testContainer.layoutSubtreeIfNeeded()
+                let hExpanded = gapPanel.debugConsoleCardHeight
+                guard hExpanded > hTall else {
+                    fputs("ERROR: GapAgentPanelView console expand check failed (hTall=\(hTall), hExpanded=\(hExpanded))\n", stderr)
+                    exit(1)
+                }
             }
             let store = HistoryStore()
             let history = store.load()

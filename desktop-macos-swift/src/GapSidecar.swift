@@ -170,7 +170,7 @@ struct GapS1ProviderPreset: Equatable, Sendable {
             needsEndpoint: true,
             showsModelField: true,
             showsAuthFields: false,
-            hintText: "Chạy Laya qua Ollama local (hỗ trợ cả model local như laya lẫn tag :cloud như laya:cloud)."
+            hintText: "Chạy Laya/Decision model qua Ollama /v1/systemone (vd: laya:322m-multilingual-bf16, d3, kev, laya:cloud); tự fallback /api/chat nếu dùng model chat."
         ),
         GapS1ProviderPreset(
             id: "ollama_cloud",
@@ -181,7 +181,7 @@ struct GapS1ProviderPreset: Equatable, Sendable {
             needsEndpoint: true,
             showsModelField: true,
             showsAuthFields: true,
-            hintText: "Chạy Laya qua Ollama Cloud API (cần OLLAMA_API_KEY ở ô Key hoặc biến môi trường)."
+            hintText: "Chạy Laya qua Ollama Cloud (/v1/systemone hoặc /api/chat; cần OLLAMA_API_KEY ở ô Key hoặc biến môi trường)."
         ),
         GapS1ProviderPreset(
             id: "laya_serve",
@@ -317,6 +317,7 @@ final class GapSidecarManager {
     enum SidecarError: LocalizedError {
         case binaryNotFound
         case launchFailed(String)
+        case probeFailed(String)
         case startupTimeout(String)
 
         var errorDescription: String? {
@@ -325,6 +326,8 @@ final class GapSidecarManager {
                 return "Không tìm thấy binary GAP sidecar (Contents/Helpers/pixel-mirror-gap hoặc Omni-Cute Rust.app)."
             case .launchFailed(let msg):
                 return "Không thể khởi chạy GAP sidecar: \(msg)"
+            case .probeFailed(let msg):
+                return msg
             case .startupTimeout(let msg):
                 return "GAP sidecar không phản hồi HTTP trong thời gian chờ: \(msg)"
             }
@@ -681,7 +684,7 @@ final class GapSidecarManager {
                 if proc.terminationStatus == 0 {
                     completion(.success(outStr.isEmpty ? "{\"ok\":true}" : outStr))
                 } else {
-                    completion(.failure(SidecarError.launchFailed(errStr.isEmpty ? outStr : errStr)))
+                    completion(.failure(SidecarError.probeFailed(errStr.isEmpty ? outStr : errStr)))
                 }
             }
         }
@@ -695,7 +698,7 @@ final class GapSidecarManager {
         let llmProv = GapLlmProviderPreset.canonicalId(prefs.gapLlmProvider)
         guard llmProv != "disabled" else {
             DispatchQueue.main.async {
-                completion(.failure(SidecarError.launchFailed("Hãy chọn LLM Provider khác Off.")))
+                completion(.failure(SidecarError.probeFailed("Hãy chọn LLM Provider khác Off.")))
             }
             return
         }

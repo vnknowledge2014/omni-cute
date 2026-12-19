@@ -2701,8 +2701,16 @@ fn render_gap_agent_modal(
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             let screen = ctx.screen_rect();
-            let mw = (screen.width() - 32.0).clamp(380.0, 620.0);
-            let modal_max_h = (screen.height() - 48.0).min(580.0).max(320.0);
+            let mw = if screen.width() <= 740.0 {
+                (screen.width() - 32.0).clamp(380.0, 620.0)
+            } else {
+                (screen.width() - 48.0).clamp(620.0, 880.0)
+            };
+            let modal_max_h = if screen.height() <= 660.0 {
+                (screen.height() - 55.0).clamp(320.0, 580.0)
+            } else {
+                (screen.height() - 56.0).clamp(580.0, 960.0)
+            };
             let inner_w = (mw - 28.0).max(340.0);
             ui.set_width(mw);
 
@@ -3332,14 +3340,86 @@ fn render_gap_agent_modal(
                                         Some(false) => ACCENT_RED,
                                         None => TEXT_SECONDARY,
                                     };
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&gap_host.last_prompt_output)
-                                                .font(font_mono(10.0))
-                                                .color(out_col),
-                                        )
-                                        .wrap(),
-                                    );
+                                    let out_max_h = (modal_max_h - 360.0).clamp(96.0, 340.0);
+                                    let mut clear_output = false;
+                                    let mut copy_output = false;
+                                    egui::Frame::none()
+                                        .fill(egui::Color32::from_rgb(14, 16, 20))
+                                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .rounding(7.0)
+                                        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width((frame_inner_w - 16.0).max(240.0));
+                                            icons::split_row(
+                                                ui,
+                                                20.0,
+                                                116.0,
+                                                |ui| {
+                                                    icons::icon_label(
+                                                        ui,
+                                                        Icon::Terminal,
+                                                        out_col,
+                                                        egui::RichText::new(
+                                                            "Live JSON / S1 / LLM Output",
+                                                        )
+                                                        .font(font_semibold(10.5))
+                                                        .color(TEXT_PRIMARY),
+                                                    );
+                                                },
+                                                |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        if icons::macos_text_button(
+                                                            ui,
+                                                            "Copy",
+                                                            18.0,
+                                                            10.0,
+                                                            false,
+                                                            48.0,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            copy_output = true;
+                                                        }
+                                                        if icons::macos_text_button(
+                                                            ui,
+                                                            "Clear",
+                                                            18.0,
+                                                            10.0,
+                                                            false,
+                                                            50.0,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            clear_output = true;
+                                                        }
+                                                    });
+                                                },
+                                            );
+                                            ui.add_space(2.0);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("gap_output_scroll")
+                                                .auto_shrink([false, true])
+                                                .max_height(out_max_h)
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(
+                                                                &gap_host.last_prompt_output,
+                                                            )
+                                                            .font(font_mono(10.0))
+                                                            .color(out_col),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                        });
+                                    if copy_output {
+                                        *copy_toast = Some(gap_host.last_prompt_output.clone());
+                                    }
+                                    if clear_output {
+                                        gap_host.last_prompt_output.clear();
+                                    }
                                 }
                                 if let Some(err) = &gap_host.last_error {
                                     ui.add(
@@ -3534,5 +3614,75 @@ mod tests {
     #[test]
     fn gap_modal_fits_with_default_egui_fallback_fonts() {
         assert_gap_modal_fits_viewport(false);
+    }
+
+    #[test]
+    fn gap_modal_expands_on_tall_viewport() {
+        let ctx = egui::Context::default();
+        crate::fonts::configure_vietnamese_fonts(&ctx);
+        let mut v7_prefs = crate::v7_prefs::V7Prefs::default();
+        let mut gap_secrets = crate::v7_prefs::GapSecrets::default();
+        let mut gap_host = crate::gap_host::GapHost::new();
+        gap_host.last_prompt_allowed = Some(true);
+        gap_host.last_prompt_output = (0..28)
+            .map(|i| format!("line {i:02}: {{\"ok\":true,\"provider\":\"ollama_local\",\"model\":\"laya:322m-multilingual-bf16\"}}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut draft = String::new();
+        let mut close = false;
+        let mut copy_toast = None;
+        let mut action_toast = None;
+        let mut v7_changed = false;
+        let mut secrets_changed = false;
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 880.0));
+        let mut out = (egui::Rect::NOTHING, None, None);
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    out = render_gap_agent_modal(
+                        ctx,
+                        &mut v7_prefs,
+                        &mut gap_secrets,
+                        &mut gap_host,
+                        &mut draft,
+                        &mut close,
+                        &mut copy_toast,
+                        &mut action_toast,
+                        &mut v7_changed,
+                        &mut secrets_changed,
+                    );
+                },
+            );
+        }
+
+        let (modal_rect, _send_btn_rect, audit_card_rect) = out;
+        assert!(
+            modal_rect.width() > 620.0,
+            "expected modal width to expand on 960px screen, got {}",
+            modal_rect.width()
+        );
+        assert!(
+            modal_rect.height() > 580.0,
+            "expected modal height to expand on 880px screen, got {}",
+            modal_rect.height()
+        );
+        assert!(
+            modal_rect.top() >= 0.0 && modal_rect.bottom() <= screen.bottom(),
+            "expanded modal clipped vertically: {:?} vs {:?}",
+            modal_rect,
+            screen
+        );
+        let audit_rect = audit_card_rect.expect("BLAKE3 audit card must be rendered");
+        assert!(
+            audit_rect.bottom() <= modal_rect.bottom() - 8.0,
+            "BLAKE3 audit card clipped at bottom on tall viewport: {:?} vs modal {:?}",
+            audit_rect,
+            modal_rect
+        );
     }
 }

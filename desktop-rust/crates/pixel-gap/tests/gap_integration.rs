@@ -13,7 +13,7 @@ use pixel_core::{NotificationPayload, SecureUiNode, SecureUiSnapshot};
 use pixel_gap::{
     BridgeAction, DeviceBridge, GapAgentConfig, GapAgentRuntime, GapRouterConfig, GapSafetyProfile,
     MockDeviceBridge, OrientationMode, SecureUiTree, SharedDeviceBridge, UiNodeInfo,
-    validate_gap_config,
+    test_s1_connection, validate_gap_config,
 };
 use serde_json::{Map, Value, json};
 
@@ -1199,4 +1199,198 @@ async fn g_s1_laya_candle_no_env_crash_and_ollama_s1_bridge() {
 
     ol_rt.shutdown();
     let _ = ol_stop.send(());
+}
+
+#[tokio::test]
+async fn h_s1_ollama_native_decision_and_chat_fallback_rules() {
+    use axum::{Router, extract::Request, response::IntoResponse, routing::post};
+
+    // Mock Ollama 0.40+ server supporting:
+    // - POST /v1/systemone -> 200 for decision models, 400 "not a llama.cpp decision model" for gemma4:e4b, 404 "model not found" for missing
+    // - POST /api/chat -> 400 "does not support chat" for laya:*, 200 JSON logits for gemma4:e4b
+    let app = Router::new()
+        .route(
+            "/v1/systemone",
+            post(|req: Request| async move {
+                let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let mdl = v.get("model").and_then(Value::as_str).unwrap_or("");
+                if mdl.starts_with("laya") {
+                    assert!(
+                        v.get("questions")
+                            .and_then(|q| q.get("route"))
+                            .and_then(|r| r.get("criteria"))
+                            .is_some(),
+                        "expected Laya 0.6 criteria payload, got {v}"
+                    );
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({
+                            "model": mdl,
+                            "answers": {
+                                "route": {
+                                    "type": "choice",
+                                    "choice": "video",
+                                    "probabilities": {
+                                        "video": 0.96,
+                                        "audio": 0.04
+                                    },
+                                    "confidence": 0.92
+                                }
+                            },
+                            "usage": { "input_tokens": 35, "output_tokens": 0 }
+                        })),
+                    )
+                        .into_response()
+                } else if mdl == "missing:model" {
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        axum::Json(json!({ "error": "model \"missing:model\" not found" })),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(json!({
+                            "error": format!("model \"{mdl}\" is not a llama.cpp decision model")
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/chat",
+            post(|req: Request| async move {
+                let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let mdl = v.get("model").and_then(Value::as_str).unwrap_or("");
+                if mdl.starts_with("laya") {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(json!({
+                            "error": format!("\"{mdl}\" does not support chat")
+                        })),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({
+                            "message": { "content": "{\"logits\":[2.5,-0.5],\"choice\":0}" }
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock Ollama 0.40 server");
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    // 1. Native decision model (`laya:322m-multilingual-bf16`) hits /v1/systemone and returns chosenOption=video
+    let laya_cfg = GapRouterConfig {
+        provider: "ollama_local".to_owned(),
+        endpoint: Some(base_url.clone()),
+        model: Some("laya:322m-multilingual-bf16".to_owned()),
+        timeout_ms: 4_000,
+        ..GapRouterConfig::default()
+    };
+    let laya_chk = test_s1_connection(&laya_cfg)
+        .await
+        .expect("laya:322m-multilingual-bf16 should succeed via /v1/systemone");
+    assert!(laya_chk.ok);
+    assert!(laya_chk.endpoint.ends_with("/v1/systemone"), "got {:?}", laya_chk.endpoint);
+    assert_eq!(laya_chk.chosen_option.as_deref(), Some("video"));
+    assert_eq!(laya_chk.logits.len(), 2);
+    assert!(laya_chk.logits[0] > laya_chk.logits[1]);
+
+    // 2. Live GapAgentRuntime with `ollama_local` + `laya:322m-multilingual-bf16`
+    let mut rt_cfg = ephemeral_http_config(GapSafetyProfile::Standard);
+    rt_cfg.router = Some(laya_cfg.clone());
+    let rt = GapAgentRuntime::spawn(rt_cfg, SharedDeviceBridge::demo())
+        .expect("spawn GapAgentRuntime with native decision model");
+    let st = rt.status();
+    assert!(st.using_s1);
+    assert_eq!(st.router_id, "s1:ollama_local:laya:322m-multilingual-bf16");
+    let base_http = st.http_endpoint.expect("http endpoint");
+    let client = loopback_http_client(&base_http);
+    let probe_rpc = json!({
+        "jsonrpc": "2.0",
+        "id": 92,
+        "method": "SendMessage",
+        "params": {
+            "message": {
+                "messageId": "m-s1-native-probe",
+                "role": "ROLE_USER",
+                "parts": [{ "text": "test s1" }],
+                "metadata": { "action": "testS1" }
+            }
+        }
+    });
+    let probe_req = HttpRequest::post(
+        format!("{base_http}/a2a"),
+        serde_json::to_vec(&probe_rpc).unwrap(),
+    )
+    .with_header_str("content-type", "application/json")
+    .unwrap()
+    .with_header_str("a2a-version", "1.0")
+    .unwrap();
+    let probe_resp = client.send(probe_req).await.expect("POST /a2a testS1");
+    assert_eq!(probe_resp.status.as_u16(), 200);
+    let probe_json: Value = serde_json::from_slice(&probe_resp.body).unwrap();
+    assert_eq!(probe_json["result"]["task"]["artifacts"][0]["parts"][1]["data"]["ok"], true);
+    assert_eq!(
+        probe_json["result"]["task"]["artifacts"][0]["parts"][1]["data"]["chosenOption"],
+        "video"
+    );
+    rt.shutdown();
+
+    // 3. Chat-only Ollama model (`gemma4:e4b`) falls back cleanly from 400 on /v1/systemone to /api/chat
+    let chat_cfg = GapRouterConfig {
+        provider: "ollama_local".to_owned(),
+        endpoint: Some(base_url.clone()),
+        model: Some("gemma4:e4b".to_owned()),
+        timeout_ms: 4_000,
+        ..GapRouterConfig::default()
+    };
+    let chat_chk = test_s1_connection(&chat_cfg)
+        .await
+        .expect("chat-only Ollama model should fall back cleanly to /api/chat");
+    assert!(chat_chk.ok);
+    assert!(chat_chk.endpoint.ends_with("/api/chat"), "got {:?}", chat_chk.endpoint);
+    assert_eq!(chat_chk.chosen_option.as_deref(), Some("video"));
+
+    // 4. Missing model HTTP 404 is NOT swallowed into /api/chat fallback
+    let missing_cfg = GapRouterConfig {
+        provider: "ollama_local".to_owned(),
+        endpoint: Some(base_url),
+        model: Some("missing:model".to_owned()),
+        timeout_ms: 4_000,
+        ..GapRouterConfig::default()
+    };
+    let missing_err = test_s1_connection(&missing_cfg)
+        .await
+        .expect_err("missing model 404 must surface directly");
+    assert!(
+        missing_err.contains("404") && missing_err.contains("not found"),
+        "unexpected error: {missing_err}"
+    );
+
+    let _ = stop_tx.send(());
 }

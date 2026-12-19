@@ -26,8 +26,8 @@ use crate::connector::{AgentConfigSnapshot, OmniCuteDeviceConnector};
 use crate::llm::{GapLlmConfig, LlmHealthCheck};
 use crate::policy::{AuditRecord, GapSafetyProfile, SensitiveActionGuard};
 use crate::s1_bridge::{
-    OllamaS1Bridge, S1HealthCheck, S1ProviderPreset, canonical_s1_provider_id, ollama_chat_url,
-    resolve_s1_api_key, test_s1_connection,
+    OllamaS1Bridge, S1HealthCheck, S1ProviderPreset, canonical_s1_provider_id,
+    ollama_systemone_url, resolve_s1_api_key, test_s1_connection,
 };
 
 /// Errors produced while spawning or interacting with [`GapAgentRuntime`].
@@ -1013,7 +1013,7 @@ scopes = ["read", "read:all", "mutate:run", "tasks:decide", "admin:schema", "wri
                 let ep_to_check = effective_ep
                     .as_deref()
                     .unwrap_or(preset.default_endpoint);
-                let _ = ollama_chat_url(ep_to_check).map_err(RuntimeError::Config)?;
+                let _ = ollama_systemone_url(ep_to_check).map_err(RuntimeError::Config)?;
                 effective_prov = "http_sidecar";
                 effective_ep = Some(preset.default_endpoint.to_owned());
                 include_api_key_env = false;
