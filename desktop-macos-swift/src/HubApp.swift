@@ -805,6 +805,10 @@ private final class NotificationHubPopoverController: NSViewController {
             let bodyLbl = NSTextField(wrappingLabelWithString: n.text)
             bodyLbl.font = NSFont.systemFont(ofSize: 11)
             bodyLbl.textColor = OmniTheme.textSecondary
+            bodyLbl.maximumNumberOfLines = 4
+            bodyLbl.lineBreakMode = .byWordWrapping
+            bodyLbl.cell?.truncatesLastVisibleLine = true
+            bodyLbl.preferredMaxLayoutWidth = 334
             bodyLbl.setContentCompressionResistancePriority(.init(40), for: .horizontal)
 
             var views: [NSView] = [top, titleLbl, bodyLbl]
@@ -825,8 +829,8 @@ private final class NotificationHubPopoverController: NSViewController {
                 rf.font = NSFont.systemFont(ofSize: 11)
                 rf.controlSize = .small
                 rf.usesSingleLineMode = true
-                rf.setContentHuggingPriority(.defaultLow, for: .horizontal)
-                rf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                rf.setContentHuggingPriority(.init(1), for: .horizontal)
+                rf.setContentCompressionResistancePriority(.init(40), for: .horizontal)
                 replyFields[n.notifKey] = rf
 
                 let sendBtn = OmniButton.text("Gửi", height: 22, fontSize: 11, accentBlue: true, minWidth: 46, target: self, action: #selector(onReplyClicked(_:)))
@@ -835,6 +839,7 @@ private final class NotificationHubPopoverController: NSViewController {
                 let replyRow = NSStackView(views: [rf, sendBtn])
                 replyRow.orientation = .horizontal
                 replyRow.alignment = .centerY
+                replyRow.distribution = .fill
                 replyRow.spacing = 4
                 views.append(replyRow)
             }
@@ -6254,10 +6259,17 @@ struct MirrorHubEntry {
                     fputs("ERROR: DeviceCardView collapsed Pixel 3 XL title (titleW=\(titleW))\n", stderr)
                     exit(1)
                 }
+
+                // 6. Floating notification & OmniDrop overlay banner geometry must fill full width with flush-right close button
+                let bannerCheck = EcosystemOverlayManager.debugVerifyBannerLayout()
+                guard bannerCheck.ok else {
+                    fputs("ERROR: EcosystemOverlayManager layout check failed: \(bannerCheck.detail)\n", stderr)
+                    exit(1)
+                }
             }
             let store = HistoryStore()
             let history = store.load()
-            print("OK: omni-cute v7.1 verified (QR 280x280, Cauchy RS-FEC + LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0-v6.0 OK, Aeron v5.0/v7.0 HEVC/DSCP/Relay OK, GAP A2A/GQL OK, Continuity PXDR v2 loopback OK, ORLY v1 LAN Relay OK, SvgIcons \(SvgIcons.allNames.count) OK, \(history.devices.count) saved device(s))")
+            print("OK: omni-cute v7.1 verified (QR 280x280, Cauchy RS-FEC + LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0-v6.0 OK, Aeron v5.0/v7.0 HEVC/DSCP/Relay OK, GAP A2A/GQL OK, Continuity PXDR v2 loopback OK, ORLY v1 LAN Relay OK, OverlayBanner layout OK, SvgIcons \(SvgIcons.allNames.count) OK, \(history.devices.count) saved device(s))")
             exit(0)
         }
 

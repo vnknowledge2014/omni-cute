@@ -423,6 +423,8 @@ final class OmniButton: NSControl {
         needsDisplay = true
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         isPressed = true
