@@ -1619,8 +1619,8 @@ fn cmd_agent(args: &[String]) -> i32 {
     #[cfg(feature = "gap-agent")]
     {
         use pixel_gap::{
-            DeviceSnapshot, GapAgentConfig, GapAgentRuntime, GapLlmConfig, GapRouterConfig,
-            GapSafetyProfile, MockDeviceBridge, SharedDeviceBridge,
+            GapAgentConfig, GapAgentRuntime, GapLlmConfig, GapRouterConfig, GapSafetyProfile,
+            LiveAdbDeviceBridge, SharedDeviceBridge,
         };
         use std::io::{Read, Write};
         use std::net::{SocketAddr, TcpStream};
@@ -1782,14 +1782,7 @@ fn cmd_agent(args: &[String]) -> i32 {
             })
         };
 
-        let make_bridge = || {
-            let mock = MockDeviceBridge::new();
-            let saved = DeviceStore::open_default().load_devices();
-            for dev in &saved {
-                mock.upsert_device(DeviceSnapshot::from_saved_device(dev));
-            }
-            SharedDeviceBridge::new(mock)
-        };
+        let make_bridge = || SharedDeviceBridge::new(LiveAdbDeviceBridge::new_default());
 
         let http_request = |host_port: &str, method: &str, path: &str, body: Option<&str>| -> Result<(u16, String), String> {
             let addr: SocketAddr = host_port

@@ -4,6 +4,7 @@
 pub mod a2a_agent;
 pub mod bridge;
 pub mod connector;
+pub mod live_adb;
 pub mod llm;
 pub mod policy;
 pub mod runtime;
@@ -16,6 +17,7 @@ pub use bridge::{
     TaintedNotification, UiNodeInfo, escape_untrusted_tags, wrap_untrusted_text,
 };
 pub use connector::{AgentConfigSnapshot, OMNI_CUTE_SCHEMA_SDL, OmniCuteDeviceConnector};
+pub use live_adb::LiveAdbDeviceBridge;
 pub use llm::{
     GapLlmConfig, LLM_PROVIDER_PRESETS, LlmClient, LlmHealthCheck, LlmPlanOutput, LlmPlannedAction,
     LlmProviderPreset, LlmWireProtocol, build_llm_http_client, canonical_provider_id,

@@ -873,7 +873,19 @@ impl OmniCuteA2aAgent {
                         .check_read("a2a:deviceHealth", device_id, "health", false, approved)
                         .unwrap_or_default();
                     let temp_c = f32::from(dev.temp_tenths_c) / 10.0;
-                    let msg = if is_vi {
+                    let msg = if !dev.online && dev.battery_pct == 0 && dev.free_ram_mb == 0 {
+                        if is_vi {
+                            format!(
+                                "Thiết bị {} ({}) đang Offline — chưa kết nối ADB để đọc pin/nhiệt độ/RAM.",
+                                dev.name, dev.serial
+                            )
+                        } else {
+                            format!(
+                                "Device {} ({}) is Offline — connect ADB to read battery/temperature/RAM.",
+                                dev.name, dev.serial
+                            )
+                        }
+                    } else if is_vi {
                         format!(
                             "Thiết bị {} ({}): Pin {}%, Nhiệt độ {:.1}°C, RAM trống {} MB, Wi-Fi {} dBm, FLAG_SECURE={}",
                             dev.name,

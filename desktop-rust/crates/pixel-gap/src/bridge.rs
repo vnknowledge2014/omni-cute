@@ -929,6 +929,78 @@ impl MockDeviceBridge {
         bridge
     }
 
+    /// Inserts or updates a device snapshot while preserving existing live telemetry
+    /// if the incoming snapshot has zeroed default telemetry (`battery_pct=0, free_ram_mb=0`).
+    pub fn upsert_device_metadata(&self, mut snapshot: DeviceSnapshot) {
+        let serial = snapshot.serial.clone();
+        let mut guard = self
+            .devices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry(serial.clone()).or_default();
+        let incoming_empty_telemetry = snapshot.battery_pct == 0
+            && snapshot.free_ram_mb == 0
+            && snapshot.wifi_rssi <= -127
+            && snapshot.temp_tenths_c == 0;
+        let existing_has_telemetry = entry.snapshot.battery_pct > 0
+            || entry.snapshot.free_ram_mb > 0
+            || entry.snapshot.wifi_rssi > -127
+            || entry.snapshot.temp_tenths_c != 0;
+        if incoming_empty_telemetry && existing_has_telemetry {
+            snapshot.battery_pct = entry.snapshot.battery_pct;
+            snapshot.temp_tenths_c = entry.snapshot.temp_tenths_c;
+            snapshot.free_ram_mb = entry.snapshot.free_ram_mb;
+            snapshot.wifi_rssi = entry.snapshot.wifi_rssi;
+            snapshot.keyguard_locked = entry.snapshot.keyguard_locked;
+            snapshot.secure_screen = entry.snapshot.secure_screen;
+            snapshot.codec = entry.snapshot.codec.clone();
+            snapshot.fps = entry.snapshot.fps;
+            snapshot.width = entry.snapshot.width;
+            snapshot.height = entry.snapshot.height;
+        }
+        entry.snapshot = snapshot;
+        if entry.screen_tree.device_id.is_empty() {
+            entry.screen_tree.device_id = serial;
+        }
+    }
+
+    /// Updates a device snapshot in place if it exists.
+    pub fn update_snapshot(&self, device_id: &str, f: impl FnOnce(&mut DeviceSnapshot)) {
+        let mut guard = self
+            .devices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(device_id) {
+            f(&mut entry.snapshot);
+        }
+    }
+
+    /// Returns true if a real-time [`ControlClient`] is currently attached for `device_id`.
+    #[must_use]
+    pub fn has_control_client(&self, device_id: &str) -> bool {
+        self.control_for(device_id).is_some()
+    }
+
+    /// Replaces cached notifications for `device_id`.
+    pub fn set_notifications(&self, device_id: &str, notifs: Vec<NotificationPayload>) {
+        let mut guard = self
+            .devices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry(device_id.to_owned()).or_default();
+        entry.notifications = notifs;
+    }
+
+    /// Returns number of cached notifications for `device_id`.
+    #[must_use]
+    pub fn notification_count(&self, device_id: &str) -> usize {
+        self.devices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(device_id)
+            .map_or(0, |e| e.notifications.len())
+    }
+
     /// Inserts or updates a device snapshot.
     pub fn upsert_device(&self, snapshot: DeviceSnapshot) {
         let serial = snapshot.serial.clone();
@@ -1074,7 +1146,9 @@ impl DeviceBridge for MockDeviceBridge {
             .devices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard.values().map(|e| e.snapshot.clone()).collect())
+        let mut list: Vec<DeviceSnapshot> = guard.values().map(|e| e.snapshot.clone()).collect();
+        list.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.serial.cmp(&b.serial)));
+        Ok(list)
     }
 
     fn device_health(&self, device_id: &str) -> BridgeResult<DeviceSnapshot> {

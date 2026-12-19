@@ -4,8 +4,8 @@ mod imp {
     use pixel_core::{ControlClient, DeviceHealth, NotificationPayload, SavedDevice, SecureUiSnapshot};
     use pixel_gap::{
         AuditRecord, DeviceSnapshot, GapAgentConfig, GapAgentRuntime, GapAgentStatus,
-        GapLlmConfig, GapRouterConfig, GapSafetyProfile, LlmClient, LlmHealthCheck,
-        MockDeviceBridge, S1ProviderPreset, SecureUiTree, SharedDeviceBridge,
+        GapLlmConfig, GapRouterConfig, GapSafetyProfile, LiveAdbDeviceBridge, LlmClient,
+        LlmHealthCheck, MockDeviceBridge, S1ProviderPreset, SecureUiTree, SharedDeviceBridge,
         canonical_s1_provider_id, test_s1_connection_blocking,
     };
     use std::net::SocketAddr;
@@ -21,6 +21,7 @@ mod imp {
 
     pub struct GapHost {
         mock_bridge: MockDeviceBridge,
+        live_bridge: LiveAdbDeviceBridge,
         shared_bridge: SharedDeviceBridge,
         runtime: Option<Arc<GapAgentRuntime>>,
         async_rx: Option<mpsc::Receiver<AsyncPromptOutcome>>,
@@ -34,9 +35,11 @@ mod imp {
     impl GapHost {
         pub fn new() -> Self {
             let mock_bridge = MockDeviceBridge::new();
-            let shared_bridge = SharedDeviceBridge::new(mock_bridge.clone());
+            let live_bridge = LiveAdbDeviceBridge::with_inner(mock_bridge.clone());
+            let shared_bridge = SharedDeviceBridge::new(live_bridge.clone());
             Self {
                 mock_bridge,
+                live_bridge,
                 shared_bridge,
                 runtime: None,
                 async_rx: None,
@@ -341,7 +344,7 @@ mod imp {
         pub fn sync_devices(&self, devices: &[SavedDevice]) {
             for dev in devices {
                 let snap = DeviceSnapshot::from_saved_device(dev);
-                self.mock_bridge.upsert_device(snap);
+                self.mock_bridge.upsert_device_metadata(snap);
             }
         }
 
@@ -365,7 +368,9 @@ mod imp {
                 snap.width = w;
                 snap.height = h;
             }
+            let serial_key = snap.serial.clone();
             self.mock_bridge.upsert_device(snap);
+            self.live_bridge.note_stream_health(&serial_key);
         }
 
         pub fn sync_secure_ui(&self, device_id: &str, snap: &SecureUiSnapshot) {
