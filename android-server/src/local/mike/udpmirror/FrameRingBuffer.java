@@ -24,6 +24,7 @@ public final class FrameRingBuffer {
         public int vidH;
         public int codecId;
         public boolean isCameraStream;
+        public long produceTimeNs;
 
         void ensureCapacity(int needed) {
             if (needed > data.length) {
@@ -88,6 +89,7 @@ public final class FrameRingBuffer {
         slot.vidH = vidH;
         slot.codecId = codecId;
         slot.isCameraStream = isCameraStream;
+        slot.produceTimeNs = System.nanoTime();
 
         writeSeq.set(w + 1);
         final Thread c = consumerThread;
@@ -137,6 +139,7 @@ public final class FrameRingBuffer {
         slot.vidH = vidH;
         slot.codecId = codecId;
         slot.isCameraStream = isCameraStream;
+        slot.produceTimeNs = System.nanoTime();
 
         writeSeq.set(w + 1);
         final Thread c = consumerThread;
@@ -174,6 +177,11 @@ public final class FrameRingBuffer {
             }
         }
         return slots[(int) (r & MASK)];
+    }
+
+    public int pendingCount() {
+        long diff = writeSeq.get() - readSeq.get();
+        return diff <= 0L ? 0 : (int) Math.min(CAPACITY, diff);
     }
 
     public void commitConsume() {

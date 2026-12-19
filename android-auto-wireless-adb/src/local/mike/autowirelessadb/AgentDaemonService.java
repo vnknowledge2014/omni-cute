@@ -7,6 +7,11 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Handler;
@@ -55,6 +60,7 @@ public class AgentDaemonService extends Service {
     private static volatile MockLocationEngine sharedMockGps;
     private static volatile AwareP2pBridge sharedAwareBridge;
     private static volatile OutboundRelayClient sharedRelayClient;
+    private static volatile WifiDirectGroupBridge sharedDirectBridge;
     private static volatile AgentDaemonService activeService;
     private static final CopyOnWriteArrayList<StatusListener> statusListeners = new CopyOnWriteArrayList<>();
 
@@ -65,6 +71,7 @@ public class AgentDaemonService extends Service {
     private volatile String lastDaemonNotifStatus = "";
     private Thread bridgeThread;
     private ScheduledExecutorService watchExecutor;
+    private ConnectivityManager.NetworkCallback wifiCallback;
 
     public static Context getAppContext() {
         return sharedAppContext;
@@ -88,6 +95,31 @@ public class AgentDaemonService extends Service {
 
     public static OutboundRelayClient getOutboundRelayClient() {
         return sharedRelayClient;
+    }
+
+    public static WifiDirectGroupBridge getDirectBridge() {
+        return sharedDirectBridge;
+    }
+
+    public static WifiDirectGroupBridge ensureDirectBridge(Context context) {
+        if (context == null) return sharedDirectBridge;
+        Context appCtx = context.getApplicationContext();
+        synchronized (sharedLock) {
+            if (sharedDirectBridge == null) {
+                sharedDirectBridge = new WifiDirectGroupBridge(appCtx);
+            }
+            return sharedDirectBridge;
+        }
+    }
+
+    public static void toggleWifiDirectGroup(Context context) {
+        WifiDirectGroupBridge bridge = ensureDirectBridge(context);
+        if (bridge == null) return;
+        if (bridge.isStartingOrActive()) {
+            bridge.stopGroup();
+        } else {
+            bridge.startGroup();
+        }
     }
 
     public static void addStatusListener(StatusListener l) {
@@ -173,6 +205,10 @@ public class AgentDaemonService extends Service {
                 sharedRelayClient.stop();
                 sharedRelayClient = null;
             }
+            if (sharedDirectBridge != null) {
+                sharedDirectBridge.stopGroup();
+                sharedDirectBridge = null;
+            }
             if (sharedPeer != null) {
                 sharedPeer.stop();
                 sharedPeer = null;
@@ -203,6 +239,7 @@ public class AgentDaemonService extends Service {
         });
 
         startLocalUdpBridge();
+        registerWifiRoamingCallback();
         startPeriodicWatch();
         updateDaemonNotification();
         notifyStatusListeners();
@@ -236,6 +273,7 @@ public class AgentDaemonService extends Service {
             watchExecutor = null;
         }
         releaseWifiLock();
+        unregisterWifiRoamingCallback();
         synchronized (sharedLock) {
             if (sharedAwareBridge != null) {
                 sharedAwareBridge.stop();
@@ -244,6 +282,10 @@ public class AgentDaemonService extends Service {
             if (sharedRelayClient != null) {
                 sharedRelayClient.stop();
                 sharedRelayClient = null;
+            }
+            if (sharedDirectBridge != null) {
+                sharedDirectBridge.stopGroup();
+                sharedDirectBridge = null;
             }
         }
         if (sharedMockGps != null) {
@@ -625,6 +667,58 @@ public class AgentDaemonService extends Service {
             if (nm != null) {
                 nm.notify(NOTIF_ID_DAEMON, buildDaemonNotification(status));
             }
+        } catch (Throwable ignored) {}
+    }
+
+    private void registerWifiRoamingCallback() {
+        if (wifiCallback != null) return;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build();
+            ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    onWifiNetworkChanged();
+                }
+
+                @Override
+                public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
+                    onWifiNetworkChanged();
+                }
+            };
+            cm.registerNetworkCallback(req, cb);
+            wifiCallback = cb;
+        } catch (Throwable ignored) {}
+    }
+
+    private void unregisterWifiRoamingCallback() {
+        ConnectivityManager.NetworkCallback cb = wifiCallback;
+        wifiCallback = null;
+        if (cb == null) return;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) cm.unregisterNetworkCallback(cb);
+        } catch (Throwable ignored) {}
+    }
+
+    private void onWifiNetworkChanged() {
+        try {
+            AgentContinuityPeer peer = sharedPeer;
+            int adbPort = AdbAutoEnabler.detectAdbPort(this);
+            if (peer != null) {
+                peer.refreshWifiNetwork();
+                peer.setAdbPort(adbPort);
+                peer.announceNow();
+                OutboundRelayClient rc = sharedRelayClient;
+                if (rc != null) {
+                    int pxdrPort = peer.getBoundTcpPort() > 0 ? peer.getBoundTcpPort() : PxdrProtocol.DEFAULT_PORT;
+                    rc.updatePorts(adbPort, pxdrPort);
+                }
+            }
+            notifyStatusListeners();
         } catch (Throwable ignored) {}
     }
 

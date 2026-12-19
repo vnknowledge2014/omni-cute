@@ -60,6 +60,8 @@ public final class StreamVideoReader {
         int framesInWindow = 0;
         long bytesInWindow = 0L;
         long deliveredTotal = 0L;
+        long droppedTotal = 0L;
+        boolean awaitingKeyAfterDrop = false;
         int lastW = 0;
         int lastH = 0;
         int lastCodec = UdpVideoReceiver.CODEC_H264;
@@ -99,15 +101,25 @@ public final class StreamVideoReader {
                 if (vidH > 0) lastH = vidH;
                 lastCodec = codecId;
 
-                if (listener != null) {
-                    listener.onVideoFrame(payload, totalLen, vidW, vidH, isConfig, isKey, codecId, isCamera);
-                }
-
-                if (!isConfig) {
-                    framesInWindow++;
-                    deliveredTotal++;
-                }
                 bytesInWindow += HEADER_SIZE + totalLen;
+
+                boolean skipStaleP = !isConfig && !isKey
+                        && (awaitingKeyAfterDrop || stream.queuedPackets() >= 12);
+                if (skipStaleP) {
+                    awaitingKeyAfterDrop = true;
+                    droppedTotal++;
+                } else {
+                    if (isKey) {
+                        awaitingKeyAfterDrop = false;
+                    }
+                    if (listener != null) {
+                        listener.onVideoFrame(payload, totalLen, vidW, vidH, isConfig, isKey, codecId, isCamera);
+                    }
+                    if (!isConfig) {
+                        framesInWindow++;
+                        deliveredTotal++;
+                    }
+                }
 
                 long nowNs = System.nanoTime();
                 long elapsedNs = nowNs - windowStartNs;
@@ -119,7 +131,7 @@ public final class StreamVideoReader {
                         listener.onTelemetry(new UdpVideoReceiver.Telemetry(
                                 fps,
                                 mbps,
-                                0L,
+                                droppedTotal,
                                 0L,
                                 0L,
                                 deliveredTotal,

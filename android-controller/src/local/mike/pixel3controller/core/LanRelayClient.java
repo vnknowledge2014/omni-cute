@@ -226,6 +226,7 @@ public final class LanRelayClient {
         try {
             sock.setTcpNoDelay(true);
             sock.setKeepAlive(true);
+            try { sock.setReceiveBufferSize(512 * 1024); sock.setSendBufferSize(256 * 1024); } catch (Throwable ignored) {}
             sock.setSoTimeout(Math.max(4000, timeoutMs + 2000));
             OutputStream out = sock.getOutputStream();
             DataInputStream in = new DataInputStream(sock.getInputStream());
@@ -353,6 +354,7 @@ public final class LanRelayClient {
         try {
             sock.setTcpNoDelay(true);
             sock.setKeepAlive(true);
+            try { sock.setReceiveBufferSize(512 * 1024); sock.setSendBufferSize(256 * 1024); } catch (Throwable ignored) {}
             sock.setSoTimeout(Math.max(8000, connectTimeoutMs + 4000));
             OutputStream out = sock.getOutputStream();
             DataInputStream in = new DataInputStream(sock.getInputStream());

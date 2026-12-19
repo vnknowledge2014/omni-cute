@@ -68,6 +68,7 @@ import local.mike.pixel3controller.core.AdbTcpClient;
 import local.mike.pixel3controller.core.AudioStreamClient;
 import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
+import local.mike.pixel3controller.core.HappyEyeballsRacer;
 import local.mike.pixel3controller.core.LanRelayClient;
 import local.mike.pixel3controller.core.StreamVideoReader;
 import local.mike.pixel3controller.core.UdpVideoReceiver;
@@ -1937,54 +1938,71 @@ public final class VmSessionService extends Service {
                     throw new IOException("Không có tuyến kết nối khả dụng tới " + targetName);
                 }
 
+                List<HappyEyeballsRacer.Attempt<AdbTcpClient>> attempts = new ArrayList<>(candidates.size());
+                for (RouteCandidate cand : candidates) {
+                    attempts.add(new HappyEyeballsRacer.Attempt<AdbTcpClient>() {
+                        @Override
+                        public String label() {
+                            return cand.displayLabel();
+                        }
+
+                        @Override
+                        public AdbTcpClient run() throws Exception {
+                            if (gen != connectGen || !sessionDesired.get()) {
+                                throw new IOException("Đã hủy kết nối");
+                            }
+                            switch (cand.mode) {
+                                case "aware":
+                                    if (awareClient == null || cand.awarePeer == null) {
+                                        throw new IOException("Wi-Fi Aware peer unavailable");
+                                    }
+                                    return AdbTcpClient.connectWithSocketConnector(
+                                            () -> awareClient.openTunnel(cand.awarePeer, cand.adbPort, 4_000),
+                                            crypto, 45_000, authListener);
+                                case "lan_v2":
+                                case "cloud_v2": {
+                                    int cTimeout = "cloud_v2".equals(cand.mode) ? 5_000 : 2_800;
+                                    return AdbTcpClient.connectViaRelayAgent(
+                                            cand.rHost, cand.rPort, cand.rToken, cand.agentId,
+                                            cand.adbPort, crypto, cTimeout, 45_000, authListener, wifi);
+                                }
+                                case "lan_v1":
+                                    return AdbTcpClient.connectViaRelay(
+                                            cand.rHost, cand.rPort, targetIp, cand.adbPort,
+                                            crypto, 2_800, 45_000, authListener, wifi);
+                                case "direct":
+                                default:
+                                    return AdbTcpClient.connect(
+                                            targetIp, cand.adbPort, crypto, 2_500, 45_000, authListener, wifi);
+                            }
+                        }
+                    });
+                }
+
+                updateState(currentState, "Đang đua " + candidates.size() + " tuyến kết nối tới " + targetName + "...", false);
                 AdbTcpClient client = null;
                 RouteCandidate chosen = null;
-                Throwable lastErr = null;
-                for (RouteCandidate cand : candidates) {
-                    if (gen != connectGen || !sessionDesired.get()) return;
-                    updateState(currentState, "Đang nối " + targetName + " qua " + cand.displayLabel() + "...", false);
-                    try {
-                        switch (cand.mode) {
-                            case "aware":
-                                if (awareClient == null || cand.awarePeer == null) {
-                                    throw new IOException("Wi-Fi Aware peer unavailable");
-                                }
-                                client = AdbTcpClient.connectWithSocketConnector(
-                                        () -> awareClient.openTunnel(cand.awarePeer, cand.adbPort, 7_000),
-                                        crypto, 45_000, authListener);
-                                break;
-                            case "lan_v2":
-                            case "cloud_v2":
-                                client = AdbTcpClient.connectViaRelayAgent(
-                                        cand.rHost, cand.rPort, cand.rToken, cand.agentId,
-                                        cand.adbPort, crypto, 45_000, authListener, wifi);
-                                break;
-                            case "lan_v1":
-                                client = AdbTcpClient.connectViaRelay(
-                                        cand.rHost, cand.rPort, targetIp, cand.adbPort,
-                                        crypto, 45_000, authListener, wifi);
-                                break;
-                            case "direct":
-                            default:
-                                client = AdbTcpClient.connect(
-                                        targetIp, cand.adbPort, crypto, 45_000, authListener, wifi);
-                                break;
-                        }
-                        if (client != null) {
-                            chosen = cand;
-                            break;
-                        }
-                    } catch (Throwable err) {
-                        lastErr = err;
-                        client = null;
+                try {
+                    HappyEyeballsRacer.RaceResult<AdbTcpClient> won = HappyEyeballsRacer.race(
+                            attempts,
+                            250L,
+                            350L,
+                            () -> gen != connectGen || !sessionDesired.get(),
+                            loser -> {
+                                try { loser.close(); } catch (Throwable ignored) {}
+                            }
+                    );
+                    if (won == null) {
+                        return;
                     }
+                    client = won.value;
+                    chosen = candidates.get(won.index);
+                } catch (Throwable err) {
+                    if (err instanceof IOException) throw (IOException) err;
+                    throw new IOException(err.getMessage() != null ? err.getMessage() : "Không kết nối được tới " + targetName, err);
                 }
 
                 if (client == null || chosen == null) {
-                    if (lastErr != null) {
-                        if (lastErr instanceof IOException) throw (IOException) lastErr;
-                        throw new IOException(lastErr.getMessage(), lastErr);
-                    }
                     throw new IOException("Không kết nối được tới " + targetName);
                 }
 
@@ -2064,7 +2082,7 @@ public final class VmSessionService extends Service {
                     relaySuffix = "";
                 }
 
-                updateState(currentState, "Đang kiểm tra / nạp engine Omni-Cute v7.2" + relaySuffix + "...", false);
+                updateState(currentState, "Đang kiểm tra / nạp engine Omni-Cute v7.3" + relaySuffix + "...", false);
                 try {
                     client.execShellCommand("pkill -f '[u]dp-mirror-server-android\\.jar' || true", 2000L);
                 } catch (Throwable ignored) {}

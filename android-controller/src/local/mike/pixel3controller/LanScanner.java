@@ -229,18 +229,27 @@ public final class LanScanner {
     }
 
     public static List<String> scanLocalSubnet5555(String localIp, NetworkSocketBinder binder) {
+        return scanLocalSubnet5555(localIp, binder, null);
+    }
+
+    public static List<String> scanLocalSubnet5555(
+            String localIp,
+            NetworkSocketBinder binder,
+            java.util.Set<String> skipIps
+    ) {
         List<String> found = new ArrayList<>();
         String p24 = prefix24(localIp);
         if (p24.isEmpty()) return found;
 
-        ExecutorService pool = Executors.newFixedThreadPool(32);
+        ExecutorService pool = Executors.newFixedThreadPool(12);
         List<Future<String>> futures = new ArrayList<>(254);
         for (int last = 1; last <= 254; last++) {
             final String candidate = p24 + last;
             if (candidate.equals(localIp)) continue;
+            if (skipIps != null && skipIps.contains(candidate)) continue;
             futures.add(pool.submit((Callable<String>) () -> {
                 try (Socket sock = (binder != null) ? binder.createBoundSocketForTarget(candidate) : new Socket()) {
-                    sock.connect(new InetSocketAddress(candidate, 5555), 350);
+                    sock.connect(new InetSocketAddress(candidate, 5555), 220);
                     return candidate;
                 } catch (Throwable t) {
                     return null;

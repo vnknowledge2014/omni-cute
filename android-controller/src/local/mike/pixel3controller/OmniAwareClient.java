@@ -602,6 +602,7 @@ public final class OmniAwareClient {
             try {
                 rawSock.setTcpNoDelay(true);
                 rawSock.setKeepAlive(true);
+                try { rawSock.setReceiveBufferSize(512 * 1024); rawSock.setSendBufferSize(256 * 1024); } catch (Throwable ignored) {}
                 rawSock.connect(new InetSocketAddress(peerAddr, connectPort), 5_000);
                 LanRelayClient.handshakeTcpTunnelOnSocket(rawSock, "127.0.0.1", targetPort, 5_000);
                 handedOff = true;

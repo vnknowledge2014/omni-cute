@@ -8,6 +8,8 @@ import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.wifi.WifiNetworkSpecifier;
+import android.os.Build;
 
 import java.io.IOException;
 import java.net.DatagramSocket;
@@ -39,6 +41,8 @@ public final class WifiNetworkHelper implements NetworkSocketBinder {
     private volatile Network wifiNetwork;
     private ConnectivityManager.NetworkCallback callback;
     private ConnectivityManager.NetworkCallback requestedCallback;
+    private ConnectivityManager.NetworkCallback directP2pCallback;
+    private volatile Network directP2pNetwork;
     private volatile boolean lastBindBlockedByVpn = false;
     private volatile String lastBindError = "";
     private volatile boolean lastCreateFallbackUnbound = false;
@@ -149,7 +153,77 @@ public final class WifiNetworkHelper implements NetworkSocketBinder {
         }
     }
 
+    public interface DirectP2pCallback {
+        void onConnected(Network network);
+        void onUnavailable(String reason);
+    }
+
+    public void requestWifiDirectGroup(String ssid, String passphrase, DirectP2pCallback cb) {
+        releaseWifiDirectGroup();
+        if (Build.VERSION.SDK_INT < 29) {
+            if (cb != null) cb.onUnavailable("Wi-Fi Direct join tự động yêu cầu Android 10+");
+            return;
+        }
+        if (cm == null || ssid == null || ssid.isEmpty() || passphrase == null || passphrase.isEmpty()) {
+            if (cb != null) cb.onUnavailable("Thiếu SSID / mật khẩu Wi-Fi Direct");
+            return;
+        }
+        try {
+            WifiNetworkSpecifier spec = new WifiNetworkSpecifier.Builder()
+                    .setSsid(ssid)
+                    .setWpa2Passphrase(passphrase)
+                    .build();
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .setNetworkSpecifier(spec)
+                    .build();
+            ConnectivityManager.NetworkCallback p2pCb = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    directP2pNetwork = network;
+                    wifiNetwork = network;
+                    try {
+                        LinkProperties lp = cm.getLinkProperties(network);
+                        if (lp != null) wifiLinkProps.put(network, lp);
+                    } catch (Throwable ignored) {}
+                    notifyListeners(network);
+                    if (cb != null) cb.onConnected(network);
+                }
+
+                @Override
+                public void onUnavailable() {
+                    directP2pNetwork = null;
+                    if (cb != null) cb.onUnavailable("Không thể nối vào nhóm Wi-Fi Direct " + ssid);
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    if (network != null && network.equals(directP2pNetwork)) {
+                        directP2pNetwork = null;
+                    }
+                    if (network != null) wifiLinkProps.remove(network);
+                }
+            };
+            directP2pCallback = p2pCb;
+            cm.requestNetwork(req, p2pCb, 15_000);
+        } catch (Throwable t) {
+            directP2pCallback = null;
+            if (cb != null) cb.onUnavailable("Lỗi nối Wi-Fi Direct: " + t.getMessage());
+        }
+    }
+
+    public void releaseWifiDirectGroup() {
+        ConnectivityManager.NetworkCallback p2pCb = directP2pCallback;
+        directP2pCallback = null;
+        directP2pNetwork = null;
+        if (cm != null && p2pCb != null) {
+            try { cm.unregisterNetworkCallback(p2pCb); } catch (Throwable ignored) {}
+        }
+    }
+
     public void unregister() {
+        releaseWifiDirectGroup();
         if (cm != null && callback != null) {
             try {
                 cm.unregisterNetworkCallback(callback);

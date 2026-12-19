@@ -22,6 +22,7 @@ public final class ServerV7SelfTest {
         testRsInsufficientParityFailsCleanly();
         testUdpPacketizerRsFecAndFallback();
         testAeronRateControllerAimdAndThermal();
+        testAeronRateControllerTcpBackpressure();
         System.out.println("OK: ServerV7SelfTest ALL PASSED");
     }
 
@@ -354,6 +355,42 @@ public final class ServerV7SelfTest {
         assertTrue(rc.isThermalThrottled(), "Expected re-throttled when cap=400 and temp=450");
         rc.setThermalAbrEnabled(false);
         assertTrue(!rc.isThermalThrottled(), "Expected setThermalAbrEnabled(false) to clear throttling");
+    }
+
+    private static void testAeronRateControllerTcpBackpressure() {
+        AeronRateController rc = new AeronRateController(12_000_000);
+        long t = 50_000L;
+        rc.markInitialApplied(t);
+        rc.setAbrEnabled(true);
+        rc.setThermalCapTenthsC(400);
+
+        // High latency (50ms) and frame drop triggers 22% reduction
+        rc.onTcpBackpressure(50L, 1, t + 300L);
+        int droppedBps = rc.pollPendingBitrateUpdate(t + 700L);
+        assertTrue(droppedBps > 0 && droppedBps < 12_000_000,
+                "Expected TCP backpressure drop below 12 Mbps, got " + droppedBps);
+
+        // Moderate latency (25ms) lowers by another ~8%
+        rc.onTcpBackpressure(25L, 0, t + 1000L);
+        int modBps = rc.pollPendingBitrateUpdate(t + 1400L);
+        assertTrue(modBps > 0 && modBps < droppedBps,
+                "Expected moderate TCP backpressure drop, got " + modBps + " vs " + droppedBps);
+
+        // Six clean samples ramp bitrate back up
+        for (int i = 0; i < 6; i++) {
+            rc.onTcpBackpressure(6L, 0, t + 1700L + i * 250L);
+        }
+        int rampedBps = rc.pollPendingBitrateUpdate(t + 3500L);
+        assertTrue(rampedBps > modBps,
+                "Expected clean TCP samples to ramp bitrate up, got " + rampedBps + " vs " + modBps);
+
+        // Thermal cap still clamps TCP ABR ramp
+        rc.onTemperatureSample(440);
+        for (int i = 0; i < 8; i++) {
+            rc.onTcpBackpressure(4L, 0, t + 4000L + i * 250L);
+        }
+        assertTrue(rc.getCurrentBitrateBps() <= rc.getEffectiveMaxBitrateBps(),
+                "TCP ABR exceeded thermal cap while hot");
     }
 
     private static int readIntBE(byte[] b, int off) {

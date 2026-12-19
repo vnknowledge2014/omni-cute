@@ -391,6 +391,7 @@ public final class OutboundRelayClient {
                 local = new Socket();
                 local.setTcpNoDelay(true);
                 local.setKeepAlive(true);
+                try { local.setReceiveBufferSize(512 * 1024); local.setSendBufferSize(256 * 1024); } catch (Throwable ignored) {}
                 local.connect(new InetSocketAddress("127.0.0.1", targetPort), 4_000);
 
                 relayData = connectRelaySocket(host, port, bindWifi, 5_000);
@@ -428,6 +429,7 @@ public final class OutboundRelayClient {
         Socket sock = new Socket();
         sock.setTcpNoDelay(true);
         sock.setKeepAlive(true);
+        try { sock.setReceiveBufferSize(512 * 1024); sock.setSendBufferSize(256 * 1024); } catch (Throwable ignored) {}
         if (wifiNet != null) {
             try {
                 wifiNet.bindSocket(sock);
@@ -438,6 +440,7 @@ public final class OutboundRelayClient {
                 sock = new Socket();
                 sock.setTcpNoDelay(true);
                 sock.setKeepAlive(true);
+                try { sock.setReceiveBufferSize(512 * 1024); sock.setSendBufferSize(256 * 1024); } catch (Throwable ignoredBuf) {}
             }
         }
         sock.connect(new InetSocketAddress(host, port), timeoutMs);

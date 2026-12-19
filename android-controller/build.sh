@@ -7,6 +7,7 @@ SDK_ROOT="${ANDROID_SDK_ROOT:-/usr/local/share/android-commandlinetools}"
 BUILD_TOOLS="${ANDROID_BUILD_TOOLS:-$SDK_ROOT/build-tools/35.0.0}"
 ANDROID_JAR="${ANDROID_JAR:-$SDK_ROOT/platforms/android-34/android.jar}"
 SERVER_JAR="${SERVER_JAR:-$PROJECT_DIR/assets/udp-mirror-server.jar}"
+ZXING_JAR="${ZXING_JAR:-$PROJECT_DIR/libs/zxing-core-3.5.3.jar}"
 KEYSTORE="${KEYSTORE:-$HOME/.android/debug.keystore}"
 
 cd "$PROJECT_DIR"
@@ -25,13 +26,18 @@ if [ ! -f assets/udp-mirror-server.jar ]; then
   echo "ERROR: Missing assets/udp-mirror-server.jar" >&2
   exit 1
 fi
+if [ ! -f "$ZXING_JAR" ]; then
+  echo "ERROR: Missing $ZXING_JAR" >&2
+  exit 1
+fi
 
 echo "[1/5] Running host JVM unit tests (ControllerSelfTest)..."
 javac --release 11 \
+  -classpath "$ZXING_JAR" \
   -d build/test \
   src/local/mike/pixel3controller/core/*.java \
   test/ControllerSelfTest.java
-java -cp build/test ControllerSelfTest
+java -cp "build/test:$ZXING_JAR" ControllerSelfTest
 
 echo "[2/5] Compiling Android resources..."
 "$BUILD_TOOLS/aapt2" compile --dir res -o build/res.zip
@@ -47,7 +53,7 @@ echo "[2/5] Compiling Android resources..."
 
 echo "[3/5] Compiling Java sources & converting to DEX..."
 javac --release 11 \
-  -classpath "$ANDROID_JAR" \
+  -classpath "$ANDROID_JAR:$ZXING_JAR" \
   -d build/classes \
   src/local/mike/pixel3controller/core/*.java \
   src/local/mike/pixel3controller/*.java \
@@ -57,7 +63,8 @@ javac --release 11 \
   --min-api 26 \
   --lib "$ANDROID_JAR" \
   --output build/dex \
-  $(find build/classes -name '*.class')
+  $(find build/classes -name '*.class') \
+  "$ZXING_JAR"
 
 (cd build/dex && zip -q -u ../unsigned.apk classes.dex)
 

@@ -217,6 +217,40 @@ public final class AeronRateController {
         }
     }
 
+    public synchronized void onTcpBackpressure(long ewmaSendMs, int droppedFrames, long nowMs) {
+        int ceiling = getEffectiveMaxBitrateBps();
+        int floor = thermalThrottled ? Math.min(minBitrateBps, thermalFloorBitrateBps) : minBitrateBps;
+        if (!abrEnabled) {
+            currentBitrateBps = Math.min(initialBitrateBps, ceiling);
+            cleanTicks = 0;
+            return;
+        }
+        if (droppedFrames > 0 || ewmaSendMs >= 45L) {
+            currentBitrateBps = Math.max(floor, (int) ((long) currentBitrateBps * 78L / 100L));
+            cleanTicks = 0;
+        } else if (ewmaSendMs >= 22L) {
+            currentBitrateBps = Math.max(floor, (int) ((long) currentBitrateBps * 92L / 100L));
+            cleanTicks = 0;
+        } else if (ewmaSendMs <= 12L && droppedFrames == 0) {
+            if (!thermalThrottled) {
+                cleanTicks++;
+                if (cleanTicks >= 6) {
+                    currentBitrateBps = Math.min(ceiling, currentBitrateBps + 1_000_000);
+                }
+            } else {
+                currentBitrateBps = Math.min(currentBitrateBps, ceiling);
+            }
+        } else {
+            cleanTicks = Math.max(0, cleanTicks - 1);
+        }
+        if (currentBitrateBps > ceiling) {
+            currentBitrateBps = ceiling;
+        }
+        if (lastApplyMs == 0L) {
+            lastApplyMs = nowMs;
+        }
+    }
+
     /**
      * Returns positive new bitrate only if delta >= 400 kbps and cooldown >= 600ms,
      * preventing MediaCodec thrashing.

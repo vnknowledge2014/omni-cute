@@ -36,13 +36,19 @@ mkdir -p build/classes build/dex build/gen build/test
 
 if [ -d test ] && ls test/*.java >/dev/null 2>&1; then
   echo "[1/5] Running host JVM protocol tests..."
+  ZXING_CP=""
+  if [ -f "$PROJECT_DIR/../android-controller/libs/zxing-core-3.5.3.jar" ]; then
+    ZXING_CP=":$PROJECT_DIR/../android-controller/libs/zxing-core-3.5.3.jar"
+  fi
   javac --release 11 \
-    -classpath "$ANDROID_JAR" \
+    -classpath "$ANDROID_JAR$ZXING_CP" \
     -d build/test \
     src/local/mike/autowirelessadb/PxdrProtocol.java \
     src/local/mike/autowirelessadb/OrlyV2Protocol.java \
+    src/local/mike/autowirelessadb/OmniPairUri.java \
+    src/local/mike/autowirelessadb/QrCodeEncoder.java \
     test/*.java
-  java -cp build/test AgentProtocolTest
+  java -cp "build/test$ZXING_CP" AgentProtocolTest
 fi
 
 echo "[2/5] Compiling Android resources..."

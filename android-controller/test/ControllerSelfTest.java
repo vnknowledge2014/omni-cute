@@ -5,8 +5,10 @@ import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.ControlEventRing;
 import local.mike.pixel3controller.core.CoordinateMapper;
+import local.mike.pixel3controller.core.HappyEyeballsRacer;
 import local.mike.pixel3controller.core.LanRelayClient;
 import local.mike.pixel3controller.core.NetworkSocketBinder;
+import local.mike.pixel3controller.core.OmniPairCode;
 import local.mike.pixel3controller.core.ReedSolomonGf256;
 import local.mike.pixel3controller.core.StreamVideoReader;
 import local.mike.pixel3controller.core.UdpVideoReceiver;
@@ -61,7 +63,9 @@ public final class ControllerSelfTest {
         testStreamVideoReaderLocal0();
         testAudioStreamClientAdbStream();
         testLanRelayClientOrlyV2AndHandshake();
-        System.out.println("OK: Omni-Cute v7.2 Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Ctrl v7.2 opcodes & ORLY v1/v2+P2P Handshake, StreamVideoReader local 0, AudioStreamClient UDP+AdbStream+IMA-ADPCM+Jitter, Cauchy GF(2^8) RS-FEC, HEVC/H.264/AV1 parser, Aeron IDR-NAK+Multicast, ContinuityPeer PXDR v2, LMAX ControlEventRing, CoordinateMapper)");
+        testOmniPairCodeAndZxingRoundTrip();
+        testHappyEyeballsRacer();
+        System.out.println("OK: Omni-Cute v7.3 Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Ctrl v7.3, ORLY v1/v2+P2P, OmniPairCode+ZXing QR, HappyEyeballsRacer, StreamVideoReader local 0, AudioStreamClient, RS-FEC, HEVC/H.264/AV1, ContinuityPeer PXDR v2, LMAX ControlEventRing, CoordinateMapper)");
     }
 
     private static void assertTrue(boolean cond, String msg) {
@@ -2697,6 +2701,92 @@ public final class ControllerSelfTest {
                 accEcho.join(1500);
             }
         }
+    }
+
+    private static void testOmniPairCodeAndZxingRoundTrip() throws Exception {
+        String encoded = OmniPairCode.encodeOmniPair(
+                "agent-1", "Pixel 3 XL", "192.168.1.196", 5555, 5567,
+                "relay.example.com", 5579, "tok=1+2", true,
+                "DIRECT-AB-Pixel3", "secret99", "192.168.49.1");
+        OmniPairCode p = OmniPairCode.parse(encoded);
+        assertTrue(p != null && p.kind == OmniPairCode.Kind.OMNI_PAIR, "OMNI_PAIR kind");
+        assertTrue("agent-1".equals(p.id) && "Pixel 3 XL".equals(p.name)
+                && "192.168.1.196".equals(p.ip) && p.adbPort == 5555 && p.pxdrPort == 5567
+                && "relay.example.com".equals(p.relayHost) && p.relayPort == 5579
+                && "tok=1+2".equals(p.relayToken) && p.awareEnabled
+                && "DIRECT-AB-Pixel3".equals(p.p2pSsid) && "secret99".equals(p.p2pPass),
+                "OMNI_PAIR round-trip mismatch");
+
+        OmniPairCode ip = OmniPairCode.parse("192.168.1.196:5555");
+        assertTrue(ip != null && ip.kind == OmniPairCode.Kind.DIRECT_IP && ip.adbPort == 5555, "DIRECT_IP");
+        OmniPairCode adbUrl = OmniPairCode.parse("adb://10.0.0.5:41234");
+        assertTrue(adbUrl != null && adbUrl.kind == OmniPairCode.Kind.DIRECT_IP && adbUrl.adbPort == 41234, "adb:// URL");
+        OmniPairCode tls = OmniPairCode.parse("WIFI:T:ADB;S:studio-abc;P:pass123;;");
+        assertTrue(tls != null && tls.kind == OmniPairCode.Kind.ADB_TLS_PAIR
+                && "studio-abc".equals(tls.adbTlsService) && "pass123".equals(tls.adbTlsPassword), "ADB_TLS_PAIR");
+        OmniPairCode p2p = OmniPairCode.parse("WIFI:T:WPA;S:DIRECT-XY;P:pw456;;");
+        assertTrue(p2p != null && p2p.kind == OmniPairCode.Kind.WIFI_P2P
+                && "DIRECT-XY".equals(p2p.p2pSsid) && "pw456".equals(p2p.p2pPass), "WIFI_P2P");
+        assertTrue(OmniPairCode.parse("https://example.com/foo") == null, "reject http URL");
+
+        // ZXing encode -> decode round-trip
+        com.google.zxing.common.BitMatrix bm = new com.google.zxing.qrcode.QRCodeWriter()
+                .encode(encoded, com.google.zxing.BarcodeFormat.QR_CODE, 320, 320);
+        int w = bm.getWidth();
+        int h = bm.getHeight();
+        int[] pixels = new int[w * h];
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                pixels[y * w + x] = bm.get(x, y) ? 0xFF000000 : 0xFFFFFFFF;
+            }
+        }
+        com.google.zxing.RGBLuminanceSource src = new com.google.zxing.RGBLuminanceSource(w, h, pixels);
+        com.google.zxing.BinaryBitmap bb = new com.google.zxing.BinaryBitmap(new com.google.zxing.common.HybridBinarizer(src));
+        String decoded = new com.google.zxing.qrcode.QRCodeReader().decode(bb).getText();
+        assertTrue(encoded.equals(decoded), "ZXing QR round-trip mismatch");
+    }
+
+    private static void testHappyEyeballsRacer() throws Exception {
+        AtomicInteger closedLosers = new AtomicInteger(0);
+        List<HappyEyeballsRacer.Attempt<String>> attempts = new ArrayList<>();
+        attempts.add(new HappyEyeballsRacer.Attempt<String>() {
+            public String label() { return "slow"; }
+            public String run() throws Exception {
+                Thread.sleep(600L);
+                return "SLOW_WINNER";
+            }
+        });
+        attempts.add(new HappyEyeballsRacer.Attempt<String>() {
+            public String label() { return "fast"; }
+            public String run() throws Exception {
+                Thread.sleep(30L);
+                return "FAST_WINNER";
+            }
+        });
+        long t0 = System.currentTimeMillis();
+        HappyEyeballsRacer.RaceResult<String> res = HappyEyeballsRacer.race(
+                attempts, 80L, 100L, () -> false, s -> closedLosers.incrementAndGet());
+        long elapsed = System.currentTimeMillis() - t0;
+        assertTrue(res != null && res.index == 1 && "FAST_WINNER".equals(res.value),
+                "Expected fast route #1 to win, got " + (res == null ? "null" : res.value));
+        assertTrue(elapsed < 450L, "Expected racer to return fast (<450ms), took " + elapsed + "ms");
+        Thread.sleep(700L);
+        assertTrue(closedLosers.get() == 1, "Expected slow loser to be closed, closed=" + closedLosers.get());
+
+        // All fail -> throws error
+        boolean threw = false;
+        try {
+            HappyEyeballsRacer.race(
+                    java.util.Collections.singletonList(new HappyEyeballsRacer.Attempt<String>() {
+                        public String label() { return "fail"; }
+                        public String run() throws Exception { throw new IOException("boom"); }
+                    }),
+                    50L, 50L, () -> false, null
+            );
+        } catch (IOException expected) {
+            threw = true;
+        }
+        assertTrue(threw, "Expected IOException when all attempts fail");
     }
 
     private static void writeDentry(ByteArrayOutputStream bos, int mode, int size, int mtime, String name) throws IOException {

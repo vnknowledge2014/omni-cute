@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
+import android.graphics.Bitmap;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -43,18 +44,26 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.EncodeHintType;
+import com.google.zxing.common.BitMatrix;
+import com.google.zxing.qrcode.QRCodeWriter;
 
 import local.mike.pixel3controller.core.AdbCrypto;
 import local.mike.pixel3controller.core.AdbTcpClient;
 import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.LanRelayClient;
+import local.mike.pixel3controller.core.OmniPairCode;
 
 /**
  * Mac-inspired responsive Dashboard supporting Fold/Unfold screens, VPN-bypass Wi-Fi
@@ -121,6 +130,8 @@ public final class MainActivity extends Activity {
     }
 
     private static final int REQ_PICK_CONTINUITY_FILE = 3001;
+    private static final int REQ_SCAN_QR = 3002;
+    private volatile long lastFullSubnetScanMs = 0L;
 
     private DeviceStore store;
     private WifiNetworkHelper wifiHelper;
@@ -384,23 +395,31 @@ public final class MainActivity extends Activity {
         Button guideBtn = makePillButton("OEM", R.drawable.ic_ui_book_open, ACCENT_SLATE, TEXT_PRIMARY);
         guideBtn.setOnClickListener(v -> showOemGuideDialog());
         LinearLayout.LayoutParams lpGuide = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
-        lpGuide.rightMargin = dp(6);
+        lpGuide.rightMargin = dp(5);
         headerRow.addView(guideBtn, lpGuide);
 
-        Button addBtn = makePillButton("Thêm", R.drawable.ic_ui_plus, ACCENT_SLATE, TEXT_PRIMARY);
+        Button qrBtn = makePillButton("QR", R.drawable.ic_ui_qr_code, ACCENT_BLUE, TEXT_PRIMARY);
+        qrBtn.setOnClickListener(v -> startActivityForResult(new Intent(this, QrScanActivity.class), REQ_SCAN_QR));
+        LinearLayout.LayoutParams lpQr = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
+        lpQr.rightMargin = dp(5);
+        headerRow.addView(qrBtn, lpQr);
+
+        ImageButton addBtn = makeIconPillButton(R.drawable.ic_ui_plus, ACCENT_SLATE, TEXT_PRIMARY);
+        addBtn.setContentDescription("Thêm IP thủ công");
         addBtn.setOnClickListener(v -> showAddDeviceDialog(null));
-        LinearLayout.LayoutParams lpAdd = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
-        lpAdd.rightMargin = dp(6);
+        LinearLayout.LayoutParams lpAdd = new LinearLayout.LayoutParams(dp(38), dp(38));
+        lpAdd.rightMargin = dp(5);
         headerRow.addView(addBtn, lpAdd);
 
-        refreshBtn = makeIconPillButton(R.drawable.ic_ui_refresh_cw, ACCENT_BLUE, TEXT_PRIMARY);
+        refreshBtn = makeIconPillButton(R.drawable.ic_ui_refresh_cw, ACCENT_SLATE, TEXT_PRIMARY);
+        refreshBtn.setContentDescription("Quét lại mạng");
         refreshBtn.setOnClickListener(v -> refreshAllDevices(true));
-        headerRow.addView(refreshBtn, new LinearLayout.LayoutParams(dp(42), dp(38)));
+        headerRow.addView(refreshBtn, new LinearLayout.LayoutParams(dp(38), dp(38)));
         root.addView(headerRow);
 
-        // Omni-Cute v7.2 feature strip
+        // Omni-Cute v7.3 feature strip
         TextView modeStrip = new TextView(this);
-        modeStrip.setText("Omni-Cute v7.2 • Wi-Fi Aware P2P + ORLY v2 Outbound Relay + HEVC + Cauchy RS-FEC");
+        modeStrip.setText("Omni-Cute v7.3 • Quét QR 1-Chạm + Happy Eyeballs + Wi-Fi Aware/Direct + ORLY v2 + TCP ABR");
         modeStrip.setTextColor(0xFFBFDBFE);
         modeStrip.setTextSize(12);
         modeStrip.setGravity(Gravity.CENTER_VERTICAL);
@@ -912,8 +931,24 @@ public final class MainActivity extends Activity {
             }
             String localIp = LanScanner.localIPv4ForTarget(sampleTarget);
 
-            if (scanSubnet && !"0.0.0.0".equals(localIp)) {
-                List<String> discovered = LanScanner.scanLocalSubnet5555(localIp, wifiHelper);
+            boolean foundSmartPeer = !awarePeers.isEmpty() || !lanV2Agents.isEmpty() || !cloudV2Agents.isEmpty();
+            for (ContinuityPeer.PeerInfo p : livePeers) {
+                if (p.isAgent()) {
+                    foundSmartPeer = true;
+                    break;
+                }
+            }
+            long subnetNow = System.currentTimeMillis();
+            if (scanSubnet && !"0.0.0.0".equals(localIp)
+                    && (!foundSmartPeer || (subnetNow - lastFullSubnetScanMs) >= 20_000L)) {
+                lastFullSubnetScanMs = subnetNow;
+                Set<String> skipIps = new HashSet<>();
+                for (DeviceStore.SavedDevice item : list) {
+                    if (!DeviceStore.isSyntheticAgentIp(item.ip)) {
+                        skipIps.add(item.ip);
+                    }
+                }
+                List<String> discovered = LanScanner.scanLocalSubnet5555(localIp, wifiHelper, skipIps);
                 for (String dip : discovered) {
                     String name = "Android (" + dip + ")";
                     store.upsertDevice(name, dip, 5555);
@@ -1204,6 +1239,13 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_SCAN_QR && resultCode == RESULT_OK && data != null) {
+            String raw = data.getStringExtra(QrScanActivity.EXTRA_QR_RESULT);
+            if (raw != null && !raw.trim().isEmpty()) {
+                handleScannedQrPayload(raw.trim());
+            }
+            return;
+        }
         if (requestCode == REQ_PICK_CONTINUITY_FILE && resultCode == RESULT_OK
                 && data != null && data.getData() != null && pendingContinuityPeer != null) {
             final ContinuityPeer.PeerInfo peer = pendingContinuityPeer;
@@ -1427,10 +1469,11 @@ public final class MainActivity extends Activity {
         PopupMenu popup = new PopupMenu(this, anchor);
         popup.getMenu().add(0, 1, 0, "Quét lại Wi-Fi (:5555)");
         popup.getMenu().add(0, 2, 1, "Ghim ra màn hình chính");
-        popup.getMenu().add(0, 3, 2, "Sửa IP / Cổng");
-        popup.getMenu().add(0, 4, 3, "Reset độ phân giải gốc");
-        popup.getMenu().add(0, 5, 4, "Khởi động lại " + d.name);
-        popup.getMenu().add(0, 6, 5, "Xóa khỏi danh sách");
+        popup.getMenu().add(0, 7, 2, "Hiển thị QR chia sẻ");
+        popup.getMenu().add(0, 3, 3, "Sửa IP / Cổng");
+        popup.getMenu().add(0, 4, 4, "Reset độ phân giải gốc");
+        popup.getMenu().add(0, 5, 5, "Khởi động lại " + d.name);
+        popup.getMenu().add(0, 6, 6, "Xóa khỏi danh sách");
 
         popup.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
@@ -1439,6 +1482,9 @@ public final class MainActivity extends Activity {
                     return true;
                 case 2:
                     pinVmShortcut(d);
+                    return true;
+                case 7:
+                    showDeviceQrDialog(d);
                     return true;
                 case 3:
                     showAddDeviceDialog(d);
@@ -1730,6 +1776,192 @@ public final class MainActivity extends Activity {
                 })
                 .setNegativeButton("Hủy", null)
                 .show();
+    }
+
+    private void handleScannedQrPayload(String raw) {
+        OmniPairCode parsed = OmniPairCode.parse(raw);
+        if (parsed == null) {
+            Toast.makeText(this, "Mã QR không hợp lệ", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        switch (parsed.kind) {
+            case OMNI_PAIR: {
+                if (!parsed.relayHost.isEmpty() && parsed.relayPort > 0) {
+                    DeviceStore.Prefs p = store.loadPrefs();
+                    p.cloudRelayHost = parsed.relayHost;
+                    p.cloudRelayPort = parsed.relayPort;
+                    if (!parsed.relayToken.isEmpty()) p.cloudRelayToken = parsed.relayToken;
+                    store.savePrefs(p);
+                    if (p2pRelayBtn != null) {
+                        p2pRelayBtn.setText(formatP2pRelayLabel(p));
+                    }
+                }
+                String devIp = !parsed.ip.isEmpty() ? parsed.ip : (!parsed.p2pIp.isEmpty() ? parsed.p2pIp : "");
+                String devName = !parsed.name.isEmpty()
+                        ? parsed.name
+                        : (!devIp.isEmpty() ? ("Android (" + devIp + ")") : parsed.id);
+                if (!devIp.isEmpty()) {
+                    store.upsertDevice(devName, devIp, parsed.adbPort);
+                    if (continuity != null && !DeviceStore.isSyntheticAgentIp(devIp)) {
+                        continuity.addHintIp(devIp);
+                    }
+                }
+                if (!parsed.id.isEmpty()) {
+                    store.upsertDiscoveredRemoteAgent(parsed.id, devName, devIp, parsed.adbPort, parsed.pxdrPort);
+                }
+                if (!parsed.p2pSsid.isEmpty() && !parsed.p2pPass.isEmpty() && parsed.ip.isEmpty()) {
+                    joinWifiDirectAndConnect(devName, parsed.p2pSsid, parsed.p2pPass,
+                            parsed.p2pIp.isEmpty() ? "192.168.49.1" : parsed.p2pIp, parsed.adbPort);
+                    return;
+                }
+                DeviceStore.SavedDevice target = new DeviceStore.SavedDevice(
+                        DeviceStore.deviceKey(devIp.isEmpty() ? ("agent:" + parsed.id) : devIp, parsed.adbPort),
+                        devName,
+                        devIp.isEmpty() ? ("agent:" + parsed.id) : devIp,
+                        parsed.adbPort,
+                        System.currentTimeMillis(),
+                        "",
+                        parsed.id,
+                        "agent",
+                        "android",
+                        parsed.pxdrPort
+                );
+                target.relayAgentId = parsed.id;
+                if (!parsed.relayHost.isEmpty() && parsed.relayPort > 0) {
+                    target.relayHost = parsed.relayHost;
+                    target.relayPort = parsed.relayPort;
+                    target.relayToken = parsed.relayToken;
+                    target.relayName = "Cloud Relay";
+                }
+                if (parsed.awareEnabled) {
+                    target.transportMode = "aware";
+                }
+                Toast.makeText(this, "Đã ghép nối QR: " + devName, Toast.LENGTH_SHORT).show();
+                refreshAllDevices(false);
+                launchMirror(target);
+                break;
+            }
+            case DIRECT_IP: {
+                String name = "Android (" + parsed.ip + ")";
+                store.upsertDevice(name, parsed.ip, parsed.adbPort);
+                if (continuity != null) {
+                    continuity.addHintIp(parsed.ip);
+                }
+                DeviceStore.SavedDevice target = new DeviceStore.SavedDevice(
+                        DeviceStore.deviceKey(parsed.ip, parsed.adbPort),
+                        name, parsed.ip, parsed.adbPort, System.currentTimeMillis());
+                Toast.makeText(this, "Đã thêm " + parsed.ip + ":" + parsed.adbPort, Toast.LENGTH_SHORT).show();
+                refreshAllDevices(false);
+                launchMirror(target);
+                break;
+            }
+            case WIFI_P2P: {
+                joinWifiDirectAndConnect(parsed.name, parsed.p2pSsid, parsed.p2pPass, "192.168.49.1", 5555);
+                break;
+            }
+            case ADB_TLS_PAIR: {
+                new AlertDialog.Builder(this)
+                        .setTitle("Mã QR Wireless Debugging (Android 11–16)")
+                        .setMessage("Mã WIFI:T:ADB (" + parsed.adbTlsService + ") dùng để ghép nối trực tiếp với Omni-Cute trên Mac/PC.\n\n"
+                                + "Để kết nối trực tiếp Android ↔ Android không cần PC, hãy mở app Omni Agent trên máy nguồn và quét mã 'Quick-Connect QR' trong đó.")
+                        .setPositiveButton("Đã hiểu", null)
+                        .show();
+                break;
+            }
+        }
+    }
+
+    private void joinWifiDirectAndConnect(String label, String ssid, String pass, String goIp, int adbPort) {
+        Toast.makeText(this, "Đang nối Wi-Fi Direct " + ssid + "...", Toast.LENGTH_SHORT).show();
+        wifiHelper.requestWifiDirectGroup(ssid, pass, new WifiNetworkHelper.DirectP2pCallback() {
+            @Override
+            public void onConnected(android.net.Network network) {
+                mainHandler.post(() -> {
+                    String name = (label != null && !label.isEmpty()) ? label : ("Direct (" + ssid + ")");
+                    store.upsertDevice(name, goIp, adbPort);
+                    DeviceStore.SavedDevice target = new DeviceStore.SavedDevice(
+                            DeviceStore.deviceKey(goIp, adbPort),
+                            name, goIp, adbPort, System.currentTimeMillis());
+                    Toast.makeText(MainActivity.this, "Đã nối Wi-Fi Direct -> " + goIp, Toast.LENGTH_SHORT).show();
+                    refreshAllDevices(false);
+                    launchMirror(target);
+                });
+            }
+
+            @Override
+            public void onUnavailable(String reason) {
+                mainHandler.post(() -> Toast.makeText(MainActivity.this, reason, Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    private void showDeviceQrDialog(DeviceStore.SavedDevice d) {
+        DeviceStore.Prefs cur = store.loadPrefs();
+        String id = (d.relayAgentId != null && !d.relayAgentId.isEmpty()) ? d.relayAgentId : d.peerId;
+        String ip = DeviceStore.isSyntheticAgentIp(d.ip) ? "" : d.ip;
+        String rh = !d.relayHost.isEmpty() ? d.relayHost : (cur.cloudRelayHost != null ? cur.cloudRelayHost : "");
+        int rp = d.relayPort > 0 ? d.relayPort : (rh.isEmpty() ? 0 : cur.cloudRelayPort);
+        String rt = !d.relayToken.isEmpty() ? d.relayToken : (cur.cloudRelayToken != null ? cur.cloudRelayToken : "");
+        String uri = OmniPairCode.encodeOmniPair(
+                id, d.name, ip, d.port, d.continuityPort > 0 ? d.continuityPort : ContinuityPeer.DEFAULT_PORT,
+                rh, rp, rt, d.awareAvailable, "", "", ""
+        );
+        try {
+            Map<EncodeHintType, Object> hints = new java.util.EnumMap<>(EncodeHintType.class);
+            hints.put(EncodeHintType.CHARACTER_SET, "UTF-8");
+            hints.put(EncodeHintType.MARGIN, 2);
+            BitMatrix bm = new QRCodeWriter().encode(uri, BarcodeFormat.QR_CODE, 640, 640, hints);
+            int w = bm.getWidth();
+            int h = bm.getHeight();
+            int[] pixels = new int[w * h];
+            for (int y = 0; y < h; y++) {
+                int row = y * w;
+                for (int x = 0; x < w; x++) {
+                    pixels[row + x] = bm.get(x, y) ? 0xFF000000 : 0xFFFFFFFF;
+                }
+            }
+            Bitmap bmp = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setGravity(Gravity.CENTER_HORIZONTAL);
+            box.setPadding(dp(20), dp(16), dp(20), dp(8));
+
+            FrameLayout frame = new FrameLayout(this);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(0xFFFFFFFF);
+            bg.setCornerRadius(dp(12));
+            frame.setBackground(bg);
+            frame.setPadding(dp(10), dp(10), dp(10), dp(10));
+            ImageView iv = new ImageView(this);
+            iv.setImageBitmap(bmp);
+            frame.addView(iv, new FrameLayout.LayoutParams(dp(220), dp(220)));
+            box.addView(frame);
+
+            TextView info = new TextView(this);
+            info.setText(d.name + " • " + (ip.isEmpty() ? id : (ip + ":" + d.port)));
+            info.setTextColor(TEXT_SECONDARY);
+            info.setTextSize(12);
+            info.setPadding(0, dp(10), 0, 0);
+            box.addView(info);
+
+            new AlertDialog.Builder(this)
+                    .setTitle("QR chia sẻ thiết bị")
+                    .setView(box)
+                    .setPositiveButton("Copy link", (dlg, wIdx) -> {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(ClipData.newPlainText("Omni-Cute Link", uri));
+                            Toast.makeText(this, "Đã copy link chia sẻ", Toast.LENGTH_SHORT).show();
+                        }
+                    })
+                    .setNegativeButton("Đóng", null)
+                    .setOnDismissListener(dlg -> {
+                        if (!bmp.isRecycled()) bmp.recycle();
+                    })
+                    .show();
+        } catch (Throwable t) {
+            Toast.makeText(this, "Không tạo được QR: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void showOemGuideDialog() {

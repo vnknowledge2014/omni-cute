@@ -1,5 +1,7 @@
+import local.mike.autowirelessadb.OmniPairUri;
 import local.mike.autowirelessadb.OrlyV2Protocol;
 import local.mike.autowirelessadb.PxdrProtocol;
+import local.mike.autowirelessadb.QrCodeEncoder;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -23,6 +25,8 @@ public final class AgentProtocolTest {
         testOsecAndSecureUiProtocol();
         testAccessibilityServiceMerge();
         testOrlyV2ProtocolAndBridge();
+        testOmniPairUriRoundTrip();
+        testQrCodeEncoderVersionsAndZxingCrossCheck();
         System.out.println("OK: AgentProtocolTest ALL PASSED");
     }
 
@@ -304,5 +308,92 @@ public final class AgentProtocolTest {
                 assertEquals("SPLICE_OK", new String(got, StandardCharsets.UTF_8), "bidirectional splice echo");
             }
         }
+    }
+
+    private static void testOmniPairUriRoundTrip() {
+        OmniPairUri src = new OmniPairUri(
+                1,
+                "agent-pixel-3xl",
+                "Pixel 3 XL (Đen)",
+                "192.168.1.196",
+                5555,
+                5567,
+                "relay.example.com",
+                5579,
+                "tok+1/2=3",
+                true,
+                "DIRECT-AB-Pixel3",
+                "pass1234",
+                "192.168.49.1"
+        );
+        String encoded = src.encode();
+        assertTrue(encoded.startsWith(OmniPairUri.SCHEME_PREFIX), "URI prefix");
+        OmniPairUri parsed = OmniPairUri.parse(encoded);
+        assertTrue(parsed != null, "parsed non-null");
+        assertEquals("agent-pixel-3xl", parsed.id, "id round-trip");
+        assertEquals("Pixel 3 XL (Đen)", parsed.name, "UTF-8 name round-trip");
+        assertEquals("192.168.1.196", parsed.ip, "ip round-trip");
+        assertEquals(5555, parsed.adbPort, "adbPort round-trip");
+        assertEquals(5567, parsed.pxdrPort, "pxdrPort round-trip");
+        assertEquals("relay.example.com", parsed.relayHost, "relayHost round-trip");
+        assertEquals(5579, parsed.relayPort, "relayPort round-trip");
+        assertEquals("tok+1/2=3", parsed.relayToken, "relayToken special chars round-trip");
+        assertTrue(parsed.awareEnabled, "awareEnabled round-trip");
+        assertEquals("DIRECT-AB-Pixel3", parsed.p2pSsid, "p2pSsid round-trip");
+        assertEquals("pass1234", parsed.p2pPass, "p2pPass round-trip");
+        assertEquals("192.168.49.1", parsed.p2pIp, "p2pIp round-trip");
+        assertTrue(OmniPairUri.parse("http://example.com") == null, "reject non-omni URI");
+    }
+
+    private static void testQrCodeEncoderVersionsAndZxingCrossCheck() throws Exception {
+        String[] samples = {
+                "hi",
+                "omnicute://pair?v=1&ip=192.168.1.196&adb=5555&pxdr=5567",
+                "omnicute://pair?v=1&id=pixel-3xl-abcdef012345&name=Pixel%203%20XL&ip=192.168.1.196&adb=5555&pxdr=5567&aw=1",
+                "omnicute://pair?v=1&id=pixel-3xl-abcdef012345&name=Pixel%203%20XL&ip=192.168.1.196&adb=5555&pxdr=5567&rh=relay.omni-cute.example.com&rp=5579&rt=secret_token_xyz_123456&aw=1&p2ps=DIRECT-XY-Pixel3XL&p2pp=AbCdEfGh1234&p2pi=192.168.49.1"
+        };
+        for (String s : samples) {
+            boolean[][] m = QrCodeEncoder.encode(s);
+            assertTrue(m.length >= 21 && (m.length - 17) % 4 == 0, "valid QR matrix size for len=" + s.length());
+            assertTrue(m[0][0] && m[0][6] && m[6][0] && m[3][3], "top-left finder");
+            assertTrue(m[0][m.length - 1] && m[0][m.length - 7] && m[3][m.length - 4], "top-right finder");
+            assertTrue(m[m.length - 1][0] && m[m.length - 7][0] && m[m.length - 4][3], "bottom-left finder");
+            verifyDecodeWithZxingIfPresent(m, s, "auto");
+        }
+        // Explicitly cross-check every QR version V1..V12 on ECC-M and ECC-L via ZXing when jar is on classpath
+        int[] capM = {0, 14, 26, 42, 62, 84, 106, 122, 152, 180, 213, 251, 287};
+        for (int v = 1; v <= 12; v++) {
+            StringBuilder sb = new StringBuilder(capM[v]);
+            for (int i = 0; i < capM[v]; i++) sb.append((char) ('A' + (i % 26)));
+            String payload = sb.toString();
+            boolean[][] mm = QrCodeEncoder.encodeVersionForTest(payload, v, false);
+            assertEquals(17 + v * 4, mm.length, "V" + v + "M dimension");
+            verifyDecodeWithZxingIfPresent(mm, payload, "V" + v + "M");
+            boolean[][] ml = QrCodeEncoder.encodeVersionForTest(payload, v, true);
+            assertEquals(17 + v * 4, ml.length, "V" + v + "L dimension");
+            verifyDecodeWithZxingIfPresent(ml, payload, "V" + v + "L");
+        }
+    }
+
+    private static void verifyDecodeWithZxingIfPresent(boolean[][] matrix, String expected, String label) throws Exception {
+        Class<?> lumSrcCls;
+        try {
+            lumSrcCls = Class.forName("com.google.zxing.RGBLuminanceSource");
+        } catch (ClassNotFoundException ignored) {
+            return;
+        }
+        int quiet = 4;
+        int scale = 3;
+        int side = (matrix.length + quiet * 2) * scale;
+        int[] pixels = QrCodeEncoder.renderPixels(matrix, quiet, scale);
+        Object lum = lumSrcCls.getConstructor(int.class, int.class, int[].class).newInstance(side, side, pixels);
+        Class<?> binarizerCls = Class.forName("com.google.zxing.common.HybridBinarizer");
+        Object bin = binarizerCls.getConstructor(Class.forName("com.google.zxing.LuminanceSource")).newInstance(lum);
+        Object bmp = Class.forName("com.google.zxing.BinaryBitmap")
+                .getConstructor(Class.forName("com.google.zxing.Binarizer")).newInstance(bin);
+        Object reader = Class.forName("com.google.zxing.qrcode.QRCodeReader").getConstructor().newInstance();
+        Object result = reader.getClass().getMethod("decode", bmp.getClass()).invoke(reader, bmp);
+        String decoded = (String) result.getClass().getMethod("getText").invoke(result);
+        assertEquals(expected, decoded, "ZXing decode mismatch for " + label);
     }
 }

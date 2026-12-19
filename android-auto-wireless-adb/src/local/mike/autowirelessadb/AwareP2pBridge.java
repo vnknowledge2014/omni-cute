@@ -567,6 +567,7 @@ public final class AwareP2pBridge {
         try {
             client.setTcpNoDelay(true);
             client.setKeepAlive(true);
+            try { client.setReceiveBufferSize(512 * 1024); client.setSendBufferSize(256 * 1024); } catch (Throwable ignored) {}
             client.setSoTimeout(5000);
             InputStream in = client.getInputStream();
             OutputStream out = client.getOutputStream();
@@ -596,6 +597,7 @@ public final class AwareP2pBridge {
             try {
                 local.setTcpNoDelay(true);
                 local.setKeepAlive(true);
+                try { local.setReceiveBufferSize(512 * 1024); local.setSendBufferSize(256 * 1024); } catch (Throwable ignored) {}
                 local.connect(new InetSocketAddress("127.0.0.1", req.targetPort), 4000);
             } catch (IOException err) {
                 try { local.close(); } catch (IOException ignored) {}

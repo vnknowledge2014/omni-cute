@@ -471,7 +471,7 @@ public final class Server {
 
         AeronRateController rateCtrl = new AeronRateController(bitrateBps);
         rateCtrl.markInitialApplied(System.currentTimeMillis());
-        rateCtrl.setAbrEnabled(abrOverride != null ? abrOverride : !localVideoStreamMode);
+        rateCtrl.setAbrEnabled(abrOverride != null ? abrOverride : true);
         rateCtrl.setThermalCapTenthsC(initThermalCapTenthsC);
         activeRateController = rateCtrl;
 
@@ -714,6 +714,11 @@ public final class Server {
         byte[] keyScratch = new byte[256 * 1024];
         byte[] vidHdr = new byte[18];
         int localFrameSeq = 0;
+        double tcpSendEwmaMs = 0.0;
+        int localDroppedSinceReport = 0;
+        long lastTcpAbrReportMs = System.currentTimeMillis();
+        boolean needIdrAfterDrop = false;
+        long lastIdrReqMs = 0L;
 
         while (running.get()) {
             FrameRingBuffer.Slot slot = frameRing.pollOrPark(running);
@@ -731,37 +736,71 @@ public final class Server {
                     }
                     DataOutputStream vOut = activeLocalVideoOut;
                     if (vOut != null && slot.length > 0) {
-                        byte[] payload = slot.data;
-                        int totalLen = slot.length;
-                        if (slot.isKey && cachedConfig != null && cachedConfig.length > 0
-                                && cachedConfigCodecId == slot.codecId
-                                && !startsWith(slot.data, slot.length, cachedConfig)) {
-                            int needed = cachedConfig.length + slot.length;
-                            if (keyScratch.length < needed) {
-                                keyScratch = new byte[Math.max(needed, keyScratch.length * 2)];
+                        long nowMs = System.currentTimeMillis();
+                        long ageMs = slot.produceTimeNs > 0L
+                                ? (System.nanoTime() - slot.produceTimeNs) / 1_000_000L
+                                : 0L;
+                        int pending = frameRing.pendingCount();
+                        boolean shouldDropP = !slot.isConfig && !slot.isKey
+                                && (needIdrAfterDrop || ageMs > 70L || (pending >= 2 && tcpSendEwmaMs >= 20.0));
+                        if (shouldDropP) {
+                            localDroppedSinceReport++;
+                            needIdrAfterDrop = true;
+                            if (nowMs - lastIdrReqMs >= 400L) {
+                                lastIdrReqMs = nowMs;
+                                requestSyncFrameNow();
                             }
-                            System.arraycopy(cachedConfig, 0, keyScratch, 0, cachedConfig.length);
-                            System.arraycopy(slot.data, 0, keyScratch, cachedConfig.length, slot.length);
-                            payload = keyScratch;
-                            totalLen = needed;
-                        }
-                        int flags = (slot.isConfig ? UdpPacketizer.FLAG_CONFIG : 0)
-                                | (slot.isKey ? UdpPacketizer.FLAG_KEYFRAME : 0)
-                                | UdpPacketizer.codecAndSourceFlags(slot.codecId, slot.isCameraStream);
-                        int seq = ++localFrameSeq;
-                        writeIntBE(vidHdr, 0, VIDEO_STREAM_MAGIC);
-                        writeIntBE(vidHdr, 4, seq);
-                        vidHdr[8] = (byte) (flags & 0xFF);
-                        vidHdr[9] = (byte) (slot.rotation & 0x0F);
-                        vidHdr[10] = (byte) ((slot.vidW >>> 8) & 0xFF);
-                        vidHdr[11] = (byte) (slot.vidW & 0xFF);
-                        vidHdr[12] = (byte) ((slot.vidH >>> 8) & 0xFF);
-                        vidHdr[13] = (byte) (slot.vidH & 0xFF);
-                        writeIntBE(vidHdr, 14, totalLen);
+                        } else {
+                            if (slot.isKey) {
+                                needIdrAfterDrop = false;
+                            }
+                            byte[] payload = slot.data;
+                            int totalLen = slot.length;
+                            if (slot.isKey && cachedConfig != null && cachedConfig.length > 0
+                                    && cachedConfigCodecId == slot.codecId
+                                    && !startsWith(slot.data, slot.length, cachedConfig)) {
+                                int needed = cachedConfig.length + slot.length;
+                                if (keyScratch.length < needed) {
+                                    keyScratch = new byte[Math.max(needed, keyScratch.length * 2)];
+                                }
+                                System.arraycopy(cachedConfig, 0, keyScratch, 0, cachedConfig.length);
+                                System.arraycopy(slot.data, 0, keyScratch, cachedConfig.length, slot.length);
+                                payload = keyScratch;
+                                totalLen = needed;
+                            }
+                            int flags = (slot.isConfig ? UdpPacketizer.FLAG_CONFIG : 0)
+                                    | (slot.isKey ? UdpPacketizer.FLAG_KEYFRAME : 0)
+                                    | UdpPacketizer.codecAndSourceFlags(slot.codecId, slot.isCameraStream);
+                            int seq = ++localFrameSeq;
+                            writeIntBE(vidHdr, 0, VIDEO_STREAM_MAGIC);
+                            writeIntBE(vidHdr, 4, seq);
+                            vidHdr[8] = (byte) (flags & 0xFF);
+                            vidHdr[9] = (byte) (slot.rotation & 0x0F);
+                            vidHdr[10] = (byte) ((slot.vidW >>> 8) & 0xFF);
+                            vidHdr[11] = (byte) (slot.vidW & 0xFF);
+                            vidHdr[12] = (byte) ((slot.vidH >>> 8) & 0xFF);
+                            vidHdr[13] = (byte) (slot.vidH & 0xFF);
+                            writeIntBE(vidHdr, 14, totalLen);
 
-                        vOut.write(vidHdr, 0, 18);
-                        vOut.write(payload, 0, totalLen);
-                        vOut.flush();
+                            long t0Ns = System.nanoTime();
+                            vOut.write(vidHdr, 0, 18);
+                            vOut.write(payload, 0, totalLen);
+                            vOut.flush();
+                            double sendMs = (System.nanoTime() - t0Ns) / 1_000_000.0;
+                            tcpSendEwmaMs = (tcpSendEwmaMs == 0.0) ? sendMs : (tcpSendEwmaMs * 0.75 + sendMs * 0.25);
+                        }
+                        if (nowMs - lastTcpAbrReportMs >= 250L) {
+                            lastTcpAbrReportMs = nowMs;
+                            AeronRateController rc = activeRateController;
+                            if (rc != null) {
+                                rc.onTcpBackpressure(Math.round(tcpSendEwmaMs), localDroppedSinceReport, nowMs);
+                                localDroppedSinceReport = 0;
+                                int newBps = rc.pollPendingBitrateUpdate(nowMs);
+                                if (newBps > 0) {
+                                    applyVideoBitrateNow(newBps);
+                                }
+                            }
+                        }
                     }
                 } else if (packetizer != null) {
                     packetizer.sendFrame(

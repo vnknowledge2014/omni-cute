@@ -130,6 +130,10 @@ public final class AdbTcpClient implements Closeable {
             rxQueue.offer(EOF_MARKER);
         }
 
+        public int queuedPackets() {
+            return rxQueue.size();
+        }
+
         boolean waitForOpen(long timeoutMs) throws IOException {
             long deadline = System.currentTimeMillis() + timeoutMs;
             synchronized (stateLock) {
@@ -336,6 +340,14 @@ public final class AdbTcpClient implements Closeable {
         return connectWithConnector(connector, crypto, authTimeoutMs, listener);
     }
 
+    public static void configureLowLatencySocket(Socket sock) {
+        if (sock == null) return;
+        try { sock.setTcpNoDelay(true); } catch (Throwable ignored) {}
+        try { sock.setKeepAlive(true); } catch (Throwable ignored) {}
+        try { sock.setReceiveBufferSize(512 * 1024); } catch (Throwable ignored) {}
+        try { sock.setSendBufferSize(256 * 1024); } catch (Throwable ignored) {}
+    }
+
     public static AdbTcpClient connectViaRelayAgent(
             String relayHost,
             int relayPort,
@@ -347,9 +359,24 @@ public final class AdbTcpClient implements Closeable {
             AuthStatusListener listener,
             NetworkSocketBinder binder
     ) throws IOException, GeneralSecurityException {
+        return connectViaRelayAgent(relayHost, relayPort, token, agentId, targetPort, crypto, 7000, authTimeoutMs, listener, binder);
+    }
+
+    public static AdbTcpClient connectViaRelayAgent(
+            String relayHost,
+            int relayPort,
+            String token,
+            String agentId,
+            int targetPort,
+            AdbCrypto crypto,
+            int connectTimeoutMs,
+            int authTimeoutMs,
+            AuthStatusListener listener,
+            NetworkSocketBinder binder
+    ) throws IOException, GeneralSecurityException {
         return connectWithConnector(
                 () -> LanRelayClient.openAgentTcpTunnel(
-                        relayHost, relayPort, token, agentId, targetPort, 7000, binder),
+                        relayHost, relayPort, token, agentId, targetPort, connectTimeoutMs, binder),
                 crypto,
                 authTimeoutMs,
                 listener
@@ -364,12 +391,23 @@ public final class AdbTcpClient implements Closeable {
             AuthStatusListener listener,
             NetworkSocketBinder binder
     ) throws IOException, GeneralSecurityException {
+        return connect(host, port, crypto, 6000, authTimeoutMs, listener, binder);
+    }
+
+    public static AdbTcpClient connect(
+            String host,
+            int port,
+            AdbCrypto crypto,
+            int connectTimeoutMs,
+            int authTimeoutMs,
+            AuthStatusListener listener,
+            NetworkSocketBinder binder
+    ) throws IOException, GeneralSecurityException {
         return connectWithConnector(() -> {
             Socket sock = (binder != null) ? binder.createBoundSocketForTarget(host) : new Socket();
-            sock.setTcpNoDelay(true);
-            try { sock.setKeepAlive(true); } catch (Throwable ignored) {}
+            configureLowLatencySocket(sock);
             try {
-                sock.connect(new InetSocketAddress(host, port), 6000);
+                sock.connect(new InetSocketAddress(host, port), connectTimeoutMs);
                 return sock;
             } catch (IOException boundErr) {
                 try { sock.close(); } catch (IOException ignored) {}
@@ -377,10 +415,9 @@ public final class AdbTcpClient implements Closeable {
                     throw boundErr;
                 }
                 Socket fb = new Socket();
-                fb.setTcpNoDelay(true);
-                try { fb.setKeepAlive(true); } catch (Throwable ignored) {}
+                configureLowLatencySocket(fb);
                 try {
-                    fb.connect(new InetSocketAddress(host, port), 6000);
+                    fb.connect(new InetSocketAddress(host, port), connectTimeoutMs);
                     return fb;
                 } catch (IOException fallbackErr) {
                     try { fb.close(); } catch (IOException ignored) {}
@@ -405,8 +442,22 @@ public final class AdbTcpClient implements Closeable {
             AuthStatusListener listener,
             NetworkSocketBinder binder
     ) throws IOException, GeneralSecurityException {
+        return connectViaRelay(relayHost, relayPort, targetIp, targetPort, crypto, 6000, authTimeoutMs, listener, binder);
+    }
+
+    public static AdbTcpClient connectViaRelay(
+            String relayHost,
+            int relayPort,
+            String targetIp,
+            int targetPort,
+            AdbCrypto crypto,
+            int connectTimeoutMs,
+            int authTimeoutMs,
+            AuthStatusListener listener,
+            NetworkSocketBinder binder
+    ) throws IOException, GeneralSecurityException {
         return connectWithConnector(
-                () -> LanRelayClient.openTcpTunnel(relayHost, relayPort, targetIp, targetPort, 6000, binder),
+                () -> LanRelayClient.openTcpTunnel(relayHost, relayPort, targetIp, targetPort, connectTimeoutMs, binder),
                 crypto,
                 authTimeoutMs,
                 listener
@@ -422,8 +473,7 @@ public final class AdbTcpClient implements Closeable {
         IOException lastEof = null;
         for (int attempt = 0; attempt < 2; attempt++) {
             Socket sock = connector.open();
-            sock.setTcpNoDelay(true);
-            try { sock.setKeepAlive(true); } catch (Throwable ignored) {}
+            configureLowLatencySocket(sock);
             sock.setSoTimeout(authTimeoutMs);
 
             InputStream sockIn = new BufferedInputStream(sock.getInputStream());

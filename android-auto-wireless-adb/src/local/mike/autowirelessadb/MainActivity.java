@@ -19,9 +19,13 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.text.InputType;
+import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -53,6 +57,11 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
     private TextView pxdrStatusView;
     private TextView peersListView;
     private TextView p2pRelayStatusView;
+    private ImageView qrImageView;
+    private TextView qrSummaryView;
+    private Button wifiDirectToggleBtn;
+    private String lastQrPayload = "";
+    private Bitmap cachedQrBitmap = null;
     private volatile String selfHealMessage = "";
 
     private final Runnable uiTicker = new Runnable() {
@@ -78,7 +87,7 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
 
         // Header
         TextView title = new TextView(this);
-        title.setText("Omni Agent  v7.2");
+        title.setText("Omni Agent  v7.3");
         title.setTextColor(0xFFE6EDF3);
         title.setTextSize(24);
         title.setTypeface(null, Typeface.BOLD);
@@ -108,6 +117,42 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
         adbCard.addView(makeActionButton("Enable ADB & Schedule Jobs", 0xFF2563EB, v -> applyAndRefresh()));
         adbCard.addView(makeActionButton("Test Self-Heal (ADB Cycle)", 0xFF1E293B, v -> runSelfHealTest()));
         root.addView(adbCard);
+
+        // Card 1B: Quick-Connect QR (1-tap camera scan from Fold / other Android)
+        LinearLayout qrCard = makeCard();
+        qrCard.addView(makeSectionTitle("Quick-Connect QR (Quét từ Fold / Android khác)"));
+        FrameLayout qrFrame = new FrameLayout(this);
+        GradientDrawable qrFrameBg = new GradientDrawable();
+        qrFrameBg.setColor(0xFFFFFFFF);
+        qrFrameBg.setCornerRadius(dp(12));
+        qrFrame.setBackground(qrFrameBg);
+        qrFrame.setPadding(dp(10), dp(10), dp(10), dp(10));
+        qrImageView = new ImageView(this);
+        qrImageView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qrImageView.setAdjustViewBounds(true);
+        qrFrame.addView(qrImageView, new FrameLayout.LayoutParams(dp(208), dp(208), Gravity.CENTER));
+        LinearLayout.LayoutParams lpQrFrame = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpQrFrame.gravity = Gravity.CENTER_HORIZONTAL;
+        lpQrFrame.topMargin = dp(4);
+        lpQrFrame.bottomMargin = dp(8);
+        qrCard.addView(qrFrame, lpQrFrame);
+
+        qrSummaryView = new TextView(this);
+        qrSummaryView.setTextColor(0xFFCBD5E1);
+        qrSummaryView.setTextSize(11.5f);
+        qrSummaryView.setTypeface(Typeface.MONOSPACE);
+        qrSummaryView.setGravity(Gravity.CENTER_HORIZONTAL);
+        qrSummaryView.setPadding(0, 0, 0, dp(6));
+        qrCard.addView(qrSummaryView);
+
+        qrCard.addView(makeActionButton("Copy Pairing Link", 0xFF2563EB, v -> copyPairingLink()));
+        wifiDirectToggleBtn = makeActionButton("Start Wi-Fi Direct P2P (No Router)", 0xFF0F766E, v -> {
+            AgentDaemonService.toggleWifiDirectGroup(this);
+            mainHandler.postDelayed(this::refreshStatusText, 400L);
+        });
+        qrCard.addView(wifiDirectToggleBtn);
+        root.addView(qrCard);
 
         // Card 2: Notification Mirroring
         LinearLayout notifCard = makeCard();
@@ -348,18 +393,119 @@ public class MainActivity extends Activity implements AgentDaemonService.StatusL
             AwareP2pBridge ab = AgentDaemonService.getAwareBridge();
             OutboundRelayClient rc = AgentDaemonService.getOutboundRelayClient();
             OutboundRelayClient.CloudRelayConfig cfg = OutboundRelayClient.loadCloudConfig(this);
+            WifiDirectGroupBridge wd = AgentDaemonService.getDirectBridge();
             String selfId = peer != null ? peer.getSelfId() : "-";
             String awareStr = ab != null ? ab.getStatusSummary() : "Stopped";
             String lanStr = rc != null ? rc.getLanStatus() : "Stopped";
             String cloudStr = rc != null ? rc.getCloudStatus()
                     : (cfg.isConfigured() ? (cfg.host + ":" + cfg.port) : "Not configured");
+            String directStr = wd != null ? wd.getStatusSummary() : "Stopped";
             p2pRelayStatusView.setText(
                     "Agent ID: " + selfId + "\n"
                             + "Wi-Fi Aware P2P: " + awareStr + "\n"
+                            + "Wi-Fi Direct P2P: " + directStr + "\n"
                             + "LAN ORLY v2: " + lanStr + "\n"
                             + "Cloud ORLY v2: " + cloudStr
             );
         }
+        updateQuickConnectQr(peer, wlanIp, adbPort);
+    }
+
+    private String buildCurrentPairingUri(AgentContinuityPeer peer, String wlanIp, int adbPort) {
+        OutboundRelayClient.CloudRelayConfig cfg = OutboundRelayClient.loadCloudConfig(this);
+        AwareP2pBridge ab = AgentDaemonService.getAwareBridge();
+        WifiDirectGroupBridge wd = AgentDaemonService.getDirectBridge();
+        String selfId = peer != null ? peer.getSelfId() : "";
+        String selfName = peer != null ? peer.getSelfName() : (Build.MODEL != null ? Build.MODEL : "Android");
+        int pxdrPort = (peer != null && peer.getBoundTcpPort() > 0) ? peer.getBoundTcpPort() : PxdrProtocol.DEFAULT_PORT;
+        boolean awareOn = ab != null && ab.getStatusSummary() != null
+                && !ab.getStatusSummary().toLowerCase(Locale.US).contains("not supported")
+                && !ab.getStatusSummary().equalsIgnoreCase("Stopped");
+        String p2pSsid = (wd != null && wd.isActive()) ? wd.getSsid() : "";
+        String p2pPass = (wd != null && wd.isActive()) ? wd.getPassphrase() : "";
+        String p2pIp = (wd != null && wd.isActive()) ? wd.getGroupOwnerIp() : "";
+        OmniPairUri uri = new OmniPairUri(
+                1,
+                selfId,
+                selfName,
+                wlanIp != null ? wlanIp : "",
+                adbPort > 0 ? adbPort : 5555,
+                pxdrPort,
+                cfg.isConfigured() ? cfg.host : "",
+                cfg.isConfigured() ? cfg.port : 0,
+                cfg.isConfigured() ? cfg.token : "",
+                awareOn,
+                p2pSsid,
+                p2pPass,
+                p2pIp
+        );
+        return uri.encode();
+    }
+
+    private void updateQuickConnectQr(AgentContinuityPeer peer, String wlanIp, int adbPort) {
+        if (qrImageView == null || qrSummaryView == null) return;
+        WifiDirectGroupBridge wd = AgentDaemonService.getDirectBridge();
+        boolean directRunning = wd != null && wd.isStartingOrActive();
+        if (wifiDirectToggleBtn != null) {
+            wifiDirectToggleBtn.setText(directRunning
+                    ? "Stop Wi-Fi Direct P2P"
+                    : "Start Wi-Fi Direct P2P (No Router)");
+        }
+
+        String payload = buildCurrentPairingUri(peer, wlanIp, adbPort);
+        if (!payload.equals(lastQrPayload)) {
+            try {
+                boolean[][] matrix = QrCodeEncoder.encode(payload);
+                int n = matrix.length;
+                int quiet = 3;
+                int scale = Math.max(4, 208 / Math.max(1, n + quiet * 2));
+                int side = (n + quiet * 2) * scale;
+                int[] pixels = QrCodeEncoder.renderPixels(matrix, quiet, scale);
+                Bitmap bmp = Bitmap.createBitmap(pixels, side, side, Bitmap.Config.ARGB_8888);
+                Bitmap old = cachedQrBitmap;
+                cachedQrBitmap = bmp;
+                lastQrPayload = payload;
+                qrImageView.setImageBitmap(bmp);
+                if (old != null && !old.isRecycled()) {
+                    old.recycle();
+                }
+            } catch (Throwable t) {
+                qrSummaryView.setText("QR error: " + t.getMessage());
+                return;
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("IP: ").append((wlanIp != null && !wlanIp.isEmpty()) ? wlanIp : "(no Wi-Fi)");
+        sb.append(" • ADB: ").append(adbPort > 0 ? adbPort : 5555);
+        OutboundRelayClient.CloudRelayConfig cfg = OutboundRelayClient.loadCloudConfig(this);
+        if (cfg.isConfigured()) {
+            sb.append("\nRelay: ").append(cfg.host).append(':').append(cfg.port);
+        }
+        if (wd != null && wd.isActive()) {
+            sb.append("\nDirect P2P: ").append(wd.getSsid()).append(" (").append(wd.getGroupOwnerIp()).append(')');
+        }
+        qrSummaryView.setText(sb.toString());
+    }
+
+    private void copyPairingLink() {
+        AgentContinuityPeer peer = AgentDaemonService.getContinuityPeer();
+        String wlanIp = peer != null ? peer.getLocalWlanIp() : "";
+        int adbPort = AdbAutoEnabler.detectAdbPort(this);
+        String link = buildCurrentPairingUri(peer, wlanIp, adbPort);
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("Omni-Cute Pairing Link", link));
+            Toast.makeText(this, "Copied pairing link", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (cachedQrBitmap != null && !cachedQrBitmap.isRecycled()) {
+            cachedQrBitmap.recycle();
+            cachedQrBitmap = null;
+        }
+        super.onDestroy();
     }
 
     private void openNotificationAccessSettings() {
