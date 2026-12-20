@@ -5716,7 +5716,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 let connRes = runCommand(adbPath, ["connect", adbTarget])
                 if connRes.status != 0 && !connRes.output.contains("connected") {
                     DispatchQueue.main.async {
-                        self.setFooterStatus("Không kết nối được tới \(device.model): \(connRes.output)", isError: true)
+                        if transportMode != .usbLocalStream && device.wifiTransport == .tls {
+                            self.setFooterStatus("Chứng chỉ Wireless Debugging của \(device.model) đã hết hạn/bị từ chối — bấm 'Quét QR' để ghép nối lại.", isError: true)
+                        } else {
+                            self.setFooterStatus("Không kết nối được tới \(device.model): \(connRes.output)", isError: true)
+                        }
                         self.refreshDevicesAsync(force: true)
                     }
                     return
@@ -5724,6 +5728,13 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
 
             let props = queryDeviceProps(target: adbTarget)
+            if transportMode != .usbLocalStream && device.wifiTransport == .tls && props == nil {
+                DispatchQueue.main.async {
+                    self.setFooterStatus("Chứng chỉ Wireless Debugging của \(device.model) đã hết hạn/bị từ chối — bấm 'Quét QR' để ghép nối lại.", isError: true)
+                    self.refreshDevicesAsync(force: true)
+                }
+                return
+            }
             var effectiveMode = transportMode
             var effectiveDevice = device
             if let realSerial = props?.serial, !realSerial.isEmpty {
@@ -5918,7 +5929,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 let connRes = runCommand(adbPath, ["connect", adbTarget])
                 if connRes.status != 0 && !connRes.output.contains("connected") {
                     DispatchQueue.main.async {
-                        self.setFooterStatus("Không kết nối được tới \(device.model): \(connRes.output)", isError: true)
+                        if !isUSB && device.wifiTransport == .tls {
+                            self.setFooterStatus("Chứng chỉ Wireless Debugging của \(device.model) đã hết hạn/bị từ chối — bấm 'Quét QR' để ghép nối lại.", isError: true)
+                        } else {
+                            self.setFooterStatus("Không kết nối được tới \(device.model): \(connRes.output)", isError: true)
+                        }
                         self.refreshDevicesAsync(force: true)
                     }
                     return
@@ -5926,6 +5941,13 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
 
             let props = queryDeviceProps(target: adbTarget)
+            if !isUSB && device.wifiTransport == .tls && props == nil {
+                DispatchQueue.main.async {
+                    self.setFooterStatus("Chứng chỉ Wireless Debugging của \(device.model) đã hết hạn/bị từ chối — bấm 'Quét QR' để ghép nối lại.", isError: true)
+                    self.refreshDevicesAsync(force: true)
+                }
+                return
+            }
             let hw = props?.hardware ?? device.hardware
             let effectiveSerial = (props?.serial.isEmpty == false) ? props!.serial : device.serial
             let effectiveModel = (props?.model.isEmpty == false) ? props!.model : device.model
@@ -6729,6 +6751,23 @@ struct MirrorHubEntry {
                     exit(1)
                 }
 
+                // 6b. Verify NetService target sorting orders IPv4 before IPv6 and brackets IPv6
+                var a6 = sockaddr_in6()
+                a6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                a6.sin6_family = sa_family_t(AF_INET6)
+                _ = "2001:db8::42".withCString { inet_pton(AF_INET6, $0, &a6.sin6_addr) }
+                var a4 = sockaddr_in()
+                a4.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                a4.sin_family = sa_family_t(AF_INET)
+                _ = "192.0.2.55".withCString { inet_pton(AF_INET, $0, &a4.sin_addr) }
+                let d6 = withUnsafeBytes(of: &a6) { Data($0) }
+                let d4 = withUnsafeBytes(of: &a4) { Data($0) }
+                let sortedTargets = extractSortedNetServiceTargets(addresses: [d6, d4], port: 37679)
+                guard sortedTargets == ["192.0.2.55:37679", "[2001:db8::42]:37679"] else {
+                    fputs("ERROR: extractSortedNetServiceTargets returned \(sortedTargets)\n", stderr)
+                    exit(1)
+                }
+
                 // 7. Live Cedar policy switch response parser
                 let okPolicyJson = """
                 {"jsonrpc":"2.0","id":1,"result":{"task":{"status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"name":"omni-cute-policy-switch","parts":[{"text":"ok"},{"data":{"ok":true,"previousProfile":"Strict","safetyProfile":"AllowSecure","auditHash":"abc"}}]}]}}}
@@ -6756,7 +6795,7 @@ struct MirrorHubEntry {
             }
             let store = HistoryStore()
             let history = store.load()
-            print("OK: omni-cute v7.1 verified (QR 280x280, Cauchy RS-FEC + LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0-v6.0 OK, Aeron v5.0/v7.0 HEVC/DSCP/Relay OK, GAP A2A/GQL OK, Continuity PXDR v2 loopback OK, ORLY v1 LAN Relay OK, OverlayBanner layout OK, NotifHubPopover layout OK, SvgIcons \(SvgIcons.allNames.count) OK, \(history.devices.count) saved device(s))")
+            print("OK: omni-cute v7.1 verified (QR 280x280, QRPairing Bonjour OK, Cauchy RS-FEC + LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0-v6.0 OK, Aeron v5.0/v7.0 HEVC/DSCP/Relay OK, GAP A2A/GQL OK, Continuity PXDR v2 loopback OK, ORLY v1 LAN Relay OK, OverlayBanner layout OK, NotifHubPopover layout OK, SvgIcons \(SvgIcons.allNames.count) OK, \(history.devices.count) saved device(s))")
             exit(0)
         }
 

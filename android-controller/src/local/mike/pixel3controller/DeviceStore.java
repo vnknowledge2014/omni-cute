@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 
 import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
+import local.mike.pixel3controller.core.DismissedDeviceSet;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -20,6 +21,7 @@ import java.util.Locale;
 public final class DeviceStore {
     private static final String PREFS_NAME = "pixel3_ctrl_prefs";
     private static final String KEY_DEVICES = "devices_json";
+    private static final String KEY_DISMISSED_DEVICES = "dismissed_devices_v1";
     private static final String KEY_SETTINGS = "settings_json";
     private static final String KEY_DEVICE_SETTINGS_PREFIX = "device_settings_";
     private static final String KEY_NODE_ID = "continuity_node_id";
@@ -195,7 +197,37 @@ public final class DeviceStore {
         } catch (Throwable ignored) {}
     }
 
+    public synchronized DismissedDeviceSet loadDismissed() {
+        return DismissedDeviceSet.deserialize(prefs.getString(KEY_DISMISSED_DEVICES, ""));
+    }
+
+    private synchronized void saveDismissed(DismissedDeviceSet set) {
+        prefs.edit().putString(KEY_DISMISSED_DEVICES, set.serialize()).apply();
+    }
+
+    public synchronized boolean isDismissed(String id, String peerId, String ip) {
+        return loadDismissed().matches(id, peerId, ip);
+    }
+
+    public synchronized void unhideDevice(String id, String peerId, String ip) {
+        DismissedDeviceSet set = loadDismissed();
+        int before = set.size();
+        set.removeMatching(id, peerId, ip);
+        if (set.size() != before) {
+            saveDismissed(set);
+        }
+    }
+
+    public synchronized void clearDismissedDevices() {
+        prefs.edit().remove(KEY_DISMISSED_DEVICES).apply();
+    }
+
+    public synchronized int getDismissedCount() {
+        return loadDismissed().size();
+    }
+
     public synchronized void upsertDevice(String name, String ip, int port) {
+        unhideDevice(ip + ":" + port, "", ip);
         List<SavedDevice> list = loadDevices();
         String id = ip + ":" + port;
         boolean found = false;
@@ -219,6 +251,7 @@ public final class DeviceStore {
         if (peer == null || !peer.isAgent() || peer.ip == null || peer.ip.isEmpty()) return;
         int adbPort = peer.adbPort;
         if (adbPort <= 0 || adbPort > 65535) return;
+        if (isDismissed(peer.ip + ":" + adbPort, peer.id, peer.ip)) return;
 
         List<SavedDevice> list = loadDevices();
         long now = peer.lastSeenMs > 0 ? peer.lastSeenMs : System.currentTimeMillis();
@@ -262,11 +295,30 @@ public final class DeviceStore {
             int adbPort,
             int pxdrPort
     ) {
+        upsertDiscoveredRemoteAgent(agentId, name, fallbackIp, adbPort, pxdrPort, false);
+    }
+
+    public synchronized void upsertDiscoveredRemoteAgent(
+            String agentId,
+            String name,
+            String fallbackIp,
+            int adbPort,
+            int pxdrPort,
+            boolean userInitiated
+    ) {
         if (agentId == null || agentId.trim().isEmpty() || adbPort <= 0 || adbPort > 65535) return;
         String cleanId = agentId.trim();
         String cleanFallback = fallbackIp != null ? fallbackIp.trim() : "";
         String cleanName = (name != null && !name.trim().isEmpty()) ? name.trim() : cleanId;
         int effPxdr = (pxdrPort > 0 && pxdrPort <= 65535) ? pxdrPort : ContinuityPeer.DEFAULT_PORT;
+        String candId = !cleanFallback.isEmpty() ? (cleanFallback + ":" + adbPort) : ("agent:" + cleanId);
+        if (userInitiated) {
+            unhideDevice(candId, cleanId, cleanFallback);
+            unhideDevice("agent:" + cleanId, cleanId, cleanFallback);
+        } else if (isDismissed(candId, cleanId, cleanFallback)
+                || isDismissed("agent:" + cleanId, cleanId, cleanFallback)) {
+            return;
+        }
 
         List<SavedDevice> list = loadDevices();
         long now = System.currentTimeMillis();
@@ -340,6 +392,18 @@ public final class DeviceStore {
 
     public synchronized void removeDevice(String id) {
         List<SavedDevice> list = loadDevices();
+        DismissedDeviceSet dismissed = loadDismissed();
+        boolean recorded = false;
+        for (SavedDevice d : list) {
+            if (d.id.equals(id)) {
+                dismissed.addDevice(d.id, d.peerId, d.ip);
+                recorded = true;
+            }
+        }
+        if (!recorded && id != null && !id.trim().isEmpty()) {
+            dismissed.addDevice(id, "", "");
+        }
+        saveDismissed(dismissed);
         list.removeIf(d -> d.id.equals(id));
         saveDevices(list);
         if (id != null && !id.isEmpty()) {

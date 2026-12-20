@@ -731,11 +731,36 @@ pub fn discover_adb_pairing_bonjour() -> Vec<(String, String, u16)> {
     discover_adb_service_bonjour("_adb-tls-pairing._tcp", false)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn select_bonjour_candidates(
+    v4s: Vec<String>,
+    v6_globals: Vec<String>,
+    v6_links: Vec<String>,
+    srv_port: u16,
+    probe_tcp: bool,
+) -> Vec<(String, u16)> {
+    let mut picked = Vec::new();
+    for candidate in v4s.into_iter().chain(v6_globals).chain(v6_links) {
+        if !probe_tcp {
+            picked.push((candidate, srv_port));
+        } else if probe_tcp_port(&candidate, srv_port, 220) {
+            picked.push((candidate, srv_port));
+            break;
+        }
+    }
+    picked
+}
+
 #[cfg(target_os = "macos")]
 fn discover_adb_service_bonjour(service_type: &str, require_adb_prefix: bool) -> Vec<(String, String, u16)> {
+    let is_pairing = service_type == "_adb-tls-pairing._tcp";
+    let browse_timeout = if is_pairing { 1400 } else { 650 };
+    let lookup_timeout = if is_pairing { 1000 } else { 450 };
+    let query_timeout = if is_pairing { 700 } else { 350 };
+
     let browse_type = service_type;
     let browse_dot = format!("{service_type}.");
-    let browse_out = run_bounded_cmd("/usr/bin/dns-sd", &["-B", browse_type, "local."], 650);
+    let browse_out = run_bounded_cmd("/usr/bin/dns-sd", &["-B", browse_type, "local."], browse_timeout);
     let mut seen_names = HashSet::new();
     let mut service_names = Vec::new();
     for line in browse_out.lines() {
@@ -762,7 +787,7 @@ fn discover_adb_service_bonjour(service_type: &str, require_adb_prefix: bool) ->
         let lookup = run_bounded_cmd(
             "/usr/bin/dns-sd",
             &["-L", &svc, browse_type, "local."],
-            450,
+            lookup_timeout,
         );
         let mut srv_host = String::new();
         let mut srv_port = 0u16;
@@ -785,8 +810,8 @@ fn discover_adb_service_bonjour(service_type: &str, require_adb_prefix: bool) ->
             continue;
         }
 
-        let qa = run_bounded_cmd("/usr/bin/dns-sd", &["-Q", &srv_host, "A"], 350);
-        let qaaaa = run_bounded_cmd("/usr/bin/dns-sd", &["-Q", &srv_host, "AAAA"], 350);
+        let qa = run_bounded_cmd("/usr/bin/dns-sd", &["-Q", &srv_host, "A"], query_timeout);
+        let qaaaa = run_bounded_cmd("/usr/bin/dns-sd", &["-Q", &srv_host, "AAAA"], query_timeout);
 
         let mut v4s = Vec::new();
         let mut v6_globals = Vec::new();
@@ -826,11 +851,10 @@ fn discover_adb_service_bonjour(service_type: &str, require_adb_prefix: bool) ->
             }
         }
 
-        for candidate in v4s.into_iter().chain(v6_globals).chain(v6_links) {
-            if probe_tcp_port(&candidate, srv_port, 220) {
-                out.push((svc.clone(), candidate, srv_port));
-                break;
-            }
+        // Never TCP-probe `_adb-tls-pairing._tcp`: Android 12's single-shot SPAKE2
+        // PairingServer stalls or closes when a raw socket connects and drops before `adb pair`.
+        for (candidate, port) in select_bonjour_candidates(v4s, v6_globals, v6_links, srv_port, !is_pairing) {
+            out.push((svc.clone(), candidate, port));
         }
     }
     out
@@ -1003,5 +1027,24 @@ mod tests {
         assert_eq!(dirty_list[0].serial, "TESTSER9");
         let _ = store2;
         let _ = fs::remove_file(&tmp2);
+    }
+
+    #[test]
+    fn select_bonjour_candidates_orders_v4_first_and_skips_probe_for_pairing() {
+        let cands = select_bonjour_candidates(
+            vec!["192.0.2.55".into()],
+            vec!["2001:db8::1".into()],
+            vec!["fe80::1%en0".into()],
+            37679,
+            false,
+        );
+        assert_eq!(
+            cands,
+            vec![
+                ("192.0.2.55".into(), 37679),
+                ("2001:db8::1".into(), 37679),
+                ("fe80::1%en0".into(), 37679),
+            ]
+        );
     }
 }

@@ -496,15 +496,39 @@ fn complete_qr_connect_and_record(
                 .to_string();
             let mut final_port = port;
             if port != 5555 && cli.enable_tcpip_5555().is_ok() {
-                std::thread::sleep(Duration::from_millis(1200));
-                if probe_tcp_port(&ip, 5555, 450) {
+                std::thread::sleep(Duration::from_millis(1400));
+                if probe_tcp_port(&ip, 5555, 600) {
                     let _ = adb_host_connect(&format_host_port(&ip, 5555));
+                    let _ = Command::new(adb_bin)
+                        .args(["connect", &format_host_port(&ip, 5555)])
+                        .stdin(Stdio::null())
+                        .output();
                     final_port = 5555;
                 }
             }
             DeviceStore::open_default().upsert_device_with_serial(&model, &ip, final_port, &rel, &serial);
         } else {
-            DeviceStore::open_default().upsert_device("", &ip, port, "");
+            let mut final_port = port;
+            if !connect_target.is_empty() && port != 5555 {
+                let tcp_ok = Command::new(adb_bin)
+                    .args(["-s", &connect_target, "tcpip", "5555"])
+                    .stdin(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if tcp_ok {
+                    std::thread::sleep(Duration::from_millis(1400));
+                    if probe_tcp_port(&ip, 5555, 600) {
+                        let tgt_5555 = format_host_port(&ip, 5555);
+                        let _ = Command::new(adb_bin)
+                            .args(["connect", &tgt_5555])
+                            .stdin(Stdio::null())
+                            .output();
+                        final_port = 5555;
+                    }
+                }
+            }
+            DeviceStore::open_default().upsert_device("", &ip, final_port, "");
         }
     }
 
@@ -1483,7 +1507,7 @@ impl PixelMirrorApp {
                 .status();
             let deadline = Instant::now() + Duration::from_secs(120);
             while poll_active.load(Ordering::Relaxed) && Instant::now() < deadline {
-                let mut matched_addr: Option<String> = None;
+                let mut candidate_addrs: Vec<String> = Vec::new();
                 if let Ok(out) = Command::new(&adb_bin)
                     .args(["mdns", "services"])
                     .stdin(Stdio::null())
@@ -1496,53 +1520,56 @@ impl PixelMirrorApp {
                         if f.len() >= 3
                             && (f[0] == svc || f[0].starts_with(&format!("{svc}.")))
                             && f[1].starts_with("_adb-tls-pairing._tcp")
+                            && !candidate_addrs.iter().any(|a| a == f[2])
                         {
-                            matched_addr = Some(f[2].to_string());
-                            break;
+                            candidate_addrs.push(f[2].to_string());
                         }
                     }
                 }
                 #[cfg(target_os = "macos")]
-                if matched_addr.is_none() {
+                if candidate_addrs.is_empty() {
                     for (name, ip, port) in discover_adb_pairing_bonjour() {
                         if name == svc || name.starts_with(&format!("{svc}.")) {
-                            matched_addr = Some(format_host_port(&ip, port));
-                            break;
+                            let formatted = format_host_port(&ip, port);
+                            if !candidate_addrs.contains(&formatted) {
+                                candidate_addrs.push(formatted);
+                            }
                         }
                     }
                 }
 
-                if let Some(addr) = matched_addr {
-                    events.lock().unwrap().push_back(UiEvent::QrPairStatus {
-                        session_id: sid,
-                        busy: true,
-                        ok: false,
-                        msg: format!("Đã thấy thiết bị tại {addr}, đang ghép nối..."),
-                        auto_close: false,
-                    });
-                    if let Some(c) = &ctx {
-                        c.request_repaint();
-                    }
-                    let pair_res = Command::new(&adb_bin)
-                        .args(["pair", &addr, &pass])
-                        .stdin(Stdio::null())
-                        .output();
-                    let paired = pair_res
-                        .as_ref()
-                        .map(|o| {
-                            o.status.success()
-                                || String::from_utf8_lossy(&o.stdout)
-                                    .to_ascii_lowercase()
-                                    .contains("successfully paired")
-                        })
-                        .unwrap_or(false);
-                    if paired {
-                        let (pip, _) = split_host_port(&addr, 0);
-                        complete_qr_connect_and_record(&adb_bin, &pip, sid, &events, ctx.as_ref());
-                        poll_active.store(false, Ordering::SeqCst);
-                        return;
-                    } else {
-                        let err_msg = pair_res
+                if !candidate_addrs.is_empty() {
+                    let mut paired_addr: Option<String> = None;
+                    let mut last_err = String::new();
+                    for addr in &candidate_addrs {
+                        events.lock().unwrap().push_back(UiEvent::QrPairStatus {
+                            session_id: sid,
+                            busy: true,
+                            ok: false,
+                            msg: format!("Đã thấy thiết bị tại {addr}, đang ghép nối..."),
+                            auto_close: false,
+                        });
+                        if let Some(c) = &ctx {
+                            c.request_repaint();
+                        }
+                        let pair_res = Command::new(&adb_bin)
+                            .args(["pair", addr, &pass])
+                            .stdin(Stdio::null())
+                            .output();
+                        let paired = pair_res
+                            .as_ref()
+                            .map(|o| {
+                                o.status.success()
+                                    || String::from_utf8_lossy(&o.stdout)
+                                        .to_ascii_lowercase()
+                                        .contains("successfully paired")
+                            })
+                            .unwrap_or(false);
+                        if paired {
+                            paired_addr = Some(addr.clone());
+                            break;
+                        }
+                        last_err = pair_res
                             .map(|o| {
                                 let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
                                 if e.is_empty() {
@@ -1552,11 +1579,18 @@ impl PixelMirrorApp {
                                 }
                             })
                             .unwrap_or_else(|e| e.to_string());
+                    }
+                    if let Some(addr) = paired_addr {
+                        let (pip, _) = split_host_port(&addr, 0);
+                        complete_qr_connect_and_record(&adb_bin, &pip, sid, &events, ctx.as_ref());
+                        poll_active.store(false, Ordering::SeqCst);
+                        return;
+                    } else {
                         events.lock().unwrap().push_back(UiEvent::QrPairStatus {
                             session_id: sid,
                             busy: false,
                             ok: false,
-                            msg: format!("Ghép nối thất bại: {err_msg}"),
+                            msg: format!("Ghép nối thất bại: {last_err}"),
                             auto_close: false,
                         });
                         if let Some(c) = &ctx {

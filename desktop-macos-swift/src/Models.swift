@@ -862,6 +862,111 @@ func runCommand(_ executable: String, _ arguments: [String]) -> CommandResult {
     return CommandResult(status: process.terminationStatus, output: text)
 }
 
+func runCommandWithTimeout(_ executable: String, _ arguments: [String], timeoutMs: Int) -> CommandResult {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments
+
+    var env = ProcessInfo.processInfo.environment
+    let currentPath = env["PATH"] ?? ""
+    env["PATH"] = runtimePATHPrefix + currentPath
+    env["ADB_MDNS_OPENSCREEN"] = "0"
+    process.environment = env
+
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = pipe
+
+    let outputLock = NSLock()
+    var collected = Data()
+    let handle = pipe.fileHandleForReading
+    handle.readabilityHandler = { fh in
+        let chunk = fh.availableData
+        if chunk.isEmpty {
+            fh.readabilityHandler = nil
+            return
+        }
+        outputLock.lock()
+        collected.append(chunk)
+        outputLock.unlock()
+    }
+
+    let exitSem = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in
+        exitSem.signal()
+    }
+
+    do {
+        try process.run()
+    } catch {
+        handle.readabilityHandler = nil
+        return CommandResult(status: 127, output: error.localizedDescription)
+    }
+
+    let timedOut: Bool
+    let deadline = DispatchTime.now() + .milliseconds(max(100, timeoutMs))
+    if exitSem.wait(timeout: deadline) == .timedOut {
+        timedOut = true
+        if process.isRunning {
+            process.terminate()
+            if exitSem.wait(timeout: .now() + .milliseconds(300)) == .timedOut && process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+                _ = exitSem.wait(timeout: .now() + .milliseconds(300))
+            }
+        }
+    } else {
+        timedOut = false
+    }
+    handle.readabilityHandler = nil
+    let remaining = handle.readDataToEndOfFile()
+    outputLock.lock()
+    collected.append(remaining)
+    outputLock.unlock()
+    let text = String(data: collected, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if timedOut {
+        let suffix = text.isEmpty ? "timeout sau \(timeoutMs)ms" : "\(text) (timeout sau \(timeoutMs)ms)"
+        return CommandResult(status: 124, output: suffix)
+    }
+    return CommandResult(status: process.terminationStatus, output: text)
+}
+
+func extractSortedNetServiceTargets(addresses: [Data], port: Int) -> [String] {
+    guard port > 0 && port <= 65535 else { return [] }
+    var v4s: [String] = []
+    var v6Globals: [String] = []
+    var v6Links: [String] = []
+    var seen = Set<String>()
+
+    for data in addresses {
+        var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let ok = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress, data.count >= MemoryLayout<sockaddr>.size else { return false }
+            let sa = base.assumingMemoryBound(to: sockaddr.self)
+            let family = Int32(sa.pointee.sa_family)
+            guard family == AF_INET || family == AF_INET6 else { return false }
+            return getnameinfo(sa, socklen_t(data.count), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0
+        }
+        guard ok else { continue }
+        let rawHost = String(cString: hostBuf).trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = rawHost.lowercased()
+        guard !lower.isEmpty else { continue }
+        if lower.contains(":") {
+            if lower == "::1" || lower == "::" || lower.hasPrefix("ff") { continue }
+            if lower.hasPrefix("fe80:") {
+                let scoped = lower.contains("%") ? rawHost : "\(rawHost)%en0"
+                if seen.insert(scoped.lowercased()).inserted { v6Links.append(scoped) }
+            } else {
+                if seen.insert(lower).inserted { v6Globals.append(rawHost) }
+            }
+        } else {
+            if lower.hasPrefix("127.") || lower == "0.0.0.0" { continue }
+            guard lower.split(separator: ".").count == 4 else { continue }
+            if seen.insert(lower).inserted { v4s.append(rawHost) }
+        }
+    }
+    return (v4s + v6Globals + v6Links).map { formatAdbTarget(host: $0, port: port) }
+}
+
 func runBoundedCommand(_ executable: String, _ arguments: [String], timeoutMs: Int) -> String {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
@@ -1160,7 +1265,12 @@ func discoverBonjourAdbPairing() -> [BonjourAdbTlsEntry] {
 }
 
 private func discoverBonjourAdbService(_ serviceType: String) -> [BonjourAdbTlsEntry] {
-    let browseOut = runBoundedCommand("/usr/bin/dns-sd", ["-B", serviceType, "local."], timeoutMs: 650)
+    let isPairing = (serviceType == "_adb-tls-pairing._tcp")
+    let browseTimeout = isPairing ? 1400 : 650
+    let lookupTimeout = isPairing ? 1000 : 450
+    let queryTimeout = isPairing ? 700 : 350
+
+    let browseOut = runBoundedCommand("/usr/bin/dns-sd", ["-B", serviceType, "local."], timeoutMs: browseTimeout)
     var seenNames = Set<String>()
     var serviceNames: [String] = []
     for line in browseOut.split(whereSeparator: \.isNewline) {
@@ -1179,7 +1289,7 @@ private func discoverBonjourAdbService(_ serviceType: String) -> [BonjourAdbTlsE
     var results: [BonjourAdbTlsEntry] = []
     for svcName in serviceNames {
         let serial = extractSerialFromMDNSName(svcName) ?? svcName
-        let lookupOut = runBoundedCommand("/usr/bin/dns-sd", ["-L", svcName, serviceType, "local."], timeoutMs: 450)
+        let lookupOut = runBoundedCommand("/usr/bin/dns-sd", ["-L", svcName, serviceType, "local."], timeoutMs: lookupTimeout)
         var srvHost = ""
         var srvPort = 0
         for line in lookupOut.split(whereSeparator: \.isNewline) {
@@ -1197,8 +1307,8 @@ private func discoverBonjourAdbService(_ serviceType: String) -> [BonjourAdbTlsE
         }
         guard !srvHost.isEmpty, srvPort > 0 else { continue }
 
-        let qA = runBoundedCommand("/usr/bin/dns-sd", ["-Q", srvHost, "A"], timeoutMs: 350)
-        let qAAAA = runBoundedCommand("/usr/bin/dns-sd", ["-Q", srvHost, "AAAA"], timeoutMs: 350)
+        let qA = runBoundedCommand("/usr/bin/dns-sd", ["-Q", srvHost, "A"], timeoutMs: queryTimeout)
+        let qAAAA = runBoundedCommand("/usr/bin/dns-sd", ["-Q", srvHost, "AAAA"], timeoutMs: queryTimeout)
 
         var v4Candidates: [String] = []
         var v6GlobalCandidates: [String] = []
@@ -1234,15 +1344,28 @@ private func discoverBonjourAdbService(_ serviceType: String) -> [BonjourAdbTlsE
         parseDnsSdQ(qAAAA, isV6: true)
 
         let ordered = v4Candidates + v6GlobalCandidates + v6LinkLocalCandidates
-        for candidate in ordered {
-            if checkTCPOpen(host: candidate, port: srvPort, timeoutMs: 220) {
+        if isPairing {
+            // NEVER open/close a raw TCP probe against `_adb-tls-pairing._tcp`:
+            // Android 12's single-shot SPAKE2 PairingServer stalls/aborts on probe sockets.
+            for candidate in ordered {
                 results.append(BonjourAdbTlsEntry(
                     serial: serial,
                     target: formatAdbTarget(host: candidate, port: srvPort),
                     host: candidate,
                     port: srvPort
                 ))
-                break
+            }
+        } else {
+            for candidate in ordered {
+                if checkTCPOpen(host: candidate, port: srvPort, timeoutMs: 220) {
+                    results.append(BonjourAdbTlsEntry(
+                        serial: serial,
+                        target: formatAdbTarget(host: candidate, port: srvPort),
+                        host: candidate,
+                        port: srvPort
+                    ))
+                    break
+                }
             }
         }
     }

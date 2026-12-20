@@ -76,6 +76,13 @@ private final class QRPairingSessionState: @unchecked Sendable {
         _sessionFinished = true
     }
 
+    func failAttempt(for sessionID: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard sessionID == _sessionID else { return }
+        _attemptInProgress = false
+    }
+
     func isCurrent(_ sessionID: Int) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -83,7 +90,7 @@ private final class QRPairingSessionState: @unchecked Sendable {
     }
 }
 
-final class QRPairingWindowController: NSObject, NSWindowDelegate {
+final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBrowserDelegate, NetServiceDelegate {
     private let store: HistoryStore
     private let state = QRPairingSessionState()
     private var window: NSWindow!
@@ -93,6 +100,8 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
     private var refreshButton: NSButton!
     private var manualButton: NSButton!
     private var closeButton: NSButton!
+    private var pairingBrowser: NetServiceBrowser?
+    private var resolvingServices: [NetService] = []
     private let pollLock = NSLock()
     private var _pollingActive = true
     private var completed = false
@@ -127,15 +136,81 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
     }
 
     func close() {
+        stopPairingBrowser()
         setPollingActive(false)
         window.close()
     }
 
     func windowWillClose(_ notification: Notification) {
+        stopPairingBrowser()
         setPollingActive(false)
         if !completed {
             onCancelled?()
         }
+    }
+
+    private func startPairingBrowser() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isPollingActive(), !self.completed else { return }
+            self.stopPairingBrowserOnMain()
+            let browser = NetServiceBrowser()
+            browser.delegate = self
+            browser.searchForServices(ofType: "_adb-tls-pairing._tcp.", inDomain: "local.")
+            self.pairingBrowser = browser
+        }
+    }
+
+    private func stopPairingBrowser() {
+        if Thread.isMainThread {
+            stopPairingBrowserOnMain()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.stopPairingBrowserOnMain()
+            }
+        }
+    }
+
+    private func stopPairingBrowserOnMain() {
+        pairingBrowser?.stop()
+        pairingBrowser?.delegate = nil
+        pairingBrowser = nil
+        for svc in resolvingServices {
+            svc.stop()
+            svc.delegate = nil
+        }
+        resolvingServices.removeAll()
+    }
+
+    private func serviceNameMatchesSession(_ foundName: String, expected: String) -> Bool {
+        let a = foundName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let b = expected.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        return a == b || a.hasPrefix(b + ".")
+    }
+
+    func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        let snap = state.snapshot()
+        guard !snap.busy, serviceNameMatchesSession(service.name, expected: snap.serviceName) else { return }
+        if !resolvingServices.contains(where: { $0 === service }) {
+            resolvingServices.append(service)
+        }
+        service.delegate = self
+        service.resolve(withTimeout: 6.0)
+    }
+
+    func netServiceDidResolveAddress(_ sender: NetService) {
+        let snap = state.snapshot()
+        let targets = extractSortedNetServiceTargets(addresses: sender.addresses ?? [], port: sender.port)
+        resolvingServices.removeAll { $0 === sender }
+        guard !targets.isEmpty, serviceNameMatchesSession(sender.name, expected: snap.serviceName) else { return }
+        guard let active = state.tryBeginAttempt(for: snap.sessionID) else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.handlePairing(sessionID: snap.sessionID, targets: targets, password: active.password, pairedVia: "qr")
+        }
+    }
+
+    func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        resolvingServices.removeAll { $0 === sender }
     }
 
     private func buildWindow() {
@@ -277,6 +352,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
         let session = state.reset()
         qrImageView.image = makeQRCardImage(payload: session.payload)
         setStatus("Đang chờ thiết bị quét mã QR...", color: .labelColor, spinning: true)
+        startPairingBrowser()
     }
 
     private func setStatus(_ text: String, color: NSColor, spinning: Bool) {
@@ -300,7 +376,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
             while let self, self.isPollingActive() {
                 let snap = self.state.snapshot()
                 if !snap.busy {
-                    var matchedAddr: String?
+                    var candidateTargets: [String] = []
                     let res = runCommand(adbPath, ["mdns", "services"])
                     if res.status == 0 {
                         for line in res.output.split(whereSeparator: \.isNewline) {
@@ -310,57 +386,67 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
                             let svcType = fields[1]
                             let addr = fields[2]
 
-                            let nameMatches = (svcName == snap.serviceName || svcName.hasPrefix(snap.serviceName + "."))
+                            let nameMatches = self.serviceNameMatchesSession(svcName, expected: snap.serviceName)
                             let typeMatches = svcType.hasPrefix("_adb-tls-pairing._tcp")
-                            if nameMatches && typeMatches {
-                                matchedAddr = addr
-                                break
+                            if nameMatches && typeMatches && !candidateTargets.contains(addr) {
+                                candidateTargets.append(addr)
                             }
                         }
                     }
-                    if matchedAddr == nil {
+                    if candidateTargets.isEmpty {
                         for entry in discoverBonjourAdbPairing() {
-                            if entry.serial == snap.serviceName || entry.serial.hasPrefix(snap.serviceName + ".") {
-                                matchedAddr = entry.target
-                                break
+                            if self.serviceNameMatchesSession(entry.serial, expected: snap.serviceName)
+                                && !candidateTargets.contains(entry.target) {
+                                candidateTargets.append(entry.target)
                             }
                         }
                     }
-                    if let addr = matchedAddr {
+                    if !candidateTargets.isEmpty {
                         if let active = self.state.tryBeginAttempt(for: snap.sessionID) {
-                            self.handlePairing(sessionID: snap.sessionID, addr: addr, password: active.password, pairedVia: "qr")
+                            self.handlePairing(sessionID: snap.sessionID, targets: candidateTargets, password: active.password, pairedVia: "qr")
                         }
                     }
                 }
-                Thread.sleep(forTimeInterval: 0.5)
+                Thread.sleep(forTimeInterval: 1.2)
             }
         }
     }
 
-    private func handlePairing(sessionID: Int, addr: String, password: String, pairedVia: String) {
-        setStatus("Đã tìm thấy thiết bị tại \(addr), đang ghép nối...", color: .labelColor, spinning: true)
-        let pairRes = runCommand(adbPath, ["pair", addr, password])
-        let pairedOK = (pairRes.status == 0) || pairRes.output.localizedCaseInsensitiveContains("Successfully paired")
+    private func handlePairing(sessionID: Int, targets: [String], password: String, pairedVia: String) {
+        var pairedAddr = ""
+        var lastErr = ""
+        for addr in targets {
+            guard state.isCurrent(sessionID) else { return }
+            setStatus("Đã tìm thấy thiết bị tại \(addr), đang ghép nối...", color: .labelColor, spinning: true)
+            let pairRes = runCommandWithTimeout(adbPath, ["pair", addr, password], timeoutMs: 15_000)
+            let ok = (pairRes.status == 0) || pairRes.output.localizedCaseInsensitiveContains("Successfully paired")
+            if ok {
+                pairedAddr = addr
+                break
+            }
+            lastErr = pairRes.output.isEmpty ? "adb pair trả về mã \(pairRes.status)" : pairRes.output
+        }
 
         guard state.isCurrent(sessionID) else { return }
-        state.finishAttempt(for: sessionID)
-
-        if pairedOK {
-            let pairedIP = splitHostPort(addr)?.host ?? ""
-            setStatus("Ghép nối thành công! Đang lấy thông tin thiết bị...", color: .systemGreen, spinning: true)
+        if !pairedAddr.isEmpty {
+            state.finishAttempt(for: sessionID)
+            let pairedIP = splitHostPort(pairedAddr)?.host ?? ""
+            setStatus("Ghép nối thành công! Đang kết nối và mở cổng Wi-Fi ADB :5555...", color: .systemGreen, spinning: true)
 
             let conn = connectAndRecord(pairedIP: pairedIP, pairedVia: pairedVia)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.completed = true
+                self.stopPairingBrowserOnMain()
                 self.setPollingActive(false)
                 let cb = self.onPairedSuccess
                 self.window.close()
                 cb?(conn.serial, conn.target)
             }
         } else {
-            let errText = pairRes.output.isEmpty ? "adb pair trả về mã \(pairRes.status)" : pairRes.output
-            setStatus("Ghép nối thất bại: \(errText). Bấm \"Tạo mã mới\" để thử lại.", color: .systemRed, spinning: false)
+            state.failAttempt(for: sessionID)
+            let errText = lastErr.isEmpty ? "không nhận được phản hồi từ thiết bị" : lastErr
+            setStatus("Ghép nối thất bại: \(errText). Bấm \"Tạo mã mới\" hoặc quét lại.", color: .systemRed, spinning: false)
         }
     }
 
@@ -408,19 +494,21 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
 
         var activeTarget = foundAddr
         if !foundAddr.isEmpty {
-            _ = runCommand(adbPath, ["connect", foundAddr])
+            _ = runCommandWithTimeout(adbPath, ["connect", foundAddr], timeoutMs: 8_000)
         }
 
         var resolvedSerial = foundSerialFromMDNS
         var resolvedModel = ""
         var resolvedAndroid = ""
         var resolvedHardware = ""
+        var resolvedWlanIP = ""
 
         if !activeTarget.isEmpty, let props = queryDeviceProps(target: activeTarget) {
             resolvedSerial = props.serial
             resolvedModel = props.model
             resolvedAndroid = props.androidVersion
             resolvedHardware = props.hardware
+            resolvedWlanIP = props.wlanIP
         } else if !foundSerialFromMDNS.isEmpty {
             let devRes = runCommand(adbPath, ["devices"])
             for line in devRes.output.split(whereSeparator: \.isNewline) {
@@ -432,6 +520,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
                         resolvedModel = props.model
                         resolvedAndroid = props.androidVersion
                         resolvedHardware = props.hardware
+                        resolvedWlanIP = props.wlanIP
                     }
                     break
                 }
@@ -439,15 +528,34 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
         }
 
         let hp = splitHostPort(foundAddr)
+        let targetIP = !resolvedWlanIP.isEmpty ? resolvedWlanIP : ((hp?.host.isEmpty == false) ? (hp?.host ?? pairedIP) : pairedIP)
+        var finalPort = hp?.port ?? 0
+        var finalTransport = "Wi-Fi TLS"
+
+        // Bridge newly paired TLS transport to TCP :5555 immediately so Mac (Swift/Rust) and Fold all connect.
+        if !activeTarget.isEmpty && finalPort != 5555 && !targetIP.isEmpty {
+            let tcpRes = runCommandWithTimeout(adbPath, ["-s", activeTarget, "tcpip", "5555"], timeoutMs: 8_000)
+            if tcpRes.status == 0 {
+                Thread.sleep(forTimeInterval: 1.4)
+                if checkTCPOpen(host: targetIP, port: 5555, timeoutMs: 600) {
+                    let tcpTarget = formatAdbTarget(host: targetIP, port: 5555)
+                    _ = runCommandWithTimeout(adbPath, ["connect", tcpTarget], timeoutMs: 8_000)
+                    activeTarget = tcpTarget
+                    finalPort = 5555
+                    finalTransport = "Wi-Fi TCP"
+                }
+            }
+        }
+
         if !resolvedSerial.isEmpty {
             store.upsertDevice(
                 serial: resolvedSerial,
                 model: resolvedModel,
                 androidVersion: resolvedAndroid,
                 hardware: resolvedHardware,
-                ip: hp?.host ?? pairedIP,
-                port: hp?.port ?? 0,
-                transport: "Wi-Fi TLS",
+                ip: targetIP,
+                port: finalPort,
+                transport: finalTransport,
                 pairedVia: pairedVia
             )
         }
@@ -534,7 +642,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
                 return
             }
 
-            let pairRes = runCommand(adbPath, ["pair", pairAddr, code])
+            let pairRes = runCommandWithTimeout(adbPath, ["pair", pairAddr, code], timeoutMs: 15_000)
             let pairedOK = (pairRes.status == 0) || pairRes.output.localizedCaseInsensitiveContains("Successfully paired")
             if pairedOK {
                 let pairedIP = splitHostPort(pairAddr)?.host ?? ""

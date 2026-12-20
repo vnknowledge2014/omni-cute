@@ -950,6 +950,9 @@ public final class MainActivity extends Activity {
                 }
                 List<String> discovered = LanScanner.scanLocalSubnet5555(localIp, wifiHelper, skipIps);
                 for (String dip : discovered) {
+                    if (store.isDismissed(dip + ":5555", "", dip)) {
+                        continue;
+                    }
                     String name = "Android (" + dip + ")";
                     store.upsertDevice(name, dip, 5555);
                 }
@@ -1335,8 +1338,27 @@ public final class MainActivity extends Activity {
             TextView empty = new TextView(this);
             empty.setText("Chưa có thiết bị nào. Cài Omni Agent trên máy kia hoặc bấm '+ Thêm' để nhập IP Wi-Fi ADB.");
             empty.setTextColor(TEXT_SECONDARY);
-            empty.setPadding(dp(8), dp(16), dp(8), dp(16));
+            empty.setPadding(dp(8), dp(16), dp(8), dp(8));
             deviceListContainer.addView(empty);
+            int hidden = store.getDismissedCount();
+            if (hidden > 0) {
+                Button restoreBtn = makePillButton(
+                        "Hiện lại thiết bị đã xóa (" + hidden + ")",
+                        R.drawable.ic_ui_refresh_cw,
+                        ACCENT_SLATE,
+                        TEXT_PRIMARY
+                );
+                restoreBtn.setOnClickListener(v -> {
+                    store.clearDismissedDevices();
+                    refreshAllDevices(true);
+                });
+                LinearLayout.LayoutParams lpRestore = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+                lpRestore.gravity = Gravity.CENTER_HORIZONTAL;
+                lpRestore.topMargin = dp(4);
+                lpRestore.bottomMargin = dp(12);
+                deviceListContainer.addView(restoreBtn, lpRestore);
+            }
             return;
         }
 
@@ -1504,6 +1526,7 @@ public final class MainActivity extends Activity {
                     return true;
                 case 6:
                     store.removeDevice(d.id);
+                    Toast.makeText(this, "Đã xóa " + d.name, Toast.LENGTH_SHORT).show();
                     refreshAllDevices(false);
                     return true;
                 default:
@@ -1807,7 +1830,7 @@ public final class MainActivity extends Activity {
                     }
                 }
                 if (!parsed.id.isEmpty()) {
-                    store.upsertDiscoveredRemoteAgent(parsed.id, devName, devIp, parsed.adbPort, parsed.pxdrPort);
+                    store.upsertDiscoveredRemoteAgent(parsed.id, devName, devIp, parsed.adbPort, parsed.pxdrPort, true);
                 }
                 if (!parsed.p2pSsid.isEmpty() && !parsed.p2pPass.isEmpty() && parsed.ip.isEmpty()) {
                     joinWifiDirectAndConnect(devName, parsed.p2pSsid, parsed.p2pPass,

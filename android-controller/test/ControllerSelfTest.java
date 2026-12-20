@@ -5,6 +5,7 @@ import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.ControlEventRing;
 import local.mike.pixel3controller.core.CoordinateMapper;
+import local.mike.pixel3controller.core.DismissedDeviceSet;
 import local.mike.pixel3controller.core.HappyEyeballsRacer;
 import local.mike.pixel3controller.core.LanRelayClient;
 import local.mike.pixel3controller.core.NetworkSocketBinder;
@@ -65,7 +66,8 @@ public final class ControllerSelfTest {
         testLanRelayClientOrlyV2AndHandshake();
         testOmniPairCodeAndZxingRoundTrip();
         testHappyEyeballsRacer();
-        System.out.println("OK: Omni-Cute v7.3 Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Ctrl v7.3, ORLY v1/v2+P2P, OmniPairCode+ZXing QR, HappyEyeballsRacer, StreamVideoReader local 0, AudioStreamClient, RS-FEC, HEVC/H.264/AV1, ContinuityPeer PXDR v2, LMAX ControlEventRing, CoordinateMapper)");
+        testDismissedDeviceSet();
+        System.out.println("OK: Omni-Cute v7.3 Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Ctrl v7.3, ORLY v1/v2+P2P, OmniPairCode+ZXing QR, HappyEyeballsRacer, DismissedDeviceSet, StreamVideoReader local 0, AudioStreamClient, RS-FEC, HEVC/H.264/AV1, ContinuityPeer PXDR v2, LMAX ControlEventRing, CoordinateMapper)");
     }
 
     private static void assertTrue(boolean cond, String msg) {
@@ -2787,6 +2789,33 @@ public final class ControllerSelfTest {
             threw = true;
         }
         assertTrue(threw, "Expected IOException when all attempts fail");
+    }
+
+    private static void testDismissedDeviceSet() {
+        DismissedDeviceSet set = new DismissedDeviceSet();
+        set.addDevice("192.168.1.196:5555", "pixel-agent-1", "192.168.1.196");
+        assertTrue(set.matches("192.168.1.196:5555", "", ""), "Should match by id");
+        assertTrue(set.matches("agent:pixel-agent-1", "pixel-agent-1", "agent:pixel-agent-1"), "Should match by peerId");
+        assertTrue(set.matches("192.168.1.196:5556", "", "192.168.1.196"), "Should match by real IP");
+        assertTrue(!set.matches("192.168.1.200:5555", "other-agent", "192.168.1.200"), "Should not match unrelated device");
+
+        // Synthetic agent: IP must not be stored as an ip: key that could over-match
+        DismissedDeviceSet synth = new DismissedDeviceSet();
+        synth.addDevice("agent:abc", "abc", "agent:abc");
+        assertTrue(synth.matches("agent:abc", "abc", "agent:abc"), "Synthetic agent should match by id/peer");
+        assertTrue(!synth.matches("other:5555", "xyz", "agent:abc"), "Synthetic agent IP must not over-match");
+
+        String ser = set.serialize();
+        DismissedDeviceSet loaded = DismissedDeviceSet.deserialize(ser);
+        assertTrue(loaded.size() == set.size(), "Roundtrip size mismatch");
+        assertTrue(loaded.matches("192.168.1.196:5555", "pixel-agent-1", "192.168.1.196"), "Roundtrip match failed");
+
+        loaded.removeMatching("192.168.1.196:5555", "pixel-agent-1", "192.168.1.196");
+        assertTrue(!loaded.matches("192.168.1.196:5555", "pixel-agent-1", "192.168.1.196"), "Unhide should remove matching keys");
+        assertTrue(loaded.size() == 0, "Unhide should empty set");
+
+        set.clear();
+        assertTrue(set.size() == 0, "Clear should empty set");
     }
 
     private static void writeDentry(ByteArrayOutputStream bos, int mode, int size, int mtime, String name) throws IOException {
