@@ -58,6 +58,10 @@ import com.google.zxing.EncodeHintType;
 import com.google.zxing.common.BitMatrix;
 import com.google.zxing.qrcode.QRCodeWriter;
 
+import local.mike.pixel3controller.agent.AdbAutoEnabler;
+import local.mike.pixel3controller.agent.AgentDaemonService;
+import local.mike.pixel3controller.agent.AgentDashboardController;
+import local.mike.pixel3controller.agent.AgentModePrefs;
 import local.mike.pixel3controller.core.AdbCrypto;
 import local.mike.pixel3controller.core.AdbTcpClient;
 import local.mike.pixel3controller.core.ContinuityPeer;
@@ -73,6 +77,7 @@ public final class MainActivity extends Activity {
     public static final String EXTRA_AUTO_LAUNCH_IP = "auto_launch_ip";
     public static final String EXTRA_AUTO_LAUNCH_PORT = "auto_launch_port";
     public static final String EXTRA_AUTO_LAUNCH_NAME = "auto_launch_name";
+    public static final String EXTRA_OPEN_TAB = "open_tab";
 
     private static final int BG_ROOT = 0xFF0F1117;
     private static final int BG_CARD = 0xFF1A1E29;
@@ -159,6 +164,13 @@ public final class MainActivity extends Activity {
     private TextView footerStatusLabel;
     private ContinuityPeer.PeerInfo pendingContinuityPeer;
 
+    private Button tabControllerBtn;
+    private Button tabAgentBtn;
+    private LinearLayout controllerTabContainer;
+    private LinearLayout agentTabContainer;
+    private AgentDashboardController agentDashboard;
+    private int activeTabIndex = 0;
+
     private final VmSessionService.ContinuityUiListener continuityListener = peers -> {
         boolean foundAgent = false;
         if (peers != null && store != null) {
@@ -244,7 +256,19 @@ public final class MainActivity extends Activity {
             Api33Perms.requestNotifications(this);
         }
 
+        if (AgentModePrefs.isAgentModeEnabled(this)) {
+            if (AdbAutoEnabler.hasWriteSecureSettings(this)) {
+                AdbAutoEnabler.tryEnableIfWifi(this);
+            }
+            AdbAutoEnabler.scheduleAllJobs(this);
+            AgentDaemonService.ensureStarted(this);
+        }
+
         buildUI();
+        int initialTab = (getIntent() != null && getIntent().hasExtra(EXTRA_OPEN_TAB))
+                ? getIntent().getIntExtra(EXTRA_OPEN_TAB, 0)
+                : AgentModePrefs.getSelectedMainTab(this);
+        selectTab(initialTab, false);
         handleAutoLaunchIntent(getIntent());
     }
 
@@ -252,6 +276,9 @@ public final class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (intent != null && intent.hasExtra(EXTRA_OPEN_TAB)) {
+            selectTab(intent.getIntExtra(EXTRA_OPEN_TAB, 0), true);
+        }
         handleAutoLaunchIntent(intent);
     }
 
@@ -277,6 +304,11 @@ public final class MainActivity extends Activity {
 
         if (mdnsSession == null) {
             mdnsSession = LanScanner.startMdnsDiscovery(this, (name, host, port) -> {
+                String selfIp = wifiHelper != null ? wifiHelper.getLocalWlanIp() : "";
+                if (host != null && !host.isEmpty()
+                        && (host.equals(selfIp) || host.equals(LanScanner.localIPv4ForTarget(host)))) {
+                    return;
+                }
                 final String friendlyName = resolveMdnsFriendlyName(name, host);
                 if (continuity != null && host != null) continuity.addHintIp(host);
                 if (port == 5555) {
@@ -294,6 +326,10 @@ public final class MainActivity extends Activity {
         }
         mainHandler.removeCallbacks(autoRefreshRunnable);
         mainHandler.post(autoRefreshRunnable);
+        if (agentDashboard != null) {
+            agentDashboard.onResume();
+        }
+        updateTabBarVisuals();
     }
 
     @Override
@@ -324,6 +360,9 @@ public final class MainActivity extends Activity {
         super.onPause();
         VmSessionService.removeContinuityListener(continuityListener);
         mainHandler.removeCallbacks(autoRefreshRunnable);
+        if (agentDashboard != null) {
+            agentDashboard.onPause();
+        }
         if (mdnsSession != null) {
             mdnsSession.stop();
             mdnsSession = null;
@@ -332,9 +371,20 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (agentDashboard != null) {
+            agentDashboard.onDestroy();
+        }
         super.onDestroy();
         mainHandler.removeCallbacksAndMessages(null);
         bgPool.shutdownNow();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (agentDashboard != null) {
+            agentDashboard.onRequestPermissionsResult(requestCode);
+        }
     }
 
     private void buildUI() {
@@ -417,9 +467,46 @@ public final class MainActivity extends Activity {
         headerRow.addView(refreshBtn, new LinearLayout.LayoutParams(dp(38), dp(38)));
         root.addView(headerRow);
 
-        // Omni-Cute v7.3 feature strip
+        // Unified 2-tab pill switcher: Điều khiển vs Máy nguồn (Agent)
+        LinearLayout tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setPadding(dp(4), dp(4), dp(4), dp(4));
+        GradientDrawable tabBarBg = new GradientDrawable();
+        tabBarBg.setColor(BG_SUBCARD);
+        tabBarBg.setCornerRadius(dp(12));
+        tabBarBg.setStroke(dp(1), 0x22FFFFFF);
+        tabBar.setBackground(tabBarBg);
+        LinearLayout.LayoutParams lpTabBar = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpTabBar.bottomMargin = dp(10);
+
+        tabControllerBtn = makePillButton("Điều khiển", R.drawable.ic_ui_smartphone, ACCENT_BLUE, TEXT_PRIMARY);
+        tabControllerBtn.setOnClickListener(v -> selectTab(0, true));
+        LinearLayout.LayoutParams lpTab0 = new LinearLayout.LayoutParams(0, dp(38), 1.0f);
+        lpTab0.rightMargin = dp(3);
+        tabBar.addView(tabControllerBtn, lpTab0);
+
+        tabAgentBtn = makePillButton("Máy nguồn (Agent)", R.drawable.ic_ui_radio, 0x00000000, TEXT_SECONDARY);
+        tabAgentBtn.setOnClickListener(v -> selectTab(1, true));
+        LinearLayout.LayoutParams lpTab1 = new LinearLayout.LayoutParams(0, dp(38), 1.0f);
+        lpTab1.leftMargin = dp(3);
+        tabBar.addView(tabAgentBtn, lpTab1);
+        root.addView(tabBar, lpTabBar);
+
+        controllerTabContainer = new LinearLayout(this);
+        controllerTabContainer.setOrientation(LinearLayout.VERTICAL);
+        root.addView(controllerTabContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        agentTabContainer = new LinearLayout(this);
+        agentTabContainer.setOrientation(LinearLayout.VERTICAL);
+        agentTabContainer.setVisibility(View.GONE);
+        root.addView(agentTabContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Omni-Cute v7.4 feature strip
         TextView modeStrip = new TextView(this);
-        modeStrip.setText("Omni-Cute v7.3 • Quét QR 1-Chạm + Happy Eyeballs + Wi-Fi Aware/Direct + ORLY v2 + TCP ABR");
+        modeStrip.setText("Omni-Cute v7.4 • All-in-One (Điều khiển + Máy nguồn Agent) • QR 1-Chạm + ORLY v2 + RS-FEC");
         modeStrip.setTextColor(0xFFBFDBFE);
         modeStrip.setTextSize(12);
         modeStrip.setGravity(Gravity.CENTER_VERTICAL);
@@ -433,7 +520,7 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams lpStrip = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpStrip.bottomMargin = dp(10);
-        root.addView(modeStrip, lpStrip);
+        controllerTabContainer.addView(modeStrip, lpStrip);
 
         vpnBadgeLabel = new TextView(this);
         vpnBadgeLabel.setText("VPN đang bật — đã tự định tuyến qua Wi-Fi");
@@ -451,7 +538,7 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams lpVpn = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpVpn.bottomMargin = dp(10);
-        root.addView(vpnBadgeLabel, lpVpn);
+        controllerTabContainer.addView(vpnBadgeLabel, lpVpn);
 
         // Background VM Resume banner (shown whenever VmSessionService is active)
         activeVmCard = new LinearLayout(this);
@@ -509,7 +596,7 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams lpActiveCard = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpActiveCard.bottomMargin = dp(10);
-        root.addView(activeVmCard, lpActiveCard);
+        controllerTabContainer.addView(activeVmCard, lpActiveCard);
 
         // Watch-Only Multicast 1->N card (no ADB conflict while Mac controls Pixel 3 XL)
         LinearLayout mcastCard = makeCardLayout(BG_SUBCARD);
@@ -558,12 +645,12 @@ public final class MainActivity extends Activity {
         mcastRow.addView(mcastCfgBtn, new LinearLayout.LayoutParams(dp(38), dp(36)));
 
         mcastCard.addView(mcastRow);
-        root.addView(mcastCard);
+        controllerTabContainer.addView(mcastCard);
 
         // Device list
         deviceListContainer = new LinearLayout(this);
         deviceListContainer.setOrientation(LinearLayout.VERTICAL);
-        root.addView(deviceListContainer);
+        controllerTabContainer.addView(deviceListContainer);
 
         // Continuity LAN AirDrop + Universal Clipboard card
         LinearLayout continuityCard = makeCardLayout(BG_SUBCARD);
@@ -601,7 +688,7 @@ public final class MainActivity extends Activity {
         continuityPeersContainer.setOrientation(LinearLayout.VERTICAL);
         continuityPeersContainer.setPadding(0, dp(6), 0, 0);
         continuityCard.addView(continuityPeersContainer);
-        root.addView(continuityCard);
+        controllerTabContainer.addView(continuityCard);
 
         // Preferences card
         LinearLayout prefCard = makeCardLayout(BG_SUBCARD);
@@ -717,7 +804,7 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(38));
         p2pRelayBtn.setOnClickListener(v -> showRelayAndP2pConfigDialog());
         prefCard.addView(p2pRelayBtn, lpP2p);
-        root.addView(prefCard);
+        controllerTabContainer.addView(prefCard);
 
         footerStatusLabel = new TextView(this);
         footerStatusLabel.setText("Tự làm mới mỗi 4s • Giữ nút ⋮ để ghim ra màn hình chính");
@@ -726,7 +813,12 @@ public final class MainActivity extends Activity {
         footerStatusLabel.setSingleLine(true);
         footerStatusLabel.setEllipsize(TextUtils.TruncateAt.END);
         footerStatusLabel.setPadding(dp(4), dp(10), dp(4), 0);
-        root.addView(footerStatusLabel);
+        controllerTabContainer.addView(footerStatusLabel);
+
+        agentDashboard = new AgentDashboardController(this, wifiHelper, continuity, this::updateTabBarVisuals);
+        agentTabContainer.addView(agentDashboard.buildView(), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        updateTabBarVisuals();
 
         FrameLayout.LayoutParams lpRoot = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL);
@@ -735,6 +827,45 @@ public final class MainActivity extends Activity {
         outer.addView(scroll, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(outer);
+    }
+
+    private void selectTab(int idx, boolean persist) {
+        activeTabIndex = (idx == 1) ? 1 : 0;
+        if (persist) {
+            AgentModePrefs.setSelectedMainTab(this, activeTabIndex);
+        }
+        if (controllerTabContainer != null) {
+            controllerTabContainer.setVisibility(activeTabIndex == 0 ? View.VISIBLE : View.GONE);
+        }
+        if (agentTabContainer != null) {
+            agentTabContainer.setVisibility(activeTabIndex == 1 ? View.VISIBLE : View.GONE);
+        }
+        if (agentDashboard != null) {
+            agentDashboard.setTabVisible(activeTabIndex == 1);
+        }
+        updateTabBarVisuals();
+    }
+
+    private void updateTabBarVisuals() {
+        if (tabControllerBtn == null || tabAgentBtn == null) return;
+        boolean agentOn = AgentModePrefs.isAgentModeEnabled(this);
+        boolean ctrlActive = activeTabIndex == 0;
+        tabAgentBtn.setText(agentOn ? "Máy nguồn • Bật" : "Máy nguồn (Agent)");
+
+        GradientDrawable ctrlBg = new GradientDrawable();
+        ctrlBg.setColor(ctrlActive ? ACCENT_BLUE : 0x00000000);
+        ctrlBg.setCornerRadius(dp(9));
+        tabControllerBtn.setBackground(ctrlBg);
+        tabControllerBtn.setTextColor(ctrlActive ? TEXT_PRIMARY : TEXT_SECONDARY);
+        UiIcons.applyStartIcon(tabControllerBtn, R.drawable.ic_ui_smartphone, 15, ctrlActive ? TEXT_PRIMARY : TEXT_SECONDARY);
+
+        GradientDrawable agBg = new GradientDrawable();
+        agBg.setColor(!ctrlActive ? (agentOn ? 0xFF059669 : ACCENT_BLUE) : 0x00000000);
+        agBg.setCornerRadius(dp(9));
+        tabAgentBtn.setBackground(agBg);
+        int agTint = !ctrlActive ? TEXT_PRIMARY : (agentOn ? 0xFF86EFAC : TEXT_SECONDARY);
+        tabAgentBtn.setTextColor(agTint);
+        UiIcons.applyStartIcon(tabAgentBtn, R.drawable.ic_ui_radio, 15, agTint);
     }
 
     @SuppressWarnings("deprecation")
@@ -836,6 +967,7 @@ public final class MainActivity extends Activity {
                     p.cloudRelayToken = cloudTokenInput.getText().toString().trim();
                     store.savePrefs(p);
                     VmSessionService.setAwareEnabled(this, p.wifiAwareEnabled);
+                    AgentDaemonService.reloadCloudRelayConfig();
                     if (p2pRelayBtn != null) {
                         p2pRelayBtn.setText(formatP2pRelayLabel(p));
                     }
@@ -891,12 +1023,14 @@ public final class MainActivity extends Activity {
                 }
             }
 
+            String selfNodeId = store.getOrCreateNodeId();
             List<DiscoveredV2Agent> lanV2Agents = new ArrayList<>();
             for (ContinuityPeer.PeerInfo rp : relayPeers) {
                 try {
                     List<LanRelayClient.RelayAgentInfo> ags = LanRelayClient.listAgents(
                             rp.ip, rp.relayPort, "", 1200, wifiHelper);
                     for (LanRelayClient.RelayAgentInfo ag : ags) {
+                        if (ag.deviceId != null && ag.deviceId.equals(selfNodeId)) continue;
                         lanV2Agents.add(new DiscoveredV2Agent(rp.ip, rp.relayPort, rp.name, ag));
                         store.upsertDiscoveredRemoteAgent(ag.deviceId, ag.name, "", ag.adbPort, ag.pxdrPort);
                     }
@@ -914,6 +1048,7 @@ public final class MainActivity extends Activity {
                             wifiHelper
                     );
                     for (LanRelayClient.RelayAgentInfo ag : cAgs) {
+                        if (ag.deviceId != null && ag.deviceId.equals(selfNodeId)) continue;
                         cloudV2Agents.add(new DiscoveredV2Agent(
                                 curPrefs.cloudRelayHost.trim(), curPrefs.cloudRelayPort, "Cloud Relay", ag));
                         store.upsertDiscoveredRemoteAgent(ag.deviceId, ag.name, "", ag.adbPort, ag.pxdrPort);
@@ -1999,17 +2134,17 @@ public final class MainActivity extends Activity {
                 + "1. Xiaomi / Redmi / POCO (MIUI / HyperOS):\n"
                 + "• Bật Tùy chọn nhà phát triển → Gỡ lỗi USB + Gỡ lỗi qua Wi-Fi.\n"
                 + "• BẮT BUỘC bật 'Gỡ lỗi USB (Cài đặt bảo mật)' / 'USB debugging (Security settings)' để chạm & gõ từ xa.\n"
-                + "• Pin → Không hạn chế cho Omni Agent + bật Tự khởi chạy (Autostart).\n\n"
+                + "• Pin → Không hạn chế cho Omni-Cute + bật Tự khởi chạy (Autostart).\n\n"
                 + "2. Oppo / Realme / OnePlus (ColorOS / OxygenOS):\n"
                 + "• Cuối Developer Options → bật 'Disable permission monitoring' (Tắt giám sát quyền).\n"
-                + "• Cho phép Omni Agent chạy nền & khóa ứng dụng trong Đa nhiệm.\n\n"
+                + "• Cho phép Omni-Cute chạy nền & khóa ứng dụng trong Đa nhiệm.\n\n"
                 + "3. Samsung (One UI):\n"
                 + "• Bật Gỡ lỗi USB / Wireless debugging.\n"
-                + "• Pin → Không giới hạn (Unrestricted) cho cả Omni-Cute và Omni Agent.\n\n"
+                + "• Pin → Không giới hạn (Unrestricted) cho Omni-Cute.\n\n"
                 + "4. Android 14 – 16 (Thông báo, GPS & Quyền hạn chế):\n"
-                + "• Bật Notification Access (Truy cập thông báo) cho Omni Agent để đồng bộ thông báo, Quick Reply & OTP.\n"
-                + "• Nếu bị khóa 'Restricted Settings', vào App Info của Omni Agent → ⋮ góc trên → Cho phép cài đặt bị hạn chế.\n"
-                + "• Để dùng Forward GPS: vào Developer Options → Select mock location app → chọn Omni Agent."
+                + "• Trên máy nguồn: mở tab 'Máy nguồn (Agent)' → bật chế độ Máy nguồn và cấp Notification Access.\n"
+                + "• Nếu bị khóa 'Restricted Settings', vào App Info của Omni-Cute → ⋮ góc trên → Cho phép cài đặt bị hạn chế.\n"
+                + "• Để dùng Forward GPS: vào Developer Options → Select mock location app → chọn Omni-Cute."
         );
         sv.addView(tv);
         new AlertDialog.Builder(this)

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omni_a11y_desc">Omni-Cute Secure UI Bridge — Extracts interactive UI nodes during lockscreen, password, and passkey prompts (FLAG_SECURE) for remote control.</string>
+</resources>

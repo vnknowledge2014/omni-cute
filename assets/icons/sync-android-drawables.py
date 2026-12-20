@@ -6,7 +6,6 @@ import xml.etree.ElementTree as ET
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 UI_DIR = os.path.join(SCRIPT_DIR, "ui")
 CTRL_DRAWABLE = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", "android-controller", "res", "drawable"))
-AGENT_DRAWABLE = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", "android-auto-wireless-adb", "res", "drawable"))
 
 
 def circle_to_path(cx: float, cy: float, r: float) -> str:
@@ -92,18 +91,16 @@ def svg_to_android_xml(svg_path: str) -> str:
 
 def main():
     os.makedirs(CTRL_DRAWABLE, exist_ok=True)
-    os.makedirs(AGENT_DRAWABLE, exist_ok=True)
     count = 0
     for fn in sorted(os.listdir(UI_DIR)):
         if not fn.endswith(".svg"):
             continue
         stem = fn[:-4].replace("-", "_")
         xml = svg_to_android_xml(os.path.join(UI_DIR, fn))
-        for dst in (CTRL_DRAWABLE, AGENT_DRAWABLE):
-            with open(os.path.join(dst, f"ic_ui_{stem}.xml"), "w", encoding="utf-8") as f:
-                f.write(xml)
+        with open(os.path.join(CTRL_DRAWABLE, f"ic_ui_{stem}.xml"), "w", encoding="utf-8") as f:
+            f.write(xml)
         count += 1
-    print(f"Synced {count} Android VectorDrawable XML files to controller & agent res/drawable/")
+    print(f"Synced {count} Android VectorDrawable XML files to android-controller/res/drawable/")
 
 
 if __name__ == "__main__":

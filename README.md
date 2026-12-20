@@ -94,7 +94,7 @@ Hoặc mở panel **AI Agent (GAP)** ngay trong GUI trên cả **macOS Swift** v
 | **Linux** | **`ARM64`** (`aarch64` / `arm64`) | `pixel-mirror_0.7.0_arm64.deb`, `pixel-mirror-linux-arm64.tar.gz` | Native ARM64 (`ubuntu-24.04-arm`), V4L2/Vulkan/GStreamer, SNI Tray |
 | **NixOS / Nix** | `x86_64-linux`, `aarch64-linux`, `x86_64-darwin`, `aarch64-darwin` | `desktop-rust/flake.nix` (`v0.7.0`) | `nix run ./desktop-rust`, `dbus`, GStreamer/VA-API, Wayland/X11/Vulkan, Darwin SDK 14+ |
 | **Arch Linux** | `x86_64`, `aarch64` | `desktop-rust/packaging/arch/PKGBUILD` | `makepkg -si` (`nasm` chỉ yêu cầu trên `x86_64`) |
-| **Android** | Universal DEX / APK (API 26–35) | `udp-mirror-server.jar`, `Pixel3XL-Controller.apk`, `Omni-Cute-Controller.apk`, `AutoWirelessADB.apk` | `MediaCodec` H.264/HEVC/AV1 + Cauchy RS-FEC + `ForegroundService` |
+| **Android** | Universal DEX / APK (API 26–35) | `udp-mirror-server.jar`, `Omni-Cute.apk` (All-in-One Controller + Agent) | `MediaCodec` H.264/HEVC/AV1 + Cauchy RS-FEC + `ForegroundService` |
 
 ---
 
@@ -105,8 +105,7 @@ Hoặc mở panel **AI Agent (GAP)** ngay trong GUI trên cả **macOS Swift** v
 | `desktop-rust/` | Workspace Rust v0.7.0 (`pixel-core` + `pixel-gap` + `pixel-mirror`), Zero-Copy `IOSurface -> Metal`, HEVC/AV1, RS-FEC, USB Direct + P2P Relay, System Tray, Gamepad, Fleet Grid, GAP Agent, Nix Flake |
 | `desktop-macos-swift/` | Ứng dụng macOS Swift native v7.0 (`Omni-Cute.app` Universal2 `x86_64 + arm64`) dùng `VideoToolbox` + `Metal` + `AudioToolbox` + `GameController` + GAP Agent panel |
 | `android-server/` | Server nhúng Android v7.0 (`udp-mirror-server.jar`) với `MediaCodec` HEVC/AV1/H.264, `ReedSolomonGf256`, Idle-Zero VRR, Thermal ABR, VirtualDisplay, `CameraStreamer`, Gamepad `InputInjector` |
-| `android-controller/` | Ứng dụng Android-to-Android v7.1 (`Pixel3XL-Controller.apk` / `Omni-Cute-Controller.apk`) với `MediaCodec` HEVC/H.264, Cauchy RS-FEC, Virtual Display launcher & tự động LAN Relay |
-| `android-auto-wireless-adb/` | Omni Agent (`AutoWirelessADB.apk`) tự bật `adb tcpip 5555`, NotifBridge, Secure UI Bridge & PXDR v2 daemon |
+| `android-controller/` | Ứng dụng Android All-in-One v7.4 (`Omni-Cute.apk`) gộp cả **Điều khiển** (HEVC/H.264, Cauchy RS-FEC, Virtual Display, LAN Relay) và **Máy nguồn (Agent)** (công tắc bật/tắt, tự bật `adb tcpip`, NotifBridge, Secure UI Bridge, Mock GPS & PXDR v2 daemon) |
 
 ---
 
@@ -155,5 +154,4 @@ Yêu cầu JDK 17 và Android SDK Build-Tools 35 (`aapt2`, `d8`, `zipalign`, `ap
 ```bash
 ./android-server/build.sh
 ./android-controller/build.sh
-./android-auto-wireless-adb/build.sh
 ```

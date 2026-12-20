@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="local.mike.pixel3controller"
-    android:versionCode="14"
-    android:versionName="7.3.0">
+    android:versionCode="15"
+    android:versionName="7.4.0">
 
     <uses-sdk
         android:minSdkVersion="26"
@@ -26,6 +26,9 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <uses-permission android:name="android.permission.ACCESS_MOCK_LOCATION" />
     <uses-feature
         android:name="android.hardware.camera"
         android:required="false" />
@@ -87,5 +90,56 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
+
+        <!-- Embedded Omni Agent (Source Mode — inactive until enabled in UI or broadcast) -->
+        <receiver
+            android:name=".agent.BootReceiver"
+            android:directBootAware="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="local.mike.pixel3controller.ACTION_ENABLE_AGENT" />
+                <action android:name="local.mike.pixel3controller.ACTION_DISABLE_AGENT" />
+                <action android:name="local.mike.pixel3controller.ACTION_ENABLE" />
+                <action android:name="local.mike.pixel3controller.ACTION_TEST_SELF_HEAL" />
+                <action android:name="local.mike.pixel3controller.ACTION_SET_RELAY" />
+            </intent-filter>
+        </receiver>
+
+        <service
+            android:name=".agent.EnableAdbJobService"
+            android:directBootAware="true"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <service
+            android:name=".agent.NotifBridgeService"
+            android:exported="true"
+            android:label="Omni-Cute Notifications Bridge"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".agent.AgentDaemonService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service
+            android:name=".agent.SecureUiAccessibilityService"
+            android:exported="true"
+            android:label="Omni-Cute Secure UI Bridge"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/omni_accessibility_config" />
+        </service>
     </application>
 </manifest>

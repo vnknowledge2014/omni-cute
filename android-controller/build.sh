@@ -56,6 +56,7 @@ javac --release 11 \
   -classpath "$ANDROID_JAR:$ZXING_JAR" \
   -d build/classes \
   src/local/mike/pixel3controller/core/*.java \
+  src/local/mike/pixel3controller/agent/*.java \
   src/local/mike/pixel3controller/*.java \
   $(find build/gen -name '*.java')
 
@@ -82,10 +83,10 @@ fi
   --ks-pass pass:android \
   --key-pass pass:android \
   --ks-key-alias androiddebugkey \
-  --out build/Pixel3XL-Controller.apk \
+  --out build/Omni-Cute.apk \
   build/aligned.apk
 
 echo "[5/5] Verifying APK..."
-"$BUILD_TOOLS/apksigner" verify build/Pixel3XL-Controller.apk
-"$BUILD_TOOLS/aapt2" dump badging build/Pixel3XL-Controller.apk | head -n 5
-ls -lh build/Pixel3XL-Controller.apk
+"$BUILD_TOOLS/apksigner" verify --verbose build/Omni-Cute.apk
+"$BUILD_TOOLS/aapt2" dump badging build/Omni-Cute.apk | head -n 5
+ls -lh build/Omni-Cute.apk

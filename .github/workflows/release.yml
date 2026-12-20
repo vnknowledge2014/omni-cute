@@ -405,16 +405,13 @@ jobs:
           echo "ANDROID_BUILD_TOOLS=$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_ENV"
           echo "ANDROID_JAR=$SDK_ROOT/platforms/android-34/android.jar" >> "$GITHUB_ENV"
 
-      - name: Build Android Server, Controller & Auto-Wireless-ADB
+      - name: Build Android Server & Unified Omni-Cute APK
         run: |
           SKIP_ASSET_SYNC=1 bash android-server/build.sh
           bash android-controller/build.sh
-          bash android-auto-wireless-adb/build.sh
           mkdir -p dist
           cp android-server/build/udp-mirror-server.jar dist/udp-mirror-server.jar
-          cp android-controller/build/Pixel3XL-Controller.apk dist/Pixel3XL-Controller.apk
-          cp android-controller/build/Pixel3XL-Controller.apk dist/Omni-Cute-Controller.apk
-          cp android-auto-wireless-adb/build/auto-wireless-adb.apk dist/AutoWirelessADB.apk
+          cp android-controller/build/Omni-Cute.apk dist/Omni-Cute.apk
           ls -lh dist/
 
       - name: Upload Android artifacts to GitHub Release
@@ -427,7 +424,5 @@ jobs:
           gh release upload "$TARGET_TAG" \
             --repo "${{ github.repository }}" \
             dist/udp-mirror-server.jar \
-            dist/Pixel3XL-Controller.apk \
-            dist/Omni-Cute-Controller.apk \
-            dist/AutoWirelessADB.apk \
+            dist/Omni-Cute.apk \
             --clobber

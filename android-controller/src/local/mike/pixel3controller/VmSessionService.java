@@ -63,6 +63,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.CRC32;
 
+import local.mike.pixel3controller.agent.AdbAutoEnabler;
+import local.mike.pixel3controller.agent.AgentDaemonService;
+import local.mike.pixel3controller.agent.AgentModePrefs;
 import local.mike.pixel3controller.core.AdbCrypto;
 import local.mike.pixel3controller.core.AdbTcpClient;
 import local.mike.pixel3controller.core.AudioStreamClient;
@@ -261,6 +264,10 @@ public final class VmSessionService extends Service {
         continuityListeners.remove(l);
     }
 
+    public static ContinuityPeer getSharedContinuityPeer() {
+        return sharedContinuity;
+    }
+
     public static ContinuityPeer ensureContinuityStarted(Context ctx) {
         final Context appCtx = ctx.getApplicationContext();
         ensureChannelsStatic(appCtx);
@@ -294,6 +301,9 @@ public final class VmSessionService extends Service {
                                     if (p.isAgent()) {
                                         ds.upsertDiscoveredPeerDevice(p);
                                     }
+                                }
+                                if (AgentModePrefs.isAgentModeEnabled(appCtx)) {
+                                    AgentDaemonService.onUnifiedPeersChanged(appCtx, peers);
                                 }
                                 uiHandler.post(() -> {
                                     for (ContinuityUiListener l : continuityListeners) {
@@ -378,6 +388,9 @@ public final class VmSessionService extends Service {
 
                             @Override
                             public void onNotifPosted(ContinuityPeer.NotificationPayload notif) {
+                                if (notif != null && nodeId.equals(notif.fromId)) {
+                                    return;
+                                }
                                 handleIncomingMirroredNotif(appCtx, ds, notif, uiHandler);
                             }
 
@@ -385,11 +398,46 @@ public final class VmSessionService extends Service {
                             public void onNotifRemoved(String fromName, String notifKey) {
                                 if (notifKey == null || notifKey.isEmpty()) return;
                                 NotifActionReceiver.cancelLocalNotification(appCtx, MIRRORED_TAG_PREFIX + notifKey, MIRRORED_NOTIF_BASE_ID);
+                                if (AgentModePrefs.isAgentModeEnabled(appCtx)) {
+                                    AgentDaemonService.onUnifiedNotifRemove(appCtx, notifKey);
+                                }
+                            }
+
+                            @Override
+                            public void onNotifAction(String fromName, String notifKey, String pkg, String action, String replyText) {
+                                if (AgentModePrefs.isAgentModeEnabled(appCtx)) {
+                                    AgentDaemonService.onUnifiedNotifAction(appCtx, notifKey, pkg, action, replyText);
+                                }
+                            }
+
+                            @Override
+                            public void onGpsFixReceived(String fromName, ContinuityPeer.GpsFix fix) {
+                                if (AgentModePrefs.isAgentModeEnabled(appCtx)) {
+                                    AgentDaemonService.onUnifiedGpsFix(appCtx, fix);
+                                }
                             }
 
                             @Override
                             public void onHapticEventReceived(String fromName, int kind, int durationMs, int intensity) {
                                 triggerDeviceHaptic(appCtx, kind, durationMs, intensity);
+                            }
+
+                            @Override
+                            public void onSecureUiActionReceived(
+                                    String fromName,
+                                    String action,
+                                    int nodeIdArg,
+                                    double nx,
+                                    double ny,
+                                    boolean submit,
+                                    int globalAction,
+                                    String secretText
+                            ) {
+                                if (AgentModePrefs.isAgentModeEnabled(appCtx)) {
+                                    AgentDaemonService.onUnifiedSecureUiAction(
+                                            appCtx, action, nodeIdArg, nx, ny, submit, globalAction, secretText
+                                    );
+                                }
                             }
 
                             @Override
@@ -411,6 +459,12 @@ public final class VmSessionService extends Service {
                 );
                 for (DeviceStore.SavedDevice d : ds.loadDevices()) {
                     peer.addHintIp(d.ip);
+                }
+                for (String hintIp : AgentModePrefs.loadHintIps(appCtx)) {
+                    peer.addHintIp(hintIp);
+                }
+                if (AgentModePrefs.isAgentModeEnabled(appCtx)) {
+                    peer.setAgentAdvertising(true, AdbAutoEnabler.detectAdbPort(appCtx));
                 }
                 try {
                     peer.start();

@@ -316,6 +316,16 @@ public final class ContinuityPeer {
         default void onGpsFixReceived(String fromName, GpsFix fix) {}
         default void onHapticEventReceived(String fromName, int kind, int durationMs, int intensity) {}
         default void onSecureUiReceived(String fromName, String fromIp, SecureUiSnapshot snapshot) {}
+        default void onSecureUiActionReceived(
+                String fromName,
+                String action,
+                int nodeId,
+                double nx,
+                double ny,
+                boolean submit,
+                int globalAction,
+                String secretText
+        ) {}
     }
 
     private final String selfId;
@@ -335,6 +345,8 @@ public final class ContinuityPeer {
     private volatile DatagramSocket udpSocket;
     private volatile int actualTcpPort;
     private volatile int actualUdpPort;
+    private volatile String selfRole = "controller";
+    private volatile int selfAdbPort = 0;
     private volatile String lastClipText = "";
     private volatile String lastClipImageDigest = "";
 
@@ -366,6 +378,33 @@ public final class ContinuityPeer {
         }
     }
 
+    public void removeHintIp(String ip) {
+        if (ip != null && !ip.isEmpty()) {
+            hintIps.remove(ip.trim());
+        }
+    }
+
+    public void clearHintIps() {
+        hintIps.clear();
+    }
+
+    public List<String> getHintIps() {
+        synchronized (hintIps) {
+            return new ArrayList<>(hintIps);
+        }
+    }
+
+    public void setAgentAdvertising(boolean enabled, int adbPort) {
+        String nextRole = enabled ? "agent" : "controller";
+        int nextAdbPort = enabled ? Math.max(0, Math.min(65535, adbPort)) : 0;
+        boolean changed = !nextRole.equals(this.selfRole) || nextAdbPort != this.selfAdbPort;
+        this.selfRole = nextRole;
+        this.selfAdbPort = nextAdbPort;
+        if (changed && running.get()) {
+            announceNow();
+        }
+    }
+
     public int getBoundTcpPort() {
         return actualTcpPort;
     }
@@ -376,6 +415,18 @@ public final class ContinuityPeer {
 
     public String getSelfId() {
         return selfId;
+    }
+
+    public String getSelfName() {
+        return selfName;
+    }
+
+    public String getSelfRole() {
+        return selfRole;
+    }
+
+    public int getSelfAdbPort() {
+        return selfAdbPort;
     }
 
     public void start() throws IOException {
@@ -613,6 +664,17 @@ public final class ContinuityPeer {
         sendFrame(ip, port, KIND_NOTIF_POST, extra.toString(), icon.length, icon, null);
     }
 
+    public void broadcastNotifPost(NotificationPayload notif) {
+        if (!running.get() || notif == null) return;
+        for (PeerInfo p : getPeers()) {
+            txPool.execute(() -> {
+                try {
+                    sendNotifPost(p.ip, p.tcpPort, notif);
+                } catch (IOException ignored) {}
+            });
+        }
+    }
+
     public void sendNotifRemove(PeerInfo p, String notifKey) throws IOException {
         if (p == null) return;
         sendNotifRemove(p.ip, p.tcpPort, notifKey);
@@ -729,6 +791,26 @@ public final class ContinuityPeer {
                 + ",\"submit\":" + submit
                 + ",\"globalAction\":" + globalAction;
         sendFrame(ip, port, KIND_SECURE_UI_ACTION, extra, payload.length, payload, null);
+    }
+
+    public void sendSecureUi(String ip, int port, String snapshotJson) throws IOException {
+        if (ip == null || ip.isEmpty() || port <= 0 || snapshotJson == null || snapshotJson.isEmpty()) return;
+        byte[] data = snapshotJson.getBytes(StandardCharsets.UTF_8);
+        if (data.length > MAX_SECURE_UI_LEN) return;
+        sendFrame(ip, port, KIND_SECURE_UI, null, data.length, data, null);
+    }
+
+    public void broadcastSecureUi(String snapshotJson) {
+        if (!running.get() || snapshotJson == null || snapshotJson.isEmpty()) return;
+        byte[] data = snapshotJson.getBytes(StandardCharsets.UTF_8);
+        if (data.length > MAX_SECURE_UI_LEN) return;
+        for (PeerInfo p : getPeers()) {
+            txPool.execute(() -> {
+                try {
+                    sendFrame(p.ip, p.tcpPort, KIND_SECURE_UI, null, data.length, data, null);
+                } catch (IOException ignored) {}
+            });
+        }
     }
 
     public void markClipboardImageSeen(byte[] pngBytes) {
@@ -1022,6 +1104,34 @@ public final class ContinuityPeer {
                         listener.onSecureUiReceived(fromName, senderIp, snap);
                     }
                 }
+            } else if (kind == KIND_SECURE_UI_ACTION) {
+                if (dataLen > MAX_CLIP_TEXT_BYTES) {
+                    new BoundedInputStream(in, dataLen).drainRemaining();
+                } else {
+                    String secretText = "";
+                    if (dataLen > 0) {
+                        secretText = new String(readBoundedBytes(in, (int) dataLen), StandardCharsets.UTF_8);
+                    }
+                    String action = jsonStr(meta, "action");
+                    if (action.isEmpty()) action = "click";
+                    int nodeId = (int) jsonLong(meta, "nodeId", -1L);
+                    double nx = jsonDouble(meta, "nx", -1.0);
+                    double ny = jsonDouble(meta, "ny", -1.0);
+                    boolean submit = jsonBool(meta, "submit", false);
+                    int globalAction = (int) jsonLong(meta, "globalAction", 0L);
+                    if (listener != null) {
+                        listener.onSecureUiActionReceived(
+                                fromName,
+                                action,
+                                nodeId,
+                                nx,
+                                ny,
+                                submit,
+                                globalAction,
+                                secretText
+                        );
+                    }
+                }
             } else {
                 if (dataLen > 1_048_576L) return;
                 if (dataLen > 0) new BoundedInputStream(in, dataLen).drainRemaining();
@@ -1067,7 +1177,8 @@ public final class ContinuityPeer {
                 + "\",\"name\":\"" + escapeJson(selfName)
                 + "\",\"os\":\"" + escapeJson(selfOs)
                 + "\",\"tcpPort\":" + actualTcpPort
-                + ",\"role\":\"controller\",\"adbPort\":0}";
+                + ",\"role\":\"" + escapeJson(selfRole)
+                + "\",\"adbPort\":" + selfAdbPort + "}";
         byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
         int targetUdpPort = configuredUdpPort > 0 ? configuredUdpPort : DEFAULT_PORT;
 

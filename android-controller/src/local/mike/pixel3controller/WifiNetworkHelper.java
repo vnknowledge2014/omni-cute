@@ -15,7 +15,9 @@ import java.io.IOException;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.net.Socket;
+import java.util.Enumeration;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -422,6 +424,62 @@ public final class WifiNetworkHelper implements NetworkSocketBinder {
             depth++;
         }
         return sb.length() > 0 ? sb.toString() : (t != null ? t.getClass().getSimpleName() : "");
+    }
+
+    public String getLocalWlanIp() {
+        try {
+            Network preferred = selectWifiNetwork(null);
+            if (preferred != null) {
+                String ip = firstNonLoopbackIpv4(wifiLinkProps.get(preferred));
+                if (!ip.isEmpty()) return ip;
+            }
+            for (LinkProperties lp : wifiLinkProps.values()) {
+                String ip = firstNonLoopbackIpv4(lp);
+                if (!ip.isEmpty()) return ip;
+            }
+        } catch (Throwable ignored) {}
+        String fallback = "";
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface nif = ifaces.nextElement();
+                if (!nif.isUp() || nif.isLoopback()) continue;
+                String name = nif.getName();
+                if (name != null && (name.startsWith("tun") || name.startsWith("ppp") || name.startsWith("rmnet"))) {
+                    continue;
+                }
+                Enumeration<InetAddress> addrs = nif.getInetAddresses();
+                while (addrs != null && addrs.hasMoreElements()) {
+                    InetAddress a = addrs.nextElement();
+                    if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
+                        String host = a.getHostAddress();
+                        if (host != null && !host.isEmpty()) {
+                            if (name != null && name.startsWith("wlan")) {
+                                return host;
+                            }
+                            if (fallback.isEmpty()) {
+                                fallback = host;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static String firstNonLoopbackIpv4(LinkProperties lp) {
+        if (lp == null) return "";
+        for (LinkAddress la : lp.getLinkAddresses()) {
+            InetAddress addr = la.getAddress();
+            if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                String ip = addr.getHostAddress();
+                if (ip != null && !ip.isEmpty()) {
+                    return ip;
+                }
+            }
+        }
+        return "";
     }
 
     private static boolean hasIpv4Prefix(LinkProperties lp, String prefix) {

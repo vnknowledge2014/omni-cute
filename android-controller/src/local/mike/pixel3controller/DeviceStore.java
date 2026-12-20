@@ -249,6 +249,8 @@ public final class DeviceStore {
 
     public synchronized void upsertDiscoveredPeerDevice(ContinuityPeer.PeerInfo peer) {
         if (peer == null || !peer.isAgent() || peer.ip == null || peer.ip.isEmpty()) return;
+        String selfNodeId = getOrCreateNodeId();
+        if (peer.id != null && peer.id.equals(selfNodeId)) return;
         int adbPort = peer.adbPort;
         if (adbPort <= 0 || adbPort > 65535) return;
         if (isDismissed(peer.ip + ":" + adbPort, peer.id, peer.ip)) return;
@@ -308,6 +310,8 @@ public final class DeviceStore {
     ) {
         if (agentId == null || agentId.trim().isEmpty() || adbPort <= 0 || adbPort > 65535) return;
         String cleanId = agentId.trim();
+        String selfNodeId = getOrCreateNodeId();
+        if (cleanId.equals(selfNodeId)) return;
         String cleanFallback = fallbackIp != null ? fallbackIp.trim() : "";
         String cleanName = (name != null && !name.trim().isEmpty()) ? name.trim() : cleanId;
         int effPxdr = (pxdrPort > 0 && pxdrPort <= 65535) ? pxdrPort : ContinuityPeer.DEFAULT_PORT;

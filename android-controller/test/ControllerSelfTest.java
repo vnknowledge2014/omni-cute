@@ -10,6 +10,9 @@ import local.mike.pixel3controller.core.HappyEyeballsRacer;
 import local.mike.pixel3controller.core.LanRelayClient;
 import local.mike.pixel3controller.core.NetworkSocketBinder;
 import local.mike.pixel3controller.core.OmniPairCode;
+import local.mike.pixel3controller.core.OrlyV2Protocol;
+import local.mike.pixel3controller.core.PxdrProtocol;
+import local.mike.pixel3controller.core.QrCodeEncoder;
 import local.mike.pixel3controller.core.ReedSolomonGf256;
 import local.mike.pixel3controller.core.StreamVideoReader;
 import local.mike.pixel3controller.core.UdpVideoReceiver;
@@ -67,7 +70,13 @@ public final class ControllerSelfTest {
         testOmniPairCodeAndZxingRoundTrip();
         testHappyEyeballsRacer();
         testDismissedDeviceSet();
-        System.out.println("OK: Omni-Cute v7.3 Controller core tests ALL PASSED (AdbCrypto, AdbTcpClient+Ctrl v7.3, ORLY v1/v2+P2P, OmniPairCode+ZXing QR, HappyEyeballsRacer, DismissedDeviceSet, StreamVideoReader local 0, AudioStreamClient, RS-FEC, HEVC/H.264/AV1, ContinuityPeer PXDR v2, LMAX ControlEventRing, CoordinateMapper)");
+        testAgentPxdrJsonAndFrameRoundTrip();
+        testAgentOtpOgpsFilenamesAndUrls();
+        testAgentOsecAndAccessibilityMerge();
+        testAgentOrlyV2ProtocolAndBridge();
+        testAgentQrCodeEncoderVersionsAndZxingCrossCheck();
+        testUnifiedDualRoleContinuityPeer();
+        System.out.println("OK: Omni-Cute v7.4 Unified All-in-One tests ALL PASSED (Controller + Agent Protocol + Dual-Role ContinuityPeer + RS-FEC + ORLY v1/v2 + QR V1-V12 + DismissedDeviceSet)");
     }
 
     private static void assertTrue(boolean cond, String msg) {
@@ -2816,6 +2825,378 @@ public final class ControllerSelfTest {
 
         set.clear();
         assertTrue(set.size() == 0, "Clear should empty set");
+    }
+
+    private static void assertEq(Object expected, Object actual, String msg) {
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new AssertionError(msg + " (expected=" + expected + ", actual=" + actual + ")");
+        }
+    }
+
+    private static void testAgentPxdrJsonAndFrameRoundTrip() throws Exception {
+        String tricky = "Chào \"Omni\" \\ test\nline2 {\"fake\":\"val\"}";
+        String json = "{\"v\":2,\"id\":\"agent-1\",\"name\":\"" + PxdrProtocol.escapeJson(tricky)
+                + "\",\"lat\":-10.762622,\"lon\":106.660172,\"canReply\":true,\"adbPort\":5555,\"nested\":{\"a\":1}}";
+        Map<String, String> parsed = PxdrProtocol.parseJsonObject(json);
+        assertEq("2", parsed.get("v"), "beacon version");
+        assertEq("agent-1", PxdrProtocol.jsonStr(parsed, "id", ""), "id");
+        assertEq(tricky, PxdrProtocol.jsonStr(parsed, "name", ""), "tricky escaped name");
+        assertTrue(Math.abs(PxdrProtocol.jsonDouble(parsed, "lat", 0.0) + 10.762622) < 1e-6, "negative lat");
+        assertTrue(Math.abs(PxdrProtocol.jsonDouble(parsed, "lon", 0.0) - 106.660172) < 1e-6, "lon");
+        assertTrue(PxdrProtocol.jsonBool(parsed, "canReply", false), "canReply");
+        assertEq(5555, PxdrProtocol.jsonInt(parsed, "adbPort", 0), "adbPort");
+        assertEq("", PxdrProtocol.jsonStr(parsed, "a", ""), "nested inner key must not leak");
+        assertEq("a\"b\nc", PxdrProtocol.unescapeJson("a\\\"b\\nc"), "unescapeJson");
+        assertEq("€", PxdrProtocol.unescapeJson("\\u20ac"), "unicode unescape");
+
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        String meta = "{\"id\":\"p1\",\"name\":\"Pixel Fold\",\"os\":\"android\",\"notifKey\":\"0|com.msg|1|null|1000\",\"canReply\":true,\"otp\":\"482910\"}";
+        byte[] icon = new byte[]{1, 2, 3, 4, 5, 6};
+        PxdrProtocol.writeFrameHeader(bos, PxdrProtocol.KIND_NOTIF_POST, meta, icon.length);
+        bos.write(icon);
+        PxdrProtocol.writeOkay(bos);
+
+        byte[] raw = bos.toByteArray();
+        assertEq(PxdrProtocol.MAGIC_PXDR, PxdrProtocol.getIntBE(raw, 0), "magic PXDR");
+        assertEq(PxdrProtocol.KIND_NOTIF_POST, raw[4], "kind NOTIF_POST");
+
+        ByteArrayInputStream bis = new ByteArrayInputStream(raw);
+        PxdrProtocol.FrameHeader hdr = PxdrProtocol.readFrameHeader(bis);
+        assertEq(PxdrProtocol.KIND_NOTIF_POST, hdr.kind, "decoded kind");
+        assertEq("Pixel Fold", PxdrProtocol.jsonStr(hdr.meta, "name", ""), "decoded name");
+        assertEq("482910", PxdrProtocol.jsonStr(hdr.meta, "otp", ""), "decoded otp");
+        assertTrue(PxdrProtocol.jsonBool(hdr.meta, "canReply", false), "decoded canReply");
+        assertEq((long) icon.length, hdr.dataLen, "decoded dataLen");
+        byte[] payload = new byte[(int) hdr.dataLen];
+        PxdrProtocol.readExact(bis, payload, 0, payload.length);
+        assertEq((byte) 6, payload[5], "payload byte");
+        byte[] okay = new byte[4];
+        PxdrProtocol.readExact(bis, okay, 0, 4);
+        assertEq(PxdrProtocol.MAGIC_OKAY, PxdrProtocol.getIntBE(okay, 0), "magic OKAY");
+    }
+
+    private static void testAgentOtpOgpsFilenamesAndUrls() {
+        assertEq("482910", PxdrProtocol.extractOtp("Mã OTP của bạn là: 482910 (hiệu lực 5 phút)"), "VI OTP");
+        assertEq("123456", PxdrProtocol.extractOtp("G-123456 is your Google verification code."), "Google G- OTP");
+        assertEq("849201", PxdrProtocol.extractOtp("FB-849201 is your confirmation code"), "FB- OTP");
+        assertEq("884422", PxdrProtocol.extractOtp("Year 2026 verification code 884422"), "skip year 2026");
+        assertEq("9042", PxdrProtocol.extractOtp("Use verification code 9042 to sign in."), "4-digit OTP");
+        assertEq("77889900", PxdrProtocol.extractOtp("Security token: 77889900"), "8-digit OTP");
+        assertEq("", PxdrProtocol.extractOtp("Hóa đơn 500000 VND ngày 2026-12-16"), "non-OTP invoice");
+
+        byte[] pkt = new byte[16];
+        PxdrProtocol.putIntBE(pkt, 0, PxdrProtocol.MAGIC_OGPS);
+        PxdrProtocol.putIntBE(pkt, 4, 10_762_622);
+        PxdrProtocol.putIntBE(pkt, 8, -106_660_172);
+        int p3 = (12 & 0xFFFF) | ((275 & 0x1FF) << 16) | (1 << 31);
+        PxdrProtocol.putIntBE(pkt, 12, p3);
+        PxdrProtocol.OgpsFix fix = PxdrProtocol.parseOgpsPacket(pkt, 16);
+        assertTrue(fix != null, "OGPS non-null");
+        assertTrue(Math.abs(fix.lat - 10.762622) < 1e-6, "OGPS lat");
+        assertTrue(Math.abs(fix.lon + 106.660172) < 1e-6, "OGPS lon");
+        assertEq(12.0f, fix.accMeters, "OGPS acc");
+        assertEq(275.0f, fix.bearingDeg, "OGPS bearing");
+        assertTrue(fix.enabled, "OGPS enabled=true");
+
+        int p3Off = (5 & 0xFFFF) | ((90 & 0x1FF) << 16);
+        PxdrProtocol.putIntBE(pkt, 12, p3Off);
+        PxdrProtocol.OgpsFix fixOff = PxdrProtocol.parseOgpsPacket(pkt, 16);
+        assertTrue(fixOff != null && !fixOff.enabled, "OGPS enabled=false");
+
+        assertEq("photo.png", PxdrProtocol.sanitizeFilename("../../etc/photo.png"), "sanitize path traversal");
+        assertTrue(PxdrProtocol.isImageFilename("IMG_001.HEIC"), "HEIC image");
+        assertTrue(PxdrProtocol.isVideoFilename("clip.mp4"), "MP4 video");
+        assertTrue(!PxdrProtocol.isImageFilename("doc.pdf"), "PDF not image");
+        assertTrue(PxdrProtocol.isSafeHttpUrl("https://example.com/a?b=1"), "valid https url");
+        assertTrue(!PxdrProtocol.isSafeHttpUrl("javascript:alert(1)"), "reject javascript url");
+        assertEq("https://youtu.be/abc", PxdrProtocol.extractShareUrl("Check this https://youtu.be/abc"), "extract share url");
+    }
+
+    private static void testAgentOsecAndAccessibilityMerge() throws Exception {
+        byte[] pkt = new byte[16];
+        PxdrProtocol.putIntBE(pkt, 0, PxdrProtocol.MAGIC_OSEC);
+        PxdrProtocol.putIntBE(pkt, 4, 0b11);
+        PxdrProtocol.putIntBE(pkt, 8, 1440);
+        PxdrProtocol.putIntBE(pkt, 12, 2960);
+        PxdrProtocol.OsecState osec = PxdrProtocol.parseOsecPacket(pkt, 16);
+        assertTrue(osec != null && osec.secureScreen && osec.keyguardLocked, "OSEC parsed");
+        assertEq(1440, osec.dispW, "OSEC width");
+        assertEq(2960, osec.dispH, "OSEC height");
+
+        PxdrProtocol.putIntBE(pkt, 4, 0b01);
+        PxdrProtocol.OsecState secureOnly = PxdrProtocol.parseOsecPacket(pkt, 16);
+        assertTrue(secureOnly != null && secureOnly.secureScreen && !secureOnly.keyguardLocked, "OSEC secure only");
+        assertTrue(PxdrProtocol.parseOsecPacket(pkt, 12) == null, "short OSEC ignored");
+        PxdrProtocol.putIntBE(pkt, 0, 0x12345678);
+        assertTrue(PxdrProtocol.parseOsecPacket(pkt, 16) == null, "bad OSEC magic ignored");
+
+        String full = "local.mike.pixel3controller/local.mike.pixel3controller.agent.SecureUiAccessibilityService";
+        String shortForm = PxdrProtocol.shortComponentForm(full);
+        assertEq("local.mike.pixel3controller/.agent.SecureUiAccessibilityService", shortForm, "short form");
+        assertEq(full, PxdrProtocol.mergeColonComponent("", full), "merge empty");
+        assertEq(
+                "com.google.android.marvin.talkback/.TalkBackService:" + full,
+                PxdrProtocol.mergeColonComponent("com.google.android.marvin.talkback/.TalkBackService", full),
+                "preserve existing TalkBack"
+        );
+        assertEq(
+                "com.google.android.marvin.talkback/.TalkBackService:" + shortForm,
+                PxdrProtocol.mergeColonComponent(
+                        "com.google.android.marvin.talkback/.TalkBackService:" + shortForm,
+                        full
+                ),
+                "deduplicate short equivalent"
+        );
+        assertTrue(PxdrProtocol.containsColonComponent(shortForm, full), "contains short");
+        assertTrue(PxdrProtocol.containsColonComponent("a/.A:" + full, full), "contains full");
+        assertTrue(!PxdrProtocol.containsColonComponent("com.other/.Svc", full), "does not match unrelated");
+    }
+
+    private static void testAgentOrlyV2ProtocolAndBridge() throws Exception {
+        byte[] zeroHash = OrlyV2Protocol.tokenHash("   ");
+        assertEq(32, zeroHash.length, "zero tokenHash length");
+        assertTrue(Arrays.equals(new byte[32], zeroHash), "blank token zero bytes");
+
+        byte[] th1 = OrlyV2Protocol.tokenHash("secret123");
+        byte[] th2 = OrlyV2Protocol.tokenHash(" secret123 ");
+        assertTrue(Arrays.equals(th1, th2), "trimmed tokenHash equality");
+        byte[] expectedDigest = MessageDigest.getInstance("SHA-256")
+                .digest("orly-v2-auth:secret123".getBytes(StandardCharsets.UTF_8));
+        assertTrue(Arrays.equals(expectedDigest, th1), "SHA-256 digest mismatch");
+
+        byte[] reg = OrlyV2Protocol.buildRegisterAgentPacket(th1, "pixel-3xl-1", "Pixel 3 XL", 5555, 5567);
+        assertEq(OrlyV2Protocol.MAGIC_ORLY, PxdrProtocol.getIntBE(reg, 0), "ORLY magic");
+        assertEq((byte) OrlyV2Protocol.VERSION_V2, reg[4], "ORLY version 2");
+        assertEq((byte) OrlyV2Protocol.CMD_REGISTER_AGENT, reg[5], "CMD_REGISTER_AGENT");
+        assertEq(44 + "pixel-3xl-1".length() + "Pixel 3 XL".length(), reg.length, "register pkt len");
+
+        byte[] acc = OrlyV2Protocol.buildAcceptStreamPacket(th1, 0x0102030405060708L);
+        assertEq(46, acc.length, "ACCEPT_STREAM length");
+        assertEq((byte) OrlyV2Protocol.CMD_ACCEPT_STREAM, acc[5], "CMD_ACCEPT_STREAM");
+        assertEq(0x0102030405060708L, PxdrProtocol.getLongBE(acc, 38), "sessionId BE");
+
+        byte[] openPayload = new byte[10];
+        PxdrProtocol.putLongBE(openPayload, 0, 999_001L);
+        openPayload[8] = (byte) (5555 >>> 8);
+        openPayload[9] = (byte) (5555 & 0xFF);
+        OrlyV2Protocol.OpenStreamRequest openReq = OrlyV2Protocol.parseOpenStreamPayload(openPayload);
+        assertEq(999_001L, openReq.sessionId, "parsed open sessionId");
+        assertEq(5555, openReq.targetPort, "parsed open targetPort");
+
+        assertTrue(OrlyV2Protocol.isPortWhitelisted(5555, 5555, 5567), "allow adbPort");
+        assertTrue(OrlyV2Protocol.isPortWhitelisted(5567, 5555, 5567), "allow pxdrPort");
+        assertTrue(!OrlyV2Protocol.isPortWhitelisted(22, 5555, 5567), "reject privileged port");
+        assertTrue(!OrlyV2Protocol.isPortWhitelisted(8080, 5555, 5567), "reject arbitrary port");
+
+        ByteArrayOutputStream pingRaw = new ByteArrayOutputStream();
+        byte[] ph = new byte[6];
+        PxdrProtocol.putIntBE(ph, 0, OrlyV2Protocol.MAGIC_ORLY);
+        ph[4] = OrlyV2Protocol.VERSION_V1;
+        ph[5] = OrlyV2Protocol.CMD_PING_TARGET;
+        pingRaw.write(ph);
+        byte[] ipb = "127.0.0.1".getBytes(StandardCharsets.UTF_8);
+        pingRaw.write(ipb.length);
+        pingRaw.write(ipb);
+        pingRaw.write((5555 >>> 8) & 0xFF);
+        pingRaw.write(5555 & 0xFF);
+        pingRaw.write((1200 >>> 8) & 0xFF);
+        pingRaw.write(1200 & 0xFF);
+        OrlyV2Protocol.V1Request v1Ping = OrlyV2Protocol.readV1Request(new ByteArrayInputStream(pingRaw.toByteArray()));
+        assertEq(OrlyV2Protocol.CMD_PING_TARGET, v1Ping.cmd, "v1 ping cmd");
+        assertEq("127.0.0.1", v1Ping.targetIp, "v1 ping ip");
+        assertEq(5555, v1Ping.targetPort, "v1 ping port");
+        assertEq(1200, v1Ping.timeoutMs, "v1 ping timeout");
+
+        try (ServerSocket echoSrv = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+             ServerSocket bridgeSrv = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            Thread echoAccept = new Thread(() -> {
+                try (Socket s = echoSrv.accept()) {
+                    InputStream in = s.getInputStream();
+                    OutputStream out = s.getOutputStream();
+                    byte[] b = new byte[64];
+                    int n = in.read(b);
+                    if (n > 0) out.write(b, 0, n);
+                    out.flush();
+                } catch (Throwable ignored) {}
+            });
+            echoAccept.setDaemon(true);
+            echoAccept.start();
+
+            Thread spliceSrv = new Thread(() -> {
+                try {
+                    Socket c = bridgeSrv.accept();
+                    Socket l = new Socket("127.0.0.1", echoSrv.getLocalPort());
+                    OrlyV2Protocol.spliceBidirectional(c, l);
+                } catch (Throwable ignored) {}
+            });
+            spliceSrv.setDaemon(true);
+            spliceSrv.start();
+
+            try (Socket client = new Socket("127.0.0.1", bridgeSrv.getLocalPort())) {
+                client.setSoTimeout(2000);
+                client.getOutputStream().write("SPLICE_OK".getBytes(StandardCharsets.UTF_8));
+                client.getOutputStream().flush();
+                byte[] got = new byte[9];
+                PxdrProtocol.readExact(client.getInputStream(), got, 0, 9);
+                assertEq("SPLICE_OK", new String(got, StandardCharsets.UTF_8), "bidirectional splice echo");
+            }
+        }
+    }
+
+    private static void testAgentQrCodeEncoderVersionsAndZxingCrossCheck() throws Exception {
+        String encodedPair = OmniPairCode.encodeOmniPair(
+                "agent-pixel-3xl",
+                "Pixel 3 XL (Đen)",
+                "192.168.1.196",
+                5555,
+                5567,
+                "relay.example.com",
+                5579,
+                "tok+1/2=3",
+                true,
+                "DIRECT-AB-Pixel3",
+                "pass1234",
+                "192.168.49.1"
+        );
+        String[] samples = {
+                "hi",
+                "omnicute://pair?v=1&ip=192.168.1.196&adb=5555&pxdr=5567",
+                encodedPair,
+                "omnicute://pair?v=1&id=pixel-3xl-abcdef012345&name=Pixel%203%20XL&ip=192.168.1.196&adb=5555&pxdr=5567&rh=relay.omni-cute.example.com&rp=5579&rt=secret_token_xyz_123456&aw=1&p2ps=DIRECT-XY-Pixel3XL&p2pp=AbCdEfGh1234&p2pi=192.168.49.1"
+        };
+        for (String s : samples) {
+            boolean[][] m = QrCodeEncoder.encode(s);
+            assertTrue(m.length >= 21 && (m.length - 17) % 4 == 0, "valid QR size");
+            assertTrue(m[0][0] && m[0][6] && m[6][0] && m[3][3], "top-left finder");
+            assertTrue(m[0][m.length - 1] && m[0][m.length - 7] && m[3][m.length - 4], "top-right finder");
+            assertTrue(m[m.length - 1][0] && m[m.length - 7][0] && m[m.length - 4][3], "bottom-left finder");
+            verifyQrDecodeWithZxing(m, s, "auto");
+        }
+        int[] capM = {0, 14, 26, 42, 62, 84, 106, 122, 152, 180, 213, 251, 287};
+        for (int v = 1; v <= 12; v++) {
+            StringBuilder sb = new StringBuilder(capM[v]);
+            for (int i = 0; i < capM[v]; i++) sb.append((char) ('A' + (i % 26)));
+            String payload = sb.toString();
+            boolean[][] mm = QrCodeEncoder.encodeVersionForTest(payload, v, false);
+            assertEq(17 + v * 4, mm.length, "V" + v + "M dimension");
+            verifyQrDecodeWithZxing(mm, payload, "V" + v + "M");
+            boolean[][] ml = QrCodeEncoder.encodeVersionForTest(payload, v, true);
+            assertEq(17 + v * 4, ml.length, "V" + v + "L dimension");
+            verifyQrDecodeWithZxing(ml, payload, "V" + v + "L");
+        }
+    }
+
+    private static void verifyQrDecodeWithZxing(boolean[][] matrix, String expected, String label) throws Exception {
+        int quiet = 4;
+        int scale = 3;
+        int side = (matrix.length + quiet * 2) * scale;
+        int[] pixels = QrCodeEncoder.renderPixels(matrix, quiet, scale);
+        com.google.zxing.RGBLuminanceSource lum = new com.google.zxing.RGBLuminanceSource(side, side, pixels);
+        com.google.zxing.BinaryBitmap bmp = new com.google.zxing.BinaryBitmap(new com.google.zxing.common.HybridBinarizer(lum));
+        com.google.zxing.Result result = new com.google.zxing.qrcode.QRCodeReader().decode(bmp);
+        assertEq(expected, result.getText(), "ZXing decode mismatch for " + label);
+    }
+
+    private static void testUnifiedDualRoleContinuityPeer() throws Exception {
+        CountDownLatch notifLatch = new CountDownLatch(1);
+        CountDownLatch secureUiLatch = new CountDownLatch(1);
+        CountDownLatch secureActionLatch = new CountDownLatch(1);
+        AtomicReference<ContinuityPeer.NotificationPayload> gotNotif = new AtomicReference<>();
+        AtomicReference<ContinuityPeer.SecureUiSnapshot> gotSnap = new AtomicReference<>();
+        AtomicReference<String> gotActionSummary = new AtomicReference<>();
+
+        ContinuityPeer agentPeer = new ContinuityPeer(
+                "agent-node-1",
+                "Pixel 3 XL",
+                "android",
+                0,
+                0,
+                null,
+                new ContinuityPeer.Listener() {
+                    @Override public void onPeersChanged(List<ContinuityPeer.PeerInfo> peers) {}
+                    @Override public void onClipboardReceived(String fromName, String text) {}
+                    @Override public void onIncomingFile(String fromName, String filename, long size, InputStream stream) {}
+                    @Override public void onSecureUiActionReceived(
+                            String fromName,
+                            String action,
+                            int nodeId,
+                            double nx,
+                            double ny,
+                            boolean submit,
+                            int globalAction,
+                            String secretText
+                    ) {
+                        gotActionSummary.set(action + "|" + nodeId + "|" + submit + "|" + secretText);
+                        secureActionLatch.countDown();
+                    }
+                }
+        );
+
+        ContinuityPeer ctrlPeer = new ContinuityPeer(
+                "ctrl-node-1",
+                "Pixel Fold",
+                "android",
+                0,
+                0,
+                null,
+                new ContinuityPeer.Listener() {
+                    @Override public void onPeersChanged(List<ContinuityPeer.PeerInfo> peers) {}
+                    @Override public void onClipboardReceived(String fromName, String text) {}
+                    @Override public void onIncomingFile(String fromName, String filename, long size, InputStream stream) {}
+                    @Override public void onNotifPosted(ContinuityPeer.NotificationPayload notif) {
+                        gotNotif.set(notif);
+                        notifLatch.countDown();
+                    }
+                    @Override public void onSecureUiReceived(String fromName, String fromIp, ContinuityPeer.SecureUiSnapshot snapshot) {
+                        gotSnap.set(snapshot);
+                        secureUiLatch.countDown();
+                    }
+                }
+        );
+
+        agentPeer.start();
+        ctrlPeer.start();
+        try {
+            assertEq("controller", agentPeer.getSelfRole(), "default role must be controller");
+            assertEq(0, agentPeer.getSelfAdbPort(), "default adbPort must be 0");
+
+            agentPeer.setAgentAdvertising(true, 5555);
+            assertEq("agent", agentPeer.getSelfRole(), "advertising ON role");
+            assertEq(5555, agentPeer.getSelfAdbPort(), "advertising ON adbPort");
+
+            agentPeer.addOrUpdateManualPeer("ctrl-node-1", "Pixel Fold", "android", "127.0.0.1", ctrlPeer.getBoundTcpPort(), "controller", 0);
+            agentPeer.addHintIp("192.168.1.99");
+            assertTrue(agentPeer.getHintIps().contains("192.168.1.99"), "hint IP added");
+            agentPeer.removeHintIp("192.168.1.99");
+            assertTrue(agentPeer.getHintIps().isEmpty(), "hint IP removed");
+
+            ContinuityPeer.NotificationPayload np = new ContinuityPeer.NotificationPayload(
+                    "agent-node-1", "Pixel 3 XL", "127.0.0.1", "k1", "org.test", "TestApp",
+                    "OTP", "Code 482910", "", 123456L, true, "482910", true, "msg",
+                    "127.0.0.1", 5555, new byte[]{1, 2, 3, 4}
+            );
+            agentPeer.broadcastNotifPost(np);
+            assertTrue(notifLatch.await(3, TimeUnit.SECONDS), "broadcastNotifPost timed out");
+            assertEq("482910", gotNotif.get().otp, "notif otp");
+            assertTrue(gotNotif.get().canReply, "notif canReply");
+            assertEq(4, gotNotif.get().iconPng.length, "notif icon len");
+
+            String snapJson = "{\"secure\":true,\"locked\":true,\"pkg\":\"com.android.systemui\",\"title\":\"PIN\",\"w\":1440,\"h\":2960,\"seq\":7,\"nodes\":[]}";
+            agentPeer.broadcastSecureUi(snapJson);
+            assertTrue(secureUiLatch.await(3, TimeUnit.SECONDS), "broadcastSecureUi timed out");
+            assertTrue(gotSnap.get().secure && gotSnap.get().locked, "secure snapshot flags");
+
+            ctrlPeer.sendSecureUiAction("127.0.0.1", agentPeer.getBoundTcpPort(), "set_text", 12, 0.5, 0.5, true, 0, "pw-99");
+            assertTrue(secureActionLatch.await(3, TimeUnit.SECONDS), "sendSecureUiAction timed out");
+            assertEq("set_text|12|true|pw-99", gotActionSummary.get(), "secure ui action payload");
+
+            agentPeer.setAgentAdvertising(false, 0);
+            assertEq("controller", agentPeer.getSelfRole(), "advertising OFF role");
+            assertEq(0, agentPeer.getSelfAdbPort(), "advertising OFF adbPort");
+        } finally {
+            agentPeer.stop();
+            ctrlPeer.stop();
+        }
     }
 
     private static void writeDentry(ByteArrayOutputStream bos, int mode, int size, int mtime, String name) throws IOException {
