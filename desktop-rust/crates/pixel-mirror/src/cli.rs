@@ -74,10 +74,10 @@ pub fn try_run_cli(args: &[String]) -> Option<i32> {
 
 fn print_help() {
     println!(
-        "Omni-Cute v7.0 (pixel-mirror v0.4.0 • Zero-Copy Metal/HEVC/AV1 + RS-FEC + GraphProtocol GAP v1.5.0 + Tray)\n\
+        "Omni-Cute v7.4 (pixel-mirror v0.4.0 • Zero-Copy Metal/HEVC/AV1 + RS-FEC + GraphProtocol GAP v1.5.1 + Tray)\n\
          Usage:\n\
          \tpixel-mirror                             Launch GUI dashboard & mirror (wgpu)\n\
-         \tpixel-mirror --check                     Verify decoder, RS-FEC, Zero-Copy Metal, Tray, Gamepad, GAP v1.5.0 & continuity\n\
+         \tpixel-mirror --check                     Verify decoder, RS-FEC, Zero-Copy Metal, Tray, Gamepad, GAP v1.5.1 & continuity\n\
          \tpixel-mirror gpu-info                    List onboard iGPU, discrete dGPU & video decoder\n\
          \tpixel-mirror scan                        Scan USB ADB + LAN :5555 + mDNS for Android devices\n\
          \tpixel-mirror ls <ip[:port]> [dir]        List files over ADB sync LIST\n\
@@ -88,7 +88,7 @@ fn print_help() {
          \tpixel-mirror drop <peer-ip[:port]> <file> Send file via Continuity (OmniDrop)\n\
          \tpixel-mirror clip <peer-ip[:port]> <text> Send clipboard via Continuity\n\
          \tpixel-mirror relay <serve|list> [opts]   Run or inspect ORLY v2 Outbound Reverse Relay server\n\
-         \tpixel-mirror agent <serve|prompt|status|doctor|decide|kill|test-llm|test-s1|audit|help> [opts] Drive GraphProtocol GAP v1.5.0 AI Agent\n\
+         \tpixel-mirror agent <serve|prompt|status|doctor|decide|kill|test-llm|test-s1|audit|help> [opts] Drive GraphProtocol GAP v1.5.1 AI Agent\n\
          \tpixel-mirror live-probe <ip[:port]|--usb [serial]> [--gpu auto|discrete|integrated|cpu] [--audio-mode 0|1|2]"
     );
 }

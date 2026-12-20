@@ -1,4 +1,4 @@
-//! GraphProtocol GAP `v1.5.0` Semantic-First Computer Use (`CUA-001`..`CUA-016`) helpers:
+//! GraphProtocol GAP `v1.5.1` Semantic-First Computer Use (`CUA-001`..`CUA-016`) helpers:
 //! - Browser (`gap-ngc-browser`) and Desktop (`gap-ngc-computer`) branch configuration
 //! - Cooperative `CuaSessionControl` (`KillSwitch` + bounded action budget, `CUA-010`)
 //! - Secret-free `env://` `SecretRef` resolution (`CUA-005`, `INV-15`)
@@ -16,7 +16,7 @@ use gap_core::config::{
 use serde::{Deserialize, Serialize};
 
 /// Supported GraphProtocol GAP specification version targeted by Omni-Cute.
-pub const GAP_PROTOCOL_VERSION: &str = "1.5.0";
+pub const GAP_PROTOCOL_VERSION: &str = "1.5.1";
 
 /// Default bounded actions allowed per CUA session (`CUA-010`).
 pub const DEFAULT_CUA_MAX_ACTIONS: u32 = 100;
@@ -354,7 +354,7 @@ pub struct GapDoctorCheck {
     pub detail: String,
 }
 
-/// Aggregated GAP `v1.5.0` doctor report mirroring `gap doctor` (`CUA-016`).
+/// Aggregated GAP `v1.5.1` doctor report mirroring `gap doctor` (`CUA-016`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GapDoctorReport {
@@ -366,13 +366,40 @@ pub struct GapDoctorReport {
     pub checks: Vec<GapDoctorCheck>,
 }
 
+const APP_SUFFIXES: &[&str] = &[".app", ".exe", ".com", ".bat", ".cmd", ".sh"];
+
+fn strip_app_suffixes(mut token: &str) -> &str {
+    loop {
+        let mut stripped_any = false;
+        for suffix in APP_SUFFIXES {
+            if let Some(rest) = token.strip_suffix(suffix) {
+                token = rest;
+                stripped_any = true;
+                break;
+            }
+        }
+        if !stripped_any {
+            return token;
+        }
+    }
+}
+
 fn normalize_app_token(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
-    let base = trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(trimmed.as_str());
-    base.strip_suffix(".app").unwrap_or(base).to_owned()
+    let cleaned = trimmed.trim_end_matches(['/', '\\']);
+    let base = cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned);
+    strip_app_suffixes(base).to_owned()
+}
+
+fn normalized_app_segments(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let cleaned = trimmed.trim_end_matches(['/', '\\']);
+    cleaned
+        .split(['/', '\\'])
+        .map(strip_app_suffixes)
+        .filter(|seg| !seg.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 /// Evaluates `CUA-016` branch hygiene plus LMAX, deadline, S1, KillSwitch, and BLAKE3 audit checks.
@@ -518,10 +545,22 @@ pub fn run_gap_doctor(
                 cua_branch_count += 1;
                 if let Some(ref c) = branch.computer {
                     let empty_apps = c.allowed_apps.is_empty();
-                    let bad_app = c.allowed_apps.iter().find(|app| {
+                    let mut denied: BTreeSet<String> = denied_builtin
+                        .iter()
+                        .map(|s| normalize_app_token(s))
+                        .collect();
+                    for app in &c.denied_apps {
                         let norm = normalize_app_token(app);
-                        let stem = norm.strip_suffix(".exe").unwrap_or(norm.as_str());
-                        denied_builtin.contains(norm.as_str()) || denied_builtin.contains(stem)
+                        if !norm.is_empty() {
+                            denied.insert(norm);
+                        }
+                    }
+                    let bad_app = c.allowed_apps.iter().find_map(|app| {
+                        let segs = normalized_app_segments(app);
+                        if segs.is_empty() {
+                            return Some(app.clone());
+                        }
+                        segs.into_iter().find(|seg| denied.contains(seg.as_str()))
                     });
                     let prod_local = gap_cfg.profile == Profile::Prod
                         && (c.allow_local_desktop
@@ -643,5 +682,32 @@ mod tests {
         assert!(!ctrl.is_triggered());
         assert_eq!(ctrl.actions_used(), 0);
         assert_eq!(ctrl.consume_action().unwrap(), 1);
+    }
+
+    #[test]
+    fn cua_doctor_rejects_m20_path_segment_and_multi_suffix_denied_apps() {
+        let ctrl = CuaSessionControl::new(10);
+        for bad in [
+            "/Applications/1Password.app/Contents/MacOS/helper",
+            "terminal.exe.bat",
+            "/opt/bitwarden/launcher",
+        ] {
+            let mut cfg = GapConfig::default();
+            let branch: gap_core::config::BranchSpec = serde_json::from_value(serde_json::json!({
+                "id": "computer",
+                "protocol": "computer",
+                "computer": {
+                    "allowed_apps": [bad]
+                }
+            }))
+            .expect("deserialize BranchSpec for doctor bypass test");
+            cfg.branches.push(branch);
+            let report = run_gap_doctor(&cfg, &ctrl, true, 0, "none", false, true, true, false);
+            assert!(
+                !report.ok,
+                "expected M20 doctor to reject bypassed denied app `{bad}`: {:?}",
+                report.checks
+            );
+        }
     }
 }

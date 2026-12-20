@@ -64,7 +64,7 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
-/// Optional GAP `v1.4.1` System-1 (`Laya` / `Jev` / `Gemini Decisions`) router configuration.
+/// Optional GAP `v1.5.1` System-1 (`Laya` / `Jev` / `Gemini Decisions`) router configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GapRouterConfig {
@@ -127,7 +127,7 @@ pub struct GapAgentConfig {
     pub api_key: Option<String>,
     /// Optional explicit TLS certificate/key material for `offline_lan`.
     pub lan_tls_material: Option<LanPqcServerMaterial>,
-    /// Optional GAP `v1.5.0` System-1 Decision Router v2 configuration (`[router]`).
+    /// Optional GAP `v1.5.1` System-1 Decision Router v2 configuration (`[router]`).
     pub router: Option<GapRouterConfig>,
     /// Optional System-2 LLM Planner configuration (LiteLLM, OpenRouter, 9Router, Anthropic, OpenAI, Ollama, Gemini).
     pub llm: Option<GapLlmConfig>,
@@ -748,7 +748,7 @@ impl GapAgentRuntime {
         &self.policy_store
     }
 
-    /// Borrows the shared CUA v1.5.0 [`CuaSessionControl`] (`KillSwitch` + action budget).
+    /// Borrows the shared CUA v1.5.1 [`CuaSessionControl`] (`KillSwitch` + action budget).
     #[must_use]
     pub const fn cua_control(&self) -> &CuaSessionControl {
         &self.cua_ctrl
@@ -830,7 +830,7 @@ impl GapAgentRuntime {
         }
     }
 
-    /// Runs GAP `v1.5.0` doctor diagnostics across CUA branches, LMAX engine, S1 router, KillSwitch, and BLAKE3 audit (`CUA-016`).
+    /// Runs GAP `v1.5.1` doctor diagnostics across CUA branches, LMAX engine, S1 router, KillSwitch, and BLAKE3 audit (`CUA-016`).
     #[must_use]
     pub fn doctor_report(&self) -> GapDoctorReport {
         let audit_ok = self.guard.verify_chain().is_ok();
@@ -1095,8 +1095,23 @@ fn build_in_process_context(gw: &EmbeddedGateway) -> RequestContext {
 /// `gap-server` never needs to open `/dev/urandom` on Windows, while preserving strict
 /// `0o600` permissions and refusing symlinks on Unix.
 fn ensure_receipt_signing_key(state_dir: &std::path::Path) -> Result<(), RuntimeError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = fs::symlink_metadata(state_dir)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
+        }
+    }
     let key_path = state_dir.join("receipt-signing.key");
-    if fs::symlink_metadata(&key_path).is_ok() {
+    if let Ok(meta) = fs::symlink_metadata(&key_path) {
+        if meta.file_type().is_symlink() {
+            return Err(RuntimeError::Config(
+                "receipt-signing.key must not be a symlink".to_owned(),
+            ));
+        }
         return Ok(());
     }
     let seed = pixel_core::csprng_seed_32();
@@ -1123,7 +1138,7 @@ fn ensure_receipt_signing_key(state_dir: &std::path::Path) -> Result<(), Runtime
     }
 }
 
-/// Validates that `config` yields a valid GAP `v1.4.1` `GapConfig` (including `[router]`).
+/// Validates that `config` yields a valid GAP `v1.5.1` `GapConfig` (including `[router]`).
 pub fn validate_gap_config(config: &GapAgentConfig) -> Result<(), RuntimeError> {
     let temp = std::env::temp_dir().join("pixel-gap-validate");
     let cfg = build_gap_config(config, &temp)?;
@@ -1608,7 +1623,7 @@ mod tests {
             }),
             ..GapAgentConfig::default()
         };
-        let built = build_gap_config(&ok_cfg, dir).expect("valid CUA v1.5.0 config");
+        let built = build_gap_config(&ok_cfg, dir).expect("valid CUA v1.5.1 config");
         assert_eq!(built.branches.len(), 2);
         assert_eq!(built.branches[0].trust_tier(), TrustTier::T2);
         assert_eq!(built.branches[1].trust_tier(), TrustTier::T2);

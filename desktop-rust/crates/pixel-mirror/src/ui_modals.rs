@@ -3074,7 +3074,7 @@ fn render_gap_agent_modal(
                         ui,
                         Icon::Cpu,
                         ACCENT_GREEN,
-                        "GraphProtocol AI Agent (GAP v1.5.0)",
+                        "GraphProtocol AI Agent (GAP v1.5.1)",
                         close,
                     );
 
@@ -3786,7 +3786,7 @@ pub(crate) fn render_gap_agent_body(
                                 );
                             });
 
-                            // 3b. Computer Use (GAP v1.5.0 CUA: Browser AX/WebMCP • Desktop AX • KillSwitch • Doctor • Decide • Macro)
+                            // 3b. Computer Use (GAP v1.5.1 CUA: Browser AX/WebMCP • Desktop AX • KillSwitch • Doctor • Decide • Macro)
                             gap_well_frame().show(ui, |ui| {
                                 ui.set_width(frame_inner_w);
                                 ui.spacing_mut().item_spacing.y = 4.0;

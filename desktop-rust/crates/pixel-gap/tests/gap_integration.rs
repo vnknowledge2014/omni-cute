@@ -2009,14 +2009,15 @@ async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decid
         enabled: true,
         isolation: "sandboxed".to_owned(),
         allowed_apps: vec!["Notes".to_owned()],
+        allow_screenshots: true,
         ..GapComputerCuaConfig::default()
     });
 
     let mock = MockDeviceBridge::with_demo_device();
     let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::new(mock.clone()))
-        .expect("spawn GAP v1.5.0 runtime with browser + computer CUA");
+        .expect("spawn GAP v1.5.1 runtime with browser + computer CUA");
     let st = rt.status();
-    assert_eq!(st.gap_version, "1.5.0");
+    assert_eq!(st.gap_version, "1.5.1");
     assert!(st.browser_cua_enabled);
     assert!(st.computer_cua_enabled);
     assert!(st.fast_path_enabled);
@@ -2044,7 +2045,7 @@ async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decid
     assert!(cmp_desc.operations.iter().any(|op| op.id.name() == "computerSnapshotTree"));
     assert!(cmp_desc.operations.iter().any(|op| op.id.name() == "computerTypeSecret"));
 
-    // 2. Verify GraphQL agentConfig v1.5.0 fields.
+    // 2. Verify GraphQL agentConfig v1.5.1 fields.
     let cfg_gql = rt
         .execute_graphql(
             "{ agentConfig { gapVersion browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled responseCacheEnabled } }",
@@ -2053,7 +2054,7 @@ async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decid
         .expect("agentConfig");
     assert!(cfg_gql.errors.is_empty(), "agentConfig errors: {:?}", cfg_gql.errors);
     let cfg_data = cfg_gql.data.expect("agentConfig data");
-    assert_eq!(cfg_data["agentConfig"]["gapVersion"], "1.5.0");
+    assert_eq!(cfg_data["agentConfig"]["gapVersion"], "1.5.1");
     assert_eq!(cfg_data["agentConfig"]["browserCuaEnabled"], true);
     assert_eq!(cfg_data["agentConfig"]["computerCuaEnabled"], true);
     assert_eq!(cfg_data["agentConfig"]["fastPathEnabled"], true);
@@ -2266,7 +2267,7 @@ async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decid
     // 10. CUA Doctor diagnostics (`CUA-016`).
     let doc = rt.doctor_report();
     assert!(doc.ok, "doctor checks failed: {:?}", doc.checks);
-    assert_eq!(doc.gap_version, "1.5.0");
+    assert_eq!(doc.gap_version, "1.5.1");
     let doc_a2a = post_a2a("cuaDoctor", "doctor", json!({}), 14).await;
     assert_eq!(
         doc_a2a["result"]["task"]["artifacts"][0]["parts"][1]["data"]["ok"],
@@ -2274,8 +2275,73 @@ async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decid
     );
     assert!(rt.guard().verify_chain().is_ok());
 
-    // 11. Query T2 computerSnapshotTree after T1 mutations so FLOW-008 taint latching
-    // does not gate earlier steps; verify subsequent mutation requires approval.
+    // 11. Query T2 computer* contracts fixed in v1.5.1 after T1 mutations so FLOW-008 taint
+    // latching does not gate earlier steps; verify subsequent mutation requires approval.
+    let cmp_wins = rt
+        .execute_graphql(
+            "{ computerListWindows { windowId appId title focused } }",
+            json!(null),
+        )
+        .expect("computerListWindows");
+    assert!(
+        cmp_wins.errors.is_empty(),
+        "computerListWindows errors: {:?}",
+        cmp_wins.errors
+    );
+    let win_list = cmp_wins
+        .data
+        .expect("computerListWindows data")["computerListWindows"]
+        .as_array()
+        .cloned()
+        .expect("computerListWindows must return array");
+    assert!(
+        win_list.iter().any(|w| w["windowId"] == "win-notes-1"),
+        "expected win-notes-1 in computerListWindows: {win_list:?}"
+    );
+
+    let cmp_nodes = rt
+        .execute_graphql(
+            "{ computerFindNodes(windowId: \"win-notes-1\") { nodeId role name value enabled focused isSecure masked } }",
+            json!(null),
+        )
+        .expect("computerFindNodes");
+    assert!(
+        cmp_nodes.errors.is_empty(),
+        "computerFindNodes errors: {:?}",
+        cmp_nodes.errors
+    );
+    let nodes_val = cmp_nodes
+        .data
+        .expect("computerFindNodes data")["computerFindNodes"]
+        .clone();
+    assert!(nodes_val.is_array(), "computerFindNodes must return array: {nodes_val}");
+    let nodes_str = nodes_val.to_string();
+    assert!(
+        !nodes_str.contains("s3cr3t-initial-value"),
+        "secure AX field value must be masked: {nodes_str}"
+    );
+
+    let cmp_cap = rt
+        .execute_graphql(
+            "{ computerCaptureScreen(windowId: \"win-notes-1\") }",
+            json!(null),
+        )
+        .expect("computerCaptureScreen");
+    assert!(
+        cmp_cap.errors.is_empty(),
+        "computerCaptureScreen errors: {:?}",
+        cmp_cap.errors
+    );
+    let cap_val = cmp_cap
+        .data
+        .expect("computerCaptureScreen data")["computerCaptureScreen"]
+        .clone();
+    assert_eq!(cap_val["cacheable"], false, "screenshot must not be cacheable: {cap_val}");
+    assert!(
+        cap_val["data"].as_str().is_some_and(|s| !s.is_empty()),
+        "computerCaptureScreen data must be non-empty base64: {cap_val}"
+    );
+
     let cmp_snap = rt
         .execute_graphql(
             "{ computerSnapshotTree(windowId: \"win-notes-1\") }",
@@ -2313,4 +2379,26 @@ async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decid
     );
 
     rt.shutdown();
+}
+
+#[test]
+fn l_m20_validate_gap_config_rejects_cua_path_and_multi_suffix_bypasses() {
+    use pixel_gap::GapComputerCuaConfig;
+
+    for bad_app in [
+        "/Applications/1Password.app/Contents/MacOS/helper",
+        "terminal.exe.bat",
+    ] {
+        let mut cfg = GapAgentConfig::default();
+        cfg.computer_cua = Some(GapComputerCuaConfig {
+            enabled: true,
+            isolation: "sandboxed".to_owned(),
+            allowed_apps: vec![bad_app.to_owned()],
+            ..GapComputerCuaConfig::default()
+        });
+        assert!(
+            validate_gap_config(&cfg).is_err(),
+            "expected M20 GapConfig validation to reject bypassed app `{bad_app}`"
+        );
+    }
 }

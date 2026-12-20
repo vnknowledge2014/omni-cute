@@ -38,16 +38,17 @@ Hệ sinh thái điều khiển, trình chiếu phần cứng độ trễ siêu 
 
 ---
 
-## GraphProtocol (`GAP v1.4.1`) AI Agent (`pixel-gap`)
+## GraphProtocol (`GAP v1.5.1`) AI Agent (`pixel-gap`)
 
-Omni-Cute v7.0 tích hợp sẵn **Embedded Graph Agent Protocol (`GAP v1.4.1`)** (upstream `GraphProtocol` commit `01fd2e6`, `crates/pixel-gap/`) biến thiết bị Android thành endpoint AI agent chuẩn hóa với **System-1 Decision Router v2**, **Cedar Policy Guard**, và nhật ký kiểm toán **BLAKE3 hash-chained**.
+Omni-Cute v7.4 tích hợp sẵn **Embedded Graph Agent Protocol (`GAP v1.5.1`)** (upstream `GraphProtocol` commit `8c01842`, Milestone M20 Security Hardening, `crates/pixel-gap/`) biến thiết bị Android thành endpoint AI agent chuẩn hóa với **100% production crates không dùng `unsafe`**, **`gap-approval-v2`**, **Computer Use (`gap-ngc-browser` / `gap-ngc-computer`)**, **System-1 Decision Router v2**, **Cedar Policy Guard**, và nhật ký kiểm toán **BLAKE3 hash-chained**.
 
+- **Bản vá bảo mật M20 (`GAP v1.5.1`)**: Xóa bỏ toàn bộ `unsafe` ở workspace upstream, vá `EgressGuard` IMDS bypass, nâng cấp `ApprovalProof` lên `gap-approval-v2`, vá macOS Seatbelt `dyld`, khóa quyền `0o700`/`0o600` cho SQLite & `receipt-signing.key`, sửa hợp đồng GraphQL/wire cho `computerListWindows` / `computerFindNodes` / `computerCaptureScreen`, và chặn bypass path-segment / multi-suffix trong `allowed_apps`.
 - **System-1 Decision Router v2 (`Query.gap.decide` + `[router]`)**: Hỗ trợ `LayaCandle` in-process, `NandhaKishorM/laya` `0.6.0` / `Vega-U` (`laya_serve`, conformal `min_confidence` + `max_len` tới `73,728` token), TypeSafe `Jev 1.16.0 LTSafe` (`jev_lts`), và Google `Gemini Decision 2` (`gemini_decisions`) qua HTTPS PQC `gap-net` gốc, đồng thời kiểm tra nghiêm ngặt tiêu chí 2 khóa `{"false","true"}` cho câu hỏi `NOUL` và tích hợp bản vá chống tràn stack `LockFreeLog` + `Box::pin`.
 
 ### Khởi chạy nhanh (CLI & Studio UI)
 
 ```bash
-# Khởi động GAP v1.4.1 AI Agent gateway (HTTP + tùy chọn UDS IPC / PQC LAN / S1 Router)
+# Khởi động GAP v1.5.1 AI Agent gateway (HTTP + tùy chọn UDS IPC / PQC LAN / S1 Router)
 pixel-mirror agent serve --http 127.0.0.1:5577 --profile standard
 pixel-mirror agent serve --http 127.0.0.1:5577 --profile standard --s1-provider laya_candle
 pixel-mirror agent serve --http 127.0.0.1:5577 --profile strict --pqc-lan --s1-provider gemini_decisions --s1-endpoint https://router.example.com/v1beta/decisions --s1-key-env GEMINI_API_KEY
