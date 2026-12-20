@@ -110,7 +110,7 @@ fn render_notif_card_graphite(
     dismiss_key: &mut Option<String>,
     dismiss_no_key: &mut bool,
     reply_submit: &mut Option<(String, String)>,
-) {
+) -> egui::Rect {
     let dev = if n.payload.from_name.is_empty() {
         n.payload.from_ip.as_str()
     } else {
@@ -121,13 +121,16 @@ fn render_notif_card_graphite(
     } else {
         n.payload.app_name.as_str()
     };
+    let card_inner_w = (ui.available_width() - 20.0).max(160.0);
     let frame_resp = egui::Frame::none()
-        .fill(BG_CARD)
+        .fill(if is_banner { BG_CARD } else { BG_WELL })
         .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(12.0)
+        .rounding(if is_banner { 12.0 } else { 9.0 })
         .inner_margin(10.0)
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_width(card_inner_w);
+            ui.set_min_width(card_inner_w);
+            ui.set_max_width(card_inner_w);
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             icons::split_row_id(
                 ui,
@@ -265,6 +268,7 @@ fn render_notif_card_graphite(
     if is_banner && (frame_resp.response.hovered() || n.reply_open) {
         n.received_at = Instant::now();
     }
+    frame_resp.response.rect
 }
 
 impl PixelMirrorApp {
@@ -2107,6 +2111,7 @@ impl PixelMirrorApp {
                             } else {
                                 egui::ScrollArea::vertical()
                                     .id_salt("notif_hub_list_scroll")
+                                    .auto_shrink([false, true])
                                     .min_scrolled_height(120.0)
                                     .max_height(hub_list_max)
                                     .show(ui, |ui| {
@@ -2559,6 +2564,7 @@ fn render_mirror_settings_popover(
                     let max_sh = (ctx.screen_rect().height() - 104.0).clamp(160.0, 520.0);
                     egui::ScrollArea::vertical()
                         .id_salt("mirror_settings_scroll")
+                        .auto_shrink([false, true])
                         .max_height(max_sh)
                         .show(ui, |ui| {
                             ui.set_max_width(pop_w - 28.0);
@@ -4832,5 +4838,158 @@ mod tests {
             freed_later && retired_textures.is_empty(),
             "expected retired texture to be freed cleanly after deferred frames"
         );
+    }
+
+    #[test]
+    fn notif_hub_cards_have_uniform_full_width_regardless_of_text_length() {
+        let ctx = egui::Context::default();
+        crate::fonts::configure_vietnamese_fonts(&ctx);
+        let mk = |key: &str, pkg: &str, app: &str, title: &str, text: &str, can_reply: bool, otp: &str| {
+            MirroredNotif {
+                payload: NotificationPayload {
+                    id: "dev1".into(),
+                    name: "Pixel 3 XL".into(),
+                    os: "android".into(),
+                    notif_key: key.into(),
+                    pkg: pkg.into(),
+                    app_name: app.into(),
+                    title: title.into(),
+                    text: text.into(),
+                    sub_text: String::new(),
+                    post_time: 1,
+                    can_reply,
+                    otp: otp.into(),
+                    vibrate: false,
+                    category: String::new(),
+                    adb_host: "192.168.1.196".into(),
+                    adb_port: 5555,
+                    icon_png: Vec::new(),
+                    from_name: "Pixel 3 XL".into(),
+                    from_ip: "192.168.1.196".into(),
+                },
+                received_at: Instant::now(),
+                icon_tex: None,
+                reply_draft: String::new(),
+                reply_open: false,
+                banner_dismissed: false,
+            }
+        };
+        let mut hub_notifs = vec![
+            mk("0|tg|1", "org.telegram.messenger", "Telegram", "5 Phút Research | Channel", "Photo", false, ""),
+            mk("0|wx|2", "com.google.android.googlequicksearchbox", "", "Partly cloudy, cloudy evening", "17° / 12° • See full forecast for Hanoi", false, ""),
+            mk("0|ig|3", "com.instagram.barcelona", "", "1 new like", "dua_va_dau liked your reply: Mình có quán @thecosmosstation ở Cầu Giấy. Khi nào qua ủng hộ, nếu cần hỏi gì mình biết hoặc nhắn thêm cho mình nhé!", true, "482910"),
+        ];
+        let mut banner_notifs = vec![
+            mk("0|tg|1b", "org.telegram.messenger", "Telegram", "5 Phút Research | Channel", "Photo", false, ""),
+            mk("0|ig|3b", "com.instagram.barcelona", "", "1 new like", "dua_va_dau liked your reply: Mình có quán @thecosmosstation ở Cầu Giấy.", true, "482910"),
+        ];
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(709.0, 635.0));
+        let hub_w = (screen.width() - 20.0).clamp(280.0, 368.0);
+        let banner_w = (screen.width() - 20.0).clamp(240.0, 336.0);
+        let mut hub_rects = Vec::new();
+        let mut banner_rects = Vec::new();
+        let mut hub_area_rect = egui::Rect::NOTHING;
+        let mut banner_area_rect = egui::Rect::NOTHING;
+
+        for _ in 0..3 {
+            hub_rects.clear();
+            banner_rects.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let hub_out = egui::Area::new(egui::Id::new("notif_hub_popover_test"))
+                        .constrain(true)
+                        .order(egui::Order::Foreground)
+                        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 36.0))
+                        .show(ctx, |ui| {
+                            ui.set_width(hub_w);
+                            ui.set_max_width(hub_w);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            egui::Frame::none()
+                                .fill(BG_CARD)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(14.0)
+                                .inner_margin(12.0)
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("notif_hub_list_scroll_test")
+                                        .auto_shrink([false, true])
+                                        .min_scrolled_height(120.0)
+                                        .max_height(360.0)
+                                        .show(ui, |ui| {
+                                            for n in &mut hub_notifs {
+                                                let mut a = None;
+                                                let mut b = None;
+                                                let mut c = None;
+                                                let mut d = false;
+                                                let mut e = None;
+                                                let r = render_notif_card_graphite(
+                                                    ui, n, false, &mut a, &mut b, &mut c, &mut d, &mut e,
+                                                );
+                                                hub_rects.push(r);
+                                                ui.add_space(6.0);
+                                            }
+                                        });
+                                });
+                        });
+                    hub_area_rect = hub_out.response.rect;
+
+                    let banner_out = egui::Area::new(egui::Id::new("notif_floating_banners_test"))
+                        .constrain(true)
+                        .order(egui::Order::Foreground)
+                        .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 36.0))
+                        .show(ctx, |ui| {
+                            ui.set_width(banner_w);
+                            ui.set_max_width(banner_w);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            for n in &mut banner_notifs {
+                                let mut a = None;
+                                let mut b = None;
+                                let mut c = None;
+                                let mut d = false;
+                                let mut e = None;
+                                let r = render_notif_card_graphite(
+                                    ui, n, true, &mut a, &mut b, &mut c, &mut d, &mut e,
+                                );
+                                banner_rects.push(r);
+                                ui.add_space(6.0);
+                            }
+                        });
+                    banner_area_rect = banner_out.response.rect;
+                },
+            );
+        }
+
+        assert_eq!(hub_rects.len(), 3);
+        let first = hub_rects[0];
+        assert!(first.width() >= 320.0, "expected full-width hub cards, got {first:?}");
+        for (i, r) in hub_rects.iter().enumerate() {
+            assert!(
+                (r.width() - first.width()).abs() <= 0.5 && (r.min.x - first.min.x).abs() <= 0.5,
+                "hub card[{i}] misaligned: {r:?} vs {first:?}"
+            );
+            assert!(
+                r.max.x <= hub_area_rect.max.x + 0.5 && r.width() <= hub_w,
+                "hub card[{i}] overflowed hub_w={hub_w}: {r:?} in {hub_area_rect:?}"
+            );
+        }
+
+        assert_eq!(banner_rects.len(), 2);
+        let bfirst = banner_rects[0];
+        assert!(bfirst.width() >= banner_w - 2.0, "expected full-width banner cards, got {bfirst:?} (banner_w={banner_w})");
+        for (i, r) in banner_rects.iter().enumerate() {
+            assert!(
+                (r.width() - bfirst.width()).abs() <= 0.5 && (r.min.x - bfirst.min.x).abs() <= 0.5,
+                "banner card[{i}] misaligned: {r:?} vs {bfirst:?}"
+            );
+            assert!(
+                r.max.x <= banner_area_rect.max.x + 0.5 && r.width() <= banner_w + 0.5,
+                "banner card[{i}] overflowed banner_w={banner_w}: {r:?} in {banner_area_rect:?}"
+            );
+        }
     }
 }

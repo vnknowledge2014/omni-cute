@@ -679,6 +679,15 @@ private final class OEMGuidePopoverController: NSViewController {
 }
 
 private final class NotificationHubPopoverController: NSViewController {
+    private struct DebugCardRefs {
+        let card: NSView
+        let appLbl: NSTextField
+        let titleLbl: NSTextField?
+        let bodyLbl: NSTextField?
+        let closeBtn: NSView
+        let actRow: NSView?
+    }
+
     private var notifications: [MirroredNotification]
     private let onCopyOtp: (String) -> Void
     private let onReply: (MirroredNotification, String) -> Void
@@ -687,6 +696,7 @@ private final class NotificationHubPopoverController: NSViewController {
     private let onClearAll: () -> Void
     private var listStack: FlippedStackView!
     private var replyFields: [String: NSTextField] = [:]
+    private var debugCardRefs: [DebugCardRefs] = []
 
     init(
         notifications: [MirroredNotification],
@@ -742,8 +752,9 @@ private final class NotificationHubPopoverController: NSViewController {
 
         listStack = FlippedStackView()
         listStack.orientation = .vertical
-        listStack.alignment = .width
+        listStack.alignment = .leading
         listStack.spacing = 6
+        listStack.setHuggingPriority(.init(1), for: .horizontal)
         listStack.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = listStack
 
@@ -771,6 +782,7 @@ private final class NotificationHubPopoverController: NSViewController {
 
     private func rebuildList() {
         replyFields.removeAll()
+        debugCardRefs.removeAll()
         for sub in listStack.arrangedSubviews {
             listStack.removeArrangedSubview(sub)
             sub.removeFromSuperview()
@@ -780,38 +792,62 @@ private final class NotificationHubPopoverController: NSViewController {
             empty.font = NSFont.systemFont(ofSize: 11.5)
             empty.textColor = OmniTheme.textSecondary
             empty.alignment = .center
+            empty.preferredMaxLayoutWidth = 340
+            empty.setContentHuggingPriority(.init(40), for: .horizontal)
+            empty.translatesAutoresizingMaskIntoConstraints = false
             listStack.addArrangedSubview(empty)
+            NSLayoutConstraint.activate([
+                empty.leadingAnchor.constraint(equalTo: listStack.leadingAnchor),
+                empty.trailingAnchor.constraint(equalTo: listStack.trailingAnchor),
+            ])
             return
         }
         for (idx, n) in notifications.enumerated() {
             let card = OmniCardView(cornerRadius: 9, fill: OmniTheme.bgWell, stroke: OmniTheme.borderSubtle)
+            card.setContentHuggingPriority(.init(1), for: .horizontal)
             let appLbl = NSTextField(labelWithString: n.appName.isEmpty ? n.pkg : n.appName)
             appLbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
             appLbl.textColor = OmniTheme.accentBlue
+            appLbl.alignment = .left
             configureTruncatingSingleLine(appLbl)
 
             let closeBtn = OmniButton.iconOnly("x", iconTint: OmniTheme.textSecondary, size: 20, toolTip: "Đóng", target: self, action: #selector(onDismissOneClicked(_:)))
             closeBtn.tag = idx
+            closeBtn.setContentHuggingPriority(.required, for: .horizontal)
+            closeBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
 
             let top = NSStackView(views: [appLbl, makeFlexibleSpacer(), closeBtn])
             top.orientation = .horizontal
             top.alignment = .centerY
 
-            let titleLbl = NSTextField(labelWithString: n.title)
-            titleLbl.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-            titleLbl.textColor = OmniTheme.textPrimary
-            configureTruncatingSingleLine(titleLbl, toolTip: n.title)
+            var views: [NSView] = [top]
+            var titleLblRef: NSTextField?
+            if !n.title.isEmpty {
+                let titleLbl = NSTextField(labelWithString: n.title)
+                titleLbl.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+                titleLbl.textColor = OmniTheme.textPrimary
+                titleLbl.alignment = .left
+                configureTruncatingSingleLine(titleLbl, toolTip: n.title)
+                titleLblRef = titleLbl
+                views.append(titleLbl)
+            }
 
-            let bodyLbl = NSTextField(wrappingLabelWithString: n.text)
-            bodyLbl.font = NSFont.systemFont(ofSize: 11)
-            bodyLbl.textColor = OmniTheme.textSecondary
-            bodyLbl.maximumNumberOfLines = 4
-            bodyLbl.lineBreakMode = .byWordWrapping
-            bodyLbl.cell?.truncatesLastVisibleLine = true
-            bodyLbl.preferredMaxLayoutWidth = 334
-            bodyLbl.setContentCompressionResistancePriority(.init(40), for: .horizontal)
+            var bodyLblRef: NSTextField?
+            if !n.text.isEmpty {
+                let bodyLbl = NSTextField(wrappingLabelWithString: n.text)
+                bodyLbl.font = NSFont.systemFont(ofSize: 11)
+                bodyLbl.textColor = OmniTheme.textSecondary
+                bodyLbl.alignment = .left
+                bodyLbl.maximumNumberOfLines = 4
+                bodyLbl.lineBreakMode = .byWordWrapping
+                bodyLbl.cell?.truncatesLastVisibleLine = true
+                bodyLbl.preferredMaxLayoutWidth = 334
+                bodyLbl.setContentHuggingPriority(.init(40), for: .horizontal)
+                bodyLbl.setContentCompressionResistancePriority(.init(40), for: .horizontal)
+                bodyLblRef = bodyLbl
+                views.append(bodyLbl)
+            }
 
-            var views: [NSView] = [top, titleLbl, bodyLbl]
             var actBtns: [NSView] = []
             if !n.otp.isEmpty {
                 let otpBtn = OmniButton.iconSmall("clipboard", title: "OTP: \(n.otp)", iconTint: OmniTheme.accentGreen, target: self, action: #selector(onCopyOtpClicked(_:)))
@@ -843,17 +879,20 @@ private final class NotificationHubPopoverController: NSViewController {
                 replyRow.spacing = 4
                 views.append(replyRow)
             }
+            var actRowRef: NSView?
             if !actBtns.isEmpty {
                 let actRow = NSStackView(views: actBtns + [makeFlexibleSpacer()])
                 actRow.orientation = .horizontal
                 actRow.spacing = 5
+                actRowRef = actRow
                 views.append(actRow)
             }
 
             let col = NSStackView(views: views)
             col.orientation = .vertical
-            col.alignment = .width
+            col.alignment = .leading
             col.spacing = 4
+            col.setHuggingPriority(.init(1), for: .horizontal)
             col.translatesAutoresizingMaskIntoConstraints = false
             card.addSubview(col)
             NSLayoutConstraint.activate([
@@ -861,9 +900,88 @@ private final class NotificationHubPopoverController: NSViewController {
                 col.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8),
                 col.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 9),
                 col.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -9),
-            ])
+            ] + views.flatMap { v in
+                [
+                    v.leadingAnchor.constraint(equalTo: col.leadingAnchor),
+                    v.trailingAnchor.constraint(equalTo: col.trailingAnchor),
+                ]
+            })
             listStack.addArrangedSubview(card)
+            NSLayoutConstraint.activate([
+                card.leadingAnchor.constraint(equalTo: listStack.leadingAnchor),
+                card.trailingAnchor.constraint(equalTo: listStack.trailingAnchor),
+            ])
+            debugCardRefs.append(DebugCardRefs(
+                card: card,
+                appLbl: appLbl,
+                titleLbl: titleLblRef,
+                bodyLbl: bodyLblRef,
+                closeBtn: closeBtn,
+                actRow: actRowRef
+            ))
         }
+    }
+
+    static func debugVerifyLayout() -> (ok: Bool, detail: String) {
+        let samples: [MirroredNotification] = [
+            MirroredNotification(
+                id: "dev1", fromName: "Pixel 3 XL", fromIP: "192.168.1.196", fromPort: 5567,
+                notifKey: "0|org.telegram.messenger|1", pkg: "org.telegram.messenger",
+                appName: "Telegram", title: "5 Phút Research | Channel", text: "Photo",
+                subText: "", postTime: 1, canReply: false, otp: "", vibrate: false,
+                category: "msg", adbHost: "192.168.1.196", adbPort: 5555, iconPng: nil
+            ),
+            MirroredNotification(
+                id: "dev1", fromName: "Pixel 3 XL", fromIP: "192.168.1.196", fromPort: 5567,
+                notifKey: "0|com.google.android.googlequicksearchbox|2", pkg: "com.google.android.googlequicksearchbox",
+                appName: "", title: "Partly cloudy, cloudy evening", text: "17° / 12° • See full forecast for Hanoi",
+                subText: "", postTime: 2, canReply: false, otp: "", vibrate: false,
+                category: "status", adbHost: "192.168.1.196", adbPort: 5555, iconPng: nil
+            ),
+            MirroredNotification(
+                id: "dev1", fromName: "Pixel 3 XL", fromIP: "192.168.1.196", fromPort: 5567,
+                notifKey: "0|com.instagram.barcelona|3", pkg: "com.instagram.barcelona",
+                appName: "", title: "1 new like",
+                text: "dua_va_dau liked your reply: Mình có quán @thecosmosstation ở Cầu Giấy. Khi nào qua ủng hộ, nếu cần hỏi gì mình biết hoặc nhắn thêm cho mình nhé!",
+                subText: "", postTime: 3, canReply: true, otp: "482910", vibrate: true,
+                category: "social", adbHost: "192.168.1.196", adbPort: 5555, iconPng: nil
+            ),
+        ]
+        let vc = NotificationHubPopoverController(
+            notifications: samples,
+            onCopyOtp: { _ in }, onReply: { _, _ in }, onOpenApp: { _ in },
+            onDismissOne: { _ in }, onClearAll: {}
+        )
+        let root = vc.view
+        root.frame = NSRect(x: 0, y: 0, width: 376, height: 340)
+        root.layoutSubtreeIfNeeded()
+        guard vc.debugCardRefs.count == 3 else {
+            return (false, "expected 3 cards, got \(vc.debugCardRefs.count)")
+        }
+        for (i, ref) in vc.debugCardRefs.enumerated() {
+            let card = ref.card
+            if abs(card.frame.width - 352) > 1.0 || abs(card.frame.minX) > 1.0 {
+                return (false, "card[\(i)] frame=\(card.frame) expected minX=0 width=352")
+            }
+            let closeRect = ref.closeBtn.convert(ref.closeBtn.bounds, to: card)
+            if abs(closeRect.maxX - (card.frame.width - 9)) > 2.0 {
+                return (false, "card[\(i)] closeBtn maxX=\(closeRect.maxX) expected \(card.frame.width - 9)")
+            }
+            let checkLeft: [(String, NSView?)] = [
+                ("appLbl", ref.appLbl),
+                ("titleLbl", ref.titleLbl),
+                ("bodyLbl", ref.bodyLbl),
+                ("actRow", ref.actRow),
+            ]
+            for (name, viewOpt) in checkLeft {
+                guard let v = viewOpt else { continue }
+                let r = v.convert(v.bounds, to: card)
+                if abs(r.minX - 9) > 2.0 {
+                    return (false, "card[\(i)] \(name) minX=\(r.minX) expected 9 (frame=\(r))")
+                }
+            }
+        }
+        return (true, "3 cards aligned at width=352, left=9, closeMaxX=343")
     }
 
     @objc private func onClearAllClicked() {
@@ -972,7 +1090,8 @@ private final class DashboardQualityPopoverController: NSViewController {
 
         fitCheck = OmniCheckbox(title: "Khớp độ phân giải máy ảo theo cửa sổ desktop", checked: prefs.fitVmDisplay, target: self, action: #selector(onFitToggled))
 
-        let c1Stack = NSStackView(views: [rLbl, resRow, brRow, fitCheck])
+        let c1Views: [NSView] = [rLbl, resRow, brRow, fitCheck]
+        let c1Stack = NSStackView(views: c1Views)
         c1Stack.orientation = .vertical
         c1Stack.alignment = .leading
         c1Stack.spacing = 7
@@ -1019,9 +1138,10 @@ private final class DashboardQualityPopoverController: NSViewController {
         rRow.alignment = .centerY
         rRow.spacing = 6
 
-        let c2Stack = NSStackView(views: [mLbl, mRow, rRow])
+        let c2Views: [NSView] = [mLbl, mRow, rRow]
+        let c2Stack = NSStackView(views: c2Views)
         c2Stack.orientation = .vertical
-        c2Stack.alignment = .width
+        c2Stack.alignment = .leading
         c2Stack.spacing = 6
         c2Stack.translatesAutoresizingMaskIntoConstraints = false
         card2.addSubview(c2Stack)
@@ -1030,9 +1150,10 @@ private final class DashboardQualityPopoverController: NSViewController {
         let footerRow = NSStackView(views: [makeFlexibleSpacer(), applyBtn])
         footerRow.orientation = .horizontal
 
-        let mainStack = NSStackView(views: [hdrTitle, card1, card2, footerRow])
+        let mainViews: [NSView] = [hdrTitle, card1, card2, footerRow]
+        let mainStack = NSStackView(views: mainViews)
         mainStack.orientation = .vertical
-        mainStack.alignment = .width
+        mainStack.alignment = .leading
         mainStack.spacing = 10
         mainStack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(mainStack)
@@ -1051,7 +1172,22 @@ private final class DashboardQualityPopoverController: NSViewController {
             c2Stack.bottomAnchor.constraint(equalTo: card2.bottomAnchor, constant: -9),
             c2Stack.leadingAnchor.constraint(equalTo: card2.leadingAnchor, constant: 10),
             c2Stack.trailingAnchor.constraint(equalTo: card2.trailingAnchor, constant: -10),
-        ])
+        ] + mainViews.flatMap { v in
+            [
+                v.leadingAnchor.constraint(equalTo: mainStack.leadingAnchor),
+                v.trailingAnchor.constraint(equalTo: mainStack.trailingAnchor),
+            ]
+        } + c1Views.flatMap { v in
+            [
+                v.leadingAnchor.constraint(equalTo: c1Stack.leadingAnchor),
+                v.trailingAnchor.constraint(equalTo: c1Stack.trailingAnchor),
+            ]
+        } + c2Views.flatMap { v in
+            [
+                v.leadingAnchor.constraint(equalTo: c2Stack.leadingAnchor),
+                v.trailingAnchor.constraint(equalTo: c2Stack.trailingAnchor),
+            ]
+        })
     }
 
     @objc private func onResPicked(_ sender: NSControl) {
@@ -3353,7 +3489,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         listStack = FlippedStackView()
         listStack.orientation = .vertical
-        listStack.alignment = .width
+        listStack.alignment = .leading
         listStack.spacing = 6
         listStack.edgeInsets = NSEdgeInsets(top: 1, left: 0, bottom: 1, right: 0)
         listStack.translatesAutoresizingMaskIntoConstraints = false
@@ -3435,7 +3571,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         continuityStack = FlippedStackView()
         continuityStack.orientation = .vertical
-        continuityStack.alignment = .width
+        continuityStack.alignment = .leading
         continuityStack.spacing = 4
         continuityStack.translatesAutoresizingMaskIntoConstraints = false
         contScrollView.documentView = continuityStack
@@ -4300,6 +4436,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             row.alignment = .centerY
             row.spacing = 6
             continuityStack.addArrangedSubview(row)
+            NSLayoutConstraint.activate([
+                row.leadingAnchor.constraint(equalTo: continuityStack.leadingAnchor),
+                row.trailingAnchor.constraint(equalTo: continuityStack.trailingAnchor),
+            ])
         }
     }
 
@@ -5260,6 +5400,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 emptyStack.trailingAnchor.constraint(equalTo: emptyCard.trailingAnchor, constant: -18),
             ])
             listStack.addArrangedSubview(emptyCard)
+            NSLayoutConstraint.activate([
+                emptyCard.leadingAnchor.constraint(equalTo: listStack.leadingAnchor),
+                emptyCard.trailingAnchor.constraint(equalTo: listStack.trailingAnchor),
+            ])
             return
         }
 
@@ -5301,6 +5445,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 rowStack.distribution = .fillEqually
                 rowStack.spacing = 10
                 listStack.addArrangedSubview(rowStack)
+                NSLayoutConstraint.activate([
+                    rowStack.leadingAnchor.constraint(equalTo: listStack.leadingAnchor),
+                    rowStack.trailingAnchor.constraint(equalTo: listStack.trailingAnchor),
+                ])
                 idx = endIdx
             }
             return
@@ -5329,6 +5477,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 }
             )
             listStack.addArrangedSubview(card)
+            NSLayoutConstraint.activate([
+                card.leadingAnchor.constraint(equalTo: listStack.leadingAnchor),
+                card.trailingAnchor.constraint(equalTo: listStack.trailingAnchor),
+            ])
         }
     }
 
@@ -6571,6 +6723,11 @@ struct MirrorHubEntry {
                     fputs("ERROR: EcosystemOverlayManager layout check failed: \(bannerCheck.detail)\n", stderr)
                     exit(1)
                 }
+                let notifHubCheck = NotificationHubPopoverController.debugVerifyLayout()
+                guard notifHubCheck.ok else {
+                    fputs("ERROR: NotificationHubPopoverController layout check failed: \(notifHubCheck.detail)\n", stderr)
+                    exit(1)
+                }
 
                 // 7. Live Cedar policy switch response parser
                 let okPolicyJson = """
@@ -6599,7 +6756,7 @@ struct MirrorHubEntry {
             }
             let store = HistoryStore()
             let history = store.load()
-            print("OK: omni-cute v7.1 verified (QR 280x280, Cauchy RS-FEC + LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0-v6.0 OK, Aeron v5.0/v7.0 HEVC/DSCP/Relay OK, GAP A2A/GQL OK, Continuity PXDR v2 loopback OK, ORLY v1 LAN Relay OK, OverlayBanner layout OK, SvgIcons \(SvgIcons.allNames.count) OK, \(history.devices.count) saved device(s))")
+            print("OK: omni-cute v7.1 verified (QR 280x280, Cauchy RS-FEC + LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0-v6.0 OK, Aeron v5.0/v7.0 HEVC/DSCP/Relay OK, GAP A2A/GQL OK, Continuity PXDR v2 loopback OK, ORLY v1 LAN Relay OK, OverlayBanner layout OK, NotifHubPopover layout OK, SvgIcons \(SvgIcons.allNames.count) OK, \(history.devices.count) saved device(s))")
             exit(0)
         }
 
