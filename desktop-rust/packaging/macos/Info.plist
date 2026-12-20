@@ -32,5 +32,11 @@
     <string>Omni-Cute connects to your Android device, Continuity peers, and local GAP AI gateway over Wi-Fi.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Omni-Cute uses your microphone for optional call audio uplink to your Android device.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_adb-tls-pairing._tcp</string>
+        <string>_adb-tls-connect._tcp</string>
+        <string>_adb._tcp</string>
+    </array>
 </dict>
 </plist>

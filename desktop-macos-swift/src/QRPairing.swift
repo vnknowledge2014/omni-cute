@@ -370,31 +370,57 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
         }
     }
 
+    private func pairingHintIPs() -> [String] {
+        var ips: [String] = []
+        for dev in store.load().devices where !dev.lastIP.isEmpty {
+            if !ips.contains(dev.lastIP) { ips.append(dev.lastIP) }
+        }
+        return ips
+    }
+
     private func startPolling() {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = runCommand(adbPath, ["start-server"])
+            var iter = 0
             while let self, self.isPollingActive() {
                 let snap = self.state.snapshot()
                 if !snap.busy {
+                    iter += 1
+                    let hints = self.pairingHintIPs()
                     var candidateTargets: [String] = []
-                    let res = runCommand(adbPath, ["mdns", "services"])
-                    if res.status == 0 {
-                        for line in res.output.split(whereSeparator: \.isNewline) {
-                            let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
-                            guard fields.count >= 3 else { continue }
-                            let svcName = fields[0]
-                            let svcType = fields[1]
-                            let addr = fields[2]
-
-                            let nameMatches = self.serviceNameMatchesSession(svcName, expected: snap.serviceName)
-                            let typeMatches = svcType.hasPrefix("_adb-tls-pairing._tcp")
-                            if nameMatches && typeMatches && !candidateTargets.contains(addr) {
-                                candidateTargets.append(addr)
-                            }
+                    // Primary: RFC 6762 §6.7 unicast-reply DNS-SD (sub-20ms on Mesh Wi-Fi even when
+                    // multicast replies are dropped and `adb mdns services` is empty).
+                    for entry in discoverMdnsUnicastAdbService(
+                        "_adb-tls-pairing._tcp",
+                        expectedInstance: snap.serviceName,
+                        hintIPs: hints,
+                        timeoutMs: 650
+                    ) {
+                        if self.serviceNameMatchesSession(entry.serial, expected: snap.serviceName)
+                            && !candidateTargets.contains(entry.target) {
+                            candidateTargets.append(entry.target)
                         }
                     }
                     if candidateTargets.isEmpty {
-                        for entry in discoverBonjourAdbPairing() {
+                        let res = runCommand(adbPath, ["mdns", "services"])
+                        if res.status == 0 {
+                            for line in res.output.split(whereSeparator: \.isNewline) {
+                                let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
+                                guard fields.count >= 3 else { continue }
+                                let svcName = fields[0]
+                                let svcType = fields[1]
+                                let addr = fields[2]
+
+                                let nameMatches = self.serviceNameMatchesSession(svcName, expected: snap.serviceName)
+                                let typeMatches = svcType.hasPrefix("_adb-tls-pairing._tcp")
+                                if nameMatches && typeMatches && !candidateTargets.contains(addr) {
+                                    candidateTargets.append(addr)
+                                }
+                            }
+                        }
+                    }
+                    if candidateTargets.isEmpty && (iter % 2 == 0) {
+                        for entry in discoverBonjourAdbPairing(expectedInstance: snap.serviceName, hintIPs: hints) {
                             if self.serviceNameMatchesSession(entry.serial, expected: snap.serviceName)
                                 && !candidateTargets.contains(entry.target) {
                                 candidateTargets.append(entry.target)
@@ -407,7 +433,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
                         }
                     }
                 }
-                Thread.sleep(forTimeInterval: 1.2)
+                Thread.sleep(forTimeInterval: 0.35)
             }
         }
     }
@@ -455,41 +481,42 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
         var foundAddr = ""
         var foundSerialFromMDNS = ""
 
+        let connectHints = pairedIP.isEmpty ? pairingHintIPs() : [pairedIP]
         while Date() < deadline {
-            let mdnsRes = runCommand(adbPath, ["mdns", "services"])
-            if mdnsRes.status == 0 {
-                for line in mdnsRes.output.split(whereSeparator: \.isNewline) {
-                    let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
-                    guard fields.count >= 3 else { continue }
-                    let svcName = fields[0]
-                    let svcType = fields[1]
-                    let connectAddr = fields[2]
-                    guard svcType.hasPrefix("_adb-tls-connect._tcp") else { continue }
-                    if pairedIP.isEmpty || splitHostPort(connectAddr)?.host == pairedIP {
-                        foundAddr = connectAddr
-                        foundSerialFromMDNS = extractSerialFromMDNSName(svcName) ?? ""
-                        break
-                    }
+            var fallbackEntry: BonjourAdbTlsEntry?
+            for entry in discoverBonjourAdbTls(hintIPs: connectHints) {
+                if pairedIP.isEmpty || entry.host == pairedIP {
+                    foundAddr = entry.target
+                    foundSerialFromMDNS = entry.serial
+                    break
+                } else if fallbackEntry == nil {
+                    fallbackEntry = entry
                 }
             }
             if foundAddr.isEmpty {
-                var fallbackEntry: BonjourAdbTlsEntry?
-                for entry in discoverBonjourAdbTls() {
-                    if pairedIP.isEmpty || entry.host == pairedIP {
-                        foundAddr = entry.target
-                        foundSerialFromMDNS = entry.serial
-                        break
-                    } else if fallbackEntry == nil {
-                        fallbackEntry = entry
+                let mdnsRes = runCommand(adbPath, ["mdns", "services"])
+                if mdnsRes.status == 0 {
+                    for line in mdnsRes.output.split(whereSeparator: \.isNewline) {
+                        let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
+                        guard fields.count >= 3 else { continue }
+                        let svcName = fields[0]
+                        let svcType = fields[1]
+                        let connectAddr = fields[2]
+                        guard svcType.hasPrefix("_adb-tls-connect._tcp") else { continue }
+                        if pairedIP.isEmpty || splitHostPort(connectAddr)?.host == pairedIP {
+                            foundAddr = connectAddr
+                            foundSerialFromMDNS = extractSerialFromMDNSName(svcName) ?? ""
+                            break
+                        }
                     }
                 }
-                if foundAddr.isEmpty, Date().addingTimeInterval(0.6) >= deadline, let fb = fallbackEntry {
-                    foundAddr = fb.target
-                    foundSerialFromMDNS = fb.serial
-                }
+            }
+            if foundAddr.isEmpty, Date().addingTimeInterval(0.6) >= deadline, let fb = fallbackEntry {
+                foundAddr = fb.target
+                foundSerialFromMDNS = fb.serial
             }
             if !foundAddr.isEmpty { break }
-            Thread.sleep(forTimeInterval: 0.4)
+            Thread.sleep(forTimeInterval: 0.35)
         }
 
         var activeTarget = foundAddr
@@ -592,23 +619,23 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+            let hints = self.pairingHintIPs()
             var pairAddr = ""
             if parts.count >= 2 {
                 let second = parts[1]
                 if second.contains(":") {
                     pairAddr = second
                 } else {
-                    let mdns = runCommand(adbPath, ["mdns", "services"])
-                    var discoveredIP = ""
-                    for line in mdns.output.split(whereSeparator: \.isNewline) {
-                        let f = line.split(whereSeparator: \.isWhitespace).map(String.init)
-                        if f.count >= 3, f[1].hasPrefix("_adb-tls-pairing._tcp"), let hp = splitHostPort(f[2]) {
-                            discoveredIP = hp.host
-                            break
-                        }
-                    }
+                    var discoveredIP = discoverBonjourAdbPairing(hintIPs: hints).first?.host ?? ""
                     if discoveredIP.isEmpty {
-                        discoveredIP = discoverBonjourAdbPairing().first?.host ?? ""
+                        let mdns = runCommand(adbPath, ["mdns", "services"])
+                        for line in mdns.output.split(whereSeparator: \.isNewline) {
+                            let f = line.split(whereSeparator: \.isWhitespace).map(String.init)
+                            if f.count >= 3, f[1].hasPrefix("_adb-tls-pairing._tcp"), let hp = splitHostPort(f[2]) {
+                                discoveredIP = hp.host
+                                break
+                            }
+                        }
                     }
                     if discoveredIP.isEmpty {
                         discoveredIP = self.store.load().devices.first?.lastIP ?? ""
@@ -620,16 +647,16 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
                     }
                 }
             } else {
-                let mdns = runCommand(adbPath, ["mdns", "services"])
-                for line in mdns.output.split(whereSeparator: \.isNewline) {
-                    let f = line.split(whereSeparator: \.isWhitespace).map(String.init)
-                    if f.count >= 3, f[1].hasPrefix("_adb-tls-pairing._tcp") {
-                        pairAddr = f[2]
-                        break
-                    }
-                }
+                pairAddr = discoverBonjourAdbPairing(hintIPs: hints).first?.target ?? ""
                 if pairAddr.isEmpty {
-                    pairAddr = discoverBonjourAdbPairing().first?.target ?? ""
+                    let mdns = runCommand(adbPath, ["mdns", "services"])
+                    for line in mdns.output.split(whereSeparator: \.isNewline) {
+                        let f = line.split(whereSeparator: \.isWhitespace).map(String.init)
+                        if f.count >= 3, f[1].hasPrefix("_adb-tls-pairing._tcp") {
+                            pairAddr = f[2]
+                            break
+                        }
+                    }
                 }
             }
 

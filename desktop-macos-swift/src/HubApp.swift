@@ -6497,6 +6497,23 @@ struct MirrorHubEntry {
 
     static func main() {
         let args = CommandLine.arguments
+        if let probeIdx = args.firstIndex(of: "--probe-mdns") {
+            let hints = Array(args.dropFirst(probeIdx + 1)).filter { !$0.hasPrefix("--") }
+            func runProbe(_ svc: String) {
+                let t0 = Date()
+                let hits = discoverMdnsUnicastAdbService(svc, expectedInstance: nil, hintIPs: hints, timeoutMs: 650)
+                let ms = Int(Date().timeIntervalSince(t0) * 1000.0)
+                print("  \(svc) (\(ms)ms): \(hits.count) hit(s)")
+                for h in hits {
+                    print("    \(h.serial) -> \(h.target)")
+                }
+            }
+            print("RFC 6762 §6.7 Unicast-Reply DNS-SD Probe (hints=\(hints)):")
+            runProbe("_adb-tls-pairing._tcp")
+            runProbe("_adb-tls-connect._tcp")
+            runProbe("_adb._tcp")
+            exit(0)
+        }
         if args.contains("--check") {
             let payload = "WIFI:T:ADB;S:studio-check12345;P:testpass1234;;"
             guard let img = makeQRCardImage(payload: payload), img.size.width == 280, img.size.height == 280 else {
@@ -6576,6 +6593,10 @@ struct MirrorHubEntry {
             }
             guard runAdbTlsTargetCheck() else {
                 fputs("ERROR: IPv4/IPv6 ADB TLS target format/parse check failed\n", stderr)
+                exit(1)
+            }
+            guard runMdnsUnicastProbeCheck() else {
+                fputs("ERROR: RFC 6762 §6.7 unicast mDNS probe check failed\n", stderr)
                 exit(1)
             }
             guard runSvgIconsCheck() else {

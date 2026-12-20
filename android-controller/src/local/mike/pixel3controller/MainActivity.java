@@ -303,7 +303,22 @@ public final class MainActivity extends Activity {
         updateActiveVmBanner();
 
         if (mdnsSession == null) {
-            mdnsSession = LanScanner.startMdnsDiscovery(this, (name, host, port) -> {
+            java.util.List<String> mdnsHints = new java.util.ArrayList<>();
+            for (DeviceStore.SavedDevice saved : store.loadDevices()) {
+                if (saved.ip != null && !saved.ip.isEmpty()
+                        && !DeviceStore.isSyntheticAgentIp(saved.ip)
+                        && !mdnsHints.contains(saved.ip)) {
+                    mdnsHints.add(saved.ip);
+                }
+            }
+            if (continuity != null) {
+                for (ContinuityPeer.PeerInfo p : continuity.getPeers()) {
+                    if (p.ip != null && !p.ip.isEmpty() && !mdnsHints.contains(p.ip)) {
+                        mdnsHints.add(p.ip);
+                    }
+                }
+            }
+            mdnsSession = LanScanner.startMdnsDiscovery(this, wifiHelper, mdnsHints, (name, host, port) -> {
                 String selfIp = wifiHelper != null ? wifiHelper.getLocalWlanIp() : "";
                 if (host != null && !host.isEmpty()
                         && (host.equals(selfIp) || host.equals(LanScanner.localIPv4ForTarget(host)))) {
@@ -2020,8 +2035,8 @@ public final class MainActivity extends Activity {
             case ADB_TLS_PAIR: {
                 new AlertDialog.Builder(this)
                         .setTitle("Mã QR Wireless Debugging (Android 11–16)")
-                        .setMessage("Mã WIFI:T:ADB (" + parsed.adbTlsService + ") dùng để ghép nối trực tiếp với Omni-Cute trên Mac/PC.\n\n"
-                                + "Để kết nối trực tiếp Android ↔ Android không cần PC, hãy mở app Omni Agent trên máy nguồn và quét mã 'Quick-Connect QR' trong đó.")
+                        .setMessage("Mã WIFI:T:ADB (" + parsed.adbTlsService + ") dùng để ghép nối trực tiếp với Omni-Cute trên Mac/PC — hãy quét mã này trong Cài đặt → Gỡ lỗi không dây → Ghép nối thiết bị bằng mã QR.\n\n"
+                                + "Để kết nối trực tiếp Android ↔ Android không cần PC, hãy mở app Omni-Cute → tab 'Máy nguồn (Agent)' trên máy nguồn để lấy mã Quick-Connect QR.")
                         .setPositiveButton("Đã hiểu", null)
                         .show();
                 break;

@@ -32,12 +32,11 @@ use pixel_core::control::{
     ORIENT_FORCE_LANDSCAPE, ORIENT_FORCE_PORTRAIT, ORIENT_FORCE_REV_LANDSCAPE,
     ORIENT_FORCE_REV_PORTRAIT, ORIENT_INDEPENDENT_REMOTE,
 };
-#[cfg(target_os = "macos")]
-use pixel_core::discovery::discover_adb_pairing_bonjour;
 use pixel_core::discovery::{
-    discover_adb_tls_bonjour, extract_serial_from_mdns, format_host_port, local_ipv4_for_target,
-    probe_tcp_port, scan_local_subnet_5555, split_host_port, start_mdns_discovery, DeviceStore,
-    MdnsHandle, SavedDevice, StreamPrefs,
+    discover_adb_pairing_mdns, discover_adb_tls_bonjour, discover_adb_tls_mdns,
+    extract_serial_from_mdns, format_host_port, local_ipv4_for_target, probe_tcp_port,
+    scan_local_subnet_5555, split_host_port, start_mdns_discovery, DeviceStore, MdnsHandle,
+    SavedDevice, StreamPrefs,
 };
 use pixel_core::qr::{build_adb_qr_payload, generate_qr_matrix};
 use pixel_core::lan_relay::{LanRelayServer, LAN_RELAY_DEFAULT_PORT};
@@ -416,6 +415,54 @@ pub(crate) fn ascii_key_to_android(key: egui::Key) -> Option<i32> {
     Some(code)
 }
 
+fn mdns_service_name_matches(found: &str, expected: &str) -> bool {
+    let a = found.trim().trim_end_matches('.').to_ascii_lowercase();
+    let b = expected.trim().trim_end_matches('.').to_ascii_lowercase();
+    !a.is_empty() && !b.is_empty() && (a == b || a.starts_with(&format!("{b}.")))
+}
+
+fn run_adb_pair_with_timeout(
+    adb_bin: &str,
+    addr: &str,
+    pass: &str,
+    timeout: Duration,
+) -> (bool, String) {
+    let mut child = match Command::new(adb_bin)
+        .args(["pair", addr, pass])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return (false, e.to_string()),
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return (false, format!("timeout sau {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return (false, e.to_string()),
+        }
+    }
+    let out = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => return (false, e.to_string()),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let ok = out.status.success() || stdout.to_ascii_lowercase().contains("successfully paired");
+    let msg = if !stderr.is_empty() { stderr } else { stdout };
+    (ok, msg)
+}
+
 fn complete_qr_connect_and_record(
     adb_bin: &str,
     paired_ip: &str,
@@ -435,26 +482,45 @@ fn complete_qr_connect_and_record(
     }
 
     let mut connect_target = String::new();
+    let connect_hints: Vec<String> = if paired_ip.is_empty() {
+        Vec::new()
+    } else {
+        vec![paired_ip.to_string()]
+    };
     for _ in 0..8 {
-        if let Ok(out) = Command::new(adb_bin)
-            .args(["mdns", "services"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let f: Vec<&str> = line.split_whitespace().collect();
-                if f.len() >= 3 && f[1].starts_with("_adb-tls-connect._tcp") {
-                    connect_target = f[2].to_string();
-                    break;
+        let mut fallback_target = String::new();
+        for (_, bip, bport) in discover_adb_tls_mdns(&connect_hints) {
+            let formatted = format_host_port(&bip, bport);
+            if paired_ip.is_empty() || bip == paired_ip {
+                connect_target = formatted;
+                break;
+            } else if fallback_target.is_empty() {
+                fallback_target = formatted;
+            }
+        }
+        if connect_target.is_empty() {
+            if let Ok(out) = Command::new(adb_bin)
+                .args(["mdns", "services"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let f: Vec<&str> = line.split_whitespace().collect();
+                    if f.len() >= 3 && f[1].starts_with("_adb-tls-connect._tcp") {
+                        let (mh, _) = split_host_port(f[2], 0);
+                        if paired_ip.is_empty() || mh == paired_ip {
+                            connect_target = f[2].to_string();
+                            break;
+                        } else if fallback_target.is_empty() {
+                            fallback_target = f[2].to_string();
+                        }
+                    }
                 }
             }
         }
-        #[cfg(target_os = "macos")]
-        if connect_target.is_empty() {
-            if let Some((_, bip, bport)) = discover_adb_tls_bonjour().into_iter().next() {
-                connect_target = format_host_port(&bip, bport);
-            }
+        if connect_target.is_empty() && !fallback_target.is_empty() {
+            connect_target = fallback_target;
         }
         if !connect_target.is_empty() {
             break;
@@ -1492,7 +1558,20 @@ impl PixelMirrorApp {
         self.qr_busy = false;
         self.qr_paired_ok = false;
         self.show_qr_modal = true;
-        self.qr_poll_active.store(true, Ordering::SeqCst);
+        self.qr_poll_active.store(false, Ordering::SeqCst);
+        self.qr_poll_active = Arc::new(AtomicBool::new(true));
+
+        let mut hint_ips: Vec<String> = self
+            .devices
+            .iter()
+            .filter(|d| !d.ip.is_empty())
+            .map(|d| d.ip.clone())
+            .collect();
+        for p in &self.continuity_peers {
+            if !p.ip.is_empty() && !hint_ips.contains(&p.ip) {
+                hint_ips.push(p.ip.clone());
+            }
+        }
 
         let poll_active = Arc::clone(&self.qr_poll_active);
         let events = Arc::clone(&self.events);
@@ -1508,31 +1587,32 @@ impl PixelMirrorApp {
             let deadline = Instant::now() + Duration::from_secs(120);
             while poll_active.load(Ordering::Relaxed) && Instant::now() < deadline {
                 let mut candidate_addrs: Vec<String> = Vec::new();
-                if let Ok(out) = Command::new(&adb_bin)
-                    .args(["mdns", "services"])
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output()
-                {
-                    let txt = String::from_utf8_lossy(&out.stdout);
-                    for line in txt.lines() {
-                        let f: Vec<&str> = line.split_whitespace().collect();
-                        if f.len() >= 3
-                            && (f[0] == svc || f[0].starts_with(&format!("{svc}.")))
-                            && f[1].starts_with("_adb-tls-pairing._tcp")
-                            && !candidate_addrs.iter().any(|a| a == f[2])
-                        {
-                            candidate_addrs.push(f[2].to_string());
+                // Prefer cross-platform RFC 6762 §6.7 unicast-reply DNS-SD (works on Mesh Wi-Fi
+                // even when multicast replies are dropped and `adb mdns services` is empty).
+                for (name, ip, port) in discover_adb_pairing_mdns(Some(&svc), &hint_ips) {
+                    if mdns_service_name_matches(&name, &svc) {
+                        let formatted = format_host_port(&ip, port);
+                        if !candidate_addrs.contains(&formatted) {
+                            candidate_addrs.push(formatted);
                         }
                     }
                 }
-                #[cfg(target_os = "macos")]
                 if candidate_addrs.is_empty() {
-                    for (name, ip, port) in discover_adb_pairing_bonjour() {
-                        if name == svc || name.starts_with(&format!("{svc}.")) {
-                            let formatted = format_host_port(&ip, port);
-                            if !candidate_addrs.contains(&formatted) {
-                                candidate_addrs.push(formatted);
+                    if let Ok(out) = Command::new(&adb_bin)
+                        .args(["mdns", "services"])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                    {
+                        let txt = String::from_utf8_lossy(&out.stdout);
+                        for line in txt.lines() {
+                            let f: Vec<&str> = line.split_whitespace().collect();
+                            if f.len() >= 3
+                                && mdns_service_name_matches(f[0], &svc)
+                                && f[1].starts_with("_adb-tls-pairing._tcp")
+                                && !candidate_addrs.iter().any(|a| a == f[2])
+                            {
+                                candidate_addrs.push(f[2].to_string());
                             }
                         }
                     }
@@ -1542,6 +1622,9 @@ impl PixelMirrorApp {
                     let mut paired_addr: Option<String> = None;
                     let mut last_err = String::new();
                     for addr in &candidate_addrs {
+                        if !poll_active.load(Ordering::Relaxed) {
+                            return;
+                        }
                         events.lock().unwrap().push_back(UiEvent::QrPairStatus {
                             session_id: sid,
                             busy: true,
@@ -1552,33 +1635,13 @@ impl PixelMirrorApp {
                         if let Some(c) = &ctx {
                             c.request_repaint();
                         }
-                        let pair_res = Command::new(&adb_bin)
-                            .args(["pair", addr, &pass])
-                            .stdin(Stdio::null())
-                            .output();
-                        let paired = pair_res
-                            .as_ref()
-                            .map(|o| {
-                                o.status.success()
-                                    || String::from_utf8_lossy(&o.stdout)
-                                        .to_ascii_lowercase()
-                                        .contains("successfully paired")
-                            })
-                            .unwrap_or(false);
+                        let (paired, err_msg) =
+                            run_adb_pair_with_timeout(&adb_bin, addr, &pass, Duration::from_secs(15));
                         if paired {
                             paired_addr = Some(addr.clone());
                             break;
                         }
-                        last_err = pair_res
-                            .map(|o| {
-                                let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                                if e.is_empty() {
-                                    String::from_utf8_lossy(&o.stdout).trim().to_string()
-                                } else {
-                                    e
-                                }
-                            })
-                            .unwrap_or_else(|e| e.to_string());
+                        last_err = err_msg;
                     }
                     if let Some(addr) = paired_addr {
                         let (pip, _) = split_host_port(&addr, 0);
@@ -1598,7 +1661,7 @@ impl PixelMirrorApp {
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(550));
+                std::thread::sleep(Duration::from_millis(350));
             }
         });
     }
@@ -1615,6 +1678,17 @@ impl PixelMirrorApp {
         let events = Arc::clone(&self.events);
         let ctx = self.ctx_ref.clone();
         let saved_ip = self.devices.first().map(|d| d.ip.clone()).unwrap_or_default();
+        let mut hint_ips: Vec<String> = self
+            .devices
+            .iter()
+            .filter(|d| !d.ip.is_empty())
+            .map(|d| d.ip.clone())
+            .collect();
+        for p in &self.continuity_peers {
+            if !p.ip.is_empty() && !hint_ips.contains(&p.ip) {
+                hint_ips.push(p.ip.clone());
+            }
+        }
         std::thread::spawn(move || {
             let parts: Vec<&str> = raw.split_whitespace().collect();
             let code = parts[0].to_string();
@@ -1626,8 +1700,7 @@ impl PixelMirrorApp {
                 }
                 if ip_or_port.chars().all(|c| c.is_ascii_digit()) {
                     let mut ip_hint = String::new();
-                    #[cfg(target_os = "macos")]
-                    if let Some((_, bip, _)) = discover_adb_pairing_bonjour().into_iter().next() {
+                    if let Some((_, bip, _)) = discover_adb_pairing_mdns(None, &hint_ips).into_iter().next() {
                         ip_hint = bip;
                     }
                     if ip_hint.is_empty() {
@@ -1638,8 +1711,7 @@ impl PixelMirrorApp {
                     }
                     return String::new();
                 }
-                #[cfg(target_os = "macos")]
-                for (_, bip, bport) in discover_adb_pairing_bonjour() {
+                for (_, bip, bport) in discover_adb_pairing_mdns(None, &[ip_or_port.to_string()]) {
                     if bip == ip_or_port {
                         return format_host_port(&bip, bport);
                     }
@@ -1669,6 +1741,11 @@ impl PixelMirrorApp {
                 pair_addr = resolve_ip_port(parts[1]);
             }
             if pair_addr.is_empty() {
+                if let Some((_, bip, bport)) = discover_adb_pairing_mdns(None, &hint_ips).into_iter().next() {
+                    pair_addr = format_host_port(&bip, bport);
+                }
+            }
+            if pair_addr.is_empty() {
                 if let Ok(out) = Command::new(&adb_bin)
                     .args(["mdns", "services"])
                     .stdin(Stdio::null())
@@ -1681,12 +1758,6 @@ impl PixelMirrorApp {
                             pair_addr = f[2].to_string();
                             break;
                         }
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                if pair_addr.is_empty() {
-                    if let Some((_, bip, bport)) = discover_adb_pairing_bonjour().into_iter().next() {
-                        pair_addr = format_host_port(&bip, bport);
                     }
                 }
             }
@@ -1704,28 +1775,22 @@ impl PixelMirrorApp {
                 }
                 return;
             }
-            let pair_res = Command::new(&adb_bin)
-                .args(["pair", &pair_addr, &code])
-                .stdin(Stdio::null())
-                .output();
-            let paired = pair_res
-                .as_ref()
-                .map(|o| {
-                    o.status.success()
-                        || String::from_utf8_lossy(&o.stdout)
-                            .to_ascii_lowercase()
-                            .contains("successfully paired")
-                })
-                .unwrap_or(false);
+            let (paired, err_msg) =
+                run_adb_pair_with_timeout(&adb_bin, &pair_addr, &code, Duration::from_secs(15));
             if paired {
                 let (pip, _) = split_host_port(&pair_addr, 0);
                 complete_qr_connect_and_record(&adb_bin, &pip, sid, &events, ctx.as_ref());
             } else {
+                let msg = if err_msg.is_empty() {
+                    "Mã 6 số hoặc cổng không khớp.".into()
+                } else {
+                    format!("Ghép nối thất bại: {err_msg}")
+                };
                 events.lock().unwrap().push_back(UiEvent::QrPairStatus {
                     session_id: sid,
                     busy: false,
                     ok: false,
-                    msg: "Mã 6 số hoặc cổng không khớp.".into(),
+                    msg,
                     auto_close: false,
                 });
                 if let Some(c) = &ctx {

@@ -1256,19 +1256,690 @@ struct BonjourAdbTlsEntry {
     let port: Int
 }
 
-func discoverBonjourAdbTls() -> [BonjourAdbTlsEntry] {
-    discoverBonjourAdbService("_adb-tls-connect._tcp")
+private let mdnsPort: UInt16 = 5353
+private let dnsTypeA: UInt16 = 1
+private let dnsTypePTR: UInt16 = 12
+private let dnsTypeAAAA: UInt16 = 28
+private let dnsTypeSRV: UInt16 = 33
+private let dnsClassIN: UInt16 = 1
+
+private func dnsServiceFqdn(_ serviceType: String) -> String {
+    var trimmed = serviceType.trimmingCharacters(in: .whitespacesAndNewlines)
+    while trimmed.hasSuffix(".") { trimmed.removeLast() }
+    if trimmed.lowercased().hasSuffix(".local") {
+        return trimmed
+    }
+    return "\(trimmed).local"
 }
 
-func discoverBonjourAdbPairing() -> [BonjourAdbTlsEntry] {
-    discoverBonjourAdbService("_adb-tls-pairing._tcp")
+private func appendDnsName(_ name: String, to data: inout Data) {
+    let trimmed = name.trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+    for label in trimmed.split(separator: ".") {
+        let bytes = Array(label.utf8)
+        guard !bytes.isEmpty, bytes.count <= 63 else { continue }
+        data.append(UInt8(bytes.count))
+        data.append(contentsOf: bytes)
+    }
+    data.append(0)
+}
+
+private func appendU16BE(_ v: UInt16, to data: inout Data) {
+    data.append(UInt8((v >> 8) & 0xFF))
+    data.append(UInt8(v & 0xFF))
+}
+
+private func appendU32BE(_ v: UInt32, to data: inout Data) {
+    data.append(UInt8((v >> 24) & 0xFF))
+    data.append(UInt8((v >> 16) & 0xFF))
+    data.append(UInt8((v >> 8) & 0xFF))
+    data.append(UInt8(v & 0xFF))
+}
+
+private func readU16BE(_ bytes: [UInt8], at off: Int) -> UInt16? {
+    guard off >= 0, off + 2 <= bytes.count else { return nil }
+    return (UInt16(bytes[off]) << 8) | UInt16(bytes[off + 1])
+}
+
+func buildDnsSdQuery(txId: UInt16, qname: String, qtype: UInt16) -> Data {
+    var pkt = Data()
+    pkt.reserveCapacity(64)
+    appendU16BE(txId, to: &pkt)
+    appendU16BE(0, to: &pkt) // standard query
+    appendU16BE(1, to: &pkt) // QDCOUNT = 1
+    appendU16BE(0, to: &pkt) // ANCOUNT = 0
+    appendU16BE(0, to: &pkt) // NSCOUNT = 0
+    appendU16BE(0, to: &pkt) // ARCOUNT = 0
+    appendDnsName(qname, to: &pkt)
+    appendU16BE(qtype, to: &pkt)
+    appendU16BE(dnsClassIN, to: &pkt)
+    return pkt
+}
+
+func parseDnsName(_ data: Data, offset startOffset: Int) -> (name: String, nextOffset: Int)? {
+    let bytes = [UInt8](data)
+    var offset = startOffset
+    var nextOffset = startOffset
+    var jumped = false
+    var jumps = 0
+    var labels: [String] = []
+
+    while true {
+        guard offset >= 0, offset < bytes.count else { return nil }
+        let len = Int(bytes[offset])
+        if len == 0 {
+            if !jumped { nextOffset = offset + 1 }
+            break
+        }
+        if (len & 0xC0) == 0xC0 {
+            guard offset + 1 < bytes.count else { return nil }
+            jumps += 1
+            guard jumps <= 32 else { return nil }
+            let ptr = ((len & 0x3F) << 8) | Int(bytes[offset + 1])
+            guard ptr >= 0, ptr < bytes.count else { return nil }
+            if !jumped {
+                nextOffset = offset + 2
+                jumped = true
+            }
+            offset = ptr
+        } else if (len & 0xC0) != 0 {
+            return nil
+        } else {
+            let s = offset + 1
+            let e = s + len
+            guard e <= bytes.count else { return nil }
+            labels.append(String(decoding: bytes[s..<e], as: UTF8.self))
+            offset = e
+        }
+    }
+    return (labels.joined(separator: "."), nextOffset)
+}
+
+private func stripInstanceFromFqdn(_ fqdn: String, svcFqdn: String) -> String {
+    var clean = fqdn.trimmingCharacters(in: .whitespacesAndNewlines)
+    while clean.hasSuffix(".") { clean.removeLast() }
+    let suffix = "." + svcFqdn.lowercased()
+    if clean.lowercased().hasSuffix(suffix), clean.count > suffix.count {
+        return String(clean.dropLast(suffix.count))
+    }
+    return clean
+}
+
+func parseDnsSdResponse(
+    _ data: Data,
+    serviceType: String,
+    senderIP: String
+) -> (entries: [BonjourAdbTlsEntry], missingSrvInstances: [String]) {
+    let bytes = [UInt8](data)
+    guard bytes.count >= 12,
+          let flags = readU16BE(bytes, at: 2),
+          (flags & 0x8000) != 0,
+          (flags & 0x000F) == 0,
+          let qd = readU16BE(bytes, at: 4),
+          let an = readU16BE(bytes, at: 6),
+          let ns = readU16BE(bytes, at: 8),
+          let ar = readU16BE(bytes, at: 10) else {
+        return ([], [])
+    }
+
+    let svcFqdn = dnsServiceFqdn(serviceType)
+    let svcLower = svcFqdn.lowercased()
+    let svcSuffix = ".\(svcLower)"
+
+    var off = 12
+    for _ in 0..<Int(qd) {
+        guard let qn = parseDnsName(data, offset: off), qn.nextOffset + 4 <= bytes.count else {
+            return ([], [])
+        }
+        off = qn.nextOffset + 4
+    }
+
+    var ptrTargets: [String] = []
+    var ptrSeen = Set<String>()
+    var srvMap: [String: (fqdn: String, host: String, port: Int)] = [:]
+    var aMap: [String: [String]] = [:]
+    var aaaaMap: [String: [String]] = [:]
+
+    let totalRR = min(Int(an) + Int(ns) + Int(ar), 256)
+    for _ in 0..<totalRR {
+        guard let rrNameParsed = parseDnsName(data, offset: off),
+              rrNameParsed.nextOffset + 10 <= bytes.count,
+              let rrType = readU16BE(bytes, at: rrNameParsed.nextOffset),
+              let rdlen = readU16BE(bytes, at: rrNameParsed.nextOffset + 8) else {
+            break
+        }
+        let rdataStart = rrNameParsed.nextOffset + 10
+        let rdataEnd = rdataStart + Int(rdlen)
+        guard rdataEnd <= bytes.count else { break }
+
+        var rrName = rrNameParsed.name
+        while rrName.hasSuffix(".") { rrName.removeLast() }
+        let rrLower = rrName.lowercased()
+
+        switch rrType {
+        case dnsTypePTR:
+            if let parsed = parseDnsName(data, offset: rdataStart) {
+                var target = parsed.name
+                while target.hasSuffix(".") { target.removeLast() }
+                let tLower = target.lowercased()
+                if (rrLower == svcLower || tLower.hasSuffix(svcSuffix)),
+                   tLower.hasSuffix(svcSuffix),
+                   ptrSeen.insert(tLower).inserted {
+                    ptrTargets.append(target)
+                }
+            }
+        case dnsTypeSRV where rdlen >= 7:
+            if let portU16 = readU16BE(bytes, at: rdataStart + 4),
+               portU16 > 0,
+               let hostParsed = parseDnsName(data, offset: rdataStart + 6) {
+                var host = hostParsed.name
+                while host.hasSuffix(".") { host.removeLast() }
+                if rrLower.hasSuffix(svcSuffix) {
+                    srvMap[rrLower] = (fqdn: rrName, host: host, port: Int(portU16))
+                    if ptrSeen.insert(rrLower).inserted {
+                        ptrTargets.append(rrName)
+                    }
+                }
+            }
+        case dnsTypeA where rdlen == 4:
+            let ip = "\(bytes[rdataStart]).\(bytes[rdataStart + 1]).\(bytes[rdataStart + 2]).\(bytes[rdataStart + 3])"
+            if !ip.hasPrefix("127."), ip != "0.0.0.0", bytes[rdataStart] < 224 {
+                aMap[rrLower, default: []].append(ip)
+            }
+        case dnsTypeAAAA where rdlen == 16:
+            var addr6 = in6_addr()
+            withUnsafeMutableBytes(of: &addr6) { dst in
+                for i in 0..<16 { dst[i] = bytes[rdataStart + i] }
+            }
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            if inet_ntop(AF_INET6, &addr6, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                let ip6 = String(cString: buf).lowercased()
+                if ip6 != "::1", ip6 != "::", !ip6.hasPrefix("ff") {
+                    aaaaMap[rrLower, default: []].append(ip6)
+                }
+            }
+        default:
+            break
+        }
+        off = rdataEnd
+    }
+
+    var entries: [BonjourAdbTlsEntry] = []
+    var missingSrv: [String] = []
+    let cleanSender = senderIP.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    for targetFqdn in ptrTargets {
+        let key = targetFqdn.lowercased()
+        guard let srv = srvMap[key] else {
+            missingSrv.append(targetFqdn)
+            continue
+        }
+        let instanceName = stripInstanceFromFqdn(srv.fqdn, svcFqdn: svcFqdn)
+        guard !instanceName.isEmpty else { continue }
+        let serial = extractSerialFromMDNSName(instanceName) ?? instanceName
+        let hostKey = srv.host.lowercased()
+
+        var v4s: [String] = []
+        var v6Globals: [String] = []
+        var v6Links: [String] = []
+        var seenIPs = Set<String>()
+
+        let aList = aMap[hostKey] ?? []
+        if !cleanSender.isEmpty,
+           cleanSender.split(separator: ".").count == 4,
+           cleanSender != "0.0.0.0",
+           (!cleanSender.hasPrefix("127.") || aList.isEmpty),
+           seenIPs.insert(cleanSender).inserted {
+            v4s.append(cleanSender)
+        }
+        for ip in aList where seenIPs.insert(ip).inserted {
+            v4s.append(ip)
+        }
+        for ip6 in (aaaaMap[hostKey] ?? []) {
+            if ip6.hasPrefix("fe80:") {
+                let scoped = ip6.contains("%") ? ip6 : "\(ip6)%en0"
+                if seenIPs.insert(scoped).inserted { v6Links.append(scoped) }
+            } else if seenIPs.insert(ip6).inserted {
+                v6Globals.append(ip6)
+            }
+        }
+        for ip in (v4s + v6Globals + v6Links) {
+            entries.append(BonjourAdbTlsEntry(
+                serial: serial,
+                target: formatAdbTarget(host: ip, port: srv.port),
+                host: ip,
+                port: srv.port
+            ))
+        }
+    }
+    return (entries, missingSrv)
+}
+
+private func isPrivateLanIPv4(_ ip: String) -> Bool {
+    let parts = ip.split(separator: ".").compactMap { Int($0) }
+    guard parts.count == 4, parts.allSatisfy({ $0 >= 0 && $0 <= 255 }) else { return false }
+    if parts[0] == 127 || parts[0] == 0 || parts[0] >= 224 || parts[3] == 0 || parts[3] == 255 {
+        return false
+    }
+    if parts[0] == 10 { return true }
+    if parts[0] == 172 && parts[1] >= 16 && parts[1] <= 31 { return true }
+    if parts[0] == 192 && parts[1] == 168 { return true }
+    return false
+}
+
+private func localActiveIPv4Interfaces() -> [String] {
+    var out: [String] = []
+    var seen = Set<String>()
+    var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else { return [] }
+    defer { freeifaddrs(firstAddr) }
+    var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+    while let current = ptr {
+        let flags = Int32(current.pointee.ifa_flags)
+        if (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0,
+           let addr = current.pointee.ifa_addr,
+           addr.pointee.sa_family == UInt8(AF_INET) {
+            let name = String(cString: current.pointee.ifa_name)
+            if !name.hasPrefix("utun") && !name.hasPrefix("tun") && !name.hasPrefix("ppp")
+                && !name.hasPrefix("awdl") && !name.hasPrefix("llw") && !name.hasPrefix("bridge") {
+                var sin = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in.self).pointee
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let ip = String(cString: buf)
+                    if !ip.hasPrefix("127."), !ip.hasPrefix("169.254."), ip != "0.0.0.0", seen.insert(ip).inserted {
+                        out.append(ip)
+                    }
+                }
+            }
+        }
+        ptr = current.pointee.ifa_next
+    }
+    return out
+}
+
+private func collectLanMdnsHintIPs(extraHints: [String]) -> [String] {
+    let localSet = Set(localActiveIPv4Interfaces())
+    var out: [String] = []
+    var seen = Set<String>()
+
+    func tryAdd(_ raw: String) {
+        guard out.count < 24 else { return }
+        var clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("[") && clean.hasSuffix("]") {
+            clean = String(clean.dropFirst().dropLast())
+        }
+        guard isPrivateLanIPv4(clean), !localSet.contains(clean), seen.insert(clean).inserted else { return }
+        out.append(clean)
+    }
+
+    for h in extraHints { tryAdd(h) }
+    let arpOut = runBoundedCommand("/usr/sbin/arp", ["-an"], timeoutMs: 350)
+    for line in arpOut.split(whereSeparator: \.isNewline) {
+        if let l = line.firstIndex(of: "("), let r = line.firstIndex(of: ")"), r > l {
+            let ip = String(line[line.index(after: l)..<r])
+            tryAdd(ip)
+        }
+    }
+    return out
+}
+
+private func mdnsInstanceMatches(_ found: String, expected: String) -> Bool {
+    var a = found.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    var b = expected.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    while a.hasSuffix(".") { a.removeLast() }
+    while b.hasSuffix(".") { b.removeLast() }
+    return !a.isEmpty && !b.isEmpty && (a == b || a.hasPrefix(b + "."))
+}
+
+private func sendUdpPacket(fd: Int32, data: Data, host: String, port: UInt16) {
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    guard host.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else { return }
+    data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                _ = sendto(fd, base, raw.count, 0, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+    }
+}
+
+private func discoverMdnsUnicastAdbServiceOnPort(
+    _ serviceType: String,
+    expectedInstance: String?,
+    hintIPs: [String],
+    port: UInt16,
+    sendMulticast: Bool,
+    timeoutMs: Int
+) -> [BonjourAdbTlsEntry] {
+    let isPairing = (serviceType == "_adb-tls-pairing._tcp")
+    let svcFqdn = dnsServiceFqdn(serviceType)
+    var queries = [buildDnsSdQuery(txId: 0x5151, qname: svcFqdn, qtype: dnsTypePTR)]
+    if let exp = expectedInstance?.trimmingCharacters(in: .whitespacesAndNewlines), !exp.isEmpty {
+        var clean = exp
+        while clean.hasSuffix(".") { clean.removeLast() }
+        let instFqdn = clean.lowercased().hasSuffix(".local") ? clean : "\(clean).\(svcFqdn)"
+        queries.append(buildDnsSdQuery(txId: 0x5152, qname: instFqdn, qtype: dnsTypeSRV))
+    }
+
+    let ifaces = sendMulticast ? localActiveIPv4Interfaces() : []
+    var fds: [Int32] = []
+    defer {
+        for fd in fds { close(fd) }
+    }
+
+    func openEphemeralSocket(bindIP: String) -> Int32? {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        var sin = sockaddr_in()
+        sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sin.sin_family = sa_family_t(AF_INET)
+        sin.sin_port = 0
+        if bindIP.withCString({ inet_pton(AF_INET, $0, &sin.sin_addr) }) != 1 {
+            close(fd)
+            return nil
+        }
+        let bound = withUnsafePointer(to: &sin) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else {
+            close(fd)
+            return nil
+        }
+        var ttl: UInt8 = 255
+        _ = setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, socklen_t(MemoryLayout<UInt8>.size))
+        if sendMulticast, bindIP != "0.0.0.0" {
+            var mif = sin.sin_addr
+            _ = setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &mif, socklen_t(MemoryLayout<in_addr>.size))
+        }
+        return fd
+    }
+
+    for ip in ifaces {
+        if let fd = openEphemeralSocket(bindIP: ip) { fds.append(fd) }
+    }
+    if fds.isEmpty, let fd = openEphemeralSocket(bindIP: "0.0.0.0") {
+        fds.append(fd)
+    }
+    guard !fds.isEmpty else { return [] }
+
+    let targets = sendMulticast ? collectLanMdnsHintIPs(extraHints: hintIPs) : hintIPs
+    for fd in fds {
+        for q in queries {
+            if sendMulticast {
+                sendUdpPacket(fd: fd, data: q, host: "224.0.0.251", port: port)
+            }
+            for targetIP in targets {
+                sendUdpPacket(fd: fd, data: q, host: targetIP, port: port)
+            }
+        }
+    }
+
+    let deadline = Date().addingTimeInterval(Double(max(80, timeoutMs)) / 1000.0)
+    var recvBuf = [UInt8](repeating: 0, count: 4096)
+    var results: [BonjourAdbTlsEntry] = []
+    var seenKeys = Set<String>()
+    var queriedSrv = Set<String>()
+
+    while Date() < deadline {
+        let remainingMs = max(1, Int32(deadline.timeIntervalSinceNow * 1000.0))
+        var pfds = fds.map { pollfd(fd: $0, events: Int16(POLLIN), revents: 0) }
+        let pr = poll(&pfds, nfds_t(pfds.count), min(remainingMs, 100))
+        guard pr > 0 else { continue }
+
+        for pfd in pfds where (pfd.revents & Int16(POLLIN)) != 0 {
+            var srcAddr = sockaddr_in()
+            var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let n = recvBuf.withUnsafeMutableBytes { raw in
+                withUnsafeMutablePointer(to: &srcAddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                        recvfrom(pfd.fd, raw.baseAddress, raw.count, 0, sockPtr, &srcLen)
+                    }
+                }
+            }
+            guard n > 0 else { continue }
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            let senderIP: String
+            if inet_ntop(AF_INET, &srcAddr.sin_addr, &ipBuf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                senderIP = String(cString: ipBuf)
+            } else {
+                senderIP = ""
+            }
+            let srcPort = UInt16(bigEndian: srcAddr.sin_port)
+            let pktData = Data(recvBuf[0..<n])
+            let parsed = parseDnsSdResponse(pktData, serviceType: serviceType, senderIP: senderIP)
+
+            for fqdn in parsed.missingSrvInstances {
+                let qk = "\(senderIP)|\(fqdn.lowercased())"
+                if queriedSrv.insert(qk).inserted, !senderIP.isEmpty {
+                    let srvQ = buildDnsSdQuery(txId: 0x5153, qname: fqdn, qtype: dnsTypeSRV)
+                    sendUdpPacket(fd: pfd.fd, data: srvQ, host: senderIP, port: srcPort)
+                }
+            }
+
+            var matchedExpected = false
+            for entry in parsed.entries {
+                if serviceType == "_adb-tls-connect._tcp" && !entry.target.isEmpty {
+                    // `extractSerialFromMDNSName` stripped `adb-` prefix into `entry.serial`.
+                }
+                if let exp = expectedInstance, !exp.isEmpty,
+                   !mdnsInstanceMatches(entry.serial, expected: exp) {
+                    continue
+                }
+                let key = "\(entry.serial)|\(entry.target)"
+                guard seenKeys.insert(key).inserted else { continue }
+                if isPairing {
+                    // NEVER open/close a raw TCP probe against `_adb-tls-pairing._tcp`:
+                    // Android 12's single-shot SPAKE2 PairingServer stalls/aborts on probe sockets.
+                    results.append(entry)
+                } else {
+                    if checkTCPOpen(host: entry.host, port: entry.port, timeoutMs: 220) {
+                        results.append(entry)
+                    } else {
+                        continue
+                    }
+                }
+                if expectedInstance != nil {
+                    matchedExpected = true
+                }
+            }
+            if matchedExpected {
+                return results
+            }
+        }
+    }
+    return results
+}
+
+func discoverMdnsUnicastAdbService(
+    _ serviceType: String,
+    expectedInstance: String? = nil,
+    hintIPs: [String] = [],
+    timeoutMs: Int = 650
+) -> [BonjourAdbTlsEntry] {
+    discoverMdnsUnicastAdbServiceOnPort(
+        serviceType,
+        expectedInstance: expectedInstance,
+        hintIPs: hintIPs,
+        port: mdnsPort,
+        sendMulticast: true,
+        timeoutMs: timeoutMs
+    )
+}
+
+func discoverBonjourAdbTls(hintIPs: [String] = []) -> [BonjourAdbTlsEntry] {
+    let unicast = discoverMdnsUnicastAdbService("_adb-tls-connect._tcp", hintIPs: hintIPs, timeoutMs: 450)
+    if !unicast.isEmpty { return unicast }
+    return discoverBonjourAdbService("_adb-tls-connect._tcp")
+}
+
+func discoverBonjourAdbPairing(expectedInstance: String? = nil, hintIPs: [String] = []) -> [BonjourAdbTlsEntry] {
+    let unicast = discoverMdnsUnicastAdbService(
+        "_adb-tls-pairing._tcp",
+        expectedInstance: expectedInstance,
+        hintIPs: hintIPs,
+        timeoutMs: 650
+    )
+    if !unicast.isEmpty { return unicast }
+    return discoverBonjourAdbService("_adb-tls-pairing._tcp")
+}
+
+func runMdnsUnicastProbeCheck() -> Bool {
+    // 1. Query packet header sanity
+    let q = buildDnsSdQuery(txId: 0x5151, qname: "_adb-tls-pairing._tcp.local.", qtype: dnsTypePTR)
+    guard q.count >= 12, q[0] == 0x51, q[1] == 0x51, q[4] == 0x00, q[5] == 0x01 else { return false }
+
+    // 2. Build Pixel 3 XL-style compressed PTR + SRV + TXT + A + AAAA reply
+    func makeReply(svcType: String, instance: String, host: String, port: UInt16, ipv4: [UInt8]) -> Data {
+        let svcFqdn = dnsServiceFqdn(svcType)
+        var b = Data()
+        appendU16BE(0x5151, to: &b)
+        appendU16BE(0x8400, to: &b)
+        appendU16BE(1, to: &b) // QD
+        appendU16BE(1, to: &b) // AN (PTR)
+        appendU16BE(0, to: &b) // NS
+        appendU16BE(3, to: &b) // AR (SRV + A + AAAA)
+        let svcOff = UInt16(b.count)
+        appendDnsName(svcFqdn, to: &b)
+        appendU16BE(dnsTypePTR, to: &b)
+        appendU16BE(dnsClassIN, to: &b)
+        // AN PTR
+        appendU16BE(0xC000 | svcOff, to: &b)
+        appendU16BE(dnsTypePTR, to: &b)
+        appendU16BE(dnsClassIN, to: &b)
+        appendU32BE(120, to: &b)
+        let ptrLenPos = b.count
+        appendU16BE(0, to: &b)
+        let instOff = UInt16(b.count)
+        let instBytes = Array(instance.utf8)
+        b.append(UInt8(instBytes.count))
+        b.append(contentsOf: instBytes)
+        appendU16BE(0xC000 | svcOff, to: &b)
+        let ptrLen = UInt16(b.count - (ptrLenPos + 2))
+        b[ptrLenPos] = UInt8((ptrLen >> 8) & 0xFF)
+        b[ptrLenPos + 1] = UInt8(ptrLen & 0xFF)
+        // AR SRV
+        appendU16BE(0xC000 | instOff, to: &b)
+        appendU16BE(dnsTypeSRV, to: &b)
+        appendU16BE(dnsClassIN, to: &b)
+        appendU32BE(120, to: &b)
+        let srvLenPos = b.count
+        appendU16BE(0, to: &b)
+        appendU16BE(0, to: &b)
+        appendU16BE(0, to: &b)
+        appendU16BE(port, to: &b)
+        let hostOff = UInt16(b.count)
+        appendDnsName(host, to: &b)
+        let srvLen = UInt16(b.count - (srvLenPos + 2))
+        b[srvLenPos] = UInt8((srvLen >> 8) & 0xFF)
+        b[srvLenPos + 1] = UInt8(srvLen & 0xFF)
+        // AR A
+        appendU16BE(0xC000 | hostOff, to: &b)
+        appendU16BE(dnsTypeA, to: &b)
+        appendU16BE(dnsClassIN, to: &b)
+        appendU32BE(120, to: &b)
+        appendU16BE(4, to: &b)
+        b.append(contentsOf: ipv4)
+        // AR AAAA
+        appendU16BE(0xC000 | hostOff, to: &b)
+        appendU16BE(dnsTypeAAAA, to: &b)
+        appendU16BE(dnsClassIN, to: &b)
+        appendU32BE(120, to: &b)
+        appendU16BE(16, to: &b)
+        b.append(contentsOf: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42])
+        return b
+    }
+
+    let reply = makeReply(svcType: "_adb-tls-connect._tcp", instance: "adb-8B2Y0SWD9-vJpVJf", host: "Android.local.", port: 42131, ipv4: [192, 0, 2, 199])
+    let parsed = parseDnsSdResponse(reply, serviceType: "_adb-tls-connect._tcp", senderIP: "192.168.1.196")
+    guard parsed.missingSrvInstances.isEmpty,
+          let first = parsed.entries.first,
+          first.serial == "8B2Y0SWD9",
+          first.host == "192.168.1.196",
+          first.port == 42131 else {
+        return false
+    }
+
+    // 3. Cyclic compression pointer guard
+    var cyclic = [UInt8](repeating: 0, count: 20)
+    cyclic[2] = 0x84
+    cyclic[7] = 1
+    cyclic[12] = 0xC0
+    cyclic[13] = 12
+    guard parseDnsSdResponse(Data(cyclic), serviceType: "_adb-tls-pairing._tcp", senderIP: "").entries.isEmpty else {
+        return false
+    }
+
+    // 4. Live loopback UDP mock responder round-trip
+    let srvFd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    guard srvFd >= 0 else { return false }
+    var sin = sockaddr_in()
+    sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    sin.sin_family = sa_family_t(AF_INET)
+    sin.sin_port = 0
+    sin.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let bound = withUnsafePointer(to: &sin) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(srvFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard bound == 0 else { close(srvFd); return false }
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &sin) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            getsockname(srvFd, $0, &len)
+        }
+    }
+    let srvPort = UInt16(bigEndian: sin.sin_port)
+    let pairReply = makeReply(svcType: "_adb-tls-pairing._tcp", instance: "studio-check99", host: "Android.local.", port: 39871, ipv4: [127, 0, 0, 1])
+    let doneSem = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .utility).async {
+        var buf = [UInt8](repeating: 0, count: 1024)
+        var peer = sockaddr_in()
+        var peerLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        var pfd = pollfd(fd: srvFd, events: Int16(POLLIN), revents: 0)
+        if poll(&pfd, 1, 800) > 0 {
+            let n = buf.withUnsafeMutableBytes { raw in
+                withUnsafeMutablePointer(to: &peer) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        recvfrom(srvFd, raw.baseAddress, raw.count, 0, $0, &peerLen)
+                    }
+                }
+            }
+            if n > 0 {
+                pairReply.withUnsafeBytes { raw in
+                    _ = withUnsafePointer(to: &peer) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            sendto(srvFd, raw.baseAddress, raw.count, 0, $0, peerLen)
+                        }
+                    }
+                }
+            }
+        }
+        close(srvFd)
+        doneSem.signal()
+    }
+    let hits = discoverMdnsUnicastAdbServiceOnPort(
+        "_adb-tls-pairing._tcp",
+        expectedInstance: "studio-check99",
+        hintIPs: ["127.0.0.1"],
+        port: srvPort,
+        sendMulticast: false,
+        timeoutMs: 700
+    )
+    _ = doneSem.wait(timeout: .now() + .seconds(1))
+    return hits.contains(where: { $0.serial == "studio-check99" && $0.host == "127.0.0.1" && $0.port == 39871 })
 }
 
 private func discoverBonjourAdbService(_ serviceType: String) -> [BonjourAdbTlsEntry] {
     let isPairing = (serviceType == "_adb-tls-pairing._tcp")
-    let browseTimeout = isPairing ? 1400 : 650
-    let lookupTimeout = isPairing ? 1000 : 450
-    let queryTimeout = isPairing ? 700 : 350
+    let browseTimeout = isPairing ? 850 : 650
+    let lookupTimeout = isPairing ? 650 : 450
+    let queryTimeout = isPairing ? 450 : 350
 
     let browseOut = runBoundedCommand("/usr/bin/dns-sd", ["-B", serviceType, "local."], timeoutMs: browseTimeout)
     var seenNames = Set<String>()

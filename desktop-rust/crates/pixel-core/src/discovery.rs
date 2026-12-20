@@ -1,13 +1,12 @@
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "macos")]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedDevice {
@@ -718,11 +717,609 @@ pub fn start_mdns_discovery(on_found: Arc<dyn Fn(String, String, u16) + Send + S
     })
 }
 
-/// Discovers active `_adb-tls-connect._tcp` endpoints via macOS Bonjour (`dns-sd`),
-/// resolving both `A` (IPv4) and `AAAA` (IPv6) records and verifying which IP
-/// actually listens on the advertised random TLS port (handles `Android.local.` collisions).
-#[cfg(target_os = "macos")]
+const MDNS_PORT: u16 = 5353;
+const MDNS_MCAST_ADDR_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+const DNS_TYPE_A: u16 = 1;
+const DNS_TYPE_PTR: u16 = 12;
+const DNS_TYPE_AAAA: u16 = 28;
+const DNS_TYPE_SRV: u16 = 33;
+const DNS_CLASS_IN: u16 = 1;
+
+fn dns_fqdn_service(service_type: &str) -> String {
+    let trimmed = service_type.trim().trim_end_matches('.');
+    if trimmed.to_ascii_lowercase().ends_with(".local") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.local")
+    }
+}
+
+fn encode_dns_name(buf: &mut Vec<u8>, name: &str) {
+    for label in name.trim().trim_matches('.').split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            continue;
+        }
+        buf.push(bytes.len() as u8);
+        buf.extend_from_slice(bytes);
+    }
+    buf.push(0);
+}
+
+/// Builds an RFC 6762 §6.7 DNS-SD query packet (QCLASS=IN, QU=0) meant to be sent from
+/// an ephemeral UDP source port so responders reply directly via UDP Unicast.
+pub fn build_dns_query(tx_id: u16, qname: &str, qtype: u16) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // standard query
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+    encode_dns_name(&mut pkt, qname);
+    pkt.extend_from_slice(&qtype.to_be_bytes());
+    pkt.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    pkt
+}
+
+/// Parses an RFC 1035 DNS name with compression pointer (`0xC0xx`) handling and cycle/bounds guards.
+pub fn parse_dns_name(buf: &[u8], mut offset: usize) -> Option<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut jumped = false;
+    let mut next_offset = offset;
+    let mut jumps = 0u8;
+
+    loop {
+        if offset >= buf.len() {
+            return None;
+        }
+        let len = buf[offset];
+        if len == 0 {
+            if !jumped {
+                next_offset = offset + 1;
+            }
+            break;
+        }
+        if (len & 0xC0) == 0xC0 {
+            if offset + 1 >= buf.len() {
+                return None;
+            }
+            jumps = jumps.checked_add(1)?;
+            if jumps > 32 {
+                return None;
+            }
+            let ptr = (((len & 0x3F) as usize) << 8) | (buf[offset + 1] as usize);
+            if ptr >= buf.len() {
+                return None;
+            }
+            if !jumped {
+                next_offset = offset + 2;
+                jumped = true;
+            }
+            offset = ptr;
+        } else if (len & 0xC0) != 0 {
+            return None;
+        } else {
+            let l = len as usize;
+            let start = offset + 1;
+            let end = start.checked_add(l)?;
+            if end > buf.len() {
+                return None;
+            }
+            labels.push(String::from_utf8_lossy(&buf[start..end]).into_owned());
+            offset = end;
+        }
+    }
+    Some((labels.join("."), next_offset))
+}
+
+fn instance_from_fqdn(fqdn: &str, svc_fqdn: &str) -> String {
+    let clean = fqdn.trim().trim_end_matches('.');
+    let lower = clean.to_ascii_lowercase();
+    let suffix = format!(".{}", svc_fqdn.to_ascii_lowercase());
+    if lower.ends_with(&suffix) && clean.len() > suffix.len() {
+        clean[..clean.len() - suffix.len()].to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+/// Parses a DNS-SD response packet for `service_type` (e.g. `_adb-tls-pairing._tcp`).
+/// Returns `(resolved_entries, missing_srv_instance_fqdns)` where each resolved entry is
+/// `(instance_name, ip, port)` with `sender_ip` prioritized first to defeat `Android.local.` collisions.
+pub fn parse_dns_sd_response(
+    buf: &[u8],
+    service_type: &str,
+    sender_ip: Option<Ipv4Addr>,
+) -> (Vec<(String, String, u16)>, Vec<String>) {
+    if buf.len() < 12 {
+        return (Vec::new(), Vec::new());
+    }
+    let flags = u16::from_be_bytes([buf[2], buf[3]]);
+    if (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let nscount = u16::from_be_bytes([buf[8], buf[9]]) as usize;
+    let arcount = u16::from_be_bytes([buf[10], buf[11]]) as usize;
+
+    let svc_fqdn = dns_fqdn_service(service_type);
+    let svc_lower = svc_fqdn.to_ascii_lowercase();
+    let svc_suffix = format!(".{svc_lower}");
+
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        let Some((_, next)) = parse_dns_name(buf, off) else {
+            return (Vec::new(), Vec::new());
+        };
+        if next + 4 > buf.len() {
+            return (Vec::new(), Vec::new());
+        }
+        off = next + 4;
+    }
+
+    let mut ptr_targets: Vec<String> = Vec::new();
+    let mut ptr_seen: HashSet<String> = HashSet::new();
+    let mut srv_map: HashMap<String, (String, String, u16)> = HashMap::new();
+    let mut a_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut aaaa_map: HashMap<String, Vec<String>> = HashMap::new();
+
+    let total_rr = ancount.saturating_add(nscount).saturating_add(arcount).min(256);
+    for _ in 0..total_rr {
+        let Some((rr_name, after_name)) = parse_dns_name(buf, off) else {
+            break;
+        };
+        if after_name + 10 > buf.len() {
+            break;
+        }
+        let rr_type = u16::from_be_bytes([buf[after_name], buf[after_name + 1]]);
+        let rdlen = u16::from_be_bytes([buf[after_name + 8], buf[after_name + 9]]) as usize;
+        let rdata_start = after_name + 10;
+        let Some(rdata_end) = rdata_start.checked_add(rdlen) else {
+            break;
+        };
+        if rdata_end > buf.len() {
+            break;
+        }
+        let rr_lower = rr_name.trim_end_matches('.').to_ascii_lowercase();
+        match rr_type {
+            DNS_TYPE_PTR => {
+                if let Some((target, _)) = parse_dns_name(buf, rdata_start) {
+                    let t_clean = target.trim_end_matches('.').to_string();
+                    let t_lower = t_clean.to_ascii_lowercase();
+                    if (rr_lower == svc_lower || t_lower.ends_with(&svc_suffix))
+                        && t_lower.ends_with(&svc_suffix)
+                        && ptr_seen.insert(t_lower)
+                    {
+                        ptr_targets.push(t_clean);
+                    }
+                }
+            }
+            DNS_TYPE_SRV if rdlen >= 7 => {
+                let port = u16::from_be_bytes([buf[rdata_start + 4], buf[rdata_start + 5]]);
+                if port > 0 {
+                    if let Some((target_host, _)) = parse_dns_name(buf, rdata_start + 6) {
+                        let th = target_host.trim_end_matches('.').to_string();
+                        if rr_lower.ends_with(&svc_suffix) {
+                            srv_map.insert(rr_lower.clone(), (rr_name.trim_end_matches('.').to_string(), th, port));
+                            if ptr_seen.insert(rr_lower) {
+                                ptr_targets.push(rr_name.trim_end_matches('.').to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            DNS_TYPE_A if rdlen == 4 => {
+                let ip = Ipv4Addr::new(
+                    buf[rdata_start],
+                    buf[rdata_start + 1],
+                    buf[rdata_start + 2],
+                    buf[rdata_start + 3],
+                );
+                if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
+                    a_map.entry(rr_lower).or_default().push(ip.to_string());
+                }
+            }
+            DNS_TYPE_AAAA if rdlen == 16 => {
+                let mut octs = [0u8; 16];
+                octs.copy_from_slice(&buf[rdata_start..rdata_end]);
+                let ip = std::net::Ipv6Addr::from(octs);
+                if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
+                    aaaa_map.entry(rr_lower).or_default().push(ip.to_string());
+                }
+            }
+            _ => {}
+        }
+        off = rdata_end;
+    }
+
+    let mut entries: Vec<(String, String, u16)> = Vec::new();
+    let mut missing_srv: Vec<String> = Vec::new();
+
+    for target_fqdn in ptr_targets {
+        let key = target_fqdn.to_ascii_lowercase();
+        let Some((srv_fqdn, srv_host, port)) = srv_map.get(&key) else {
+            missing_srv.push(target_fqdn);
+            continue;
+        };
+        let instance = instance_from_fqdn(srv_fqdn, &svc_fqdn);
+        if instance.is_empty() {
+            continue;
+        }
+        let host_key = srv_host.to_ascii_lowercase();
+        let mut v4s: Vec<String> = Vec::new();
+        let mut v6_globals: Vec<String> = Vec::new();
+        let mut v6_links: Vec<String> = Vec::new();
+        let mut seen_ips: HashSet<String> = HashSet::new();
+
+        // Prioritize the actual UDP responder IPv4 first to defeat `Android.local.` collisions.
+        if let Some(sip) = sender_ip {
+            if !sip.is_unspecified() && !sip.is_multicast() && (!sip.is_loopback() || a_map.is_empty()) {
+                let s = sip.to_string();
+                if seen_ips.insert(s.clone()) {
+                    v4s.push(s);
+                }
+            }
+        }
+        if let Some(ips) = a_map.get(&host_key) {
+            for ip in ips {
+                if seen_ips.insert(ip.clone()) {
+                    v4s.push(ip.clone());
+                }
+            }
+        }
+        if let Some(ips) = aaaa_map.get(&host_key) {
+            for ip in ips {
+                let lower = ip.to_ascii_lowercase();
+                if lower.starts_with("fe80:") {
+                    #[cfg(target_os = "macos")]
+                    let scoped = if lower.contains('%') { lower } else { format!("{lower}%en0") };
+                    #[cfg(not(target_os = "macos"))]
+                    let scoped = lower;
+                    if seen_ips.insert(scoped.clone()) {
+                        v6_links.push(scoped);
+                    }
+                } else if seen_ips.insert(lower.clone()) {
+                    v6_globals.push(lower);
+                }
+            }
+        }
+        for ip in v4s.into_iter().chain(v6_globals).chain(v6_links) {
+            entries.push((instance.clone(), ip, *port));
+        }
+    }
+
+    (entries, missing_srv)
+}
+
+fn local_active_ipv4_ifaces() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if iface.is_loopback() {
+                continue;
+            }
+            let n = iface.name.as_str();
+            if n.starts_with("tun")
+                || n.starts_with("utun")
+                || n.starts_with("ppp")
+                || n.starts_with("wg")
+                || n.starts_with("awdl")
+                || n.starts_with("llw")
+                || n.starts_with("bridge")
+            {
+                continue;
+            }
+            if let IpAddr::V4(v4) = iface.ip() {
+                let o = v4.octets();
+                if !v4.is_loopback() && !v4.is_unspecified() && !(o[0] == 169 && o[1] == 254) && seen.insert(v4) {
+                    out.push(v4);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_lan_mdns_hint_ips(extra_hints: &[String]) -> Vec<Ipv4Addr> {
+    let local_ips: HashSet<Ipv4Addr> = local_active_ipv4_ifaces().into_iter().collect();
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    let mut seen: HashSet<Ipv4Addr> = HashSet::new();
+
+    let mut try_push = |raw: &str| {
+        if out.len() >= 24 {
+            return;
+        }
+        let clean = strip_ip_brackets(raw);
+        let Ok(v4) = clean.parse::<Ipv4Addr>() else {
+            return;
+        };
+        let o = v4.octets();
+        if v4.is_loopback()
+            || v4.is_unspecified()
+            || v4.is_multicast()
+            || v4.is_broadcast()
+            || o[3] == 255
+            || o[3] == 0
+            || local_ips.contains(&v4)
+        {
+            return;
+        }
+        if v4.is_private() && seen.insert(v4) {
+            out.push(v4);
+        }
+    };
+
+    for h in extra_hints {
+        try_push(h);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(arp) = std::process::Command::new("/usr/sbin/arp")
+            .arg("-an")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            let text = String::from_utf8_lossy(&arp.stdout);
+            for line in text.lines() {
+                if let (Some(l), Some(r)) = (line.find('('), line.find(')')) {
+                    if r > l + 1 {
+                        try_push(&line[l + 1..r]);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(arp) = fs::read_to_string("/proc/net/arp") {
+            for line in arp.lines().skip(1) {
+                if let Some(ip_tok) = line.split_whitespace().next() {
+                    try_push(ip_tok);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn instance_matches_expected(found: &str, expected: &str) -> bool {
+    let a = found.trim().trim_end_matches('.').to_ascii_lowercase();
+    let b = expected.trim().trim_end_matches('.').to_ascii_lowercase();
+    !a.is_empty() && !b.is_empty() && (a == b || a.starts_with(&format!("{b}.")))
+}
+
+fn discover_adb_service_unicast_mdns_on_port(
+    service_type: &str,
+    expected_instance: Option<&str>,
+    hint_ips: &[String],
+    mdns_port: u16,
+    send_multicast: bool,
+    timeout_ms: u64,
+    require_adb_prefix: bool,
+    probe_tcp: bool,
+) -> Vec<(String, String, u16)> {
+    let svc_fqdn = dns_fqdn_service(service_type);
+    let mut queries = vec![build_dns_query(0x5151, &svc_fqdn, DNS_TYPE_PTR)];
+    if let Some(inst) = expected_instance {
+        let clean = inst.trim().trim_end_matches('.');
+        if !clean.is_empty() {
+            let inst_fqdn = if clean.to_ascii_lowercase().ends_with(".local") {
+                clean.to_string()
+            } else {
+                format!("{clean}.{svc_fqdn}")
+            };
+            queries.push(build_dns_query(0x5152, &inst_fqdn, DNS_TYPE_SRV));
+        }
+    }
+
+    let ifaces = if send_multicast {
+        local_active_ipv4_ifaces()
+    } else {
+        Vec::new()
+    };
+
+    let mut sockets: Vec<UdpSocket> = Vec::new();
+    for iface_ip in &ifaces {
+        if let Ok(sock) = UdpSocket::bind(SocketAddr::from((*iface_ip, 0))) {
+            let _ = sock.set_multicast_ttl_v4(255);
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(60)));
+            let sock_ref = socket2::SockRef::from(&sock);
+            let _ = sock_ref.set_multicast_if_v4(iface_ip);
+            sockets.push(sock);
+        }
+    }
+    if sockets.is_empty() {
+        if let Ok(sock) = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))) {
+            let _ = sock.set_multicast_ttl_v4(255);
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(60)));
+            sockets.push(sock);
+        } else {
+            return Vec::new();
+        }
+    }
+
+    let mcast_dst = SocketAddr::from((MDNS_MCAST_ADDR_V4, mdns_port));
+    let targets: Vec<SocketAddr> = if send_multicast {
+        collect_lan_mdns_hint_ips(hint_ips)
+            .into_iter()
+            .map(|ip| SocketAddr::from((ip, mdns_port)))
+            .collect()
+    } else {
+        hint_ips
+            .iter()
+            .filter_map(|raw| strip_ip_brackets(raw).parse::<Ipv4Addr>().ok())
+            .map(|ip| SocketAddr::from((ip, mdns_port)))
+            .collect()
+    };
+
+    for sock in &sockets {
+        for q in &queries {
+            if send_multicast {
+                let _ = sock.send_to(q, mcast_dst);
+            }
+            for dst in &targets {
+                let _ = sock.send_to(q, dst);
+            }
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(80));
+    let mut buf = [0u8; 4096];
+    let mut out: Vec<(String, String, u16)> = Vec::new();
+    let mut seen: HashSet<(String, String, u16)> = HashSet::new();
+    let mut queried_srv: HashSet<(IpAddr, String)> = HashSet::new();
+
+    while Instant::now() < deadline {
+        let mut got_any = false;
+        for sock in &sockets {
+            while Instant::now() < deadline {
+                match sock.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        got_any = true;
+                        let sender_v4 = match src.ip() {
+                            IpAddr::V4(v4) => Some(v4),
+                            IpAddr::V6(_) => None,
+                        };
+                        let (entries, missing_srv) =
+                            parse_dns_sd_response(&buf[..n], service_type, sender_v4);
+                        for fqdn in missing_srv {
+                            let key = (src.ip(), fqdn.to_ascii_lowercase());
+                            if queried_srv.insert(key) {
+                                let srv_q = build_dns_query(0x5153, &fqdn, DNS_TYPE_SRV);
+                                let _ = sock.send_to(&srv_q, src);
+                            }
+                        }
+                        let mut matched_expected = false;
+                        for (inst, ip, port) in entries {
+                            if require_adb_prefix && !inst.starts_with("adb-") {
+                                continue;
+                            }
+                            if let Some(exp) = expected_instance {
+                                if !instance_matches_expected(&inst, exp) {
+                                    continue;
+                                }
+                            }
+                            let key = (inst.clone(), ip.clone(), port);
+                            if !seen.insert(key) {
+                                continue;
+                            }
+                            // NEVER TCP-probe `_adb-tls-pairing._tcp`: Android 12's single-shot
+                            // SPAKE2 PairingServer stalls or closes on raw probe sockets.
+                            if probe_tcp && !probe_tcp_port(&ip, port, 220) {
+                                continue;
+                            }
+                            out.push((inst, ip, port));
+                            if expected_instance.is_some() {
+                                matched_expected = true;
+                            }
+                        }
+                        if matched_expected {
+                            return out;
+                        }
+                    }
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if !got_any && Instant::now() >= deadline {
+            break;
+        }
+    }
+
+    out
+}
+
+/// Discovers `_adb-tls-pairing._tcp` endpoints using RFC 6762 §6.7 unicast-reply DNS-SD queries
+/// first (works even when Wi-Fi Mesh drops multicast replies), falling back to macOS `dns-sd`.
+/// NEVER TCP-probes the pairing port!
+pub fn discover_adb_pairing_mdns(
+    expected_instance: Option<&str>,
+    hint_ips: &[String],
+) -> Vec<(String, String, u16)> {
+    let found = discover_adb_service_unicast_mdns_on_port(
+        "_adb-tls-pairing._tcp",
+        expected_instance,
+        hint_ips,
+        MDNS_PORT,
+        true,
+        700,
+        false,
+        false,
+    );
+    if !found.is_empty() {
+        return found;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return discover_adb_pairing_bonjour();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Discovers `_adb-tls-connect._tcp` endpoints via RFC 6762 §6.7 unicast-reply DNS-SD queries
+/// first, falling back to macOS `dns-sd` when empty.
+pub fn discover_adb_tls_mdns(hint_ips: &[String]) -> Vec<(String, String, u16)> {
+    let found = discover_adb_service_unicast_mdns_on_port(
+        "_adb-tls-connect._tcp",
+        None,
+        hint_ips,
+        MDNS_PORT,
+        true,
+        450,
+        true,
+        true,
+    );
+    if !found.is_empty() {
+        return found;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return discover_adb_tls_bonjour_native();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Discovers `_adb._tcp` endpoints via RFC 6762 §6.7 unicast-reply DNS-SD queries.
+pub fn discover_adb_tcp_mdns(hint_ips: &[String]) -> Vec<(String, String, u16)> {
+    discover_adb_service_unicast_mdns_on_port(
+        "_adb._tcp",
+        None,
+        hint_ips,
+        MDNS_PORT,
+        true,
+        450,
+        true,
+        true,
+    )
+}
+
+/// Discovers active `_adb-tls-connect._tcp` endpoints, preferring RFC 6762 §6.7 unicast-reply
+/// DNS-SD queries (handles Wi-Fi Mesh multicast drops and `Android.local.` collisions), with
+/// macOS Bonjour (`dns-sd`) fallback.
 pub fn discover_adb_tls_bonjour() -> Vec<(String, String, u16)> {
+    discover_adb_tls_mdns(&[])
+}
+
+#[cfg(target_os = "macos")]
+fn discover_adb_tls_bonjour_native() -> Vec<(String, String, u16)> {
     discover_adb_service_bonjour("_adb-tls-connect._tcp", true)
 }
 
@@ -892,11 +1489,6 @@ fn run_bounded_cmd(bin: &str, args: &[&str], timeout_ms: u64) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn discover_adb_tls_bonjour() -> Vec<(String, String, u16)> {
-    Vec::new()
-}
-
 fn prefix24(ip: &str) -> &str {
     match ip.rfind('.') {
         Some(idx) if idx > 0 => &ip[..=idx],
@@ -1046,5 +1638,151 @@ mod tests {
                 ("fe80::1%en0".into(), 37679),
             ]
         );
+    }
+
+    fn build_mock_compressed_sd_reply(
+        tx_id: u16,
+        svc_type: &str,
+        instance: &str,
+        host: &str,
+        port: u16,
+        ipv4: [u8; 4],
+    ) -> Vec<u8> {
+        let svc_fqdn = dns_fqdn_service(svc_type);
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(&tx_id.to_be_bytes());
+        buf.extend_from_slice(&0x8400u16.to_be_bytes()); // QR=1, AA=1
+        buf.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        buf.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1 (PTR)
+        buf.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+        buf.extend_from_slice(&4u16.to_be_bytes()); // ARCOUNT=4 (SRV + TXT + A + AAAA)
+
+        let svc_off = buf.len() as u16;
+        encode_dns_name(&mut buf, &svc_fqdn);
+        buf.extend_from_slice(&DNS_TYPE_PTR.to_be_bytes());
+        buf.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+
+        // AN PTR <svc_off> -> <instance>.<svc_off>
+        buf.extend_from_slice(&(0xC000u16 | svc_off).to_be_bytes());
+        buf.extend_from_slice(&DNS_TYPE_PTR.to_be_bytes());
+        buf.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        buf.extend_from_slice(&120u32.to_be_bytes());
+        let rdlen_pos = buf.len();
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        let inst_off = buf.len() as u16;
+        buf.push(instance.len() as u8);
+        buf.extend_from_slice(instance.as_bytes());
+        buf.extend_from_slice(&(0xC000u16 | svc_off).to_be_bytes());
+        let ptr_rdlen = (buf.len() - (rdlen_pos + 2)) as u16;
+        buf[rdlen_pos..rdlen_pos + 2].copy_from_slice(&ptr_rdlen.to_be_bytes());
+
+        // AR SRV <inst_off> -> host:port
+        buf.extend_from_slice(&(0xC000u16 | inst_off).to_be_bytes());
+        buf.extend_from_slice(&DNS_TYPE_SRV.to_be_bytes());
+        buf.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        buf.extend_from_slice(&120u32.to_be_bytes());
+        let srv_rdlen_pos = buf.len();
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes()); // prio
+        buf.extend_from_slice(&0u16.to_be_bytes()); // weight
+        buf.extend_from_slice(&port.to_be_bytes());
+        let host_off = buf.len() as u16;
+        encode_dns_name(&mut buf, host);
+        let srv_rdlen = (buf.len() - (srv_rdlen_pos + 2)) as u16;
+        buf[srv_rdlen_pos..srv_rdlen_pos + 2].copy_from_slice(&srv_rdlen.to_be_bytes());
+
+        // AR TXT <inst_off>
+        buf.extend_from_slice(&(0xC000u16 | inst_off).to_be_bytes());
+        buf.extend_from_slice(&16u16.to_be_bytes());
+        buf.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        buf.extend_from_slice(&120u32.to_be_bytes());
+        buf.extend_from_slice(&4u16.to_be_bytes());
+        buf.extend_from_slice(&[3, b'v', b'=', b'1']);
+
+        // AR A <host_off>
+        buf.extend_from_slice(&(0xC000u16 | host_off).to_be_bytes());
+        buf.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        buf.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        buf.extend_from_slice(&120u32.to_be_bytes());
+        buf.extend_from_slice(&4u16.to_be_bytes());
+        buf.extend_from_slice(&ipv4);
+
+        // AR AAAA <host_off>
+        buf.extend_from_slice(&(0xC000u16 | host_off).to_be_bytes());
+        buf.extend_from_slice(&DNS_TYPE_AAAA.to_be_bytes());
+        buf.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        buf.extend_from_slice(&120u32.to_be_bytes());
+        buf.extend_from_slice(&16u16.to_be_bytes());
+        buf.extend_from_slice(&[
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42,
+        ]);
+        buf
+    }
+
+    #[test]
+    fn mdns_unicast_query_and_compressed_response_parse() {
+        let q = build_dns_query(0x5151, "_adb-tls-connect._tcp.local.", DNS_TYPE_PTR);
+        assert_eq!(&q[0..2], &[0x51, 0x51]);
+        assert_eq!(&q[4..6], &[0x00, 0x01]);
+        assert_eq!(&q[q.len() - 4..], &[0x00, 12, 0x00, 1]);
+
+        let pkt = build_mock_compressed_sd_reply(
+            0x5151,
+            "_adb-tls-connect._tcp",
+            "adb-8B2Y0SWD9-vJpVJf",
+            "Android.local.",
+            42131,
+            [192, 0, 2, 199],
+        );
+        let sender = Ipv4Addr::new(192, 168, 1, 196);
+        let (entries, missing) = parse_dns_sd_response(&pkt, "_adb-tls-connect._tcp", Some(sender));
+        assert!(missing.is_empty());
+        assert_eq!(entries[0], ("adb-8B2Y0SWD9-vJpVJf".into(), "192.168.1.196".into(), 42131));
+        assert!(entries.iter().any(|e| e.1 == "192.0.2.199" && e.2 == 42131));
+        assert!(entries.iter().any(|e| e.1 == "2001:db8::42" && e.2 == 42131));
+
+        // Malformed cyclic compression pointer and truncated packets must not panic or loop.
+        let mut cyclic = vec![0u8; 20];
+        cyclic[2] = 0x84; // QR=1
+        cyclic[7] = 1; // ANCOUNT=1
+        cyclic[12] = 0xC0;
+        cyclic[13] = 12; // self-loop
+        let (bad_entries, bad_missing) = parse_dns_sd_response(&cyclic, "_adb-tls-pairing._tcp", None);
+        assert!(bad_entries.is_empty() && bad_missing.is_empty());
+        assert!(parse_dns_sd_response(&[0, 1, 2], "_adb._tcp", None).0.is_empty());
+    }
+
+    #[test]
+    fn mdns_unicast_loopback_roundtrip() {
+        let server = UdpSocket::bind("127.0.0.1:0").expect("bind mock mdns");
+        let port = server.local_addr().unwrap().port();
+        server.set_read_timeout(Some(Duration::from_millis(800))).unwrap();
+        let reply = build_mock_compressed_sd_reply(
+            0x5151,
+            "_adb-tls-pairing._tcp",
+            "studio-test999",
+            "Android.local.",
+            39871,
+            [127, 0, 0, 1],
+        );
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            if let Ok((_, peer)) = server.recv_from(&mut buf) {
+                let _ = server.send_to(&reply, peer);
+            }
+        });
+        let hits = discover_adb_service_unicast_mdns_on_port(
+            "_adb-tls-pairing._tcp",
+            Some("studio-test999"),
+            &["127.0.0.1".into()],
+            port,
+            false,
+            700,
+            false,
+            false,
+        );
+        let _ = handle.join();
+        assert_eq!(hits[0], ("studio-test999".into(), "127.0.0.1".into(), 39871));
+        assert!(hits.contains(&("studio-test999".into(), "2001:db8::42".into(), 39871)));
     }
 }

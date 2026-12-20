@@ -28,8 +28,9 @@ use pixel_core::coord::{
     compute_video_rect, map_touch_rotated, rotate_scroll_delta, DEFAULT_VM_SNAP_TOLERANCE,
 };
 use pixel_core::discovery::{
-    discover_adb_tls_bonjour, format_host_port, local_ipv4_for_target, probe_tcp_port,
-    scan_local_subnet_5555, split_host_port, start_mdns_discovery, DeviceStore,
+    build_dns_query, discover_adb_pairing_mdns, discover_adb_tcp_mdns, discover_adb_tls_bonjour,
+    discover_adb_tls_mdns, format_host_port, local_ipv4_for_target, parse_dns_sd_response,
+    probe_tcp_port, scan_local_subnet_5555, split_host_port, start_mdns_discovery, DeviceStore,
 };
 use pixel_core::lan_relay::{self, LanRelayServer};
 use pixel_core::qr::{build_adb_qr_payload, generate_qr_matrix};
@@ -54,6 +55,7 @@ pub fn try_run_cli(args: &[String]) -> Option<i32> {
         "--check" => Some(cmd_check()),
         "gpu-info" => Some(cmd_gpu_info()),
         "scan" => Some(cmd_scan()),
+        "probe-mdns" => Some(cmd_probe_mdns(&args[2..])),
         "ls" => Some(cmd_ls(&args[2..])),
         "push" => Some(cmd_push(&args[2..])),
         "pull" => Some(cmd_pull(&args[2..])),
@@ -80,6 +82,7 @@ fn print_help() {
          \tpixel-mirror --check                     Verify decoder, RS-FEC, Zero-Copy Metal, Tray, Gamepad, GAP v1.5.1 & continuity\n\
          \tpixel-mirror gpu-info                    List onboard iGPU, discrete dGPU & video decoder\n\
          \tpixel-mirror scan                        Scan USB ADB + LAN :5555 + mDNS for Android devices\n\
+         \tpixel-mirror probe-mdns [hint_ip...]     Probe _adb-tls-pairing/_adb-tls-connect/_adb via RFC 6762 §6.7 unicast DNS-SD\n\
          \tpixel-mirror ls <ip[:port]> [dir]        List files over ADB sync LIST\n\
          \tpixel-mirror push <ip[:port]> <src> [dst] Push file over ADB sync SEND\n\
          \tpixel-mirror pull <ip[:port]> <src> [dst] Pull file over ADB sync RECV\n\
@@ -635,8 +638,23 @@ fn cmd_check() -> i32 {
     }
     drop(relay_srv);
 
+    let q = build_dns_query(0x5151, "_adb-tls-pairing._tcp.local.", 12);
+    if q.len() < 12 || q[0] != 0x51 || q[1] != 0x51 {
+        eprintln!("FAIL mDNS unicast query builder check");
+        return 1;
+    }
+    let mut bad_cyclic = vec![0u8; 20];
+    bad_cyclic[2] = 0x84;
+    bad_cyclic[7] = 1;
+    bad_cyclic[12] = 0xC0;
+    bad_cyclic[13] = 12;
+    if !parse_dns_sd_response(&bad_cyclic, "_adb-tls-pairing._tcp", None).0.is_empty() {
+        eprintln!("FAIL mDNS cyclic compression guard");
+        return 1;
+    }
+
     println!(
-        "OK: Omni-Cute v7.1 (pixel-mirror v0.4.0) verified (Decoder={}, hw={}, wgpuGPUs={}, ADB key={}, server.jar={} B, Aeron v5.0 + PXDR v2 + LanRelay(:5571 self-check={}) + DeviceHealth/Haptic v6.0 + RS-FEC HEVC OK | {zc_msg} | {tray_msg} | Gamepad={gp_msg} | {gap_msg}, {} saved device(s))",
+        "OK: Omni-Cute v7.4 (pixel-mirror v0.4.0) verified (Decoder={}, hw={}, wgpuGPUs={}, ADB key={}, server.jar={} B, Aeron v5.0 + PXDR v2 + LanRelay(:5571 self-check={}) + DeviceHealth/Haptic v6.0 + RS-FEC HEVC + Unicast-mDNS OK | {zc_msg} | {tray_msg} | Gamepad={gp_msg} | {gap_msg}, {} saved device(s))",
         dec.backend_label(),
         dec.is_hardware_accelerated(),
         gpus.len(),
@@ -673,6 +691,34 @@ fn cmd_gpu_info() -> i32 {
             ),
             Err(e) => println!("  Preference={:<10} -> ERR: {e}", pref.as_str()),
         }
+    }
+    0
+}
+
+fn cmd_probe_mdns(args: &[String]) -> i32 {
+    let hints: Vec<String> = args.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let t0 = Instant::now();
+    let pairing = discover_adb_pairing_mdns(None, &hints);
+    let t_pair = t0.elapsed().as_millis();
+    let t1 = Instant::now();
+    let tls = discover_adb_tls_mdns(&hints);
+    let t_tls = t1.elapsed().as_millis();
+    let t2 = Instant::now();
+    let tcp = discover_adb_tcp_mdns(&hints);
+    let t_tcp = t2.elapsed().as_millis();
+
+    println!("RFC 6762 §6.7 Unicast-Reply DNS-SD Probe (hints={hints:?}):");
+    println!("  _adb-tls-pairing._tcp ({t_pair}ms): {} hit(s)", pairing.len());
+    for (name, ip, port) in &pairing {
+        println!("    {name} -> {}", format_host_port(ip, *port));
+    }
+    println!("  _adb-tls-connect._tcp ({t_tls}ms): {} hit(s)", tls.len());
+    for (name, ip, port) in &tls {
+        println!("    {name} -> {}", format_host_port(ip, *port));
+    }
+    println!("  _adb._tcp ({t_tcp}ms): {} hit(s)", tcp.len());
+    for (name, ip, port) in &tcp {
+        println!("    {name} -> {}", format_host_port(ip, *port));
     }
     0
 }

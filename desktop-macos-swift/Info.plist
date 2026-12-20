@@ -16,6 +16,12 @@
   <string>Omni-Cute cần quyền mạng cục bộ để nhận luồng video độ trễ thấp, đồng bộ thông báo, OmniDrop và điều khiển thiết bị Android trong cùng Wi-Fi.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Omni-Cute cần quyền micro để truyền giọng nói từ Mac lên cuộc gọi trên điện thoại Android (Mic Uplink).</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_adb-tls-pairing._tcp</string>
+    <string>_adb-tls-connect._tcp</string>
+    <string>_adb._tcp</string>
+  </array>
   <key>CFBundleExecutable</key>
   <string>mirror-hub</string>
   <key>CFBundleIconFile</key>

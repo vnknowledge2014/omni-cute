@@ -50,8 +50,10 @@ pub use coord::{
     rotate_scroll_delta, rotated_aspect, NormPoint, VideoRect, DEFAULT_VM_SNAP_TOLERANCE,
 };
 pub use discovery::{
-    local_ipv4_for_target, probe_tcp_port, scan_local_subnet_5555, start_mdns_discovery,
-    DeviceStore, MdnsHandle, SavedDevice, StreamPrefs,
+    build_dns_query, discover_adb_pairing_mdns, discover_adb_tcp_mdns, discover_adb_tls_mdns,
+    local_ipv4_for_target, parse_dns_name, parse_dns_sd_response, probe_tcp_port,
+    scan_local_subnet_5555, start_mdns_discovery, DeviceStore, MdnsHandle, SavedDevice,
+    StreamPrefs,
 };
 pub use lan_relay::{
     dial_relay_agent, list_relay_agents, orly_v2_token_hash, resolve_relay_addr, sha256_bytes,

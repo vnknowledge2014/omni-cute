@@ -11,6 +11,7 @@ import java.net.NetworkInterface;
 import java.net.Socket;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.Enumeration;
@@ -20,6 +21,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
+import local.mike.pixel3controller.core.MdnsUnicastProbe;
 import local.mike.pixel3controller.core.NetworkSocketBinder;
 
 /**
@@ -39,6 +41,7 @@ public final class LanScanner {
         private final Object resolveLock = new Object();
         private boolean resolving = false;
         private volatile boolean stopped = false;
+        private Thread unicastThread;
 
         MdnsSession(NsdManager nsd, MdnsCallback callback) {
             this.nsd = nsd;
@@ -111,6 +114,10 @@ public final class LanScanner {
 
         public void stop() {
             stopped = true;
+            if (unicastThread != null) {
+                unicastThread.interrupt();
+                unicastThread = null;
+            }
             synchronized (resolveLock) {
                 resolveQueue.clear();
                 resolving = false;
@@ -267,40 +274,74 @@ public final class LanScanner {
         return found;
     }
 
-    @SuppressWarnings("deprecation")
     public static MdnsSession startMdnsDiscovery(Context ctx, MdnsCallback callback) {
+        return startMdnsDiscovery(ctx, null, null, callback);
+    }
+
+    @SuppressWarnings("deprecation")
+    public static MdnsSession startMdnsDiscovery(
+            Context ctx,
+            NetworkSocketBinder binder,
+            Collection<String> hintIps,
+            MdnsCallback callback
+    ) {
         NsdManager nsd = (NsdManager) ctx.getApplicationContext().getSystemService(Context.NSD_SERVICE);
         MdnsSession session = new MdnsSession(nsd, callback);
-        if (nsd == null || callback == null) return session;
+        if (callback == null) return session;
 
-        String[] types = new String[]{"_adb._tcp.", "_adb-tls-connect._tcp."};
-        for (String svcType : types) {
-            NsdManager.DiscoveryListener dl = new NsdManager.DiscoveryListener() {
-                @Override
-                public void onStartDiscoveryFailed(String serviceType, int errorCode) {}
+        final String[] types = new String[]{"_adb._tcp.", "_adb-tls-connect._tcp."};
+        if (nsd != null) {
+            for (String svcType : types) {
+                NsdManager.DiscoveryListener dl = new NsdManager.DiscoveryListener() {
+                    @Override
+                    public void onStartDiscoveryFailed(String serviceType, int errorCode) {}
 
-                @Override
-                public void onStopDiscoveryFailed(String serviceType, int errorCode) {}
+                    @Override
+                    public void onStopDiscoveryFailed(String serviceType, int errorCode) {}
 
-                @Override
-                public void onDiscoveryStarted(String serviceType) {}
+                    @Override
+                    public void onDiscoveryStarted(String serviceType) {}
 
-                @Override
-                public void onDiscoveryStopped(String serviceType) {}
+                    @Override
+                    public void onDiscoveryStopped(String serviceType) {}
 
-                @Override
-                public void onServiceFound(NsdServiceInfo serviceInfo) {
-                    session.enqueueResolve(serviceInfo);
-                }
+                    @Override
+                    public void onServiceFound(NsdServiceInfo serviceInfo) {
+                        session.enqueueResolve(serviceInfo);
+                    }
 
-                @Override
-                public void onServiceLost(NsdServiceInfo serviceInfo) {}
-            };
-            try {
-                nsd.discoverServices(svcType, NsdManager.PROTOCOL_DNS_SD, dl);
-                session.add(dl);
-            } catch (Throwable ignored) {}
+                    @Override
+                    public void onServiceLost(NsdServiceInfo serviceInfo) {}
+                };
+                try {
+                    nsd.discoverServices(svcType, NsdManager.PROTOCOL_DNS_SD, dl);
+                    session.add(dl);
+                } catch (Throwable ignored) {}
+            }
         }
+
+        final List<String> hintsCopy = (hintIps == null) ? Collections.emptyList() : new ArrayList<>(hintIps);
+        Thread probeThread = new Thread(() -> {
+            for (int attempt = 0; attempt < 2 && !session.stopped; attempt++) {
+                List<MdnsUnicastProbe.ServiceRecord> records =
+                        MdnsUnicastProbe.probeServices(types, hintsCopy, 750, binder);
+                for (MdnsUnicastProbe.ServiceRecord rec : records) {
+                    if (session.stopped) return;
+                    callback.onServiceDiscovered(rec.instanceName, rec.host, rec.port);
+                }
+                if (attempt == 0 && !session.stopped) {
+                    try {
+                        Thread.sleep(2500L);
+                    } catch (InterruptedException ignored) {
+                        return;
+                    }
+                }
+            }
+        }, "omni-mdns-unicast-probe");
+        probeThread.setDaemon(true);
+        session.unicastThread = probeThread;
+        probeThread.start();
+
         return session;
     }
 

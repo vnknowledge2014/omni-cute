@@ -8,6 +8,7 @@ import local.mike.pixel3controller.core.CoordinateMapper;
 import local.mike.pixel3controller.core.DismissedDeviceSet;
 import local.mike.pixel3controller.core.HappyEyeballsRacer;
 import local.mike.pixel3controller.core.LanRelayClient;
+import local.mike.pixel3controller.core.MdnsUnicastProbe;
 import local.mike.pixel3controller.core.NetworkSocketBinder;
 import local.mike.pixel3controller.core.OmniPairCode;
 import local.mike.pixel3controller.core.OrlyV2Protocol;
@@ -76,7 +77,8 @@ public final class ControllerSelfTest {
         testAgentOrlyV2ProtocolAndBridge();
         testAgentQrCodeEncoderVersionsAndZxingCrossCheck();
         testUnifiedDualRoleContinuityPeer();
-        System.out.println("OK: Omni-Cute v7.4 Unified All-in-One tests ALL PASSED (Controller + Agent Protocol + Dual-Role ContinuityPeer + RS-FEC + ORLY v1/v2 + QR V1-V12 + DismissedDeviceSet)");
+        testMdnsUnicastProbeBuildAndParse();
+        System.out.println("OK: Omni-Cute v7.4 Unified All-in-One tests ALL PASSED (Controller + Agent Protocol + Dual-Role ContinuityPeer + Unicast-mDNS + RS-FEC + ORLY v1/v2 + QR V1-V12 + DismissedDeviceSet)");
     }
 
     private static void assertTrue(boolean cond, String msg) {
@@ -3197,6 +3199,129 @@ public final class ControllerSelfTest {
             agentPeer.stop();
             ctrlPeer.stop();
         }
+    }
+
+    private static void testMdnsUnicastProbeBuildAndParse() throws Exception {
+        byte[] q = MdnsUnicastProbe.buildQueryPacket(0x5151, "_adb-tls-connect._tcp.local.", MdnsUnicastProbe.DNS_TYPE_PTR);
+        assertTrue(q.length >= 12 && q[0] == 0x51 && q[1] == 0x51 && q[4] == 0 && q[5] == 1, "mDNS query header mismatch");
+        assertTrue(q[q.length - 4] == 0 && q[q.length - 3] == 12 && q[q.length - 2] == 0 && q[q.length - 1] == 1,
+                "mDNS query qtype/qclass mismatch");
+
+        byte[] reply = buildMockCompressedMdnsReply(
+                "_adb-tls-connect._tcp", "adb-8B2Y0SWD9-vJpVJf", "Android.local.", 42131,
+                new byte[]{(byte) 192, 0, 2, (byte) 199}
+        );
+        MdnsUnicastProbe.ParseResult parsed = MdnsUnicastProbe.parseResponsePacket(
+                reply, reply.length, "_adb-tls-connect._tcp", "192.168.1.196");
+        assertTrue(parsed.missingSrvInstances.isEmpty(), "expected no missing SRV");
+        assertTrue(!parsed.records.isEmpty(), "expected parsed records");
+        MdnsUnicastProbe.ServiceRecord first = parsed.records.get(0);
+        assertEq("adb-8B2Y0SWD9-vJpVJf", first.instanceName, "parsed instance");
+        assertEq("192.168.1.196", first.host, "senderIp prioritized over Android.local.");
+        assertEq(42131, first.port, "parsed port");
+
+        // Malformed cyclic compression pointer must not loop or throw.
+        byte[] cyclic = new byte[20];
+        cyclic[2] = (byte) 0x84;
+        cyclic[7] = 1;
+        cyclic[12] = (byte) 0xC0;
+        cyclic[13] = 12;
+        MdnsUnicastProbe.ParseResult bad = MdnsUnicastProbe.parseResponsePacket(
+                cyclic, cyclic.length, "_adb._tcp", "192.168.1.196");
+        assertTrue(bad.records.isEmpty() && bad.missingSrvInstances.isEmpty(), "cyclic DNS pointer guard");
+
+        // Loopback UDP mock responder round-trip.
+        try (DatagramSocket srv = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"))) {
+            int port = srv.getLocalPort();
+            srv.setSoTimeout(800);
+            byte[] pairReply = buildMockCompressedMdnsReply(
+                    "_adb._tcp", "adb-LOOPBACK-abc", "Android.local.", 5555,
+                    new byte[]{127, 0, 0, 1}
+            );
+            Thread t = new Thread(() -> {
+                try {
+                    byte[] rx = new byte[1024];
+                    DatagramPacket p = new DatagramPacket(rx, rx.length);
+                    srv.receive(p);
+                    srv.send(new DatagramPacket(pairReply, pairReply.length, p.getAddress(), p.getPort()));
+                } catch (Throwable ignored) {}
+            });
+            t.start();
+            List<MdnsUnicastProbe.ServiceRecord> hits = MdnsUnicastProbe.probeServicesOnPort(
+                    new String[]{"_adb._tcp."},
+                    java.util.Collections.singletonList("127.0.0.1"),
+                    port,
+                    false,
+                    700,
+                    null
+            );
+            t.join(1000L);
+            assertTrue(!hits.isEmpty(), "loopback unicast mDNS returned no hits");
+            assertEq("adb-LOOPBACK-abc", hits.get(0).instanceName, "loopback instance");
+            assertEq("127.0.0.1", hits.get(0).host, "loopback host");
+            assertEq(5555, hits.get(0).port, "loopback port");
+        }
+    }
+
+    private static byte[] buildMockCompressedMdnsReply(
+            String svcType, String instance, String host, int port, byte[] ipv4
+    ) {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        b.write(0x51); b.write(0x51); // txId
+        b.write(0x84); b.write(0x00); // QR=1, AA=1
+        b.write(0); b.write(1); // QD=1
+        b.write(0); b.write(1); // AN=1
+        b.write(0); b.write(0); // NS=0
+        b.write(0); b.write(2); // AR=2 (SRV + A)
+
+        int svcOff = b.size();
+        writeDnsNamePlain(b, MdnsUnicastProbe.normalizeServiceFqdn(svcType));
+        b.write(0); b.write(12); b.write(0); b.write(1);
+
+        // AN PTR
+        b.write(0xC0 | ((svcOff >>> 8) & 0x3F)); b.write(svcOff & 0xFF);
+        b.write(0); b.write(12); b.write(0); b.write(1);
+        b.write(0); b.write(0); b.write(0); b.write(120);
+        byte[] instBytes = instance.getBytes(StandardCharsets.UTF_8);
+        int ptrLen = 1 + instBytes.length + 2;
+        b.write((ptrLen >>> 8) & 0xFF); b.write(ptrLen & 0xFF);
+        int instOff = b.size();
+        b.write(instBytes.length);
+        b.write(instBytes, 0, instBytes.length);
+        b.write(0xC0 | ((svcOff >>> 8) & 0x3F)); b.write(svcOff & 0xFF);
+
+        // AR SRV
+        b.write(0xC0 | ((instOff >>> 8) & 0x3F)); b.write(instOff & 0xFF);
+        b.write(0); b.write(33); b.write(0); b.write(1);
+        b.write(0); b.write(0); b.write(0); b.write(120);
+        ByteArrayOutputStream srvBody = new ByteArrayOutputStream();
+        srvBody.write(0); srvBody.write(0); // prio
+        srvBody.write(0); srvBody.write(0); // weight
+        srvBody.write((port >>> 8) & 0xFF); srvBody.write(port & 0xFF);
+        int hostOffRel = srvBody.size();
+        writeDnsNamePlain(srvBody, host);
+        byte[] sb = srvBody.toByteArray();
+        b.write((sb.length >>> 8) & 0xFF); b.write(sb.length & 0xFF);
+        int hostOff = b.size() + hostOffRel;
+        b.write(sb, 0, sb.length);
+
+        // AR A
+        b.write(0xC0 | ((hostOff >>> 8) & 0x3F)); b.write(hostOff & 0xFF);
+        b.write(0); b.write(1); b.write(0); b.write(1);
+        b.write(0); b.write(0); b.write(0); b.write(120);
+        b.write(0); b.write(4);
+        b.write(ipv4, 0, 4);
+        return b.toByteArray();
+    }
+
+    private static void writeDnsNamePlain(ByteArrayOutputStream b, String name) {
+        for (String label : name.split("\\.")) {
+            if (label.isEmpty()) continue;
+            byte[] lb = label.getBytes(StandardCharsets.UTF_8);
+            b.write(lb.length);
+            b.write(lb, 0, lb.length);
+        }
+        b.write(0);
     }
 
     private static void writeDentry(ByteArrayOutputStream bos, int mode, int size, int mtime, String name) throws IOException {
