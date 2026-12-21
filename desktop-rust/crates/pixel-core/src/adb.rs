@@ -26,7 +26,12 @@ pub const CONNECT_VERSION: u32 = 0x0100_0000;
 pub const CONNECT_VERSION_SKIP_CHECKSUM: u32 = 0x0100_0001;
 pub const DEFAULT_MAXDATA: usize = 256 * 1024;
 pub const ADB_MAX_PAYLOAD: usize = 1024 * 1024;
+/// Hard per-stream RX buffer cap matching `ADB_INITIAL_DELAYED_ACK_BYTES` (32 MiB) to prevent OOM
+/// from a rogue/runaway peer flooding `A_WRTE` packets faster than the caller drains bytes.
+pub const ADB_STREAM_MAX_RX_BYTES: usize = ADB_INITIAL_DELAYED_ACK_BYTES as usize;
+const DELAYED_ACK_FLUSH_THRESHOLD: usize = 64 * 1024;
 const SYNC_CHUNK_MAX: usize = 16 * 1024;
+const MAX_HANDSHAKE_PACKETS: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct RemoteFile {
@@ -135,6 +140,7 @@ impl AdbPacketFramer {
 struct StreamFlow {
     remote_id: u32,
     open_done: bool,
+    rejected: bool,
     can_write: bool,
     available_send_bytes: usize,
     closed: bool,
@@ -142,6 +148,8 @@ struct StreamFlow {
 
 struct RxQueue {
     chunks: VecDeque<Vec<u8>>,
+    buffered_bytes: usize,
+    unacked_rx_bytes: usize,
     eof: bool,
     cur: Option<Vec<u8>>,
     cur_off: usize,
@@ -150,6 +158,7 @@ struct RxQueue {
 pub struct AdbStream {
     local_id: u32,
     max_payload: usize,
+    max_rx_bytes: usize,
     skip_checksum: bool,
     delayed_ack: bool,
     flow: Mutex<StreamFlow>,
@@ -162,40 +171,94 @@ pub struct AdbStream {
 }
 
 impl AdbStream {
-    fn on_okay(&self, remote_stream_id: u32, acked_bytes: Option<i32>) {
+    /// Handles an incoming `A_OKAY`. Returns `false` if the peer sent a malformed `A_OKAY`
+    /// (closing the stream cleanly so callers never wedge waiting on a 0-byte window).
+    fn on_okay(&self, remote_stream_id: u32, payload: &[u8]) -> bool {
         let mut f = self.flow.lock().unwrap();
-        f.remote_id = remote_stream_id;
-        f.open_done = true;
+        if f.closed {
+            return true;
+        }
+        if f.remote_id != 0 && f.remote_id != remote_stream_id {
+            return true;
+        }
+        let is_initial_open = !f.open_done;
         if self.delayed_ack {
-            if let Some(delta) = acked_bytes {
-                if delta >= 0 {
-                    f.available_send_bytes = f.available_send_bytes.saturating_add(delta as usize);
-                } else {
-                    f.available_send_bytes = f
-                        .available_send_bytes
-                        .saturating_sub(delta.unsigned_abs() as usize);
+            if payload.len() != 4 {
+                f.rejected = true;
+                drop(f);
+                self.on_remote_closed();
+                return false;
+            }
+            let delta = i32::from_le_bytes(payload[0..4].try_into().unwrap());
+            if is_initial_open && delta <= 0 {
+                f.rejected = true;
+                drop(f);
+                self.on_remote_closed();
+                return false;
+            }
+            if delta >= 0 {
+                f.available_send_bytes = f.available_send_bytes.saturating_add(delta as usize);
+            } else {
+                let dec = delta.unsigned_abs() as usize;
+                if dec > f.available_send_bytes {
+                    f.rejected = true;
+                    drop(f);
+                    self.on_remote_closed();
+                    return false;
                 }
+                f.available_send_bytes -= dec;
             }
         } else {
+            if !payload.is_empty() {
+                f.rejected = true;
+                drop(f);
+                self.on_remote_closed();
+                return false;
+            }
             f.can_write = true;
         }
+        f.remote_id = remote_stream_id;
+        f.open_done = true;
         self.flow_cv.notify_all();
+        true
     }
 
-    fn on_write_received(&self, payload: Vec<u8>) {
+    /// Enqueues an incoming `A_WRTE` payload. Returns `false` if the peer exceeded
+    /// `max_rx_bytes` (flow-control / DoS violation), closing the stream cleanly.
+    fn on_write_received(&self, payload: Vec<u8>) -> bool {
         if payload.is_empty() {
-            return;
+            return true;
         }
         let f = self.flow.lock().unwrap();
         if f.closed {
-            return;
+            return true;
         }
         drop(f);
         let mut q = self.rx.lock().unwrap();
-        if !q.eof {
-            q.chunks.push_back(payload);
-            self.rx_cv.notify_all();
+        if q.eof {
+            return true;
         }
+        if q.buffered_bytes.saturating_add(payload.len()) > self.max_rx_bytes {
+            q.chunks.clear();
+            q.cur = None;
+            q.cur_off = 0;
+            q.buffered_bytes = 0;
+            q.eof = true;
+            self.rx_cv.notify_all();
+            drop(q);
+            self.flow.lock().unwrap().rejected = true;
+            self.on_remote_closed();
+            return false;
+        }
+        q.buffered_bytes += payload.len();
+        q.chunks.push_back(payload);
+        self.rx_cv.notify_all();
+        true
+    }
+
+    fn on_remote_rejected(&self) {
+        self.flow.lock().unwrap().rejected = true;
+        self.on_remote_closed();
     }
 
     fn on_remote_closed(&self) {
@@ -226,7 +289,7 @@ impl AdbStream {
             let res = self.flow_cv.wait_timeout(f, rem).unwrap();
             f = res.0;
         }
-        Ok(!f.closed && f.remote_id != 0 && !self.client_closed.load(Ordering::SeqCst))
+        Ok(!f.rejected && f.remote_id != 0 && !self.client_closed.load(Ordering::SeqCst))
     }
 
     pub fn write_all(&self, buf: &[u8]) -> io::Result<()> {
@@ -324,6 +387,38 @@ impl AdbStream {
         let take = avail.min(dst.len());
         dst[..take].copy_from_slice(&cur[q.cur_off..q.cur_off + take]);
         q.cur_off += take;
+        q.buffered_bytes = q.buffered_bytes.saturating_sub(take);
+
+        let ack_to_send = if self.delayed_ack {
+            q.unacked_rx_bytes = q.unacked_rx_bytes.saturating_add(take);
+            if q.unacked_rx_bytes >= DELAYED_ACK_FLUSH_THRESHOLD
+                || (q.buffered_bytes == 0 && q.unacked_rx_bytes > 0)
+            {
+                std::mem::take(&mut q.unacked_rx_bytes)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        drop(q);
+
+        if ack_to_send > 0 && !self.client_closed.load(Ordering::SeqCst) {
+            let (rid, closed) = {
+                let f = self.flow.lock().unwrap();
+                (f.remote_id, f.closed)
+            };
+            if !closed && rid != 0 {
+                let ack_u32 = ack_to_send.min(u32::MAX as usize) as u32;
+                let _ = self.tx.send_packet(
+                    A_OKAY,
+                    self.local_id,
+                    rid,
+                    &ack_u32.to_le_bytes(),
+                    self.skip_checksum,
+                );
+            }
+        }
         Ok(take)
     }
 
@@ -468,7 +563,14 @@ impl AdbTcpClient {
         )
         .map_err(|e| format!("Send CNXN failed: {e}"))?;
 
-        let mut sent_pubkey = false;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum AuthPhase {
+            Initial,
+            SentSignature,
+            SentPublicKey,
+        }
+        let mut auth_phase = AuthPhase::Initial;
+        let mut handshake_packets = 0usize;
         let deadline = Instant::now() + auth_timeout;
 
         enum HandshakeOutcome {
@@ -491,6 +593,17 @@ impl AdbTcpClient {
         }
 
         let outcome = loop {
+            handshake_packets += 1;
+            if handshake_packets > MAX_HANDSHAKE_PACKETS {
+                return Err(format!(
+                    "ADB handshake exceeded maximum packet count ({MAX_HANDSHAKE_PACKETS})"
+                ));
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("ADB handshake timed out".to_string());
+            }
+            let _ = sock.set_read_timeout(Some(rem));
             let pkt =
                 read_packet_raw(&mut sock).map_err(|e| format!("ADB handshake failed: {e}"))?;
             if pkt.cmd == A_STLS {
@@ -504,11 +617,12 @@ impl AdbTcpClient {
                 write_packet_raw(&mut sock, A_STLS, STLS_VERSION, 0, &[], true)
                     .map_err(|e| format!("Send STLS ack failed: {e}"))?;
 
-                let rem = deadline
-                    .saturating_duration_since(Instant::now())
-                    .max(Duration::from_millis(500));
+                let tls_rem = deadline.saturating_duration_since(Instant::now());
+                if tls_rem.is_zero() {
+                    return Err("ADB TLS handshake timed out before upgrade".to_string());
+                }
                 let (tls, mut rx_sock, mut leftover) =
-                    AdbTlsSession::upgrade_tcp(sock, crypto, rem)?;
+                    AdbTlsSession::upgrade_tcp(sock, crypto, tls_rem)?;
 
                 // In ADB-over-TLS, adbd validates our client cert and immediately sends encrypted A_CNXN.
                 let cnxn_pkt = read_packet_tls_deadline(&tls, &mut rx_sock, &mut leftover, deadline)
@@ -559,27 +673,37 @@ impl AdbTcpClient {
                         "Device requested legacy A_AUTH instead of A_STLS TLS 1.3".to_string(),
                     );
                 }
-                if !sent_pubkey {
-                    sent_pubkey = true;
-                    let sig = crypto.sign_token(&pkt.data)?;
-                    write_packet_raw(&mut sock, A_AUTH, AUTH_SIGNATURE, 0, &sig, false)
-                        .map_err(|e| format!("Send AUTH_SIGNATURE failed: {e}"))?;
-                } else {
-                    if let Some(cb) = on_waiting_auth {
-                        cb();
+                match auth_phase {
+                    AuthPhase::Initial => {
+                        auth_phase = AuthPhase::SentSignature;
+                        let sig = crypto.sign_token(&pkt.data)?;
+                        write_packet_raw(&mut sock, A_AUTH, AUTH_SIGNATURE, 0, &sig, false)
+                            .map_err(|e| format!("Send AUTH_SIGNATURE failed: {e}"))?;
                     }
-                    let pub_payload = crypto
-                        .encode_adb_public_key_payload("pixel-mirror")
-                        .map_err(|e| format!("Encode ADB pubkey failed: {e}"))?;
-                    write_packet_raw(
-                        &mut sock,
-                        A_AUTH,
-                        AUTH_RSAPUBLICKEY,
-                        0,
-                        &pub_payload,
-                        false,
-                    )
-                    .map_err(|e| format!("Send AUTH_RSAPUBLICKEY failed: {e}"))?;
+                    AuthPhase::SentSignature => {
+                        auth_phase = AuthPhase::SentPublicKey;
+                        if let Some(cb) = on_waiting_auth {
+                            cb();
+                        }
+                        let pub_payload = crypto
+                            .encode_adb_public_key_payload("pixel-mirror")
+                            .map_err(|e| format!("Encode ADB pubkey failed: {e}"))?;
+                        write_packet_raw(
+                            &mut sock,
+                            A_AUTH,
+                            AUTH_RSAPUBLICKEY,
+                            0,
+                            &pub_payload,
+                            false,
+                        )
+                        .map_err(|e| format!("Send AUTH_RSAPUBLICKEY failed: {e}"))?;
+                    }
+                    AuthPhase::SentPublicKey => {
+                        return Err(
+                            "ADB peer sent repeated AUTH_TOKEN after AUTH_RSAPUBLICKEY"
+                                .to_string(),
+                        );
+                    }
                 }
             } else {
                 return Err(format!("Unexpected ADB handshake cmd: 0x{:08x}", pkt.cmd));
@@ -715,11 +839,13 @@ impl AdbTcpClient {
         let stream = Arc::new(AdbStream {
             local_id: lid,
             max_payload: self.max_payload,
+            max_rx_bytes: ADB_STREAM_MAX_RX_BYTES,
             skip_checksum: self.skip_checksum,
             delayed_ack: self.delayed_ack,
             flow: Mutex::new(StreamFlow {
                 remote_id: 0,
                 open_done: false,
+                rejected: false,
                 can_write: false,
                 available_send_bytes: 0,
                 closed: false,
@@ -727,6 +853,8 @@ impl AdbTcpClient {
             flow_cv: Condvar::new(),
             rx: Mutex::new(RxQueue {
                 chunks: VecDeque::new(),
+                buffered_bytes: 0,
+                unacked_rx_bytes: 0,
                 eof: false,
                 cur: None,
                 cur_off: 0,
@@ -905,24 +1033,25 @@ fn dispatch_rx_packet(
     match pkt.cmd {
         A_OKAY => {
             if let Some(s) = stream {
-                let acked = if pkt.data.len() == 4 {
-                    Some(i32::from_le_bytes(pkt.data[0..4].try_into().unwrap()))
-                } else {
-                    None
-                };
-                s.on_okay(pkt.arg0, acked);
+                if !s.on_okay(pkt.arg0, &pkt.data) {
+                    rx_streams.lock().unwrap().remove(&lid);
+                    if pkt.arg0 != 0 {
+                        let _ = rx_tx.send_packet(A_CLSE, lid, pkt.arg0, &[], skip_checksum);
+                    }
+                }
             }
         }
         A_WRTE => {
             if let Some(s) = stream {
-                let data_len = pkt.data.len();
-                s.on_write_received(pkt.data);
-                if delayed_ack {
-                    if data_len > 0 {
-                        let ack_bytes = (data_len as u32).to_le_bytes();
-                        let _ = rx_tx.send_packet(A_OKAY, lid, pkt.arg0, &ack_bytes, skip_checksum);
+                if !s.on_write_received(pkt.data) {
+                    // Peer violated RX buffer window — tear down stream immediately to prevent OOM.
+                    rx_streams.lock().unwrap().remove(&lid);
+                    if pkt.arg0 != 0 {
+                        let _ = rx_tx.send_packet(A_CLSE, lid, pkt.arg0, &[], skip_checksum);
                     }
-                } else {
+                } else if !delayed_ack {
+                    // Classic stop-and-wait mode acknowledges each packet immediately;
+                    // delayed_ack mode replenishes credit only as the caller drains bytes in read_bytes_inner.
                     let _ = rx_tx.send_packet(A_OKAY, lid, pkt.arg0, &[], skip_checksum);
                 }
             }
@@ -930,8 +1059,10 @@ fn dispatch_rx_packet(
         A_CLSE => {
             if let Some(s) = stream {
                 rx_streams.lock().unwrap().remove(&lid);
-                s.on_remote_closed();
-                if pkt.arg0 != 0 {
+                if pkt.arg0 == 0 {
+                    s.on_remote_rejected();
+                } else {
+                    s.on_remote_closed();
                     let _ = rx_tx.send_packet(A_CLSE, lid, pkt.arg0, &[], skip_checksum);
                 }
             }
@@ -1342,6 +1473,56 @@ mod tests {
             "delayed_ack"
         ));
         assert!(!banner_has_feature("device::", "delayed_ack"));
+    }
+
+    #[test]
+    fn mock_adbd_rejects_repeated_auth_token_and_enforces_deadline() {
+        // Case 1: Rogue peer loops sending AUTH_TOKEN even after AUTH_RSAPUBLICKEY -> immediate rejection.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_packet_raw(&mut s);
+            let token = [0x11u8; 20];
+            for _ in 0..5 {
+                if write_packet_raw(&mut s, A_AUTH, AUTH_TOKEN, 0, &token, false).is_err() {
+                    break;
+                }
+                if read_packet_raw(&mut s).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let crypto = AdbCrypto::generate_ephemeral().unwrap();
+        let err = AdbTcpClient::connect("127.0.0.1", port, &crypto, Duration::from_secs(5), None)
+            .err()
+            .expect("Repeated AUTH_TOKEN after AUTH_RSAPUBLICKEY must fail");
+        assert!(err.contains("repeated AUTH_TOKEN"), "Got: {err}");
+
+        // Case 2: Total handshake deadline enforced across multiple packets (no per-packet reset).
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener2.accept().unwrap();
+            let _ = read_packet_raw(&mut s);
+            std::thread::sleep(Duration::from_millis(160));
+            let _ = write_packet_raw(&mut s, A_AUTH, AUTH_TOKEN, 0, &[0x22u8; 20], false);
+            let _ = read_packet_raw(&mut s);
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = write_packet_raw(&mut s, A_CNXN, CONNECT_VERSION, 65536, b"device::", false);
+        });
+
+        let t0 = Instant::now();
+        let err2 =
+            AdbTcpClient::connect("127.0.0.1", port2, &crypto, Duration::from_millis(260), None)
+                .err()
+                .expect("Slow multi-packet handshake must enforce overall deadline");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "Deadline reset occurred! elapsed={elapsed:?}, err={err2}"
+        );
     }
 
     #[test]

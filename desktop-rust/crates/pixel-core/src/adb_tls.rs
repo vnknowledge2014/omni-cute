@@ -95,13 +95,14 @@ impl ServerCertVerifier for AdbServerCertVerifier {
 /// Builds a TLS 1.3 mutual-authentication `rustls::ClientConfig` using `AdbCrypto`'s
 /// self-signed X.509v3 certificate and PKCS#8 private key, backed by `ring`.
 pub fn build_adb_tls_client_config(crypto: &AdbCrypto) -> Result<Arc<ClientConfig>, String> {
-    let (cert_der, pkcs8_raw) = crypto.generate_self_signed_x509_der()?;
+    let (cert_der, mut pkcs8_raw) = crypto.generate_self_signed_x509_der()?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(AdbServerCertVerifier::new(Arc::clone(&provider)));
 
     let cert_chain = vec![CertificateDer::from(cert_der)];
-    // PrivatePkcs8KeyDer owns the key buffer directly and zeroizes it on drop.
-    let priv_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_raw));
+    // Move PKCS#8 bytes directly out of Zeroizing into PrivatePkcs8KeyDer (which zeroizes on drop)
+    // so no un-zeroized copy of the RSA private key is ever created.
+    let priv_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::mem::take(&mut *pkcs8_raw)));
 
     let config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -259,7 +260,10 @@ impl AdbTlsSession {
                     let mut slice = &raw_buf[pos..n];
                     let consumed = conn.read_tls(&mut slice)?;
                     if consumed == 0 {
-                        break;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "TLS deframer stalled before consuming buffered ciphertext",
+                        ));
                     }
                     pos += consumed;
 
@@ -668,7 +672,7 @@ mod tests {
         server_crypto: &AdbCrypto,
         expected_client_pubkey_der: Option<Vec<u8>>,
     ) -> Arc<ServerConfig> {
-        let (cert_der, pkcs8_der) = server_crypto.generate_self_signed_x509_der().unwrap();
+        let (cert_der, mut pkcs8_der) = server_crypto.generate_self_signed_x509_der().unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = Arc::new(MockAdbdClientVerifier {
             provider: Arc::clone(&provider),
@@ -680,7 +684,7 @@ mod tests {
             .with_client_cert_verifier(verifier)
             .with_single_cert(
                 vec![CertificateDer::from(cert_der)],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der)),
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::mem::take(&mut *pkcs8_der))),
             )
             .unwrap();
         Arc::new(cfg)
@@ -997,7 +1001,7 @@ mod tests {
     fn mock_stls_rejects_tls12_downgrade() {
         let client_crypto = AdbCrypto::generate_ephemeral().unwrap();
         let server_crypto = AdbCrypto::generate_ephemeral().unwrap();
-        let (cert_der, pkcs8_der) = server_crypto.generate_self_signed_x509_der().unwrap();
+        let (cert_der, mut pkcs8_der) = server_crypto.generate_self_signed_x509_der().unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = Arc::new(MockAdbdClientVerifier {
             provider: Arc::clone(&provider),
@@ -1011,7 +1015,7 @@ mod tests {
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(
                     vec![CertificateDer::from(cert_der)],
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der)),
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::mem::take(&mut *pkcs8_der))),
                 )
                 .unwrap(),
         );
@@ -1037,6 +1041,119 @@ mod tests {
             err.contains("TLS") || err.contains("handshake") || err.contains("ProtocolVersion"),
             "Unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn mock_stls_rejects_malformed_delayed_ack_okay() {
+        let client_crypto = AdbCrypto::generate_ephemeral().unwrap();
+        let server_crypto = AdbCrypto::generate_ephemeral().unwrap();
+        let srv_cfg_base = build_mock_adbd_server_config(&server_crypto, None);
+
+        for bad_payload in [
+            Vec::<u8>::new(),
+            0i32.to_le_bytes().to_vec(),
+            (-1i32).to_le_bytes().to_vec(),
+        ] {
+            let srv_cfg = Arc::clone(&srv_cfg_base);
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let bad = bad_payload.clone();
+
+            std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let _ = read_adb_pkt(&mut sock);
+                let _ = write_adb_pkt(&mut sock, A_STLS, STLS_VERSION, 0, &[]);
+                let _ = read_adb_pkt(&mut sock);
+                let conn = ServerConnection::new(srv_cfg).unwrap();
+                let mut tls = StreamOwned::new(conn, sock);
+                let _ = write_adb_pkt(
+                    &mut tls,
+                    A_CNXN,
+                    CONNECT_VERSION_SKIP_CHECKSUM,
+                    ADB_TLS_MAX_PAYLOAD as u32,
+                    b"device::ro.product.model=Mock;features=delayed_ack",
+                );
+                if let Ok((A_OPEN, lid, _, _)) = read_adb_pkt(&mut tls) {
+                    let _ = write_adb_pkt(&mut tls, A_OKAY, 55, lid, &bad);
+                    // Wait for client's A_CLSE
+                    let _ = read_adb_pkt(&mut tls);
+                }
+            });
+
+            let client =
+                AdbTlsClient::connect("127.0.0.1", port, &client_crypto, Duration::from_secs(5))
+                    .unwrap();
+            assert!(client.supports_delayed_ack());
+            let err = client
+                .open_stream("shell:echo hi", Duration::from_secs(2))
+                .err()
+                .expect("Malformed delayed_ack A_OKAY must fail open_stream cleanly");
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+            client.close();
+        }
+    }
+
+    #[test]
+    fn mock_stls_closes_stream_on_rx_window_overflow() {
+        let client_crypto = AdbCrypto::generate_ephemeral().unwrap();
+        let server_crypto = AdbCrypto::generate_ephemeral().unwrap();
+        let srv_cfg = build_mock_adbd_server_config(&server_crypto, None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (closed_tx, closed_rx) = mpsc::channel();
+
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = read_adb_pkt(&mut sock);
+            let _ = write_adb_pkt(&mut sock, A_STLS, STLS_VERSION, 0, &[]);
+            let _ = read_adb_pkt(&mut sock);
+            let conn = ServerConnection::new(srv_cfg).unwrap();
+            let mut tls = StreamOwned::new(conn, sock);
+            let _ = write_adb_pkt(
+                &mut tls,
+                A_CNXN,
+                CONNECT_VERSION_SKIP_CHECKSUM,
+                ADB_TLS_MAX_PAYLOAD as u32,
+                b"device::ro.product.model=Mock;features=delayed_ack",
+            );
+            if let Ok((A_OPEN, lid, _, _)) = read_adb_pkt(&mut tls) {
+                let ack = ADB_INITIAL_DELAYED_ACK_BYTES.to_le_bytes();
+                let _ = write_adb_pkt(&mut tls, A_OKAY, 77, lid, &ack);
+                // Rogue peer ignores flow control and blasts 33 x 1 MiB > 32 MiB cap without waiting
+                let chunk = vec![0xAAu8; ADB_TLS_MAX_PAYLOAD];
+                for _ in 0..33 {
+                    if write_adb_pkt(&mut tls, A_WRTE, 77, lid, &chunk).is_err() {
+                        break;
+                    }
+                }
+                // Client must send A_CLSE when RX window is exceeded
+                let mut saw_clse = false;
+                while let Ok((cmd, _, _, _)) = read_adb_pkt(&mut tls) {
+                    if cmd == A_CLSE {
+                        saw_clse = true;
+                        break;
+                    }
+                }
+                let _ = closed_tx.send(saw_clse);
+            }
+        });
+
+        let client =
+            AdbTlsClient::connect("127.0.0.1", port, &client_crypto, Duration::from_secs(5))
+                .unwrap();
+        let stream = client
+            .open_stream("shell:flood", Duration::from_secs(3))
+            .unwrap();
+        // Do NOT read from stream so buffer fills and overflows window!
+        let saw_clse = closed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Client must send A_CLSE when rogue peer overflows RX window");
+        assert!(saw_clse);
+        // Subsequent write/read sees closed stream cleanly (no OOM).
+        assert!(stream.write_all(b"ping").is_err());
+        client.close();
     }
 
     #[test]

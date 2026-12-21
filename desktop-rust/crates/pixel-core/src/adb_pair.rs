@@ -5,11 +5,12 @@ use crate::adb_tls::{
 use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::IsIdentity;
 use rand::RngCore;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 use ring::digest::{Context as DigestContext, SHA512};
 use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
-use rustls::{ClientConnection, Stream};
+use rustls::ClientConnection;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -252,6 +253,9 @@ impl Spake25519 {
         // clears any 8-torsion component (including from peers without the password_scalar hack),
         // then multiplying by `x` yields the exact same Ed25519 point!
         let dh_shared = self.ephemeral_scalar * q_ext.mul_by_cofactor();
+        if dh_shared.is_identity() {
+            return Err("Degenerate SPAKE2 shared point (identity element)".to_string());
+        }
         let mut dh_encoded = Zeroizing::new(dh_shared.compress().to_bytes());
 
         // SHA-512 transcript (always Alice before Bob, each field prefixed with 8-byte LE length).
@@ -331,18 +335,21 @@ impl PairingAes128Gcm {
     }
 
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        // Reserve and advance the sequence BEFORE sealing so a failed seal or u64::MAX
+        // boundary can never reuse a nonce under the same key.
+        if self.enc_seq == u64::MAX {
+            return Err("AES-128-GCM encrypt sequence exhausted".to_string());
+        }
+        let seq = self.enc_seq;
+        self.enc_seq += 1;
         let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[0..8].copy_from_slice(&self.enc_seq.to_le_bytes());
+        nonce_bytes[0..8].copy_from_slice(&seq.to_le_bytes());
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
         let mut in_out = Vec::with_capacity(plaintext.len() + AES_128_GCM.tag_len());
         in_out.extend_from_slice(plaintext);
         self.key
             .seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
             .map_err(|_| "AES-128-GCM seal failed".to_string())?;
-        self.enc_seq = self
-            .enc_seq
-            .checked_add(1)
-            .ok_or_else(|| "AES-128-GCM encrypt sequence overflow".to_string())?;
         Ok(in_out)
     }
 
@@ -350,8 +357,13 @@ impl PairingAes128Gcm {
         if ciphertext.len() < AES_128_GCM.tag_len() {
             return Err("AES-128-GCM ciphertext shorter than authentication tag".to_string());
         }
+        if self.dec_seq == u64::MAX {
+            return Err("AES-128-GCM decrypt sequence exhausted".to_string());
+        }
+        let seq = self.dec_seq;
+        self.dec_seq += 1;
         let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[0..8].copy_from_slice(&self.dec_seq.to_le_bytes());
+        nonce_bytes[0..8].copy_from_slice(&seq.to_le_bytes());
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
         let mut in_out = ciphertext.to_vec();
         let plain_len = self
@@ -362,10 +374,6 @@ impl PairingAes128Gcm {
             })?
             .len();
         in_out.truncate(plain_len);
-        self.dec_seq = self
-            .dec_seq
-            .checked_add(1)
-            .ok_or_else(|| "AES-128-GCM decrypt sequence overflow".to_string())?;
         Ok(in_out)
     }
 }
@@ -428,10 +436,109 @@ fn resolve_pairing_addr(addr: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("Could not resolve pairing address '{addr}'"))
 }
 
-fn write_pairing_packet(
-    stream: &mut dyn Write,
+/// Writes all `data` over `conn` + `sock`, enforcing the hard wall-clock `deadline` on every step.
+fn tls_write_all_deadline(
+    conn: &mut ClientConnection,
+    sock: &mut TcpStream,
+    data: &[u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    conn.writer()
+        .write_all(data)
+        .map_err(|e| format!("TLS encrypt pairing payload failed: {e}"))?;
+    conn.writer()
+        .flush()
+        .map_err(|e| format!("TLS flush pairing payload failed: {e}"))?;
+    while conn.wants_write() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("Pairing TLS write timed out".to_string());
+        }
+        let _ = sock.set_write_timeout(Some(rem));
+        match conn.write_tls(sock) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                if Instant::now() >= deadline {
+                    return Err("Pairing TLS write timed out".to_string());
+                }
+            }
+            Err(e) => return Err(format!("Pairing TLS write failed: {e}")),
+        }
+    }
+    sock.flush()
+        .map_err(|e| format!("Pairing socket flush failed: {e}"))?;
+    Ok(())
+}
+
+/// Reads exactly `dst.len()` plaintext bytes over `conn` + `sock`, updating the TCP socket timeout
+/// to the remaining wall-clock budget before every read so a slowloris trickle cannot bypass `deadline`.
+fn tls_read_exact_deadline(
+    conn: &mut ClientConnection,
+    sock: &mut TcpStream,
+    mut dst: &mut [u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    while !dst.is_empty() {
+        match conn.reader().read(dst) {
+            Ok(0) => {
+                return Err("Pairing peer closed connection unexpectedly".to_string());
+            }
+            Ok(n) => {
+                dst = &mut dst[n..];
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(format!("Pairing TLS read error: {e}")),
+        }
+
+        // Flush any TLS control packets before blocking for more ciphertext.
+        while conn.wants_write() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("Pairing TLS read timed out".to_string());
+            }
+            let _ = sock.set_write_timeout(Some(rem));
+            let _ = conn.write_tls(sock);
+        }
+
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("Pairing TLS read timed out".to_string());
+        }
+        let _ = sock.set_read_timeout(Some(rem));
+        match conn.read_tls(sock) {
+            Ok(0) => {
+                return Err("Pairing peer closed connection unexpectedly".to_string());
+            }
+            Ok(_) => {
+                conn.process_new_packets()
+                    .map_err(|e| format!("Pairing TLS record error: {e}"))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                if Instant::now() >= deadline {
+                    return Err("Pairing TLS read timed out".to_string());
+                }
+            }
+            Err(e) => return Err(format!("Pairing TLS read failed: {e}")),
+        }
+    }
+    Ok(())
+}
+
+fn write_pairing_packet_deadline(
+    conn: &mut ClientConnection,
+    sock: &mut TcpStream,
     packet_type: u8,
     payload: &[u8],
+    deadline: Instant,
 ) -> Result<(), String> {
     if payload.is_empty() || payload.len() > MAX_PAIRING_PAYLOAD_SIZE {
         return Err(format!(
@@ -444,25 +551,20 @@ fn write_pairing_packet(
         packet_type,
         payload_len: payload.len() as u32,
     };
-    stream
-        .write_all(&hdr.encode())
-        .map_err(|e| format!("Write pairing packet header failed: {e}"))?;
-    stream
-        .write_all(payload)
-        .map_err(|e| format!("Write pairing packet payload failed: {e}"))?;
-    stream
-        .flush()
-        .map_err(|e| format!("Flush pairing packet failed: {e}"))?;
-    Ok(())
+    let mut frame = Vec::with_capacity(PAIRING_HEADER_SIZE + payload.len());
+    frame.extend_from_slice(&hdr.encode());
+    frame.extend_from_slice(payload);
+    tls_write_all_deadline(conn, sock, &frame, deadline)
 }
 
-fn read_pairing_packet(
-    stream: &mut dyn Read,
+fn read_pairing_packet_deadline(
+    conn: &mut ClientConnection,
+    sock: &mut TcpStream,
     expected_type: u8,
+    deadline: Instant,
 ) -> Result<Vec<u8>, String> {
     let mut raw_hdr = [0u8; PAIRING_HEADER_SIZE];
-    read_exact_retry(stream, &mut raw_hdr)
-        .map_err(|e| format!("Read pairing packet header failed: {e}"))?;
+    tls_read_exact_deadline(conn, sock, &mut raw_hdr, deadline)?;
     let hdr = PairingPacketHeader::decode(&raw_hdr)?;
     if hdr.packet_type != expected_type {
         return Err(format!(
@@ -471,26 +573,8 @@ fn read_pairing_packet(
         ));
     }
     let mut payload = vec![0u8; hdr.payload_len as usize];
-    read_exact_retry(stream, &mut payload)
-        .map_err(|e| format!("Read pairing packet payload ({} bytes) failed: {e}", hdr.payload_len))?;
+    tls_read_exact_deadline(conn, sock, &mut payload, deadline)?;
     Ok(payload)
-}
-
-fn read_exact_retry(stream: &mut dyn Read, mut dst: &mut [u8]) -> io::Result<()> {
-    while !dst.is_empty() {
-        match stream.read(dst) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Pairing peer closed connection unexpectedly",
-                ));
-            }
-            Ok(n) => dst = &mut dst[n..],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
 }
 
 /// Pairs natively with an Android 11–16 device advertising `_adb-tls-pairing._tcp`
@@ -553,22 +637,20 @@ pub fn adb_pair_over_stream(
         &pake_password,
     );
 
-    let rem = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(500));
-    let _ = sock.set_read_timeout(Some(rem));
-    let _ = sock.set_write_timeout(Some(rem));
-
-    let mut tls_stream = Stream::new(&mut conn, &mut sock);
-
-    // 4. Exchange SPAKE2_MSG packets.
-    write_pairing_packet(
-        &mut tls_stream,
+    // 4. Exchange SPAKE2_MSG packets with strict wall-clock deadline enforcement.
+    write_pairing_packet_deadline(
+        &mut conn,
+        &mut sock,
         PAIRING_PACKET_TYPE_SPAKE2_MSG,
         spake2.my_msg(),
+        deadline,
     )?;
-    let their_spake2_msg =
-        read_pairing_packet(&mut tls_stream, PAIRING_PACKET_TYPE_SPAKE2_MSG)?;
+    let their_spake2_msg = read_pairing_packet_deadline(
+        &mut conn,
+        &mut sock,
+        PAIRING_PACKET_TYPE_SPAKE2_MSG,
+        deadline,
+    )?;
     let shared_key = spake2.process_msg(&their_spake2_msg)?;
 
     // 5. Derive AES-128-GCM cipher via HKDF-SHA256 and exchange encrypted 8192-byte PeerInfo.
@@ -576,19 +658,26 @@ pub fn adb_pair_over_stream(
     let our_peer_info = encode_rsa_pubkey_peer_info(crypto, "pixel-mirror")?;
     let encrypted_peer_info = cipher.encrypt(&our_peer_info)?;
 
-    write_pairing_packet(
-        &mut tls_stream,
+    write_pairing_packet_deadline(
+        &mut conn,
+        &mut sock,
         PAIRING_PACKET_TYPE_PEER_INFO,
         &encrypted_peer_info,
+        deadline,
     )?;
 
-    let their_encrypted_peer_info =
-        read_pairing_packet(&mut tls_stream, PAIRING_PACKET_TYPE_PEER_INFO)?;
+    let their_encrypted_peer_info = read_pairing_packet_deadline(
+        &mut conn,
+        &mut sock,
+        PAIRING_PACKET_TYPE_PEER_INFO,
+        deadline,
+    )?;
     let their_peer_info = cipher.decrypt(&their_encrypted_peer_info)?;
     let (peer_info_type, device_guid) = decode_device_guid_peer_info(&their_peer_info)?;
 
     // Best-effort clean TLS close_notify.
     conn.send_close_notify();
+    let _ = sock.set_write_timeout(Some(Duration::from_millis(250)));
     let _ = conn.write_tls(&mut sock);
     let _ = sock.flush();
 
@@ -855,12 +944,42 @@ mod tests {
         }
     }
 
+    fn write_test_pairing_packet(
+        stream: &mut dyn Write,
+        packet_type: u8,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let hdr = PairingPacketHeader {
+            version: PAIRING_PACKET_VERSION,
+            packet_type,
+            payload_len: payload.len() as u32,
+        };
+        stream.write_all(&hdr.encode()).map_err(|e| e.to_string())?;
+        stream.write_all(payload).map_err(|e| e.to_string())?;
+        stream.flush().map_err(|e| e.to_string())
+    }
+
+    fn read_test_pairing_packet(
+        stream: &mut dyn Read,
+        expected_type: u8,
+    ) -> Result<Vec<u8>, String> {
+        let mut raw_hdr = [0u8; PAIRING_HEADER_SIZE];
+        stream.read_exact(&mut raw_hdr).map_err(|e| e.to_string())?;
+        let hdr = PairingPacketHeader::decode(&raw_hdr)?;
+        if hdr.packet_type != expected_type {
+            return Err(format!("Unexpected type {}", hdr.packet_type));
+        }
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        stream.read_exact(&mut payload).map_err(|e| e.to_string())?;
+        Ok(payload)
+    }
+
     fn spawn_mock_pairing_server(
         server_password: &'static str,
         server_guid: &'static str,
     ) -> (u16, mpsc::Receiver<Result<String, String>>) {
         let server_crypto = AdbCrypto::generate_ephemeral().unwrap();
-        let (cert_der, pkcs8_der) = server_crypto.generate_self_signed_x509_der().unwrap();
+        let (cert_der, mut pkcs8_der) = server_crypto.generate_self_signed_x509_der().unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = Arc::new(AcceptAnyClientCertVerifier {
             provider: Arc::clone(&provider),
@@ -872,7 +991,7 @@ mod tests {
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(
                     vec![CertificateDer::from(cert_der)],
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der)),
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::mem::take(&mut *pkcs8_der))),
                 )
                 .unwrap(),
         );
@@ -908,15 +1027,19 @@ mod tests {
 
                 // Read client SPAKE2_MSG, write server SPAKE2_MSG
                 let client_msg =
-                    read_pairing_packet(&mut stream, PAIRING_PACKET_TYPE_SPAKE2_MSG)?;
-                write_pairing_packet(&mut stream, PAIRING_PACKET_TYPE_SPAKE2_MSG, spake.my_msg())?;
+                    read_test_pairing_packet(&mut stream, PAIRING_PACKET_TYPE_SPAKE2_MSG)?;
+                write_test_pairing_packet(
+                    &mut stream,
+                    PAIRING_PACKET_TYPE_SPAKE2_MSG,
+                    spake.my_msg(),
+                )?;
 
                 let shared = spake.process_msg(&client_msg)?;
                 let mut cipher = PairingAes128Gcm::new(&*shared)?;
 
                 // Read & decrypt client PeerInfo (ADB_RSA_PUB_KEY)
                 let enc_client_info =
-                    read_pairing_packet(&mut stream, PAIRING_PACKET_TYPE_PEER_INFO)?;
+                    read_test_pairing_packet(&mut stream, PAIRING_PACKET_TYPE_PEER_INFO)?;
                 let client_info = cipher.decrypt(&enc_client_info)?;
                 if client_info.len() != PEER_INFO_SIZE
                     || client_info[0] != PEER_INFO_TYPE_ADB_RSA_PUB_KEY
@@ -925,15 +1048,18 @@ mod tests {
                 }
                 let data = &client_info[1..];
                 let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
-                let client_pubkey_str =
-                    String::from_utf8_lossy(&data[..end]).to_string();
+                let client_pubkey_str = String::from_utf8_lossy(&data[..end]).to_string();
 
                 // Encrypt & send server PeerInfo (ADB_DEVICE_GUID)
                 let mut srv_info = [0u8; PEER_INFO_SIZE];
                 srv_info[0] = PEER_INFO_TYPE_ADB_DEVICE_GUID;
                 srv_info[1..1 + server_guid.len()].copy_from_slice(server_guid.as_bytes());
                 let enc_srv_info = cipher.encrypt(&srv_info)?;
-                write_pairing_packet(&mut stream, PAIRING_PACKET_TYPE_PEER_INFO, &enc_srv_info)?;
+                write_test_pairing_packet(
+                    &mut stream,
+                    PAIRING_PACKET_TYPE_PEER_INFO,
+                    &enc_srv_info,
+                )?;
 
                 Ok(client_pubkey_str)
             })();
@@ -994,7 +1120,7 @@ mod tests {
     #[test]
     fn mock_pairing_server_rejects_oversized_and_truncated_packets() {
         let server_crypto = AdbCrypto::generate_ephemeral().unwrap();
-        let (cert_der, pkcs8_der) = server_crypto.generate_self_signed_x509_der().unwrap();
+        let (cert_der, mut pkcs8_der) = server_crypto.generate_self_signed_x509_der().unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = Arc::new(AcceptAnyClientCertVerifier {
             provider: Arc::clone(&provider),
@@ -1006,7 +1132,7 @@ mod tests {
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(
                     vec![CertificateDer::from(cert_der)],
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der)),
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::mem::take(&mut *pkcs8_der))),
                 )
                 .unwrap(),
         );
@@ -1022,7 +1148,7 @@ mod tests {
                 conn.complete_io(&mut sock).unwrap();
             }
             let mut stream = TlsStream::new(&mut conn, &mut sock);
-            let _ = read_pairing_packet(&mut stream, PAIRING_PACKET_TYPE_SPAKE2_MSG);
+            let _ = read_test_pairing_packet(&mut stream, PAIRING_PACKET_TYPE_SPAKE2_MSG);
             let bad_hdr = PairingPacketHeader {
                 version: PAIRING_PACKET_VERSION,
                 packet_type: PAIRING_PACKET_TYPE_SPAKE2_MSG,
@@ -1046,14 +1172,15 @@ mod tests {
         // Case 2: Server sends truncated SPAKE2 payload and closes socket
         let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
         let port2 = listener2.local_addr().unwrap().port();
+        let cfg2 = Arc::clone(&srv_cfg);
         std::thread::spawn(move || {
             let (mut sock, _) = listener2.accept().unwrap();
-            let mut conn = ServerConnection::new(srv_cfg).unwrap();
+            let mut conn = ServerConnection::new(cfg2).unwrap();
             while conn.is_handshaking() {
                 conn.complete_io(&mut sock).unwrap();
             }
             let mut stream = TlsStream::new(&mut conn, &mut sock);
-            let _ = read_pairing_packet(&mut stream, PAIRING_PACKET_TYPE_SPAKE2_MSG);
+            let _ = read_test_pairing_packet(&mut stream, PAIRING_PACKET_TYPE_SPAKE2_MSG);
             let trunc_hdr = PairingPacketHeader {
                 version: PAIRING_PACKET_VERSION,
                 packet_type: PAIRING_PACKET_TYPE_SPAKE2_MSG,
@@ -1076,6 +1203,82 @@ mod tests {
             err2.contains("failed") || err2.contains("closed") || err2.contains("unexpected"),
             "Got: {err2}"
         );
+
+        // Case 3: Slowloris trickle (1 byte every 70ms) must respect total wall-clock deadline!
+        let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port3 = listener3.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener3.accept().unwrap();
+            let mut conn = ServerConnection::new(srv_cfg).unwrap();
+            while conn.is_handshaking() {
+                if conn.complete_io(&mut sock).is_err() {
+                    return;
+                }
+            }
+            let mut stream = TlsStream::new(&mut conn, &mut sock);
+            let _ = read_test_pairing_packet(&mut stream, PAIRING_PACKET_TYPE_SPAKE2_MSG);
+            let hdr = PairingPacketHeader {
+                version: PAIRING_PACKET_VERSION,
+                packet_type: PAIRING_PACKET_TYPE_SPAKE2_MSG,
+                payload_len: 32,
+            };
+            let _ = stream.write_all(&hdr.encode());
+            let _ = stream.flush();
+            for _ in 0..32 {
+                std::thread::sleep(Duration::from_millis(70));
+                if stream.write_all(&[0x55u8]).is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+        });
+
+        let t0 = Instant::now();
+        let err3 = adb_pair_native(
+            &format!("127.0.0.1:{port3}"),
+            "123456",
+            &client_crypto,
+            Duration::from_millis(320),
+        )
+        .err()
+        .expect("Slowloris trickle must time out within deadline");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "Slowloris bypassed deadline! elapsed={elapsed:?}, err={err3}"
+        );
+    }
+
+    #[test]
+    fn spake2_rejects_degenerate_identity_shared_point_and_aes_seq_exhaustion() {
+        // Construct Q* = password_scalar * N_prime so Q_ext = Q* - password_scalar * N_prime = identity!
+        let pw = b"123456";
+        let mut alice = Spake25519::start(
+            Spake2Role::Alice,
+            ADB_SPAKE2_CLIENT_NAME,
+            ADB_SPAKE2_SERVER_NAME,
+            pw,
+        );
+        let mut pw_ctx = DigestContext::new(&SHA512);
+        pw_ctx.update(pw);
+        let pw_digest = pw_ctx.finish();
+        let mut pw_hash = [0u8; 64];
+        pw_hash.copy_from_slice(pw_digest.as_ref());
+        let pw_s = Scalar::from_bytes_mod_order_wide(&pw_hash);
+        let degenerate_q_star = (pw_s * boringssl_prime_order_point(&BORINGSSL_SPAKE2_N_BYTES))
+            .compress()
+            .to_bytes();
+        let err = alice
+            .process_msg(&degenerate_q_star)
+            .err()
+            .expect("Degenerate identity DH shared point must be rejected");
+        assert!(err.contains("identity"), "Got: {err}");
+
+        // Verify PairingAes128Gcm refuses encryption/decryption at u64::MAX without nonce reuse.
+        let mut cipher = PairingAes128Gcm::new(&[0x42u8; 64]).unwrap();
+        cipher.enc_seq = u64::MAX;
+        assert!(cipher.encrypt(b"test").is_err());
+        cipher.dec_seq = u64::MAX;
+        assert!(cipher.decrypt(&[0u8; 32]).is_err());
     }
 
     #[test]

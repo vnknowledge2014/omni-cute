@@ -174,8 +174,10 @@ impl AdbCrypto {
 
     /// Generates a self-signed X.509v3 certificate (DER) wrapping this RSA-2048 key and
     /// signed with RSASSA-PKCS1-v1_5 + SHA-256, matching AOSP `adbd` (`x509_generator.cpp`),
-    /// returning `(cert_der, pkcs8_der)` for `rustls` mutual TLS 1.3.
-    pub fn generate_self_signed_x509_der(&self) -> Result<(Vec<u8>, Vec<u8>), String> {
+    /// returning `(cert_der, Zeroizing<pkcs8_der>)` for `rustls` mutual TLS 1.3.
+    pub fn generate_self_signed_x509_der(
+        &self,
+    ) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), String> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -187,7 +189,7 @@ impl AdbCrypto {
     pub fn generate_self_signed_x509_der_at(
         &self,
         now_unix_secs: u64,
-    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+    ) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), String> {
         const CERT_LIFETIME_SECS: u64 = 10 * 365 * 24 * 60 * 60;
         const CLOCK_SKEW_MARGIN_SECS: u64 = 300;
 
@@ -294,7 +296,7 @@ impl AdbCrypto {
         der_push_bit_string(&mut cert_body, 0, &sig);
         let cert_der = der_tlv(0x30, &cert_body);
 
-        Ok((cert_der, pkcs8_der.to_vec()))
+        Ok((cert_der, pkcs8_der))
     }
 }
 

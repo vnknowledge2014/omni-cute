@@ -15,7 +15,8 @@ pub mod tunnel;
 pub mod video;
 
 pub use adb::{
-    AdbStream, AdbTcpClient, RemoteFile, ADB_MAX_PAYLOAD, CONNECT_VERSION_SKIP_CHECKSUM,
+    AdbStream, AdbTcpClient, RemoteFile, ADB_MAX_PAYLOAD, ADB_STREAM_MAX_RX_BYTES,
+    CONNECT_VERSION_SKIP_CHECKSUM,
 };
 pub use adb_crypto::AdbCrypto;
 pub use adb_pair::{
