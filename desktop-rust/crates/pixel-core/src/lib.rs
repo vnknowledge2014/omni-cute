@@ -1,6 +1,9 @@
 pub mod adb;
 pub mod adb_crypto;
+pub mod adb_filter;
+pub mod adb_server;
 pub mod adb_usb;
+pub mod adb_usb_direct;
 pub mod audio_proto;
 pub mod continuity;
 pub mod control;
@@ -14,9 +17,27 @@ pub mod video;
 
 pub use adb::{AdbStream, AdbTcpClient, RemoteFile};
 pub use adb_crypto::AdbCrypto;
+pub use adb_filter::{
+    classify_adb_service_mutating, default_omni_cute_dir, default_session_key_path,
+    default_uds_socket_path, redact_adb_service_secrets, summarize_adb_service, AdbActionRequest,
+    AdbPolicyDecision, AdbPolicyHook, AdbSessionAuth, AuthError, BloomStats, ClientLane,
+    PeerCredentials, PermissiveAuditHook, RotatingBloomFilter,
+};
+pub use adb_server::{
+    graceful_takeover_5037, ActiveLaneInfo, AdbBackendStream, AdbDeviceBackend, AdbServerConfig,
+    AdbServerHandle, AdbServerMetrics, DualLaneScheduler, DualLaneStats, LanePriority,
+    ManagedAdbDevice, TcpAdbDeviceBackend, UpstreamHostDeviceBackend, UsbDirectDeviceBackend,
+};
 pub use adb_usb::{
-    detect_usb_direct_iface_ips, list_usb_devices, select_usb_direct_iface_ips_from,
-    AdbByteStream, AdbHostClient, AdbSession, HostAdbStream, UsbAdbDevice, ADB_TCP_BUF_SIZE,
+    detect_usb_direct_iface_ips, list_all_host_devices_preferred, list_usb_devices,
+    probe_adb_server_owner, select_usb_direct_iface_ips_from, AdbByteStream, AdbHostClient,
+    AdbServerOwner, AdbSession, AdbTrackDevicesWatcher, HostAdbStream, UsbAdbDevice,
+    ADB_TCP_BUF_SIZE,
+};
+pub use adb_usb_direct::{
+    needs_usb_zlp, plan_usb_out_transfers, scan_usb_adb_devices, should_claim_usb_direct,
+    DelayedAckAction, DelayedAckWindow, LmaxBoundedRing, UsbAdbHeader, UsbAdbPacket,
+    UsbDirectClient, UsbDirectDeviceInfo, UsbDirectStream,
 };
 pub use audio_proto::{
     AudioHeader, AudioJitterRing, AudioListener, ImaAdpcm, StreamAudioReceiver, UdpAudioReceiver,
