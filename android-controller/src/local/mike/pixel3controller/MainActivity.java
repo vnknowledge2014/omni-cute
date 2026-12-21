@@ -40,11 +40,13 @@ import android.widget.Toast;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -52,6 +54,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.google.zxing.BarcodeFormat;
 import com.google.zxing.EncodeHintType;
@@ -63,11 +67,14 @@ import local.mike.pixel3controller.agent.AgentDaemonService;
 import local.mike.pixel3controller.agent.AgentDashboardController;
 import local.mike.pixel3controller.agent.AgentModePrefs;
 import local.mike.pixel3controller.core.AdbCrypto;
+import local.mike.pixel3controller.core.AdbPairingClient;
 import local.mike.pixel3controller.core.AdbTcpClient;
 import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.LanRelayClient;
+import local.mike.pixel3controller.core.MdnsUnicastProbe;
 import local.mike.pixel3controller.core.OmniPairCode;
+import local.mike.pixel3controller.core.QrCodeEncoder;
 
 /**
  * Mac-inspired responsive Dashboard supporting Fold/Unfold screens, VPN-bypass Wi-Fi
@@ -612,6 +619,53 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpActiveCard.bottomMargin = dp(10);
         controllerTabContainer.addView(activeVmCard, lpActiveCard);
+
+        // Native Wireless Debugging Pairing card (Android 12+ SPAKE2 + TLS 1.3 STLS — zero PC required)
+        LinearLayout wirelessPairCard = makeCardLayout(BG_SUBCARD);
+        LinearLayout.LayoutParams lpWirelessPair = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpWirelessPair.bottomMargin = dp(10);
+        wirelessPairCard.setLayoutParams(lpWirelessPair);
+
+        LinearLayout wpRow = new LinearLayout(this);
+        wpRow.setOrientation(LinearLayout.HORIZONTAL);
+        wpRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout wpCol = new LinearLayout(this);
+        wpCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView wpTitle = new TextView(this);
+        wpTitle.setText("Ghép nối Wireless Debugging (Android 12+)");
+        wpTitle.setTextColor(TEXT_PRIMARY);
+        wpTitle.setTextSize(13.5f);
+        wpTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        wpCol.addView(wpTitle);
+
+        TextView wpSub = new TextView(this);
+        wpSub.setText(AndroidTlsKeyExporter.isSupported()
+                ? "Ghép nối trực tiếp Android 11–16 bằng mã QR hoặc mã 6 số (không cần PC)"
+                : "Ghép nối SPAKE2 cần máy điều khiển Android 12+ (STLS hỗ trợ Android 10+)");
+        wpSub.setTextColor(TEXT_SECONDARY);
+        wpSub.setTextSize(11.5f);
+        wpSub.setPadding(0, dp(2), 0, 0);
+        wpCol.addView(wpSub);
+
+        wpRow.addView(wpCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+
+        Button wpBtn = makePillButton(
+                "Ghép nối",
+                R.drawable.ic_ui_wifi,
+                AndroidTlsKeyExporter.isSupported() ? ACCENT_BLUE : ACCENT_SLATE,
+                TEXT_PRIMARY
+        );
+        wpBtn.setOnClickListener(v -> showWirelessPairingDialog(null, null));
+        LinearLayout.LayoutParams lpWpBtn = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+        lpWpBtn.leftMargin = dp(8);
+        wpRow.addView(wpBtn, lpWpBtn);
+
+        wirelessPairCard.addView(wpRow);
+        controllerTabContainer.addView(wirelessPairCard);
 
         // Watch-Only Multicast 1->N card (no ADB conflict while Mac controls Pixel 3 XL)
         LinearLayout mcastCard = makeCardLayout(BG_SUBCARD);
@@ -1926,7 +1980,7 @@ public final class MainActivity extends Activity {
         portInput.setText(existing != null ? String.valueOf(existing.port) : "5555");
         form.addView(portInput);
 
-        new AlertDialog.Builder(this)
+        AlertDialog.Builder addDlg = new AlertDialog.Builder(this)
                 .setTitle(existing != null ? "Sửa thiết bị" : "Thêm thiết bị Wi-Fi ADB")
                 .setView(form)
                 .setPositiveButton("Lưu", (dlg, which) -> {
@@ -1947,8 +2001,11 @@ public final class MainActivity extends Activity {
                     store.upsertDevice(name, ip, port);
                     refreshAllDevices(false);
                 })
-                .setNegativeButton("Hủy", null)
-                .show();
+                .setNegativeButton("Hủy", null);
+        if (existing == null) {
+            addDlg.setNeutralButton("Ghép nối Wi-Fi (12+)", (dlg, which) -> showWirelessPairingDialog(null, null));
+        }
+        addDlg.show();
     }
 
     private void handleScannedQrPayload(String raw) {
@@ -2033,15 +2090,508 @@ public final class MainActivity extends Activity {
                 break;
             }
             case ADB_TLS_PAIR: {
-                new AlertDialog.Builder(this)
-                        .setTitle("Mã QR Wireless Debugging (Android 11–16)")
-                        .setMessage("Mã WIFI:T:ADB (" + parsed.adbTlsService + ") dùng để ghép nối trực tiếp với Omni-Cute trên Mac/PC — hãy quét mã này trong Cài đặt → Gỡ lỗi không dây → Ghép nối thiết bị bằng mã QR.\n\n"
-                                + "Để kết nối trực tiếp Android ↔ Android không cần PC, hãy mở app Omni-Cute → tab 'Máy nguồn (Agent)' trên máy nguồn để lấy mã Quick-Connect QR.")
-                        .setPositiveButton("Đã hiểu", null)
-                        .show();
+                if (AndroidTlsKeyExporter.isSupported()) {
+                    showWirelessPairingDialog(parsed.adbTlsService, parsed.adbTlsPassword);
+                } else {
+                    new AlertDialog.Builder(this)
+                            .setTitle("Ghép nối Wireless Debugging cần Android 12+")
+                            .setMessage("Thiết bị điều khiển này đang chạy Android API " + Build.VERSION.SDK_INT
+                                    + " (Android 8–11). Ghép nối trực tiếp SPAKE2 qua mã QR WIFI:T:ADB ("
+                                    + parsed.adbTlsService
+                                    + ") yêu cầu Android 12+ (API 31) để dùng API công khai SSLSockets.exportKeyingMaterial.\n\n"
+                                    + "Giải pháp thay thế không cần PC: mở app Omni-Cute → tab 'Máy nguồn (Agent)' trên điện thoại nguồn để tạo mã Quick-Connect QR (omnicute://pair), hoặc kết nối trực tiếp cổng :5555.")
+                            .setPositiveButton("Đã hiểu", null)
+                            .show();
+                }
                 break;
             }
         }
+    }
+
+    private void showWirelessPairingDialog(String prefilledService, String prefilledPassword) {
+        if (!AndroidTlsKeyExporter.isSupported()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Ghép nối Wireless Debugging (Android 12+)")
+                    .setMessage("Thiết bị điều khiển này đang chạy Android API " + Build.VERSION.SDK_INT
+                            + ". Ghép nối Wireless Debugging trực tiếp bằng SPAKE2 + TLS 1.3 yêu cầu máy điều khiển chạy Android 12+ (API 31+).\n\n"
+                            + "• Android 10–11 (API 29–30): vẫn hỗ trợ kết nối TLS 1.3 (STLS) nếu đã ghép nối trước, hoặc dùng Quick-Connect QR từ tab 'Máy nguồn (Agent)'.\n"
+                            + "• Android 8–9 (API 26–28): dùng ADB TCP :5555, Quick-Connect QR, Wi-Fi Direct hoặc Relay.")
+                    .setPositiveButton("Đã hiểu", null)
+                    .show();
+            return;
+        }
+
+        final AtomicBoolean dialogActive = new AtomicBoolean(true);
+        final AtomicBoolean pairingInFlight = new AtomicBoolean(false);
+        final AtomicReference<String> activeQrService = new AtomicReference<>("");
+        final AtomicReference<String> activeQrPassword = new AtomicReference<>("");
+        final AtomicReference<Bitmap> activeQrBitmap = new AtomicReference<>(null);
+        final Map<String, MdnsUnicastProbe.ServiceRecord> discoveredEndpoints = new LinkedHashMap<>();
+        final Set<String> attemptedQrKeys = Collections.synchronizedSet(new HashSet<>());
+
+        final boolean fromScannedQr = prefilledService != null && !prefilledService.trim().isEmpty()
+                && prefilledPassword != null && !prefilledPassword.trim().isEmpty();
+        if (fromScannedQr) {
+            activeQrService.set(prefilledService.trim());
+            activeQrPassword.set(prefilledPassword.trim());
+        } else {
+            activeQrService.set("studio-" + randomPairingToken(10, false));
+            activeQrPassword.set(randomPairingToken(22, true));
+        }
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(12), dp(18), dp(10));
+        sv.addView(content);
+
+        TextView statusTv = new TextView(this);
+        statusTv.setText(fromScannedQr
+                ? ("Đang tìm dịch vụ ghép nối " + activeQrService.get() + " qua mDNS...")
+                : "Đang chờ máy nguồn quét mã QR hoặc nhập mã 6 chữ số bên dưới...");
+        statusTv.setTextColor(0xFF93C5FD);
+        statusTv.setTextSize(12.5f);
+        statusTv.setPadding(dp(10), dp(8), dp(10), dp(8));
+        GradientDrawable stBg = new GradientDrawable();
+        stBg.setColor(0x223B82F6);
+        stBg.setCornerRadius(dp(8));
+        stBg.setStroke(dp(1), 0x443B82F6);
+        statusTv.setBackground(stBg);
+        LinearLayout.LayoutParams lpStatus = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpStatus.bottomMargin = dp(12);
+        content.addView(statusTv, lpStatus);
+
+        // Section 1: Display WIFI:T:ADB QR for target phone to scan
+        TextView qrHdr = new TextView(this);
+        qrHdr.setText("Cách 1: Quét mã QR từ máy nguồn (Android 11–16)");
+        qrHdr.setTextColor(TEXT_PRIMARY);
+        qrHdr.setTextSize(13.5f);
+        qrHdr.setTypeface(Typeface.DEFAULT_BOLD);
+        content.addView(qrHdr);
+
+        TextView qrHint = new TextView(this);
+        qrHint.setText("Trên điện thoại nguồn: Cài đặt → Tùy chọn nhà phát triển → Gỡ lỗi không dây → Ghép nối thiết bị bằng mã QR.");
+        qrHint.setTextColor(TEXT_SECONDARY);
+        qrHint.setTextSize(11.5f);
+        qrHint.setPadding(0, dp(3), 0, dp(8));
+        content.addView(qrHint);
+
+        LinearLayout qrWrap = new LinearLayout(this);
+        qrWrap.setOrientation(LinearLayout.VERTICAL);
+        qrWrap.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        FrameLayout qrFrame = new FrameLayout(this);
+        GradientDrawable qrFrameBg = new GradientDrawable();
+        qrFrameBg.setColor(0xFFFFFFFF);
+        qrFrameBg.setCornerRadius(dp(12));
+        qrFrame.setBackground(qrFrameBg);
+        qrFrame.setPadding(dp(10), dp(10), dp(10), dp(10));
+
+        ImageView qrImg = new ImageView(this);
+        qrImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qrFrame.addView(qrImg, new FrameLayout.LayoutParams(dp(192), dp(192)));
+        qrWrap.addView(qrFrame);
+
+        TextView qrSvcLabel = new TextView(this);
+        qrSvcLabel.setTextColor(TEXT_SECONDARY);
+        qrSvcLabel.setTextSize(11.5f);
+        qrSvcLabel.setPadding(0, dp(6), 0, dp(6));
+        qrWrap.addView(qrSvcLabel);
+
+        Runnable renderQrNow = () -> {
+            String svc = activeQrService.get();
+            String pwd = activeQrPassword.get();
+            String payload = "WIFI:T:ADB;S:" + svc + ";P:" + pwd + ";;";
+            try {
+                boolean[][] matrix = QrCodeEncoder.encode(payload);
+                int quiet = 2;
+                int scale = 10;
+                int side = (matrix.length + quiet * 2) * scale;
+                int[] pixels = QrCodeEncoder.renderPixels(matrix, quiet, scale);
+                Bitmap bmp = Bitmap.createBitmap(pixels, side, side, Bitmap.Config.ARGB_8888);
+                Bitmap old = activeQrBitmap.getAndSet(bmp);
+                qrImg.setImageBitmap(bmp);
+                if (old != null && !old.isRecycled()) {
+                    old.recycle();
+                }
+                qrSvcLabel.setText("Dịch vụ mDNS: " + svc);
+            } catch (Throwable t) {
+                qrSvcLabel.setText("Lỗi tạo mã QR: " + t.getMessage());
+            }
+        };
+        renderQrNow.run();
+
+        Button regenQrBtn = makePillButton("Tạo mã QR mới", R.drawable.ic_ui_refresh_cw, ACCENT_SLATE, TEXT_PRIMARY);
+        regenQrBtn.setOnClickListener(v -> {
+            if (pairingInFlight.get()) return;
+            attemptedQrKeys.clear();
+            activeQrService.set("studio-" + randomPairingToken(10, false));
+            activeQrPassword.set(randomPairingToken(22, true));
+            renderQrNow.run();
+            statusTv.setText("Đã tạo mã QR mới — đang lắng nghe _adb-tls-pairing._tcp...");
+        });
+        LinearLayout.LayoutParams lpRegen = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
+        lpRegen.bottomMargin = dp(12);
+        qrWrap.addView(regenQrBtn, lpRegen);
+        content.addView(qrWrap);
+
+        // Section 2: Manual 6-digit pairing code + auto-discovered or manually typed ip:port
+        TextView codeHdr = new TextView(this);
+        codeHdr.setText("Cách 2: Nhập mã ghép nối 6 chữ số");
+        codeHdr.setTextColor(TEXT_PRIMARY);
+        codeHdr.setTextSize(13.5f);
+        codeHdr.setTypeface(Typeface.DEFAULT_BOLD);
+        codeHdr.setPadding(0, dp(4), 0, dp(4));
+        content.addView(codeHdr);
+
+        TextView codeHint = new TextView(this);
+        codeHint.setText("Chọn 'Ghép nối thiết bị bằng mã ghép nối' trên máy nguồn. Hệ thống tự dò IP:Cổng qua mDNS Unicast (không TCP-probe cổng ghép nối).");
+        codeHint.setTextColor(TEXT_SECONDARY);
+        codeHint.setTextSize(11.5f);
+        codeHint.setPadding(0, 0, 0, dp(6));
+        content.addView(codeHint);
+
+        LinearLayout discoveredList = new LinearLayout(this);
+        discoveredList.setOrientation(LinearLayout.VERTICAL);
+        content.addView(discoveredList);
+
+        EditText addrInput = new EditText(this);
+        addrInput.setHint("IP:Cổng ghép nối (VD: 192.168.1.50:37123)");
+        addrInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        content.addView(addrInput);
+
+        EditText codeInput = new EditText(this);
+        codeInput.setHint("Mã ghép nối 6 chữ số (VD: 123456)");
+        codeInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        content.addView(codeInput);
+
+        Button pairManualBtn = makePillButton("Ghép nối bằng mã 6 số", R.drawable.ic_ui_key, ACCENT_BLUE, TEXT_PRIMARY);
+        LinearLayout.LayoutParams lpPairBtn = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+        lpPairBtn.topMargin = dp(8);
+        content.addView(pairManualBtn, lpPairBtn);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Ghép nối Wireless Debugging (Android 12+)")
+                .setView(sv)
+                .setNegativeButton("Đóng", null)
+                .create();
+
+        final java.util.function.BiConsumer<String, String> setStatusSafe = (msg, mode) -> mainHandler.post(() -> {
+            if (!dialogActive.get()) return;
+            statusTv.setText(msg);
+            if ("ok".equals(mode)) {
+                statusTv.setTextColor(0xFF86EFAC);
+            } else if ("err".equals(mode)) {
+                statusTv.setTextColor(0xFFFCA5A5);
+            } else {
+                statusTv.setTextColor(0xFF93C5FD);
+            }
+        });
+
+        final java.util.function.Consumer<Boolean> setInputsEnabled = enabled -> mainHandler.post(() -> {
+            pairManualBtn.setEnabled(enabled);
+            regenQrBtn.setEnabled(enabled);
+            addrInput.setEnabled(enabled);
+            codeInput.setEnabled(enabled);
+        });
+
+        final TriConsumer<String, Integer, String> launchPairPipeline = (pairHost, pairPort, secretCode) -> {
+            if (!pairingInFlight.compareAndSet(false, true)) {
+                return;
+            }
+            setInputsEnabled.accept(false);
+            setStatusSafe.accept("Đang ghép nối SPAKE2 + TLS 1.3 tới " + pairHost + ":" + pairPort + "...", "info");
+            bgPool.execute(() -> {
+                try {
+                    AdbCrypto crypto = AdbCrypto.loadOrCreate(getFilesDir());
+                    AdbPairingClient.PairingResult pairRes = AdbPairingClient.pair(
+                            pairHost,
+                            pairPort,
+                            secretCode,
+                            "omni-cute-android",
+                            crypto,
+                            new AndroidTlsKeyExporter(),
+                            wifiHelper,
+                            AdbPairingClient.DEFAULT_TIMEOUT_MS
+                    );
+                    if (continuity != null) {
+                        continuity.addHintIp(pairHost);
+                    }
+                    setStatusSafe.accept(
+                            "Ghép nối SPAKE2 thành công! Đang dò cổng kết nối Wireless Debugging (_adb-tls-connect._tcp)...",
+                            "info"
+                    );
+
+                    // Discover _adb-tls-connect._tcp via unicast mDNS (up to ~12s)
+                    MdnsUnicastProbe.ServiceRecord connectRec = discoverAdbTlsConnect(
+                            pairHost, pairRes.peerGuid, dialogActive);
+
+                    if (connectRec != null) {
+                        setStatusSafe.accept(
+                                "Đang kết nối TLS 1.3 (STLS) tới " + connectRec.host + ":" + connectRec.port + "...",
+                                "info"
+                        );
+                        String modelName = "";
+                        String androidVer = "";
+                        boolean tcpipRequested = false;
+                        try (AdbTcpClient tlsClient = AdbTcpClient.connect(
+                                connectRec.host, connectRec.port, crypto, 10_000, 15_000, null, wifiHelper)) {
+                            try {
+                                modelName = tlsClient.execShellCommand("getprop ro.product.model", 3500L).trim();
+                            } catch (Throwable ignored) {}
+                            try {
+                                androidVer = tlsClient.execShellCommand("getprop ro.build.version.release", 3500L).trim();
+                            } catch (Throwable ignored) {}
+                            setStatusSafe.accept("Đã kết nối STLS! Đang bật cầu nối tcpip:5555...", "info");
+                            try {
+                                tlsClient.enableTcpip5555(5000L);
+                                tcpipRequested = true;
+                            } catch (Throwable ignored) {}
+                        }
+
+                        int finalPort = connectRec.port;
+                        if (tcpipRequested) {
+                            for (int i = 0; i < 4; i++) {
+                                try { Thread.sleep(600L); } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    break;
+                                }
+                                if (LanScanner.probeTcpPort(connectRec.host, 5555, 1500, wifiHelper)) {
+                                    finalPort = 5555;
+                                    break;
+                                }
+                            }
+                        }
+
+                        String devName = !modelName.isEmpty() ? modelName : ("Android (" + connectRec.host + ")");
+                        store.upsertDevice(devName, connectRec.host, finalPort);
+                        store.updateDeviceMetadata(connectRec.host, finalPort, devName, androidVer);
+                        final int savedPort = finalPort;
+                        final String savedHost = connectRec.host;
+                        final String savedName = devName;
+
+                        setStatusSafe.accept(
+                                "Hoàn tất! Đã lưu " + savedName + " (" + savedHost + ":" + savedPort
+                                        + (savedPort == 5555 ? " • tcpip:5555" : " • STLS TLS 1.3") + ")",
+                                "ok"
+                        );
+                        mainHandler.post(() -> {
+                            refreshAllDevices(false);
+                            Toast.makeText(MainActivity.this,
+                                    "Đã ghép nối thành công: " + savedName + " (" + savedHost + ":" + savedPort + ")",
+                                    Toast.LENGTH_LONG).show();
+                            if (dialogActive.get() && !isFinishing() && !isDestroyed() && dialog.isShowing()) {
+                                dialog.dismiss();
+                            }
+                        });
+                    } else {
+                        // Pairing succeeded even if connect service was not yet advertising
+                        int fallbackPort = 0;
+                        if (LanScanner.probeTcpPort(pairHost, 5555, 1500, wifiHelper)) {
+                            fallbackPort = 5555;
+                            store.upsertDevice("Android (" + pairHost + ")", pairHost, 5555);
+                        }
+                        final int fPort = fallbackPort;
+                        setStatusSafe.accept(
+                                fPort == 5555
+                                        ? ("Ghép nối SPAKE2 thành công & đã lưu " + pairHost + ":5555!")
+                                        : ("Ghép nối SPAKE2 thành công với " + pairHost
+                                        + "! Chưa thấy _adb-tls-connect._tcp — hãy giữ bật Gỡ lỗi không dây rồi bấm Quét lại."),
+                                "ok"
+                        );
+                        mainHandler.post(() -> {
+                            refreshAllDevices(false);
+                            pairingInFlight.set(false);
+                            setInputsEnabled.accept(true);
+                        });
+                    }
+                } catch (Throwable err) {
+                    String msg = (err.getMessage() != null && !err.getMessage().isEmpty())
+                            ? err.getMessage()
+                            : err.getClass().getSimpleName();
+                    setStatusSafe.accept("Ghép nối thất bại: " + msg, "err");
+                    pairingInFlight.set(false);
+                    setInputsEnabled.accept(true);
+                }
+            });
+        };
+
+        pairManualBtn.setOnClickListener(v -> {
+            String rawAddr = addrInput.getText().toString().trim();
+            String code = codeInput.getText().toString().trim();
+            if (rawAddr.isEmpty() || !rawAddr.contains(":")) {
+                Toast.makeText(this, "Vui lòng nhập IP:Cổng ghép nối (VD: 192.168.1.50:37123)", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            String[] hp = LanRelayClient.parseHostPort(rawAddr, 0);
+            int port = 0;
+            try { port = Integer.parseInt(hp[1]); } catch (NumberFormatException ignored) {}
+            if (hp[0].isEmpty() || port <= 0 || port > 65535) {
+                Toast.makeText(this, "IP hoặc cổng ghép nối không hợp lệ", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (code.length() != 6 || !code.matches("\\d{6}")) {
+                Toast.makeText(this, "Mã ghép nối phải gồm đúng 6 chữ số", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            launchPairPipeline.accept(hp[0], port, code);
+        });
+
+        // Background mDNS unicast poller for _adb-tls-pairing._tcp (NEVER TCP-probing pairing port!)
+        bgPool.execute(() -> {
+            String selfIp = (wifiHelper != null) ? wifiHelper.getLocalWlanIp() : "";
+            while (dialogActive.get()) {
+                if (pairingInFlight.get()) {
+                    try { Thread.sleep(300L); } catch (InterruptedException ie) { break; }
+                    continue;
+                }
+                List<String> hints = collectLanHintIps();
+                List<MdnsUnicastProbe.ServiceRecord> records = MdnsUnicastProbe.probeServices(
+                        new String[]{"_adb-tls-pairing._tcp."}, hints, 900, wifiHelper);
+                if (!dialogActive.get()) break;
+
+                String wantedSvc = activeQrService.get();
+                boolean listChanged = false;
+                MdnsUnicastProbe.ServiceRecord qrMatch = null;
+                for (MdnsUnicastProbe.ServiceRecord rec : records) {
+                    if (rec.host.isEmpty() || rec.port <= 0) continue;
+                    if (!selfIp.isEmpty() && selfIp.equals(rec.host)) continue;
+                    String key = rec.host + ":" + rec.port;
+                    if (!discoveredEndpoints.containsKey(key)) {
+                        discoveredEndpoints.put(key, rec);
+                        listChanged = true;
+                    }
+                    if (!wantedSvc.isEmpty() && wantedSvc.equalsIgnoreCase(rec.instanceName)) {
+                        qrMatch = rec;
+                    }
+                }
+
+                if (listChanged) {
+                    final List<MdnsUnicastProbe.ServiceRecord> snapshot = new ArrayList<>(discoveredEndpoints.values());
+                    mainHandler.post(() -> {
+                        if (!dialogActive.get()) return;
+                        discoveredList.removeAllViews();
+                        for (MdnsUnicastProbe.ServiceRecord rec : snapshot) {
+                            String ep = rec.host + ":" + rec.port;
+                            if (addrInput.getText().toString().trim().isEmpty()) {
+                                addrInput.setText(ep);
+                            }
+                            Button chip = makePillButton(
+                                    "Phát hiện: " + ep + (rec.instanceName.isEmpty() ? "" : (" (" + rec.instanceName + ")")),
+                                    R.drawable.ic_ui_wifi,
+                                    ACCENT_SLATE,
+                                    0xFF93C5FD
+                            );
+                            chip.setOnClickListener(v -> addrInput.setText(ep));
+                            LinearLayout.LayoutParams lpChip = new LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+                            lpChip.bottomMargin = dp(4);
+                            discoveredList.addView(chip, lpChip);
+                        }
+                    });
+                }
+
+                if (qrMatch != null && !pairingInFlight.get()) {
+                    String qrKey = qrMatch.host + ":" + qrMatch.port + ":" + wantedSvc.toLowerCase(Locale.US);
+                    if (attemptedQrKeys.add(qrKey)) {
+                        launchPairPipeline.accept(qrMatch.host, qrMatch.port, activeQrPassword.get());
+                    }
+                }
+
+                try {
+                    Thread.sleep(450L);
+                } catch (InterruptedException ie) {
+                    break;
+                }
+            }
+        });
+
+        dialog.setOnDismissListener(d -> {
+            dialogActive.set(false);
+            attemptedQrKeys.clear();
+            activeQrPassword.set("");
+            codeInput.setText("");
+            qrImg.setImageDrawable(null);
+            Bitmap bmp = activeQrBitmap.getAndSet(null);
+            if (bmp != null && !bmp.isRecycled()) {
+                bmp.recycle();
+            }
+        });
+        dialog.show();
+    }
+
+    private interface TriConsumer<A, B, C> {
+        void accept(A a, B b, C c);
+    }
+
+    private MdnsUnicastProbe.ServiceRecord discoverAdbTlsConnect(
+            String targetHost,
+            String peerGuid,
+            AtomicBoolean activeFlag
+    ) {
+        List<String> hints = Collections.singletonList(targetHost);
+        for (int attempt = 0; attempt < 12 && (activeFlag == null || activeFlag.get()); attempt++) {
+            List<MdnsUnicastProbe.ServiceRecord> records = MdnsUnicastProbe.probeServices(
+                    new String[]{"_adb-tls-connect._tcp."}, hints, 900, wifiHelper);
+            MdnsUnicastProbe.ServiceRecord hostMatch = null;
+            for (MdnsUnicastProbe.ServiceRecord rec : records) {
+                if (rec.host.isEmpty() || rec.port <= 0) continue;
+                if (peerGuid != null && !peerGuid.isEmpty()
+                        && rec.instanceName.contains(peerGuid)
+                        && targetHost.equals(rec.host)) {
+                    return rec;
+                }
+                if (targetHost.equals(rec.host) && hostMatch == null) {
+                    hostMatch = rec;
+                }
+            }
+            if (hostMatch != null) {
+                return hostMatch;
+            }
+            try {
+                Thread.sleep(350L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return null;
+    }
+
+    private List<String> collectLanHintIps() {
+        List<String> hints = new ArrayList<>();
+        if (store != null) {
+            for (DeviceStore.SavedDevice saved : store.loadDevices()) {
+                if (saved.ip != null && !saved.ip.isEmpty()
+                        && !DeviceStore.isSyntheticAgentIp(saved.ip)
+                        && !hints.contains(saved.ip)) {
+                    hints.add(saved.ip);
+                }
+            }
+        }
+        if (continuity != null) {
+            for (ContinuityPeer.PeerInfo p : continuity.getPeers()) {
+                if (p.ip != null && !p.ip.isEmpty() && !hints.contains(p.ip)) {
+                    hints.add(p.ip);
+                }
+            }
+        }
+        return hints;
+    }
+
+    private static String randomPairingToken(int len, boolean includeUpper) {
+        final String alphabet = includeUpper
+                ? "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+                : "abcdefghijkmnopqrstuvwxyz0123456789";
+        SecureRandom rng = new SecureRandom();
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            sb.append(alphabet.charAt(rng.nextInt(alphabet.length())));
+        }
+        return sb.toString();
     }
 
     private void joinWifiDirectAndConnect(String label, String ssid, String pass, String goIp, int adbPort) {
