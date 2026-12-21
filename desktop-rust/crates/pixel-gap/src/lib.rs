@@ -2,6 +2,7 @@
 //! Cedar + BLAKE3 safety guard, and Vietnamese/English A2A agent for Omni-Cute.
 
 pub mod a2a_agent;
+pub mod adb_control;
 pub mod bridge;
 pub mod connector;
 pub mod cua;
@@ -12,6 +13,10 @@ pub mod runtime;
 pub mod s1_bridge;
 
 pub use a2a_agent::{A2aPromptResult, A2aStepReport, OmniCuteA2aAgent};
+pub use adb_control::{
+    AdbBloomSnapshot, AdbControlPlaneHandle, AdbControlPlaneSnapshot, AdbLaneSnapshot,
+    AdbPairOutcome, AdbTakeoverOutcome, owner_contract_str,
+};
 pub use bridge::{
     ActionOutcome, BridgeAction, BridgeError, BridgeResult, DeviceBridge, DeviceSnapshot,
     MockDeviceBridge, OrientationMode, ScreenshotData, SecureUiTree, SetOfMarkEntry,
@@ -20,10 +25,11 @@ pub use bridge::{
 };
 pub use connector::{AgentConfigSnapshot, OMNI_CUTE_SCHEMA_SDL, OmniCuteDeviceConnector};
 pub use cua::{
-    CompiledAndroidMacro, CuaMacroStep, CuaSessionControl, CuaStatusSnapshot,
+    AdbDoctorContext, CompiledAndroidMacro, CuaMacroStep, CuaSessionControl, CuaStatusSnapshot,
     DEFAULT_CUA_MAX_ACTIONS, DEFAULT_CUA_SCREENSHOT_BYTES, GAP_PROTOCOL_VERSION,
     GapBrowserCuaConfig, GapComputerCuaConfig, GapDoctorCheck, GapDoctorReport,
-    compile_android_macro, resolve_secret_ref, run_gap_doctor,
+    compile_android_macro, detect_m20_adb_violation, resolve_secret_ref, run_gap_doctor,
+    run_gap_doctor_with_adb,
 };
 pub use live_adb::LiveAdbDeviceBridge;
 pub use llm::{
@@ -32,8 +38,9 @@ pub use llm::{
     extract_assistant_text, parse_llm_plan_output,
 };
 pub use policy::{
-    AuditRecord, GapSafetyProfile, GuardDecision, GuardDenial, SENSITIVE_UI_KEYWORDS,
-    SensitiveActionGuard, audit_genesis_hash, detect_sensitive_ui_label, verify_audit_chain,
+    AuditRecord, GapAdbPolicyHook, GapSafetyProfile, GuardDecision, GuardDenial,
+    SENSITIVE_UI_KEYWORDS, SensitiveActionGuard, audit_genesis_hash, detect_sensitive_ui_label,
+    verify_audit_chain,
 };
 pub use runtime::{
     GapAgentConfig, GapAgentRuntime, GapAgentStatus, GapRouterConfig, RuntimeError,

@@ -200,13 +200,21 @@ fn try_auto_bridge_tls(name_hint: &str, ip: &str, port: u16) -> bool {
     };
 
     if port == 5555 {
-        let _ = pixel_core::adb_usb::adb_host_connect(&target);
         store.upsert_device_with_serial(&friendly_hint, ip, 5555, "", &mdns_serial);
         return true;
     }
 
-    let _ = pixel_core::adb_usb::adb_host_connect(&target);
-    let Ok(client) = AdbHostClient::connect(&target) else {
+    // 100% Native Pure-Rust TLS 1.3 `A_STLS` / TCP connect (ZERO external `adb` binary!)
+    let Ok((crypto, _)) = pixel_core::adb_crypto::AdbCrypto::load_default_or_create() else {
+        return false;
+    };
+    let Ok(client) = pixel_core::adb::AdbTcpClient::connect_tls_or_plain(
+        ip,
+        port,
+        &crypto,
+        Duration::from_secs(4),
+        None,
+    ) else {
         return false;
     };
     let serial = client
@@ -236,13 +244,13 @@ fn try_auto_bridge_tls(name_hint: &str, ip: &str, port: u16) -> bool {
         .to_string();
 
     if !wlan_ip.is_empty() && probe_tcp_port(&wlan_ip, 5555, 250) {
-        let _ = pixel_core::adb_usb::adb_host_connect(&format_host_port(&wlan_ip, 5555));
         store.upsert_device_with_serial(&model, &wlan_ip, 5555, &release, &serial);
+        client.close();
         return true;
     }
     if !ip.contains(':') && probe_tcp_port(ip, 5555, 250) {
-        let _ = pixel_core::adb_usb::adb_host_connect(&format_host_port(ip, 5555));
         store.upsert_device_with_serial(&model, ip, 5555, &release, &serial);
+        client.close();
         return true;
     }
     if client.enable_tcpip_5555().is_ok() {
@@ -255,12 +263,12 @@ fn try_auto_bridge_tls(name_hint: &str, ip: &str, port: u16) -> bool {
             None
         };
         if let Some(host5555) = chosen {
-            let tcp_target = format_host_port(host5555, 5555);
-            let _ = pixel_core::adb_usb::adb_host_connect(&tcp_target);
             store.upsert_device_with_serial(&model, host5555, 5555, &release, &serial);
+            client.close();
             return true;
         }
     }
+    client.close();
     if !ip.contains(':') || (!serial.is_empty() && !model.is_empty() && !model.starts_with("Android (")) {
         store.upsert_device_with_serial(&model, ip, port, &release, &serial);
     }
@@ -360,30 +368,6 @@ pub(crate) fn format_relative_time_vi(last_seen_ms: u128) -> String {
     }
 }
 
-fn find_adb_executable() -> String {
-    let bin = if cfg!(windows) { "adb.exe" } else { "adb" };
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let p = dir.join(bin);
-            if p.is_file() {
-                return p.to_string_lossy().into_owned();
-            }
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let p = PathBuf::from(home).join(".local/bin").join(bin);
-        if p.is_file() {
-            return p.to_string_lossy().into_owned();
-        }
-    }
-    for cand in ["/opt/homebrew/bin/adb", "/usr/local/bin/adb", "/usr/bin/adb"] {
-        if PathBuf::from(cand).is_file() {
-            return cand.to_string();
-        }
-    }
-    bin.to_string()
-}
-
 #[allow(dead_code)]
 pub(crate) fn ascii_key_to_android(key: egui::Key) -> Option<i32> {
     use egui::Key::*;
@@ -421,50 +405,28 @@ fn mdns_service_name_matches(found: &str, expected: &str) -> bool {
     !a.is_empty() && !b.is_empty() && (a == b || a.starts_with(&format!("{b}.")))
 }
 
-fn run_adb_pair_with_timeout(
-    adb_bin: &str,
+fn run_adb_pair_native_with_timeout(
     addr: &str,
     pass: &str,
     timeout: Duration,
 ) -> (bool, String) {
-    let mut child = match Command::new(adb_bin)
-        .args(["pair", addr, pass])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return (false, e.to_string()),
+    let secret = zeroize::Zeroizing::new(pass.trim().to_string());
+    let (crypto, _) = match pixel_core::adb_crypto::AdbCrypto::load_default_or_create() {
+        Ok(v) => v,
+        Err(e) => return (false, format!("ADB key init failed: {e}")),
     };
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return (false, format!("timeout sau {}s", timeout.as_secs()));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => return (false, e.to_string()),
-        }
+    let res = pixel_core::adb_pair::adb_pair_native(addr, secret.as_str(), &crypto, timeout);
+    drop(secret);
+    match res {
+        Ok(paired) => (
+            true,
+            format!("Paired {} [guid={}]", paired.peer_addr, paired.device_guid),
+        ),
+        Err(e) => (false, e),
     }
-    let out = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => return (false, e.to_string()),
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let ok = out.status.success() || stdout.to_ascii_lowercase().contains("successfully paired");
-    let msg = if !stderr.is_empty() { stderr } else { stdout };
-    (ok, msg)
 }
 
 fn complete_qr_connect_and_record(
-    adb_bin: &str,
     paired_ip: &str,
     sid: u64,
     events: &Arc<Mutex<VecDeque<UiEvent>>>,
@@ -474,7 +436,7 @@ fn complete_qr_connect_and_record(
         session_id: sid,
         busy: true,
         ok: false,
-        msg: "Ghép nối thành công! Đang kết nối ADB...".into(),
+        msg: "Ghép nối thành công! Đang kết nối TLS 1.3 ADB...".into(),
         auto_close: false,
     });
     if let Some(c) = ctx {
@@ -498,27 +460,6 @@ fn complete_qr_connect_and_record(
                 fallback_target = formatted;
             }
         }
-        if connect_target.is_empty() {
-            if let Ok(out) = Command::new(adb_bin)
-                .args(["mdns", "services"])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-            {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let f: Vec<&str> = line.split_whitespace().collect();
-                    if f.len() >= 3 && f[1].starts_with("_adb-tls-connect._tcp") {
-                        let (mh, _) = split_host_port(f[2], 0);
-                        if paired_ip.is_empty() || mh == paired_ip {
-                            connect_target = f[2].to_string();
-                            break;
-                        } else if fallback_target.is_empty() {
-                            fallback_target = f[2].to_string();
-                        }
-                    }
-                }
-            }
-        }
         if connect_target.is_empty() && !fallback_target.is_empty() {
             connect_target = fallback_target;
         }
@@ -535,16 +476,23 @@ fn complete_qr_connect_and_record(
     let (ip, port) = if connect_target.is_empty() {
         (paired_ip.to_string(), 5555)
     } else {
-        let _ = Command::new(adb_bin)
-            .args(["connect", &connect_target])
-            .stdin(Stdio::null())
-            .output();
         split_host_port(&connect_target, 5555)
     };
 
     if !ip.is_empty() {
-        let conn_tgt = format_host_port(&ip, port);
-        if let Ok(cli) = AdbHostClient::connect(&conn_tgt) {
+        let native_conn = pixel_core::adb_crypto::AdbCrypto::load_default_or_create()
+            .ok()
+            .and_then(|(crypto, _)| {
+                pixel_core::adb::AdbTcpClient::connect_tls_or_plain(
+                    &ip,
+                    port,
+                    &crypto,
+                    Duration::from_secs(6),
+                    None,
+                )
+                .ok()
+            });
+        if let Some(cli) = native_conn {
             let model = cli
                 .exec_shell("getprop ro.product.model", Duration::from_secs(2))
                 .unwrap_or_default()
@@ -564,37 +512,13 @@ fn complete_qr_connect_and_record(
             if port != 5555 && cli.enable_tcpip_5555().is_ok() {
                 std::thread::sleep(Duration::from_millis(1400));
                 if probe_tcp_port(&ip, 5555, 600) {
-                    let _ = adb_host_connect(&format_host_port(&ip, 5555));
-                    let _ = Command::new(adb_bin)
-                        .args(["connect", &format_host_port(&ip, 5555)])
-                        .stdin(Stdio::null())
-                        .output();
                     final_port = 5555;
                 }
             }
+            cli.close();
             DeviceStore::open_default().upsert_device_with_serial(&model, &ip, final_port, &rel, &serial);
         } else {
-            let mut final_port = port;
-            if !connect_target.is_empty() && port != 5555 {
-                let tcp_ok = Command::new(adb_bin)
-                    .args(["-s", &connect_target, "tcpip", "5555"])
-                    .stdin(Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if tcp_ok {
-                    std::thread::sleep(Duration::from_millis(1400));
-                    if probe_tcp_port(&ip, 5555, 600) {
-                        let tgt_5555 = format_host_port(&ip, 5555);
-                        let _ = Command::new(adb_bin)
-                            .args(["connect", &tgt_5555])
-                            .stdin(Stdio::null())
-                            .output();
-                        final_port = 5555;
-                    }
-                }
-            }
-            DeviceStore::open_default().upsert_device("", &ip, final_port, "");
+            DeviceStore::open_default().upsert_device("", &ip, port, "");
         }
     }
 
@@ -602,7 +526,7 @@ fn complete_qr_connect_and_record(
         session_id: sid,
         busy: false,
         ok: true,
-        msg: "Ghép nối thành công! Đã lưu thiết bị.".into(),
+        msg: "Ghép nối thành công (Native Rust TLS 1.3)! Đã lưu thiết bị.".into(),
         auto_close: true,
     });
     if let Some(c) = ctx {
@@ -1358,6 +1282,10 @@ impl PixelMirrorApp {
         self.show_advanced_settings = false;
         self.show_notif_hub = false;
         self.show_gap_modal = false;
+        #[cfg(feature = "gap-agent")]
+        {
+            self.gap_host.show_adb_takeover_confirm = false;
+        }
     }
 
     #[allow(dead_code)]
@@ -1577,43 +1505,16 @@ impl PixelMirrorApp {
         let events = Arc::clone(&self.events);
         let ctx = self.ctx_ref.clone();
         std::thread::spawn(move || {
-            let adb_bin = find_adb_executable();
-            let _ = Command::new(&adb_bin)
-                .arg("start-server")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            // Pure-Rust RFC 6762 §6.7 unicast DNS-SD + Native Rust SPAKE2/TLS 1.3 pairing
+            // (ZERO external `adb` binary calls!).
             let deadline = Instant::now() + Duration::from_secs(120);
             while poll_active.load(Ordering::Relaxed) && Instant::now() < deadline {
                 let mut candidate_addrs: Vec<String> = Vec::new();
-                // Prefer cross-platform RFC 6762 §6.7 unicast-reply DNS-SD (works on Mesh Wi-Fi
-                // even when multicast replies are dropped and `adb mdns services` is empty).
                 for (name, ip, port) in discover_adb_pairing_mdns(Some(&svc), &hint_ips) {
                     if mdns_service_name_matches(&name, &svc) {
                         let formatted = format_host_port(&ip, port);
                         if !candidate_addrs.contains(&formatted) {
                             candidate_addrs.push(formatted);
-                        }
-                    }
-                }
-                if candidate_addrs.is_empty() {
-                    if let Ok(out) = Command::new(&adb_bin)
-                        .args(["mdns", "services"])
-                        .stdin(Stdio::null())
-                        .stderr(Stdio::null())
-                        .output()
-                    {
-                        let txt = String::from_utf8_lossy(&out.stdout);
-                        for line in txt.lines() {
-                            let f: Vec<&str> = line.split_whitespace().collect();
-                            if f.len() >= 3
-                                && mdns_service_name_matches(f[0], &svc)
-                                && f[1].starts_with("_adb-tls-pairing._tcp")
-                                && !candidate_addrs.iter().any(|a| a == f[2])
-                            {
-                                candidate_addrs.push(f[2].to_string());
-                            }
                         }
                     }
                 }
@@ -1629,14 +1530,14 @@ impl PixelMirrorApp {
                             session_id: sid,
                             busy: true,
                             ok: false,
-                            msg: format!("Đã thấy thiết bị tại {addr}, đang ghép nối..."),
+                            msg: format!("Đã thấy thiết bị tại {addr}, đang ghép nối Native Rust..."),
                             auto_close: false,
                         });
                         if let Some(c) = &ctx {
                             c.request_repaint();
                         }
                         let (paired, err_msg) =
-                            run_adb_pair_with_timeout(&adb_bin, addr, &pass, Duration::from_secs(15));
+                            run_adb_pair_native_with_timeout(addr, &pass, Duration::from_secs(15));
                         if paired {
                             paired_addr = Some(addr.clone());
                             break;
@@ -1645,7 +1546,7 @@ impl PixelMirrorApp {
                     }
                     if let Some(addr) = paired_addr {
                         let (pip, _) = split_host_port(&addr, 0);
-                        complete_qr_connect_and_record(&adb_bin, &pip, sid, &events, ctx.as_ref());
+                        complete_qr_connect_and_record(&pip, sid, &events, ctx.as_ref());
                         poll_active.store(false, Ordering::SeqCst);
                         return;
                     } else {
@@ -1691,9 +1592,8 @@ impl PixelMirrorApp {
         }
         std::thread::spawn(move || {
             let parts: Vec<&str> = raw.split_whitespace().collect();
-            let code = parts[0].to_string();
+            let code = zeroize::Zeroizing::new(parts[0].to_string());
             let mut pair_addr = String::new();
-            let adb_bin = find_adb_executable();
             let resolve_ip_port = |ip_or_port: &str| -> String {
                 if ip_or_port.contains(':') {
                     return ip_or_port.to_string();
@@ -1716,22 +1616,6 @@ impl PixelMirrorApp {
                         return format_host_port(&bip, bport);
                     }
                 }
-                if let Ok(out) = Command::new(&adb_bin)
-                    .args(["mdns", "services"])
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output()
-                {
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        let f: Vec<&str> = line.split_whitespace().collect();
-                        if f.len() >= 3 && f[1].starts_with("_adb-tls-pairing._tcp") {
-                            let (mh, _) = split_host_port(f[2], 0);
-                            if mh == ip_or_port {
-                                return f[2].to_string();
-                            }
-                        }
-                    }
-                }
                 String::new()
             };
             if !manual_addr.is_empty() {
@@ -1745,29 +1629,14 @@ impl PixelMirrorApp {
                     pair_addr = format_host_port(&bip, bport);
                 }
             }
-            if pair_addr.is_empty() {
-                if let Ok(out) = Command::new(&adb_bin)
-                    .args(["mdns", "services"])
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output()
-                {
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        let f: Vec<&str> = line.split_whitespace().collect();
-                        if f.len() >= 3 && f[1].starts_with("_adb-tls-pairing._tcp") {
-                            pair_addr = f[2].to_string();
-                            break;
-                        }
-                    }
-                }
-            }
 
             if pair_addr.is_empty() {
+                drop(code);
                 events.lock().unwrap().push_back(UiEvent::QrPairStatus {
                     session_id: sid,
                     busy: false,
                     ok: false,
-                    msg: "Không tự dò được cổng pairing. Hãy nhập: <mã 6 số> <cổng>".into(),
+                    msg: "Không tự dò được cổng pairing. Hãy nhập: <mã 6 số> <ip:cổng>".into(),
                     auto_close: false,
                 });
                 if let Some(c) = &ctx {
@@ -1776,10 +1645,11 @@ impl PixelMirrorApp {
                 return;
             }
             let (paired, err_msg) =
-                run_adb_pair_with_timeout(&adb_bin, &pair_addr, &code, Duration::from_secs(15));
+                run_adb_pair_native_with_timeout(&pair_addr, code.as_str(), Duration::from_secs(15));
+            drop(code);
             if paired {
                 let (pip, _) = split_host_port(&pair_addr, 0);
-                complete_qr_connect_and_record(&adb_bin, &pip, sid, &events, ctx.as_ref());
+                complete_qr_connect_and_record(&pip, sid, &events, ctx.as_ref());
             } else {
                 let msg = if err_msg.is_empty() {
                     "Mã 6 số hoặc cổng không khớp.".into()

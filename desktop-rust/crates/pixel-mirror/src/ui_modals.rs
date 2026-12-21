@@ -3965,6 +3965,171 @@ pub(crate) fn render_gap_agent_body(
                                 });
                             });
 
+                            // 3c. Native Rust ADB Control-Plane Card (1:1 Swift parity: Hybrid Status, Dual-Lane, Bloom, Opt-in Takeover)
+                            gap_well_frame().show(ui, |ui| {
+                                ui.set_width(frame_inner_w);
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                let adb = gap_host.cached_adb_status.clone();
+                                let (mode_lbl, mode_col, _) = crate::ui_dashboard::adb_engine_pill_spec(
+                                    &adb.mode,
+                                    adb.tcp_5037_bound,
+                                    &adb.owner,
+                                );
+                                icons::split_row_id(
+                                    ui,
+                                    "gap_adb_cp_hdr_row",
+                                    22.0,
+                                    168.0,
+                                    |ui| {
+                                        icons::icon_label_truncated(
+                                            ui,
+                                            Icon::Shield,
+                                            mode_col,
+                                            13.0,
+                                            &format!("Native Rust ADB • {mode_lbl}"),
+                                            TEXT_PRIMARY,
+                                            11.0,
+                                        );
+                                    },
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label(
+                                            egui::RichText::new(format!("Cedar: {}", adb.cedar_profile))
+                                                .size(10.0)
+                                                .color(ACCENT_BLUE),
+                                        );
+                                        ui.add_enabled_ui(!busy, |ui| {
+                                            if icons::macos_text_button(
+                                                ui,
+                                                "GQL ADB",
+                                                20.0,
+                                                10.0,
+                                                false,
+                                                62.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                gap_host.query_gql_adb_status_async();
+                                            }
+                                        });
+                                    },
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "Dual-Lane: OmniSigned(RT)={} (pkts={}, preempt={}) • ExternalAdb(Bulk)={} (pkts={})",
+                                            adb.omni_signed_count,
+                                            adb.realtime_dispatched,
+                                            adb.realtime_preemptions,
+                                            adb.external_adb_count,
+                                            adb.bulk_dispatched,
+                                        ))
+                                        .size(10.0)
+                                        .color(TEXT_SECONDARY),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "Bloom: checks={} • hits={} • rot={} • Policy blocked={} • UDS={} • :5037={}",
+                                            adb.bloom_checks,
+                                            adb.bloom_hits,
+                                            adb.bloom_rotations,
+                                            adb.blocked_by_policy,
+                                            if adb.uds_active { "ON" } else { "OFF" },
+                                            if adb.tcp_5037_bound { "Rust" } else { adb.owner.as_str() },
+                                        ))
+                                        .size(10.0)
+                                        .color(TEXT_TERTIARY),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                                    if icons::macos_checkbox(
+                                        ui,
+                                        &mut v7_prefs.adb_auto_start_uds,
+                                        "Tự mở Rust ADB UDS",
+                                    ) {
+                                        *v7_changed = true;
+                                    }
+                                    if !adb.tcp_5037_bound {
+                                        ui.add_enabled_ui(!busy, |ui| {
+                                            if icons::icon_text_button(
+                                                ui,
+                                                Icon::Zap,
+                                                egui::Color32::WHITE,
+                                                "Chuyển sang Rust ADB (Takeover)",
+                                                21.0,
+                                                10.0,
+                                                Some(ACCENT_ORANGE),
+                                                Some(egui::Color32::WHITE),
+                                            )
+                                            .on_hover_text(
+                                                "Chủ động tiếp quản cổng :5037 từ Google adb/Android Studio sang Native Rust ADB (Android Studio sẽ tự nối lại ngay)",
+                                            )
+                                            .clicked()
+                                            {
+                                                gap_host.show_adb_takeover_confirm = true;
+                                            }
+                                        });
+                                    }
+                                });
+                                if gap_host.show_adb_takeover_confirm {
+                                    egui::Frame::none()
+                                        .fill(BG_CARD_HOVER)
+                                        .stroke(egui::Stroke::new(1.0_f32, ACCENT_ORANGE))
+                                        .rounding(7.0)
+                                        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(
+                                                        "Xác nhận tiếp quản cổng :5037 sang Native Rust ADB? Android Studio sẽ tự nối lại qua giao thức chuẩn :5037.",
+                                                    )
+                                                    .size(10.0)
+                                                    .color(TEXT_PRIMARY),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if icons::icon_text_button(
+                                                    ui,
+                                                    Icon::Check,
+                                                    egui::Color32::WHITE,
+                                                    "Xác nhận Takeover",
+                                                    20.0,
+                                                    10.0,
+                                                    Some(ACCENT_ORANGE),
+                                                    Some(egui::Color32::WHITE),
+                                                )
+                                                .clicked()
+                                                {
+                                                    gap_host.show_adb_takeover_confirm = false;
+                                                    gap_host.adb_takeover_async(v7_prefs, gap_secrets);
+                                                    *action_toast = Some(
+                                                        "Đang chuyển cổng :5037 sang Native Rust ADB...".to_string(),
+                                                    );
+                                                }
+                                                if icons::macos_text_button(
+                                                    ui,
+                                                    "Huỷ",
+                                                    20.0,
+                                                    10.0,
+                                                    false,
+                                                    48.0,
+                                                )
+                                                .clicked()
+                                                {
+                                                    gap_host.show_adb_takeover_confirm = false;
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+
                             // 4. Interactive Vi/En Prompt + Quick Chips Card
                             gap_well_frame().show(ui, |ui| {
                                 ui.set_width(frame_inner_w);

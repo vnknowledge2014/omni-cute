@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use gap_core::clock::{Clock, SystemClock};
 use gap_core::config::GapConfig;
@@ -17,15 +18,18 @@ use gap_server::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
+use crate::adb_control::AdbControlPlaneHandle;
 use crate::bridge::{
     OrientationMode, SecureUiTree, SharedDeviceBridge, compute_ui_tree_diff, wrap_untrusted_text,
 };
 use crate::cua::{
-    CuaMacroStep, CuaSessionControl, compile_android_macro, resolve_secret_ref, run_gap_doctor,
+    CuaMacroStep, CuaSessionControl, compile_android_macro, resolve_secret_ref,
+    run_gap_doctor_with_adb,
 };
 use crate::llm::{GapLlmConfig, LlmClient, LlmPlannedAction};
-use crate::policy::{GapSafetyProfile, SensitiveActionGuard};
+use crate::policy::{GapSafetyProfile, GuardDecision, SensitiveActionGuard};
 use crate::runtime::GapRouterConfig;
 use crate::s1_bridge::{S1HealthCheck, test_s1_connection};
 
@@ -82,6 +86,7 @@ pub struct OmniCuteA2aAgent {
     last_llm_trees: Arc<Mutex<HashMap<String, SecureUiTree>>>,
     gateway_slot: Arc<OnceLock<Arc<EmbeddedGateway>>>,
     gap_cfg_slot: Arc<OnceLock<Arc<GapConfig>>>,
+    adb_control_slot: Arc<OnceLock<AdbControlPlaneHandle>>,
     fast_path_enabled: bool,
     micro_batch_enabled: bool,
     response_cache_enabled: bool,
@@ -148,6 +153,7 @@ impl OmniCuteA2aAgent {
             last_llm_trees: Arc::new(Mutex::new(HashMap::new())),
             gateway_slot: Arc::new(OnceLock::new()),
             gap_cfg_slot: Arc::new(OnceLock::new()),
+            adb_control_slot: Arc::new(OnceLock::new()),
             fast_path_enabled,
             micro_batch_enabled,
             response_cache_enabled,
@@ -159,6 +165,12 @@ impl OmniCuteA2aAgent {
     pub fn attach_runtime_handles(&self, gw: Arc<EmbeddedGateway>, cfg: Arc<GapConfig>) {
         let _ = self.gateway_slot.set(gw);
         let _ = self.gap_cfg_slot.set(cfg);
+    }
+
+    /// Attaches a live [`AdbControlPlaneHandle`] so `/a2a` can execute `adbStatus`,
+    /// `adbPairNative`, `adbTakeoverServer`, and include native ADB checks in `cuaDoctor`.
+    pub fn attach_adb_control(&self, handle: AdbControlPlaneHandle) {
+        let _ = self.adb_control_slot.set(handle);
     }
 
     fn record_macro_step(&self, device_id: &str, action: &str, target: &str, value: Option<&str>) {
@@ -2292,7 +2304,11 @@ impl A2aTextAgentHandler for OmniCuteA2aAgent {
                     default_cfg = GapConfig::default();
                     &default_cfg
                 };
-                let report = run_gap_doctor(
+                let adb_doc = self
+                    .adb_control_slot
+                    .get()
+                    .map(AdbControlPlaneHandle::doctor_context);
+                let report = run_gap_doctor_with_adb(
                     cfg_ref,
                     &self.cua_ctrl,
                     audit_ok,
@@ -2302,6 +2318,7 @@ impl A2aTextAgentHandler for OmniCuteA2aAgent {
                     self.fast_path_enabled,
                     self.micro_batch_enabled,
                     self.response_cache_enabled,
+                    adb_doc.as_ref(),
                 );
                 let summary_txt = format!(
                     "GAP v{} Doctor: ok={}, passed={}, warnings={}, failed={}",
@@ -2319,6 +2336,195 @@ impl A2aTextAgentHandler for OmniCuteA2aAgent {
                     } else {
                         A2aTaskState::Failed
                     },
+                    summary_txt,
+                    JsonValue::parse(&data_str)?,
+                )));
+            }
+
+            if action_meta == Some("adbStatus") {
+                let n = self.seq.fetch_add(1, Ordering::AcqRel);
+                let task_id = format!("omni-cute-adb-status-{n}");
+                let (state, summary_txt, data_val) = if let Some(ctl) = self.adb_control_slot.get() {
+                    let snap = ctl.status_snapshot();
+                    let summary = format!(
+                        "ADB Control-Plane: owner={}, mode={}, uds={}, tcp5037={}, cedar={}",
+                        snap.owner, snap.mode, snap.uds_active, snap.tcp_5037_bound, snap.cedar_profile
+                    );
+                    (
+                        A2aTaskState::Completed,
+                        summary,
+                        serde_json::to_value(&snap).unwrap_or_else(|_| json!({})),
+                    )
+                } else {
+                    (
+                        A2aTaskState::Failed,
+                        "ADB Control-Plane not attached".to_owned(),
+                        json!({ "ok": false, "error": "AdbControlPlaneHandle not attached" }),
+                    )
+                };
+                let data_str = serde_json::to_string(&data_val)
+                    .map_err(|e| GapError::new(ErrorCode::Internal, e.to_string()))?;
+                return Ok(Some(build_probe_health_task(
+                    task_id,
+                    "omni-cute-adb-status",
+                    "Omni-Cute Native Rust ADB Control-Plane status",
+                    &req.message,
+                    state,
+                    summary_txt,
+                    JsonValue::parse(&data_str)?,
+                )));
+            }
+
+            if action_meta == Some("adbPairNative") {
+                let n = self.seq.fetch_add(1, Ordering::AcqRel);
+                let task_id = format!("omni-cute-adb-pair-{n}");
+                let address = req
+                    .message
+                    .metadata
+                    .get("address")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let pairing_code = Zeroizing::new(
+                    req.message
+                        .metadata
+                        .get("pairingCode")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned(),
+                );
+                let redacted_target = format!("host:pair:<REDACTED>:{address}");
+                let (state, summary_txt, data_val) = if address.is_empty() || pairing_code.is_empty()
+                {
+                    drop(pairing_code);
+                    (
+                        A2aTaskState::Failed,
+                        "adbPairNative requires non-empty `address` and `pairingCode`".to_owned(),
+                        json!({ "ok": false, "error": "missing address or pairingCode" }),
+                    )
+                } else if let Err(budget_err) = self.cua_ctrl.consume_action() {
+                    drop(pairing_code);
+                    (
+                        A2aTaskState::Canceled,
+                        budget_err.clone(),
+                        json!({ "ok": false, "error": budget_err }),
+                    )
+                } else if let Err(denial) = self.guard.check_action(
+                    "a2a:adbPairNative",
+                    address,
+                    &redacted_target,
+                    std::iter::empty::<&str>(),
+                    false,
+                    approved,
+                ) {
+                    drop(pairing_code);
+                    (
+                        A2aTaskState::Rejected,
+                        denial.reason.clone(),
+                        json!({ "ok": false, "blocked": true, "error": denial.reason, "auditHash": denial.audit_hash }),
+                    )
+                } else if let Some(ctl) = self.adb_control_slot.get() {
+                    match ctl.pair_native(address, pairing_code, Duration::from_secs(15)) {
+                        Ok(outcome) => (
+                            if outcome.ok {
+                                A2aTaskState::Completed
+                            } else {
+                                A2aTaskState::Failed
+                            },
+                            outcome.message.clone(),
+                            serde_json::to_value(&outcome).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(e) => (
+                            A2aTaskState::Failed,
+                            e.clone(),
+                            json!({ "ok": false, "error": e }),
+                        ),
+                    }
+                } else {
+                    drop(pairing_code);
+                    (
+                        A2aTaskState::Failed,
+                        "ADB Control-Plane not attached".to_owned(),
+                        json!({ "ok": false, "error": "AdbControlPlaneHandle not attached" }),
+                    )
+                };
+                let data_str = serde_json::to_string(&data_val)
+                    .map_err(|e| GapError::new(ErrorCode::Internal, e.to_string()))?;
+                // Scrub pairingCode from recorded task history so secrets NEVER persist in A2A task storage!
+                let mut redacted_req_msg = req.message.clone();
+                if redacted_req_msg.metadata.contains_key("pairingCode") {
+                    redacted_req_msg.metadata.insert(
+                        "pairingCode".to_owned(),
+                        JsonValue::String("<REDACTED>".to_owned()),
+                    );
+                }
+                redacted_req_msg.parts = vec![A2aPart::Text {
+                    text: format!("adbPairNative {address} (code redacted)"),
+                    metadata: BTreeMap::new(),
+                }];
+                return Ok(Some(build_probe_health_task(
+                    task_id,
+                    "omni-cute-adb-pair",
+                    "Omni-Cute Native Rust SPAKE2+TLS1.3 ADB pairing",
+                    &redacted_req_msg,
+                    state,
+                    summary_txt,
+                    JsonValue::parse(&data_str)?,
+                )));
+            }
+
+            if action_meta == Some("adbTakeoverServer") {
+                let n = self.seq.fetch_add(1, Ordering::AcqRel);
+                let task_id = format!("omni-cute-adb-takeover-{n}");
+                let (state, summary_txt, data_val) = if !approved {
+                    let reason = "adbTakeoverServer requires explicit approved=true (passive Android Studio coexistence)".to_owned();
+                    let audit_hash = self.guard.record_adb_audit(
+                        "a2a:adbTakeoverServer",
+                        "127.0.0.1:5037",
+                        "adb-server:takeover",
+                        GuardDecision::Deny,
+                        &reason,
+                    );
+                    (
+                        A2aTaskState::Rejected,
+                        reason.clone(),
+                        json!({ "ok": false, "blocked": true, "error": reason, "auditHash": audit_hash }),
+                    )
+                } else if let Err(budget_err) = self.cua_ctrl.consume_action() {
+                    (
+                        A2aTaskState::Canceled,
+                        budget_err.clone(),
+                        json!({ "ok": false, "error": budget_err }),
+                    )
+                } else if let Some(ctl) = self.adb_control_slot.get() {
+                    match ctl.takeover_5037(true) {
+                        Ok(outcome) => (
+                            A2aTaskState::Completed,
+                            outcome.message.clone(),
+                            serde_json::to_value(&outcome).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(e) => (
+                            A2aTaskState::Failed,
+                            e.clone(),
+                            json!({ "ok": false, "error": e }),
+                        ),
+                    }
+                } else {
+                    (
+                        A2aTaskState::Failed,
+                        "ADB Control-Plane not attached".to_owned(),
+                        json!({ "ok": false, "error": "AdbControlPlaneHandle not attached" }),
+                    )
+                };
+                let data_str = serde_json::to_string(&data_val)
+                    .map_err(|e| GapError::new(ErrorCode::Internal, e.to_string()))?;
+                return Ok(Some(build_probe_health_task(
+                    task_id,
+                    "omni-cute-adb-takeover",
+                    "Omni-Cute Native Rust ADB :5037 graceful takeover",
+                    &req.message,
+                    state,
                     summary_txt,
                     JsonValue::parse(&data_str)?,
                 )));

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use futures_util::stream;
 use gap_core::error::{NgcErrorCode, NgcErrorInfo};
@@ -13,13 +14,18 @@ use gap_proto::ngc::v1::{
     QueryRequest, QueryResponse, RowSetChunk, ServingStatus, SideEffectHint, query_response,
 };
 use serde_json::{Map, Value, json};
+use zeroize::Zeroizing;
 
+use crate::adb_control::{
+    AdbBloomSnapshot, AdbControlPlaneHandle, AdbControlPlaneSnapshot, AdbLaneSnapshot,
+    AdbPairOutcome,
+};
 use crate::bridge::{BridgeError, OrientationMode, SecureUiTree, SharedDeviceBridge, compute_ui_tree_diff};
 use crate::cua::{
     CuaMacroStep, CuaSessionControl, DEFAULT_CUA_SCREENSHOT_BYTES, GAP_PROTOCOL_VERSION,
     compile_android_macro, resolve_secret_ref,
 };
-use crate::policy::SensitiveActionGuard;
+use crate::policy::{GuardDecision, SensitiveActionGuard};
 
 /// GraphQL SDL exposed by [`OmniCuteDeviceConnector`] under branch `"omni_cute"`.
 pub const OMNI_CUTE_SCHEMA_SDL: &str = r#"
@@ -182,6 +188,80 @@ type AgentConfigInfo {
   responseCacheEnabled: Boolean!
 }
 
+type AdbLaneInfo {
+  laneId: String!
+  kind: String!
+  appId: String
+  peerPid: Int
+  viaUds: Boolean!
+  priority: String!
+  packetsHandled: Int!
+  connId: Int!
+  lane: String!
+  origin: String!
+}
+
+type AdbBloomStats {
+  checks: Int!
+  hits: Int!
+  prefilterHits: Int!
+  replayRejects: Int!
+  rotations: Int!
+  generation: Int!
+}
+
+type AdbControlPlaneStatus {
+  owner: String!
+  mode: String!
+  udsActive: Boolean!
+  udsPath: String!
+  udsEndpoint: String!
+  tcp5037Bound: Boolean!
+  tcpAddr: String!
+  tcpEndpoint: String!
+  activeDevices: Int!
+  usbDirectCount: Int!
+  tlsDeviceCount: Int!
+  omniSignedCount: Int!
+  externalAdbCount: Int!
+  realtimeDispatched: Int!
+  bulkDispatched: Int!
+  realtimePkts: Int!
+  bulkPkts: Int!
+  realtimePreemptions: Int!
+  bloomChecks: Int!
+  bloomHits: Int!
+  bloomRotations: Int!
+  bloom: AdbBloomStats!
+  blockedByPolicy: Int!
+  totalConnections: Int!
+  cedarProfile: String!
+  safetyProfile: String!
+  policyHookMounted: Boolean!
+}
+
+type AdbPairReceipt {
+  ok: Boolean!
+  address: String!
+  deviceGuid: String
+  latencyMs: Int!
+  auditHash: String!
+  message: String!
+}
+
+type AdbTakeoverReceipt {
+  ok: Boolean!
+  previousOwner: String!
+  owner: String!
+  currentOwner: String!
+  tcp5037Bound: Boolean!
+  tcpEndpoint: String!
+  udsActive: Boolean!
+  udsEndpoint: String!
+  auditHash: String!
+  message: String!
+}
+
 input WorkflowStepInput {
   action: String!
   x: Int
@@ -210,6 +290,9 @@ type Query {
   screenshot(deviceId: String!, approved: Boolean, includeSetOfMark: Boolean): ScreenshotResult! @cost(weight: 3)
   agentConfig: AgentConfigInfo! @cost(weight: 1)
   cuaStatus: CuaStatusInfo! @cost(weight: 1)
+  adbControlPlaneStatus: AdbControlPlaneStatus! @cost(weight: 1)
+  adbLanes: [AdbLaneInfo!]! @cost(weight: 1)
+  adbBloomStats: AdbBloomStats! @cost(weight: 1)
 }
 
 type Mutation {
@@ -227,6 +310,8 @@ type Mutation {
   triggerKillSwitch(reason: String): CuaStatusInfo! @cost(weight: 1)
   resetKillSwitch: CuaStatusInfo! @cost(weight: 1)
   compileMacro(deviceId: String!, name: String!): CompiledMacroInfo! @cost(weight: 1)
+  adbPairNative(address: String!, pairingCode: String!, approved: Boolean): AdbPairReceipt! @cost(weight: 2)
+  adbTakeoverServer(approved: Boolean): AdbTakeoverReceipt! @cost(weight: 2)
 }
 "#;
 
@@ -285,6 +370,7 @@ pub struct OmniCuteDeviceConnector {
     cua_ctrl: CuaSessionControl,
     last_trees: UiTreeCache,
     macro_traces: MacroTraceStore,
+    adb_control: Option<AdbControlPlaneHandle>,
 }
 
 #[derive(Debug, Default)]
@@ -360,7 +446,16 @@ impl OmniCuteDeviceConnector {
             cua_ctrl,
             last_trees: Arc::new(Mutex::new(HashMap::new())),
             macro_traces,
+            adb_control: None,
         }
+    }
+
+    /// Attaches a live [`AdbControlPlaneHandle`] so GraphQL exposes `adbControlPlaneStatus`,
+    /// `adbLanes`, `adbBloomStats`, `adbPairNative`, and opt-in `adbTakeoverServer`.
+    #[must_use]
+    pub fn with_adb_control(mut self, adb_control: AdbControlPlaneHandle) -> Self {
+        self.adb_control = Some(adb_control);
+        self
     }
 
     fn record_macro_step(&self, device_id: &str, action: &str, target: &str, value: Option<&str>) {
@@ -559,6 +654,69 @@ impl OmniCuteDeviceConnector {
                 Ok(vec![shot.to_graphql_map_with_marks(&marks)])
             }
             "cuaStatus" => Ok(vec![cua_status_map(&self.cua_ctrl)]),
+            "adbControlPlaneStatus" => {
+                let snap = if let Some(ref ctl) = self.adb_control {
+                    ctl.status_snapshot()
+                } else {
+                    AdbControlPlaneSnapshot {
+                        owner: "none".to_owned(),
+                        mode: "rust_uds_only".to_owned(),
+                        uds_active: false,
+                        uds_path: String::new(),
+                        tcp_5037_bound: false,
+                        tcp_addr: format!("127.0.0.1:{}", pixel_core::ADB_HOST_DEFAULT_PORT),
+                        active_devices: 0,
+                        omni_signed_count: 0,
+                        external_adb_count: 0,
+                        realtime_dispatched: 0,
+                        bulk_dispatched: 0,
+                        realtime_preemptions: 0,
+                        bloom_checks: 0,
+                        bloom_hits: 0,
+                        bloom_prefilter_hits: 0,
+                        bloom_replay_rejects: 0,
+                        bloom_rotations: 0,
+                        bloom_generation: 0,
+                        usb_direct_count: 0,
+                        tls_device_count: 0,
+                        blocked_by_policy: 0,
+                        total_connections: 0,
+                        cedar_profile: self.guard.profile().as_str().to_owned(),
+                        policy_hook_mounted: false,
+                    }
+                };
+                Ok(vec![snap.to_graphql_map()])
+            }
+            "adbLanes" => {
+                let snap = if let Some(ref ctl) = self.adb_control {
+                    ctl.lanes_snapshot()
+                } else {
+                    AdbLaneSnapshot {
+                        omni_signed_count: 0,
+                        external_adb_count: 0,
+                        realtime_dispatched: 0,
+                        bulk_dispatched: 0,
+                        realtime_preemptions: 0,
+                        active_lanes: Vec::new(),
+                    }
+                };
+                Ok(snap.to_graphql_lane_rows())
+            }
+            "adbBloomStats" => {
+                let snap = if let Some(ref ctl) = self.adb_control {
+                    ctl.bloom_snapshot()
+                } else {
+                    AdbBloomSnapshot {
+                        checks: 0,
+                        hits: 0,
+                        prefilter_hits: 0,
+                        replay_rejects: 0,
+                        rotations: 0,
+                        generation: 0,
+                    }
+                };
+                Ok(vec![snap.to_graphql_map()])
+            }
             "agentConfig" => {
                 let snap = self
                     .config_snapshot
@@ -1054,6 +1212,144 @@ impl Connector for OmniCuteDeviceConnector {
                 "operator reset kill switch",
             );
             let map = cua_status_map(&self.cua_ctrl);
+            return Ok(MutateResponse {
+                result: Some(json_map_to_prost_struct(&map)),
+                outcome: MutationOutcome::OutcomeApplied as i32,
+                was_replayed: false,
+                compensation_token: String::new(),
+                error: None,
+                dry_run_report: None,
+            });
+        }
+        if op == "adbPairNative" {
+            let address = required_str(&args, "address")?;
+            let pairing_code = Zeroizing::new(required_str(&args, "pairingCode")?.to_owned());
+            let approved = optional_bool(&args, "approved").unwrap_or(false);
+            let redacted_target = format!("host:pair:<REDACTED>:{address}");
+            if !request.dry_run {
+                self.cua_ctrl
+                    .consume_action()
+                    .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Cancelled, e))?;
+            }
+            let audit_hash = self
+                .guard
+                .check_action(
+                    "adbPairNative",
+                    address,
+                    &redacted_target,
+                    std::iter::empty::<&str>(),
+                    false,
+                    approved,
+                )
+                .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+            if request.dry_run {
+                drop(pairing_code);
+                return Ok(dry_run_response("adbPairNative", address, &audit_hash));
+            }
+            let outcome = if let Some(ref ctl) = self.adb_control {
+                ctl.pair_native(address, pairing_code, Duration::from_secs(15))
+                    .map_err(|e| NgcErrorInfo::new(NgcErrorCode::InvalidArgument, e))?
+            } else {
+                let started = std::time::Instant::now();
+                let (crypto, _) = pixel_core::adb_crypto::AdbCrypto::load_default_or_create()
+                    .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Internal, e))?;
+                let res = pixel_core::adb_pair::adb_pair_native(
+                    address,
+                    pairing_code.trim(),
+                    &crypto,
+                    Duration::from_secs(15),
+                );
+                drop(pairing_code);
+                let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                match res {
+                    Ok(p) => AdbPairOutcome {
+                        ok: true,
+                        address: p.peer_addr,
+                        device_guid: Some(p.device_guid),
+                        latency_ms,
+                        audit_hash,
+                        message: "Paired natively via Rust SPAKE2+TLS1.3".to_owned(),
+                    },
+                    Err(err) => AdbPairOutcome {
+                        ok: false,
+                        address: address.to_owned(),
+                        device_guid: None,
+                        latency_ms,
+                        audit_hash,
+                        message: err,
+                    },
+                }
+            };
+            let map = outcome.to_graphql_map();
+            if let Some(key) = idem_key {
+                self.replay_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(key, map.clone());
+            }
+            return Ok(MutateResponse {
+                result: Some(json_map_to_prost_struct(&map)),
+                outcome: MutationOutcome::OutcomeApplied as i32,
+                was_replayed: false,
+                compensation_token: String::new(),
+                error: None,
+                dry_run_report: None,
+            });
+        }
+        if op == "adbTakeoverServer" {
+            let approved = optional_bool(&args, "approved").unwrap_or(false);
+            if !approved {
+                let reason =
+                    "adbTakeoverServer requires explicit approved=true (passive Android Studio coexistence)"
+                        .to_owned();
+                let _ = self.guard.record_adb_audit(
+                    "adbTakeoverServer",
+                    "127.0.0.1:5037",
+                    "adb-server:takeover",
+                    GuardDecision::Deny,
+                    &reason,
+                );
+                return Err(NgcErrorInfo::new(NgcErrorCode::PermissionDenied, reason));
+            }
+            if !request.dry_run {
+                self.cua_ctrl
+                    .consume_action()
+                    .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Cancelled, e))?;
+            }
+            let audit_hash = self
+                .guard
+                .check_action(
+                    "adbTakeoverServer",
+                    "127.0.0.1:5037",
+                    "adb-server:takeover",
+                    std::iter::empty::<&str>(),
+                    false,
+                    true,
+                )
+                .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+            if request.dry_run {
+                return Ok(dry_run_response(
+                    "adbTakeoverServer",
+                    "127.0.0.1:5037",
+                    &audit_hash,
+                ));
+            }
+            let Some(ref ctl) = self.adb_control else {
+                return Err(NgcErrorInfo::new(
+                    NgcErrorCode::Unavailable,
+                    "AdbControlPlaneHandle is not attached to connector",
+                ));
+            };
+            let outcome = ctl
+                .takeover_5037(true)
+                .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Unavailable, e))?;
+            let map = outcome.to_graphql_map();
+            if let Some(key) = idem_key {
+                self.replay_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(key, map.clone());
+            }
             return Ok(MutateResponse {
                 result: Some(json_map_to_prost_struct(&map)),
                 outcome: MutationOutcome::OutcomeApplied as i32,
@@ -2088,6 +2384,33 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "{ cuaStatus { gapVersion killSwitchTriggered reason actionsUsed maxActions } }",
         ),
         mk_op(
+            "adbControlPlaneStatus",
+            OpKind::Query,
+            "Inspect Hybrid Native Rust ADB Control-Plane owner, UDS/TCP status, Dual-Lane counts, Bloom metrics, and active Cedar profile",
+            1,
+            true,
+            "check native rust adb control plane status",
+            "{ adbControlPlaneStatus { owner mode udsActive tcp5037Bound omniSignedCount externalAdbCount realtimePreemptions bloomChecks cedarProfile policyHookMounted } }",
+        ),
+        mk_op(
+            "adbLanes",
+            OpKind::Query,
+            "Inspect active Native Rust ADB Dual-Lane Priority Scheduler lanes and preemption telemetry",
+            1,
+            true,
+            "inspect adb priority lanes",
+            "{ adbLanes { laneId kind appId peerPid viaUds priority packetsHandled } }",
+        ),
+        mk_op(
+            "adbBloomStats",
+            OpKind::Query,
+            "Inspect Rotating Bloom Filter anti-replay and prefilter metrics",
+            1,
+            true,
+            "inspect adb bloom filter metrics",
+            "{ adbBloomStats { checks hits prefilterHits replayRejects rotations generation } }",
+        ),
+        mk_op(
             "tap",
             OpKind::Mutation,
             "Tap device screen coordinates (x, y)",
@@ -2212,6 +2535,24 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             true,
             "compile android macro",
             "mutation { compileMacro(deviceId: \"pixel-demo-01\", name: \"login-flow\") { macroId blake3Digest stepCount secretFree } }",
+        ),
+        mk_op(
+            "adbPairNative",
+            OpKind::Mutation,
+            "Pair an Android 11-16 Wireless Debugging device natively via pure-Rust TLS 1.3 + SPAKE2/Ed25519 + AES-128-GCM (zero external adb; pairing code zeroized and never logged)",
+            2,
+            false,
+            "pair android wireless debugging natively",
+            "mutation { adbPairNative(address: \"192.168.1.196:37123\", pairingCode: \"123456\") { ok address deviceGuid latencyMs auditHash message } }",
+        ),
+        mk_op(
+            "adbTakeoverServer",
+            OpKind::Mutation,
+            "Explicit operator opt-in graceful handoff taking over loopback :5037 from external Google adb into the Native Rust ADB multiplexer (requires approved: true)",
+            2,
+            true,
+            "take over adb server port 5037 natively",
+            "mutation { adbTakeoverServer(approved: true) { ok previousOwner owner tcp5037Bound udsActive auditHash message } }",
         ),
     ]
 }

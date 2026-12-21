@@ -37,20 +37,23 @@ pub use adb_pair::{
     PEER_INFO_SIZE, PEER_INFO_TYPE_ADB_DEVICE_GUID, PEER_INFO_TYPE_ADB_RSA_PUB_KEY,
 };
 pub use adb_server::{
-    graceful_takeover_5037, ActiveLaneInfo, AdbBackendStream, AdbDeviceBackend, AdbServerConfig,
-    AdbServerHandle, AdbServerMetrics, DualLaneScheduler, DualLaneStats, LanePriority,
-    ManagedAdbDevice, TcpAdbDeviceBackend, UpstreamHostDeviceBackend, UsbDirectDeviceBackend,
+    graceful_takeover_5037, query_adb_server_metrics, ActiveLaneInfo, AdbBackendStream,
+    AdbDeviceBackend, AdbServerConfig, AdbServerHandle, AdbServerMetrics, DualLaneScheduler,
+    DualLaneStats, LanePriority, ManagedAdbDevice, TcpAdbDeviceBackend, UpstreamHostDeviceBackend,
+    UsbDirectDeviceBackend,
 };
 pub use adb_tls::{
     build_adb_tls_client_config, AdbServerCertVerifier, AdbTlsClient,
     ADB_INITIAL_DELAYED_ACK_BYTES, ADB_MODERN_BANNER, ADB_TLS_MAX_PAYLOAD, A_STLS, STLS_VERSION,
     STLS_VERSION_MIN,
 };
+#[cfg(unix)]
+pub use adb_usb::probe_adb_uds_owner;
 pub use adb_usb::{
-    detect_usb_direct_iface_ips, list_all_host_devices_preferred, list_usb_devices,
-    probe_adb_server_owner, select_usb_direct_iface_ips_from, AdbByteStream, AdbHostClient,
-    AdbServerOwner, AdbSession, AdbTrackDevicesWatcher, HostAdbStream, UsbAdbDevice,
-    ADB_TCP_BUF_SIZE,
+    connect_wifi_preferred, detect_usb_direct_iface_ips, list_all_host_devices_preferred,
+    list_usb_devices, probe_adb_server_owner, select_usb_direct_iface_ips_from, AdbByteStream,
+    AdbHostClient, AdbServerOwner, AdbSession, AdbTrackDevicesWatcher, HostAdbStream, UsbAdbDevice,
+    ADB_HOST_DEFAULT_PORT, ADB_TCP_BUF_SIZE,
 };
 pub use adb_usb_direct::{
     needs_usb_zlp, plan_usb_out_transfers, scan_usb_adb_devices, should_claim_usb_direct,

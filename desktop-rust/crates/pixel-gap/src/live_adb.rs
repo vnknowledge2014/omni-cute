@@ -7,9 +7,18 @@ use std::time::{Duration, Instant};
 
 use pixel_core::adb::AdbTcpClient;
 use pixel_core::adb_crypto::AdbCrypto;
-use pixel_core::adb_usb::{AdbByteStream, AdbHostClient, UsbAdbDevice, list_all_host_devices_at};
+use pixel_core::adb_filter::{AdbSessionAuth, default_uds_socket_path};
+use pixel_core::adb_usb::{
+    AdbByteStream, AdbHostClient, AdbServerOwner, AdbTrackDevicesWatcher, UsbAdbDevice,
+    list_all_host_devices_preferred, probe_adb_server_owner,
+};
+use pixel_core::adb_usb_direct::{
+    UsbDirectClient, UsbDirectDeviceInfo, scan_usb_adb_devices, should_claim_usb_direct,
+};
 use pixel_core::continuity::NotificationPayload;
-use pixel_core::discovery::{DeviceStore, SavedDevice, probe_tcp_port};
+use pixel_core::discovery::{
+    DeviceStore, SavedDevice, discover_adb_tls_mdns, probe_tcp_port,
+};
 use serde_json::Value;
 
 use crate::bridge::{
@@ -67,11 +76,28 @@ pub struct ParsedAdbHealth {
 
 #[derive(Debug, Clone)]
 enum AdbRouteKind {
+    /// Tier 1: Private authenticated `~/.omni-cute/adb.sock` UDS lane (Realtime priority).
+    OmniUds {
+        adb_serial: String,
+        ip: String,
+        port: u16,
+    },
+    /// Tier 2: Direct pure-Rust `nusb` USB bulk + Delayed-ACK v2 (ONLY when external Google `adb` does NOT own `:5037`).
+    NativeUsb {
+        info: UsbDirectDeviceInfo,
+    },
+    /// Tier 3: Direct pure-Rust TLS 1.3 `A_STLS` wireless debugging (discovered via `_adb-tls-connect._tcp`).
+    DirectTls {
+        ip: String,
+        port: u16,
+    },
+    /// Tier 4a: Passive loopback `:5037` daemon (Android Studio / Google `adb` coexistence, `auto_spawn=false`).
     HostAdb {
         adb_serial: String,
         ip: String,
         port: u16,
     },
+    /// Tier 4b: Direct TCP / auto-TLS fallback (`connect_tls_or_plain`).
     DirectTcp {
         ip: String,
         port: u16,
@@ -82,10 +108,25 @@ enum AdbRouteKind {
 struct AdbDeviceRoute {
     kind: AdbRouteKind,
     tcp_client: Option<Arc<AdbTcpClient>>,
+    usb_client: Option<Arc<UsbDirectClient>>,
     last_health_at: Option<Instant>,
     last_notifs_at: Option<Instant>,
     last_apps_at: Option<Instant>,
     last_ui_at: Option<Instant>,
+}
+
+struct WatcherGuard {
+    watcher: Mutex<Option<AdbTrackDevicesWatcher>>,
+}
+
+impl Drop for WatcherGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.watcher.lock()
+            && let Some(w) = slot.take()
+        {
+            w.stop();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -97,15 +138,21 @@ struct LiveAdbState {
 }
 
 /// Live Android [`DeviceBridge`] combining cached mirror stream data ([`MockDeviceBridge`])
-/// with automatic pure-Rust ADB discovery, real telemetry polling, notifications, screenshots,
-/// and input/control dispatch over USB/Wi-Fi ADB.
+/// with 100% pure-Rust 4-tier ADB discovery (`OmniUds` -> guarded `nusb` USB -> TLS 1.3 `STLS`
+/// -> passive `:5037` / TCP fallback, ZERO external `adb` binary calls), background
+/// `host:track-devices` push pooling, real telemetry, notifications, screenshots, and control.
 #[derive(Clone)]
 pub struct LiveAdbDeviceBridge {
     inner: MockDeviceBridge,
     state: Arc<Mutex<LiveAdbState>>,
+    adb_uds_path: Option<PathBuf>,
     adb_host_addr: SocketAddr,
+    session_auth: Option<AdbSessionAuth>,
     enable_host_adb: bool,
+    enable_native_usb: bool,
+    enable_mdns_tls: bool,
     load_saved_stores: bool,
+    watcher_guard: Arc<WatcherGuard>,
 }
 
 impl fmt::Debug for LiveAdbDeviceBridge {
@@ -115,8 +162,11 @@ impl fmt::Debug for LiveAdbDeviceBridge {
             .lock()
             .map_or(0, |s| s.routes.len());
         f.debug_struct("LiveAdbDeviceBridge")
+            .field("adb_uds_path", &self.adb_uds_path)
             .field("adb_host_addr", &self.adb_host_addr)
             .field("enable_host_adb", &self.enable_host_adb)
+            .field("enable_native_usb", &self.enable_native_usb)
+            .field("enable_mdns_tls", &self.enable_mdns_tls)
             .field("route_count", &route_count)
             .field("inner", &self.inner)
             .finish()
@@ -131,25 +181,48 @@ impl Default for LiveAdbDeviceBridge {
 
 impl LiveAdbDeviceBridge {
     /// Creates a [`LiveAdbDeviceBridge`] reading default Rust & Swift saved-device stores and
-    /// probing `127.0.0.1:5037` / direct TCP ADB endpoints lazily.
+    /// routing natively through `~/.omni-cute/adb.sock`, guarded `nusb` USB, `_adb-tls-connect._tcp`,
+    /// and passive `127.0.0.1:5037` / `connect_tls_or_plain` without ever spawning external `adb`.
     #[must_use]
     pub fn new_default() -> Self {
         Self::with_inner(MockDeviceBridge::new())
     }
 
-    /// Wraps an existing [`MockDeviceBridge`] so live mirror streams and ADB polling share state.
+    /// Wraps an existing [`MockDeviceBridge`] so live mirror streams and native ADB polling share state.
     #[must_use]
     pub fn with_inner(inner: MockDeviceBridge) -> Self {
         Self {
             inner,
             state: Arc::new(Mutex::new(LiveAdbState::default())),
+            adb_uds_path: default_uds_socket_path(),
             adb_host_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_ADB_HOST_PORT),
+            session_auth: AdbSessionAuth::load_default_or_create().ok(),
             enable_host_adb: true,
+            enable_native_usb: true,
+            enable_mdns_tls: true,
             load_saved_stores: true,
+            watcher_guard: Arc::new(WatcherGuard {
+                watcher: Mutex::new(None),
+            }),
         }
     }
 
-    /// Creates a hermetic test instance bypassing local disk device stores and/or `host:5037`.
+    /// Overrides the preferred UDS path, `:5037` TCP address, and session authenticator
+    /// (for wiring directly to an embedded [`crate::adb_control::AdbControlPlaneHandle`]).
+    #[must_use]
+    pub fn with_adb_endpoints(
+        mut self,
+        uds_path: Option<PathBuf>,
+        tcp_addr: SocketAddr,
+        session_auth: Option<AdbSessionAuth>,
+    ) -> Self {
+        self.adb_uds_path = uds_path;
+        self.adb_host_addr = tcp_addr;
+        self.session_auth = session_auth;
+        self
+    }
+
+    /// Creates a hermetic test instance bypassing local disk device stores, USB, mDNS, and/or `host:5037`.
     #[cfg(test)]
     pub(crate) fn for_tests(
         inner: MockDeviceBridge,
@@ -160,9 +233,50 @@ impl LiveAdbDeviceBridge {
         Self {
             inner,
             state: Arc::new(Mutex::new(LiveAdbState::default())),
+            adb_uds_path: None,
             adb_host_addr,
+            session_auth: None,
             enable_host_adb,
+            enable_native_usb: false,
+            enable_mdns_tls: false,
             load_saved_stores,
+            watcher_guard: Arc::new(WatcherGuard {
+                watcher: Mutex::new(None),
+            }),
+        }
+    }
+
+    fn ensure_track_watcher_started(&self) {
+        if !self.enable_host_adb {
+            return;
+        }
+        let mut slot = self
+            .watcher_guard
+            .watcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(AdbTrackDevicesWatcher::start(
+                self.adb_uds_path.clone(),
+                self.adb_host_addr,
+                self.session_auth.clone(),
+                true,
+                None,
+            ));
+        }
+    }
+
+    fn uds_is_active(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.adb_uds_path.as_deref().is_some_and(|p| {
+                pixel_core::adb_usb::probe_adb_uds_owner(p, self.session_auth.as_ref())
+                    == AdbServerOwner::OmniRustDaemon
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            false
         }
     }
 
@@ -228,8 +342,28 @@ impl LiveAdbDeviceBridge {
             Vec::new()
         };
 
+        let uds_active = self.enable_host_adb && self.uds_is_active();
         let host_devices: Vec<UsbAdbDevice> = if self.enable_host_adb {
-            list_all_host_devices_at(self.adb_host_addr, false).unwrap_or_default()
+            self.ensure_track_watcher_started();
+            let tracked = self
+                .watcher_guard
+                .watcher
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map(AdbTrackDevicesWatcher::snapshot)
+                .unwrap_or_default();
+            if !tracked.is_empty() {
+                tracked
+            } else {
+                list_all_host_devices_preferred(
+                    self.adb_uds_path.as_deref(),
+                    self.adb_host_addr,
+                    self.session_auth.as_ref(),
+                    false,
+                )
+                .unwrap_or_default()
+            }
         } else {
             Vec::new()
         };
@@ -238,7 +372,8 @@ impl LiveAdbDeviceBridge {
         let mut updated_routes = BTreeMap::<String, AdbDeviceRoute>::new();
         let mut new_aliases = Vec::<(String, String)>::new();
 
-        // 1. Register ready devices reported by ADB host daemon (preferring USB over TCP when both exist).
+        // 1. Tier 1 / Tier 4a: Register ready devices reported by OmniUds or passive :5037 daemon
+        //    (preferring USB over TCP when both exist; NEVER auto-spawning external `adb`).
         for hd in &host_devices {
             if !hd.is_ready() {
                 continue;
@@ -304,20 +439,32 @@ impl LiveAdbDeviceBridge {
                     is_usb
                         && !matches!(
                             &existing.kind,
-                            AdbRouteKind::HostAdb { adb_serial, .. } if !adb_serial.contains(':')
+                            AdbRouteKind::OmniUds { adb_serial, .. }
+                                | AdbRouteKind::HostAdb { adb_serial, .. }
+                                if !adb_serial.contains(':')
                         )
                 }
             };
             if replace_route {
+                let kind = if uds_active {
+                    AdbRouteKind::OmniUds {
+                        adb_serial: hd.serial.clone(),
+                        ip: eff_ip,
+                        port: eff_port,
+                    }
+                } else {
+                    AdbRouteKind::HostAdb {
+                        adb_serial: hd.serial.clone(),
+                        ip: eff_ip,
+                        port: eff_port,
+                    }
+                };
                 updated_routes.insert(
                     canonical_id.clone(),
                     AdbDeviceRoute {
-                        kind: AdbRouteKind::HostAdb {
-                            adb_serial: hd.serial.clone(),
-                            ip: eff_ip,
-                            port: eff_port,
-                        },
+                        kind,
                         tcp_client: None,
+                        usb_client: None,
                         last_health_at: None,
                         last_notifs_at: None,
                         last_apps_at: None,
@@ -327,7 +474,119 @@ impl LiveAdbDeviceBridge {
             }
         }
 
-        // 2. Check saved devices not yet marked online: probe TCP endpoints concurrently (220ms).
+        // 2. Tier 2: Pure-Rust `nusb` USB direct enumeration — STRICTLY gated by
+        //    `should_claim_usb_direct(owner)` so we NEVER steal USB interfaces from Android Studio!
+        if self.enable_native_usb {
+            let owner = probe_adb_server_owner(self.adb_host_addr, self.session_auth.as_ref());
+            if should_claim_usb_direct(owner)
+                && let Ok(usb_devs) = scan_usb_adb_devices()
+            {
+                for info in usb_devs {
+                    let serial = info.serial.trim().to_owned();
+                    if serial.is_empty() || seen_online.contains(&serial) {
+                        continue;
+                    }
+                    let matched_saved = match_saved_device(&saved_devices, &serial, "", 0);
+                    let name = matched_saved
+                        .as_ref()
+                        .and_then(|s| friendly_name(&s.name))
+                        .unwrap_or_else(|| info.display_name());
+                    let model = matched_saved
+                        .as_ref()
+                        .and_then(|s| normalize_android_version(&s.android_version))
+                        .or_else(|| info.product.clone())
+                        .unwrap_or_else(|| "Android USB".to_owned());
+                    let eff_ip = matched_saved
+                        .as_ref()
+                        .map_or_else(String::new, |s| s.ip.clone());
+                    let eff_port = matched_saved.as_ref().map_or(5555, |s| s.port);
+
+                    let snap = DeviceSnapshot {
+                        serial: serial.clone(),
+                        name,
+                        model,
+                        ip: eff_ip,
+                        port: eff_port,
+                        online: true,
+                        ..DeviceSnapshot::default()
+                    };
+                    self.inner.upsert_device_metadata(snap);
+                    seen_online.insert(serial.clone());
+                    new_aliases.push((serial.clone(), serial.clone()));
+                    updated_routes.insert(
+                        serial,
+                        AdbDeviceRoute {
+                            kind: AdbRouteKind::NativeUsb { info },
+                            tcp_client: None,
+                            usb_client: None,
+                            last_health_at: None,
+                            last_notifs_at: None,
+                            last_apps_at: None,
+                            last_ui_at: None,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 3. Tier 3: Pure-Rust mDNS `_adb-tls-connect._tcp` Wireless Debugging discovery
+        //    (NEVER probes `_adb-tls-pairing._tcp`!).
+        if self.enable_mdns_tls {
+            let hint_ips: Vec<String> = saved_devices
+                .iter()
+                .map(|s| s.ip.trim().to_owned())
+                .filter(|ip| !ip.is_empty())
+                .collect();
+            for (svc_name, ip, port) in discover_adb_tls_mdns(&hint_ips) {
+                if ip.trim().is_empty() || port == 0 {
+                    continue;
+                }
+                let matched_saved = match_saved_device(&saved_devices, &svc_name, &ip, port);
+                let cid = matched_saved
+                    .as_ref()
+                    .and_then(|s| non_empty(&s.serial))
+                    .unwrap_or_else(|| format_host_port(&ip, port));
+                if seen_online.contains(&cid) {
+                    continue;
+                }
+                let name = matched_saved
+                    .as_ref()
+                    .and_then(|s| friendly_name(&s.name))
+                    .unwrap_or_else(|| format!("Android TLS ({ip})"));
+                let model = matched_saved
+                    .as_ref()
+                    .and_then(|s| normalize_android_version(&s.android_version))
+                    .unwrap_or_else(|| "Android TLS".to_owned());
+                let snap = DeviceSnapshot {
+                    serial: cid.clone(),
+                    name,
+                    model,
+                    ip: ip.clone(),
+                    port,
+                    online: true,
+                    ..DeviceSnapshot::default()
+                };
+                self.inner.upsert_device_metadata(snap);
+                seen_online.insert(cid.clone());
+                new_aliases.push((cid.clone(), cid.clone()));
+                new_aliases.push((ip.clone(), cid.clone()));
+                new_aliases.push((format_host_port(&ip, port), cid.clone()));
+                updated_routes.insert(
+                    cid,
+                    AdbDeviceRoute {
+                        kind: AdbRouteKind::DirectTls { ip, port },
+                        tcp_client: None,
+                        usb_client: None,
+                        last_health_at: None,
+                        last_notifs_at: None,
+                        last_apps_at: None,
+                        last_ui_at: None,
+                    },
+                );
+            }
+        }
+
+        // 4. Tier 4b: Check saved devices not yet marked online: probe TCP endpoints concurrently (220ms).
         let mut offline_candidates: Vec<(String, SavedDevice)> = Vec::new();
         for s in &saved_devices {
             let cid = canonical_id_for_saved(s);
@@ -373,14 +632,23 @@ impl LiveAdbDeviceBridge {
             snap.serial = cid.clone();
             snap.online = true;
             self.inner.upsert_device_metadata(snap);
+            let kind = if s.port == 5555 {
+                AdbRouteKind::DirectTcp {
+                    ip: s.ip.clone(),
+                    port: s.port,
+                }
+            } else {
+                AdbRouteKind::DirectTls {
+                    ip: s.ip.clone(),
+                    port: s.port,
+                }
+            };
             updated_routes.insert(
                 cid,
                 AdbDeviceRoute {
-                    kind: AdbRouteKind::DirectTcp {
-                        ip: s.ip.clone(),
-                        port: s.port,
-                    },
+                    kind,
                     tcp_client: None,
+                    usb_client: None,
                     last_health_at: None,
                     last_notifs_at: None,
                     last_apps_at: None,
@@ -389,7 +657,7 @@ impl LiveAdbDeviceBridge {
             );
         }
 
-        // 3. Reconcile routes & mark vanished ADB devices offline unless recently updated by stream.
+        // 5. Reconcile routes & mark vanished ADB devices offline unless recently updated by stream.
         let mut vanished_ids = Vec::new();
         {
             let mut st = self
@@ -408,11 +676,22 @@ impl LiveAdbDeviceBridge {
                     if matches!(
                         (&prev.kind, &route.kind),
                         (
-                            AdbRouteKind::DirectTcp { ip: ip1, port: p1 },
+                            AdbRouteKind::DirectTcp { ip: ip1, port: p1 }
+                                | AdbRouteKind::DirectTls { ip: ip1, port: p1 },
                             AdbRouteKind::DirectTcp { ip: ip2, port: p2 }
+                                | AdbRouteKind::DirectTls { ip: ip2, port: p2 }
                         ) if ip1 == ip2 && p1 == p2
                     ) {
                         route.tcp_client = prev.tcp_client.clone();
+                    }
+                    if matches!(
+                        (&prev.kind, &route.kind),
+                        (
+                            AdbRouteKind::NativeUsb { info: i1 },
+                            AdbRouteKind::NativeUsb { info: i2 }
+                        ) if i1.serial == i2.serial
+                    ) {
+                        route.usb_client = prev.usb_client.clone();
                     }
                 }
                 st.routes.insert(cid, route);
@@ -454,6 +733,63 @@ impl LiveAdbDeviceBridge {
         }
     }
 
+    fn cache_usb_client(&self, canonical_id: &str, client: Option<Arc<UsbDirectClient>>) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(route) = st.routes.get_mut(canonical_id) {
+            route.usb_client = client;
+        }
+    }
+
+    fn get_or_connect_tcp(
+        &self,
+        canonical_id: &str,
+        ip: &str,
+        port: u16,
+    ) -> Result<Arc<AdbTcpClient>, String> {
+        if let Some(cached) = self.route_for(canonical_id).and_then(|r| r.tcp_client) {
+            return Ok(cached);
+        }
+        let (crypto, _) = AdbCrypto::load_default_or_create()
+            .map_err(|e| format!("ADB crypto init failed: {e}"))?;
+        let client = AdbTcpClient::connect_tls_or_plain(
+            ip,
+            port,
+            &crypto,
+            Duration::from_secs(4),
+            None,
+        )
+        .map_err(|e| format!("ADB native TLS/TCP connect {ip}:{port} failed: {e}"))?;
+        let arc = Arc::new(client);
+        self.cache_tcp_client(canonical_id, Some(Arc::clone(&arc)));
+        Ok(arc)
+    }
+
+    fn get_or_connect_usb(
+        &self,
+        canonical_id: &str,
+        info: &UsbDirectDeviceInfo,
+    ) -> Result<Arc<UsbDirectClient>, String> {
+        if let Some(cached) = self.route_for(canonical_id).and_then(|r| r.usb_client) {
+            return Ok(cached);
+        }
+        let (crypto, _) = AdbCrypto::load_default_or_create()
+            .map_err(|e| format!("ADB crypto init failed: {e}"))?;
+        let client = UsbDirectClient::connect_device_guarded(
+            info,
+            self.adb_host_addr,
+            self.session_auth.as_ref(),
+            &crypto,
+            Duration::from_secs(4),
+            None,
+        )?;
+        let arc = Arc::new(client);
+        self.cache_usb_client(canonical_id, Some(Arc::clone(&arc)));
+        Ok(arc)
+    }
+
     fn exec_shell_direct_tcp(
         &self,
         canonical_id: &str,
@@ -468,14 +804,9 @@ impl LiveAdbDeviceBridge {
             }
             self.cache_tcp_client(canonical_id, None);
         }
-        let (crypto, _) = AdbCrypto::load_default_or_create()
-            .map_err(|e| format!("ADB crypto init failed: {e}"))?;
-        let client = AdbTcpClient::connect(ip, port, &crypto, Duration::from_secs(3), None)
-            .map_err(|e| format!("ADB TCP connect {ip}:{port} failed: {e}"))?;
-        let arc = Arc::new(client);
-        self.cache_tcp_client(canonical_id, Some(Arc::clone(&arc)));
+        let arc = self.get_or_connect_tcp(canonical_id, ip, port)?;
         arc.exec_shell(cmd, timeout)
-            .map_err(|e| format!("ADB TCP shell `{cmd}` failed: {e}"))
+            .map_err(|e| format!("ADB native TLS/TCP shell `{cmd}` failed: {e}"))
     }
 
     fn exec_shell_for(
@@ -488,26 +819,49 @@ impl LiveAdbDeviceBridge {
             return Err(format!("device `{canonical_id}` has no active ADB route"));
         };
         match route.kind {
-            AdbRouteKind::HostAdb {
+            AdbRouteKind::OmniUds {
+                adb_serial,
+                ip,
+                port,
+            }
+            | AdbRouteKind::HostAdb {
                 adb_serial,
                 ip,
                 port,
             } => {
-                let host_client =
-                    AdbHostClient::with_addr(self.adb_host_addr, adb_serial.clone(), false);
+                let host_client = AdbHostClient::with_uds_and_addr(
+                    self.adb_uds_path.clone(),
+                    self.adb_host_addr,
+                    adb_serial.clone(),
+                    self.session_auth.clone(),
+                    false,
+                );
                 match host_client.exec_shell(cmd, timeout) {
                     Ok(out) => Ok(out),
                     Err(host_err) => {
-                        if !ip.is_empty() && port > 0 && port == 5555 {
+                        if !ip.is_empty() && port > 0 {
                             self.exec_shell_direct_tcp(canonical_id, &ip, port, cmd, timeout)
-                                .map_err(|tcp_err| format!("{host_err}; fallback TCP: {tcp_err}"))
+                                .map_err(|tcp_err| {
+                                    format!("{host_err}; native TLS/TCP fallback: {tcp_err}")
+                                })
                         } else {
                             Err(format!("ADB host shell failed on `{adb_serial}`: {host_err}"))
                         }
                     }
                 }
             }
-            AdbRouteKind::DirectTcp { ip, port } => {
+            AdbRouteKind::NativeUsb { info } => {
+                if let Some(cached) = route.usb_client {
+                    if let Ok(out) = cached.exec_shell(cmd, timeout) {
+                        return Ok(out);
+                    }
+                    self.cache_usb_client(canonical_id, None);
+                }
+                let usb = self.get_or_connect_usb(canonical_id, &info)?;
+                usb.exec_shell(cmd, timeout)
+                    .map_err(|e| format!("ADB nusb USB shell `{cmd}` failed: {e}"))
+            }
+            AdbRouteKind::DirectTls { ip, port } | AdbRouteKind::DirectTcp { ip, port } => {
                 self.exec_shell_direct_tcp(canonical_id, &ip, port, cmd, timeout)
             }
         }
@@ -523,27 +877,30 @@ impl LiveAdbDeviceBridge {
             return Err(format!("device `{canonical_id}` has no active ADB route"));
         };
         let stream: AdbByteStream = match route.kind {
-            AdbRouteKind::HostAdb { adb_serial, .. } => {
-                let host_client = AdbHostClient::with_addr(self.adb_host_addr, adb_serial, false);
+            AdbRouteKind::OmniUds { adb_serial, .. }
+            | AdbRouteKind::HostAdb { adb_serial, .. } => {
+                let host_client = AdbHostClient::with_uds_and_addr(
+                    self.adb_uds_path.clone(),
+                    self.adb_host_addr,
+                    adb_serial,
+                    self.session_auth.clone(),
+                    false,
+                );
                 let hs = host_client
                     .open_stream(destination, timeout)
                     .map_err(|e| format!("open `{destination}` failed: {e}"))?;
                 hs.set_read_timeout(Some(timeout));
                 AdbByteStream::Host(hs)
             }
-            AdbRouteKind::DirectTcp { ip, port } => {
-                let tcp_arc = if let Some(cached) = route.tcp_client {
-                    cached
-                } else {
-                    let (crypto, _) = AdbCrypto::load_default_or_create()
-                        .map_err(|e| format!("ADB crypto init failed: {e}"))?;
-                    let c = Arc::new(
-                        AdbTcpClient::connect(&ip, port, &crypto, Duration::from_secs(3), None)
-                            .map_err(|e| format!("ADB TCP connect {ip}:{port} failed: {e}"))?,
-                    );
-                    self.cache_tcp_client(canonical_id, Some(Arc::clone(&c)));
-                    c
-                };
+            AdbRouteKind::NativeUsb { info } => {
+                let usb = self.get_or_connect_usb(canonical_id, &info)?;
+                let s = usb
+                    .open_stream(destination, timeout)
+                    .map_err(|e| format!("open USB `{destination}` failed: {e}"))?;
+                AdbByteStream::UsbDirect(s)
+            }
+            AdbRouteKind::DirectTls { ip, port } | AdbRouteKind::DirectTcp { ip, port } => {
+                let tcp_arc = self.get_or_connect_tcp(canonical_id, &ip, port)?;
                 let s = tcp_arc
                     .open_stream(destination, timeout)
                     .map_err(|e| format!("open `{destination}` failed: {e}"))?;
@@ -562,6 +919,9 @@ impl LiveAdbDeviceBridge {
                 AdbByteStream::Tcp(t) => t
                     .read_bytes_timeout(&mut chunk, deadline)
                     .map_err(|e| format!("read `{destination}` timeout/failed: {e}"))?,
+                AdbByteStream::UsbDirect(u) => u
+                    .read_bytes_timeout(&mut chunk, deadline)
+                    .map_err(|e| format!("read USB `{destination}` timeout/failed: {e}"))?,
             };
             if n == 0 {
                 break;
@@ -709,7 +1069,11 @@ impl LiveAdbDeviceBridge {
     fn device_ip_for(&self, canonical_id: &str) -> Option<String> {
         if let Some(route) = self.route_for(canonical_id) {
             let ip = match route.kind {
-                AdbRouteKind::HostAdb { ip, .. } | AdbRouteKind::DirectTcp { ip, .. } => ip,
+                AdbRouteKind::OmniUds { ip, .. }
+                | AdbRouteKind::HostAdb { ip, .. }
+                | AdbRouteKind::DirectTls { ip, .. }
+                | AdbRouteKind::DirectTcp { ip, .. } => ip,
+                AdbRouteKind::NativeUsb { .. } => String::new(),
             };
             let trimmed = ip.trim();
             if !trimmed.is_empty() {

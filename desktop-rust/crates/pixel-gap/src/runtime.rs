@@ -22,19 +22,21 @@ use gap_core::transport_mode::{
 use gap_sec::authz::{DEFAULT_CEDAR_SCHEMA, PolicyStore};
 use gap_sec::crypto::{Ed25519SigningKey, blake3_hash, hex_encode};
 use gap_server::{EmbeddedGateway, EmbeddedGatewayBuilder, LanPqcServerMaterial, Uuid};
+use pixel_core::adb_filter::{AdbSessionAuth, default_uds_socket_path};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::a2a_agent::{A2aPromptResult, OmniCuteA2aAgent};
+use crate::adb_control::{AdbControlPlaneHandle, AdbControlPlaneSnapshot, AdbTakeoverOutcome};
 use crate::bridge::SharedDeviceBridge;
 use crate::connector::{AgentConfigSnapshot, OmniCuteDeviceConnector};
 use crate::cua::{
     CompiledAndroidMacro, CuaMacroStep, CuaSessionControl, DEFAULT_CUA_MAX_ACTIONS,
     GAP_PROTOCOL_VERSION, GapBrowserCuaConfig, GapComputerCuaConfig, GapDoctorReport,
-    compile_android_macro, run_gap_doctor,
+    compile_android_macro, run_gap_doctor_with_adb,
 };
 use crate::llm::{GapLlmConfig, LlmHealthCheck};
-use crate::policy::{AuditRecord, GapSafetyProfile, SensitiveActionGuard};
+use crate::policy::{AuditRecord, GapAdbPolicyHook, GapSafetyProfile, SensitiveActionGuard};
 use crate::s1_bridge::{
     OllamaS1Bridge, S1HealthCheck, S1ProviderPreset, canonical_s1_provider_id,
     ollama_systemone_url, resolve_s1_api_key, test_s1_connection,
@@ -143,6 +145,17 @@ pub struct GapAgentConfig {
     pub browser_cua: Option<GapBrowserCuaConfig>,
     /// Optional embedded `gap-ngc-computer` branch configuration (`CUA-001`..`CUA-010`).
     pub computer_cua: Option<GapComputerCuaConfig>,
+    /// Enables the embedded Native Rust ADB Multiplexer (`:5037` passive coexistence + private UDS
+    /// `adb.sock`) with live Cedar [`GapAdbPolicyHook`] (`true` default).
+    pub enable_adb_mux: bool,
+    /// Optional explicit TCP bind address for the embedded ADB multiplexer.
+    /// Defaults to `127.0.0.1:5037` when `state_dir` is persistent, or ephemeral `127.0.0.1:0`
+    /// when `state_dir` is `None` (preventing parallel test port collisions).
+    pub adb_tcp_addr: Option<SocketAddr>,
+    /// Optional explicit Unix Domain Socket path for the embedded ADB multiplexer.
+    /// Defaults to `~/.omni-cute/adb.sock` when `state_dir` is persistent, or
+    /// `<temp_state_dir>/adb.sock` when `state_dir` is `None`.
+    pub adb_uds_path: Option<PathBuf>,
 }
 
 impl fmt::Debug for GapAgentConfig {
@@ -166,6 +179,9 @@ impl fmt::Debug for GapAgentConfig {
             .field("cua_max_actions", &self.cua_max_actions)
             .field("browser_cua", &self.browser_cua)
             .field("computer_cua", &self.computer_cua)
+            .field("enable_adb_mux", &self.enable_adb_mux)
+            .field("adb_tcp_addr", &self.adb_tcp_addr)
+            .field("adb_uds_path", &self.adb_uds_path)
             .finish()
     }
 }
@@ -191,6 +207,9 @@ impl Default for GapAgentConfig {
             cua_max_actions: DEFAULT_CUA_MAX_ACTIONS,
             browser_cua: None,
             computer_cua: None,
+            enable_adb_mux: true,
+            adb_tcp_addr: None,
+            adb_uds_path: None,
         }
     }
 }
@@ -234,6 +253,7 @@ pub struct GapAgentRuntime {
     bridge: SharedDeviceBridge,
     guard: SensitiveActionGuard,
     policy_store: Arc<PolicyStore>,
+    adb_control: AdbControlPlaneHandle,
     a2a_agent: OmniCuteA2aAgent,
     cua_ctrl: CuaSessionControl,
     macro_traces: Arc<Mutex<HashMap<String, Vec<CuaMacroStep>>>>,
@@ -278,7 +298,11 @@ impl GapAgentRuntime {
                 (dir.clone(), None)
             }
             None => {
-                let dir = std::env::temp_dir().join(format!("pixel-gap-{}", Uuid::now_v7()));
+                // Keep temp dir short so macOS Unix domain sockets (`SUN_LEN` = 104 bytes) always fit.
+                let uid = Uuid::now_v7();
+                let b = uid.as_bytes();
+                let short = u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+                let dir = std::env::temp_dir().join(format!("pg-{:x}-{short:x}", std::process::id()));
                 fs::create_dir_all(&dir)
                     .map_err(|e| RuntimeError::Config(format!("create temp state_dir failed: {e}")))?;
                 (dir.clone(), Some(dir))
@@ -294,6 +318,61 @@ impl GapAgentRuntime {
                 .map_err(|e| RuntimeError::Config(format!("Cedar policy compile failed: {e}")))?,
         );
         guard.attach_policy_store(Arc::clone(&policy_store));
+
+        // Mount Native Rust ADB Control-Plane with live Cedar `GapAdbPolicyHook` + unified BLAKE3 audit.
+        // Isolate UDS/session key/ephemeral TCP inside `owned_temp_dir` when `state_dir` is `None`
+        // so parallel unit tests never collide with global `~/.omni-cute/adb.sock` or `:5037`.
+        let is_ephemeral_runtime = owned_temp_dir.is_some();
+        let adb_policy_hook = Arc::new(GapAdbPolicyHook::new(
+            guard.clone(),
+            Arc::clone(&policy_store),
+        ));
+        let effective_adb_tcp = config.adb_tcp_addr.unwrap_or_else(|| {
+            if is_ephemeral_runtime {
+                SocketAddr::from(([127, 0, 0, 1], 0))
+            } else {
+                SocketAddr::from(([127, 0, 0, 1], pixel_core::ADB_HOST_DEFAULT_PORT))
+            }
+        });
+        let effective_adb_uds = if cfg!(unix) {
+            config.adb_uds_path.clone().or_else(|| {
+                if is_ephemeral_runtime {
+                    Some(state_dir.join("adb.sock"))
+                } else {
+                    default_uds_socket_path()
+                }
+            })
+        } else {
+            None
+        };
+        let adb_session_auth = if is_ephemeral_runtime {
+            AdbSessionAuth::ephemeral()
+        } else {
+            AdbSessionAuth::load_default_or_create().unwrap_or_else(|_| AdbSessionAuth::ephemeral())
+        };
+        let adb_control = if config.enable_adb_mux {
+            match AdbControlPlaneHandle::start_passive(
+                Some(effective_adb_tcp),
+                effective_adb_uds.clone(),
+                adb_session_auth.clone(),
+                Arc::clone(&adb_policy_hook),
+            ) {
+                Ok(h) => h,
+                Err(_) => AdbControlPlaneHandle::disabled(
+                    effective_adb_tcp,
+                    effective_adb_uds,
+                    adb_session_auth,
+                    adb_policy_hook,
+                ),
+            }
+        } else {
+            AdbControlPlaneHandle::disabled(
+                effective_adb_tcp,
+                effective_adb_uds,
+                adb_session_auth,
+                adb_policy_hook,
+            )
+        };
 
         let orig_router = config.router.clone();
         if let Some(ref router) = orig_router {
@@ -373,7 +452,8 @@ impl GapAgentRuntime {
             Arc::clone(&config_snapshot),
             cua_ctrl.clone(),
             Arc::clone(&macro_traces),
-        );
+        )
+        .with_adb_control(adb_control.clone());
         let a2a_agent = OmniCuteA2aAgent::with_cua_runtime(
             bridge.clone(),
             guard.clone(),
@@ -386,6 +466,7 @@ impl GapAgentRuntime {
             response_cache_enabled,
         )
         .with_router_config(orig_router.clone());
+        a2a_agent.attach_adb_control(adb_control.clone());
         // Pre-validate base config cleanly before spawning background runtime thread.
         let _ = build_gap_config(&config, &state_dir)?;
         let a2a_base_url = config
@@ -630,6 +711,7 @@ impl GapAgentRuntime {
             bridge,
             guard,
             policy_store,
+            adb_control,
             a2a_agent,
             cua_ctrl,
             macro_traces,
@@ -748,6 +830,25 @@ impl GapAgentRuntime {
         &self.policy_store
     }
 
+    /// Borrows the embedded Native Rust ADB [`AdbControlPlaneHandle`].
+    #[must_use]
+    pub const fn adb_control(&self) -> &AdbControlPlaneHandle {
+        &self.adb_control
+    }
+
+    /// Returns a live [`AdbControlPlaneSnapshot`] for UI/CLI/GraphQL observability.
+    #[must_use]
+    pub fn adb_status(&self) -> AdbControlPlaneSnapshot {
+        self.adb_control.status_snapshot()
+    }
+
+    /// Executes opt-in graceful takeover of loopback `:5037` from external Google `adb`.
+    pub fn adb_takeover(&self, approved: bool) -> Result<AdbTakeoverOutcome, RuntimeError> {
+        self.adb_control
+            .takeover_5037(approved)
+            .map_err(RuntimeError::Transport)
+    }
+
     /// Borrows the shared CUA v1.5.1 [`CuaSessionControl`] (`KillSwitch` + action budget).
     #[must_use]
     pub const fn cua_control(&self) -> &CuaSessionControl {
@@ -830,13 +931,15 @@ impl GapAgentRuntime {
         }
     }
 
-    /// Runs GAP `v1.5.1` doctor diagnostics across CUA branches, LMAX engine, S1 router, KillSwitch, and BLAKE3 audit (`CUA-016`).
+    /// Runs GAP `v1.5.1` doctor diagnostics across CUA branches, LMAX engine, S1 router, KillSwitch,
+    /// Native Rust ADB Control-Plane/Cedar policy hook, and BLAKE3 audit (`CUA-016`).
     #[must_use]
     pub fn doctor_report(&self) -> GapDoctorReport {
         let audit_ok = self.guard.verify_chain().is_ok();
         let audit_entries = self.guard.audit_log().len();
         let st = self.status();
-        run_gap_doctor(
+        let adb_ctx = self.adb_control.doctor_context();
+        run_gap_doctor_with_adb(
             &self.gap_cfg,
             &self.cua_ctrl,
             audit_ok,
@@ -846,6 +949,7 @@ impl GapAgentRuntime {
             self.fast_path_enabled,
             self.micro_batch_enabled,
             self.response_cache_enabled,
+            Some(&adb_ctx),
         )
     }
 
@@ -1054,6 +1158,7 @@ impl GapAgentRuntime {
         {
             let _ = handle.join();
         }
+        self.adb_control.shutdown();
         if let Some(ref dir) = self.owned_temp_dir {
             let _ = fs::remove_dir_all(dir);
         }

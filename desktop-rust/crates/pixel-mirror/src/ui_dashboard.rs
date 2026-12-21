@@ -37,6 +37,8 @@ impl PixelMirrorApp {
             self.last_device_probe = Instant::now();
             self.trigger_device_probe(false);
         }
+        #[cfg(feature = "gap-agent")]
+        self.gap_host.refresh_adb_status_if_due(&self.v7_prefs, false);
 
         let mut open_mcast_watch = false;
         let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
@@ -604,6 +606,16 @@ impl PixelMirrorApp {
                 let icon_id = self.app_icon_tex.as_ref().map(|t| t.id());
 
                 let compact_hdr = ui.available_width() < 640.0;
+                #[cfg(feature = "gap-agent")]
+                let adb_pill_data = (
+                    self.gap_host.cached_adb_status.mode.clone(),
+                    self.gap_host.cached_adb_status.tcp_5037_bound,
+                    self.gap_host.cached_adb_status.owner.clone(),
+                    self.gap_host.cached_adb_status.cedar_profile.clone(),
+                    self.gap_host.cached_adb_status.uds_active,
+                );
+                #[cfg(feature = "gap-agent")]
+                let mut open_gap_from_adb_pill = false;
                 icons::split_row_id(
                     ui,
                     "dash_header_row",
@@ -625,15 +637,51 @@ impl PixelMirrorApp {
                             icons::draw_icon(ui.painter(), badge_rect.shrink(6.0), Icon::Smartphone, egui::Color32::WHITE);
                         }
                         ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new("Omni-Cute")
-                                        .font(font_semibold(15.5))
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .truncate(),
-                            );
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("Omni-Cute")
+                                            .font(font_semibold(15.5))
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
+                                );
+                                #[cfg(feature = "gap-agent")]
+                                {
+                                    let (pill_txt, pill_fg, pill_bg) = adb_engine_pill_spec(
+                                        &adb_pill_data.0,
+                                        adb_pill_data.1,
+                                        &adb_pill_data.2,
+                                    );
+                                    let pill_resp = ui
+                                        .scope_builder(
+                                            egui::UiBuilder::new()
+                                                .id_salt("dash_adb_engine_pill")
+                                                .sense(egui::Sense::click()),
+                                            |ui| {
+                                                draw_dashboard_pill(
+                                                    ui,
+                                                    Some(pill_fg),
+                                                    pill_txt,
+                                                    pill_fg,
+                                                    pill_bg,
+                                                );
+                                            },
+                                        )
+                                        .response
+                                        .on_hover_text(format!(
+                                            "Native Rust ADB Engine ({}) • Cedar: {} • UDS: {} • Bấm để mở Control-Plane",
+                                            adb_pill_data.2,
+                                            adb_pill_data.3,
+                                            if adb_pill_data.4 { "ON" } else { "OFF" }
+                                        ));
+                                    if pill_resp.clicked() {
+                                        open_gap_from_adb_pill = true;
+                                    }
+                                }
+                            });
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(sub_text)
@@ -780,6 +828,11 @@ impl PixelMirrorApp {
                         }
                     },
                 );
+                #[cfg(feature = "gap-agent")]
+                if open_gap_from_adb_pill {
+                    self.close_dashboard_modals();
+                    self.show_gap_modal = true;
+                }
 
                 let rendered_gap_inline = {
                     #[cfg(feature = "gap-agent")]
@@ -1715,6 +1768,34 @@ fn render_fleet_grid_tile(
     tile_resp
 }
 
+/// Maps Hybrid Native Rust ADB Control-Plane state to 1:1 Swift/Rust status pill presentation.
+#[cfg_attr(not(feature = "gap-agent"), allow(dead_code))]
+pub(crate) fn adb_engine_pill_spec(
+    mode: &str,
+    tcp_5037_bound: bool,
+    owner: &str,
+) -> (&'static str, egui::Color32, egui::Color32) {
+    if tcp_5037_bound || mode == "rust_native" {
+        (
+            "Rust ADB :5037",
+            ACCENT_GREEN,
+            egui::Color32::from_rgba_unmultiplied(48, 209, 88, 30),
+        )
+    } else if mode == "hybrid_android_studio" || owner == "external_google_adb" {
+        (
+            "Hybrid • Android Studio :5037",
+            ACCENT_ORANGE,
+            egui::Color32::from_rgba_unmultiplied(255, 159, 10, 32),
+        )
+    } else {
+        (
+            "Rust UDS",
+            ACCENT_BLUE,
+            egui::Color32::from_rgba_unmultiplied(10, 132, 255, 30),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2141,5 +2222,21 @@ mod tests {
             footer_left_rect,
             footer_btn_rect
         );
+    }
+
+    #[test]
+    fn adb_engine_pill_spec_matches_swift_parity_modes() {
+        let (lbl_native, col_native, _) = adb_engine_pill_spec("rust_native", true, "omni_rust");
+        assert_eq!(lbl_native, "Rust ADB :5037");
+        assert_eq!(col_native, ACCENT_GREEN);
+
+        let (lbl_hybrid, col_hybrid, _) =
+            adb_engine_pill_spec("hybrid_android_studio", false, "external_google_adb");
+        assert_eq!(lbl_hybrid, "Hybrid • Android Studio :5037");
+        assert_eq!(col_hybrid, ACCENT_ORANGE);
+
+        let (lbl_uds, col_uds, _) = adb_engine_pill_spec("rust_uds_only", false, "omni_rust");
+        assert_eq!(lbl_uds, "Rust UDS");
+        assert_eq!(col_uds, ACCENT_BLUE);
     }
 }

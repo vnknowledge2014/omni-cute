@@ -48,6 +48,7 @@ pub struct V7Prefs {
     pub gap_cua_set_of_mark: bool,
     pub gap_cua_max_actions: u32,
     pub tray_enabled: bool,
+    pub adb_auto_start_uds: bool,
 }
 
 impl Default for V7Prefs {
@@ -91,6 +92,7 @@ impl Default for V7Prefs {
             gap_cua_set_of_mark: false,
             gap_cua_max_actions: 100,
             tray_enabled: true,
+            adb_auto_start_uds: true,
         }
     }
 }

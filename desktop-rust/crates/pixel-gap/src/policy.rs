@@ -1,10 +1,21 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gap_core::context::{Principal, PrincipalKind};
 use gap_core::error::GapResult;
-use gap_sec::authz::{DEFAULT_CEDAR_SCHEMA, PolicyStore};
+use gap_core::ids::TenantId;
+use gap_core::snapshot::{SideEffectLevel, TrustTier};
+use gap_sec::authz::{
+    AuthzAction, AuthzContext, DEFAULT_CEDAR_SCHEMA, DecisionKind, PolicyStore, ResourceAttributes,
+};
+use pixel_core::adb_filter::{
+    AdbActionRequest, AdbPolicyDecision, AdbPolicyHook, ClientLane, redact_adb_service_secrets,
+};
 use serde::{Deserialize, Serialize};
+
+use crate::cua::detect_m20_adb_violation;
 
 /// Safety profile governing both GAP Cedar policies and [`SensitiveActionGuard`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -613,6 +624,26 @@ impl SensitiveActionGuard {
         )
     }
 
+    /// Records an immutable BLAKE3 audit entry for Native Rust ADB transport/control-plane
+    /// authorization decisions, defensively redacting any pairing codes or session MACs.
+    pub fn record_adb_audit(
+        &self,
+        action: &str,
+        device_id: &str,
+        target: &str,
+        decision: GuardDecision,
+        reason: &str,
+    ) -> String {
+        let profile = self.profile();
+        let safe_target = redact_adb_service_secrets(target);
+        let safe_device = if device_id.trim().is_empty() {
+            "adb-host"
+        } else {
+            device_id.trim()
+        };
+        self.record(profile, action, safe_device, &safe_target, decision, reason)
+    }
+
     /// Returns a point-in-time snapshot of all BLAKE3-chained audit entries.
     #[must_use]
     pub fn audit_log(&self) -> Vec<AuditRecord> {
@@ -672,5 +703,247 @@ impl SensitiveActionGuard {
             chain_hash: chain_hash.clone(),
         });
         chain_hash
+    }
+}
+
+/// Transport-layer Cedar [`AdbPolicyHook`] mounted onto `pixel_core::adb_server::AdbServerHandle`.
+///
+/// Evaluates every ADB wire frame on `:5037` and `~/.omni-cute/adb.sock` against:
+/// 1. Unconditional M20 path-segment + multi-suffix hygiene ([`detect_m20_adb_violation`])
+/// 2. Live lock-free pinned Cedar policy (`PolicyStore::pin().evaluate_single(...)`) that
+///    atomically hot-reloads whenever [`SensitiveActionGuard::set_profile`] switches between
+///    `Strict`, `Standard`, and `AllowSecure`
+/// 3. Unified tamper-evident BLAKE3 hash-chained audit logging ([`SensitiveActionGuard::record_adb_audit`])
+#[derive(Clone, Debug)]
+pub struct GapAdbPolicyHook {
+    guard: SensitiveActionGuard,
+    policy_store: Arc<PolicyStore>,
+}
+
+impl GapAdbPolicyHook {
+    /// Creates a new [`GapAdbPolicyHook`] backed by `guard` and live Cedar `policy_store`.
+    #[must_use]
+    pub fn new(guard: SensitiveActionGuard, policy_store: Arc<PolicyStore>) -> Self {
+        Self {
+            guard,
+            policy_store,
+        }
+    }
+
+    /// Borrows the underlying [`SensitiveActionGuard`].
+    #[must_use]
+    pub const fn guard(&self) -> &SensitiveActionGuard {
+        &self.guard
+    }
+
+    /// Borrows the live Cedar [`PolicyStore`].
+    #[must_use]
+    pub const fn policy_store(&self) -> &Arc<PolicyStore> {
+        &self.policy_store
+    }
+}
+
+fn is_reversible_adb_mutation(redacted_service: &str) -> bool {
+    let svc = redacted_service.trim();
+    let lower = svc.to_ascii_lowercase();
+
+    // Standard host & device stream/tunnel/sync/pairing mutations (normal Omni-Cute & Android Studio ops).
+    if lower.starts_with("host:pair:")
+        || lower.starts_with("host:connect:")
+        || lower.starts_with("host:disconnect:")
+        || lower.starts_with("host:forward:")
+        || lower.starts_with("host:killforward")
+        || lower.starts_with("tcpip:")
+        || lower.starts_with("usb:")
+        || lower.starts_with("forward:")
+        || lower.starts_with("reverse:")
+        || lower.starts_with("localabstract:")
+        || lower.starts_with("localreserved:")
+        || lower.starts_with("localfilesystem:")
+        || lower.starts_with("tcp:")
+        || lower.starts_with("jdwp:")
+        || lower == "sync:"
+        || lower == "sync"
+        || lower.starts_with("sync:")
+    {
+        return true;
+    }
+
+    // Extract shell body if shell/exec/abb service.
+    let shell_body = if let Some(rest) = lower.strip_prefix("shell:") {
+        Some(rest.trim())
+    } else if let Some(rest) = lower.strip_prefix("shell,") {
+        rest.split_once(':').map(|(_, b)| b.trim())
+    } else if let Some(rest) = lower.strip_prefix("exec:") {
+        Some(rest.trim())
+    } else if let Some(rest) = lower.strip_prefix("abb:") {
+        Some(rest.trim())
+    } else if let Some(rest) = lower.strip_prefix("abb_exec:") {
+        Some(rest.trim())
+    } else {
+        None
+    };
+
+    if let Some(body) = shell_body {
+        let first_word = body
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&'))
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+        return matches!(
+            first_word,
+            "input"
+                | "am"
+                | "monkey"
+                | "wm"
+                | "screencap"
+                | "uiautomator"
+                | "run-as"
+                | "getprop"
+                | "dumpsys"
+                | "logcat"
+                | "echo"
+                | "cat"
+                | "ls"
+                | "stat"
+                | "mkdir"
+                | "chmod"
+                | "rm"
+                | "cmd"
+        ) || body.starts_with("pm install")
+            || body.starts_with("pm list")
+            || body.starts_with("pm path")
+            || body.starts_with("settings put system");
+    }
+
+    false
+}
+
+impl AdbPolicyHook for GapAdbPolicyHook {
+    fn authorize_and_audit(&self, req: &AdbActionRequest) -> AdbPolicyDecision {
+        let safe_service = redact_adb_service_secrets(&req.service);
+        let safe_summary = redact_adb_service_secrets(&req.command_summary);
+        let action_label = format!("adb:{}", req.lane.lane_name());
+        let target_label = if safe_summary.is_empty() {
+            safe_service.clone()
+        } else {
+            safe_summary.clone()
+        };
+
+        // 1. Unconditional M20 ADB path-segment + multi-suffix hygiene (cannot be bypassed in any profile).
+        if let Some(m20_reason) = detect_m20_adb_violation(&safe_service, &safe_summary) {
+            let audit_hash = self.guard.record_adb_audit(
+                &action_label,
+                &req.serial,
+                &target_label,
+                GuardDecision::Deny,
+                &m20_reason,
+            );
+            return AdbPolicyDecision {
+                allowed: false,
+                audit_hash,
+                reason: m20_reason,
+            };
+        }
+
+        // 2. Pin active Cedar policy lock-free and evaluate Principal/Action/Resource/Context.
+        let tenant = TenantId::default_tenant();
+        let principal_id = format!("adb:{}:{}", req.lane.lane_name(), req.origin);
+        let mut principal = Principal::new(principal_id, PrincipalKind::Agent, tenant.clone());
+        let mut scopes = BTreeSet::new();
+        scopes.insert("read".to_owned());
+        scopes.insert("mutate:run".to_owned());
+        scopes.insert("adb:transport".to_owned());
+        if matches!(req.lane, ClientLane::OmniSigned { .. }) {
+            scopes.insert("adb:omni_signed".to_owned());
+        }
+        principal.scopes = scopes.clone();
+
+        let (authz_action, trust, side_effect) = if !req.is_mutating {
+            let trust = if req.prefilter_flagged {
+                TrustTier::T2
+            } else {
+                TrustTier::T1
+            };
+            (AuthzAction::Execute, trust, SideEffectLevel::None)
+        } else if is_reversible_adb_mutation(&safe_service) {
+            (
+                AuthzAction::Mutate,
+                TrustTier::T1,
+                SideEffectLevel::Reversible,
+            )
+        } else {
+            (
+                AuthzAction::Mutate,
+                TrustTier::T2,
+                SideEffectLevel::Irreversible,
+            )
+        };
+
+        let mut resource = ResourceAttributes::operation(
+            format!("adb.{}", safe_service.chars().take(64).collect::<String>()),
+            tenant.clone(),
+            "omni_cute",
+            trust,
+            side_effect,
+        );
+        resource.group = "adb_transport".to_owned();
+        if req.prefilter_flagged {
+            resource.classification = "confidential".to_owned();
+        }
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0_i64, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let mut ctx = AuthzContext::minimal(tenant);
+        ctx.time = now_ms;
+        ctx.scopes = scopes;
+
+        let compiled = self.policy_store.pin();
+        let eval = compiled.evaluate_single(&principal, authz_action, &resource, &ctx);
+        let profile = self.guard.profile();
+        let policy_ids = if eval.determining_policies.is_empty() {
+            "default-deny".to_owned()
+        } else {
+            eval.determining_policies.join(",")
+        };
+
+        match eval.decision {
+            DecisionKind::Allow => {
+                let reason = format!(
+                    "cedar-allow profile={profile} action={authz_action} trust={trust:?} sideEffect={side_effect:?} policies=[{policy_ids}] origin={}",
+                    req.origin
+                );
+                let audit_hash = self.guard.record_adb_audit(
+                    &action_label,
+                    &req.serial,
+                    &target_label,
+                    GuardDecision::Allow,
+                    &reason,
+                );
+                AdbPolicyDecision {
+                    allowed: true,
+                    audit_hash,
+                    reason,
+                }
+            }
+            DecisionKind::Deny => {
+                let reason = format!(
+                    "cedar-deny profile={profile} action={authz_action} trust={trust:?} sideEffect={side_effect:?} policies=[{policy_ids}] origin={}",
+                    req.origin
+                );
+                let audit_hash = self.guard.record_adb_audit(
+                    &action_label,
+                    &req.serial,
+                    &target_label,
+                    GuardDecision::Deny,
+                    &reason,
+                );
+                AdbPolicyDecision {
+                    allowed: false,
+                    audit_hash,
+                    reason,
+                }
+            }
+        }
     }
 }

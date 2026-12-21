@@ -354,6 +354,22 @@ pub struct GapDoctorCheck {
     pub detail: String,
 }
 
+/// Optional live Native Rust ADB Control-Plane diagnostics attached to [`run_gap_doctor_with_adb`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AdbDoctorContext {
+    pub enabled: bool,
+    pub owner: String,
+    pub mode: String,
+    pub uds_active: bool,
+    pub tcp_5037_bound: bool,
+    pub policy_hook_mounted: bool,
+    pub cedar_profile: String,
+    pub bloom_checks: u64,
+    pub bloom_hits: u64,
+    pub bloom_rotations: u64,
+    pub blocked_by_policy: u64,
+}
+
 /// Aggregated GAP `v1.5.1` doctor report mirroring `gap doctor` (`CUA-016`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -402,6 +418,340 @@ fn normalized_app_segments(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// Allowed Android `/system/bin/cmd <service>` subcommands (distinct from Windows `cmd.exe`).
+const ALLOWED_ANDROID_CMD_SERVICES: &[&str] = &[
+    "wifi",
+    "overlay",
+    "package",
+    "activity",
+    "window",
+    "statusbar",
+    "notification",
+    "clipboard",
+    "deviceidle",
+    "power",
+    "appops",
+    "settings",
+    "shortcut",
+    "input_method",
+    "display",
+    "audio",
+    "media_session",
+];
+
+/// Additional secret-manager / vault identifiers blocked unconditionally under M20 ADB hygiene.
+const EXTRA_DENIED_SECRET_MANAGERS: &[&str] = &[
+    "onepassword",
+    "agilebits",
+    "authenticator",
+    "authy",
+    "protonpass",
+    "nordpass",
+    "enpass",
+    "roboform",
+    "vaultwarden",
+];
+
+fn strip_adb_service_prefix(svc: &str) -> &str {
+    let s = svc.trim();
+    if let Some(rest) = s.strip_prefix("shell:") {
+        return rest.trim();
+    }
+    if let Some(rest) = s.strip_prefix("shell,") {
+        if let Some((_, body)) = rest.split_once(':') {
+            return body.trim();
+        }
+    }
+    if let Some(rest) = s.strip_prefix("exec:") {
+        return rest.trim();
+    }
+    if let Some(rest) = s.strip_prefix("abb:") {
+        return rest.trim();
+    }
+    if let Some(rest) = s.strip_prefix("abb_exec:") {
+        return rest.trim();
+    }
+    s
+}
+
+fn contains_shell_token_pair(tokens: &[String], first: &str, second: &str) -> bool {
+    tokens.windows(2).any(|w| {
+        let b0 = w[0].rsplit(['/', '\\']).next().unwrap_or(w[0].as_str());
+        b0 == first && w[1] == second
+    })
+}
+
+fn clean_shell_token(raw: &str) -> String {
+    raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            '\'' | '"' | '`' | '(' | ')' | '{' | '}' | ';' | ',' | '$'
+        )
+    })
+    .to_ascii_lowercase()
+}
+
+/// M20 ADB transport & shell hygiene detector shared by [`crate::policy::GapAdbPolicyHook`].
+///
+/// Unconditionally rejects:
+/// - Privileged/irreversible wire ADB services (`root:`, `remount`, `disable-verity`,
+///   `reboot:bootloader`, `reboot:recovery`, `sideload:`, `backup:`, `restore:`, `flashing:`)
+/// - Destructive Android shell primitives (`pm uninstall`, `pm clear`, `pm disable`, `pm hide`,
+///   `reboot bootloader`/`recovery`, `locksettings`, `dpm`, `settings put global`/`secure`,
+///   `settings delete`, `su`, `magisk`, `factory reset`, `master_clear`, recursive `rm -rf` or
+///   `rm` targeting outside `/data/local/tmp/` or containing `..`)
+/// - Sensitive system/ADB credential paths (`/data/system`, `/data/misc/adb`, `adb_keys`,
+///   `/dev/block`, `/system/priv-app`, `/system/xbin`, `/vendor/bin`, `/etc/hosts`) in shell or `sync:`
+/// - M20 path-segment & multi-suffix bypasses referencing denied secret managers / desktop shells
+///   from [`DEFAULT_CUA_DENIED_APPS`] (e.g. `/Applications/1Password.app/Contents/MacOS/helper`,
+///   `terminal.exe.bat`, `bitwarden`, `keepassxc`) while preserving benign Android `cmd <service>`
+///   and Studio/Omni-Cute automation (`input`, `am start`, `pm install`, `rm -f /data/local/tmp/...`).
+#[must_use]
+pub fn detect_m20_adb_violation(service: &str, command_summary: &str) -> Option<String> {
+    let svc_trim = service.trim();
+    let svc_lower = svc_trim.to_ascii_lowercase();
+    let sum_lower = command_summary.trim().to_ascii_lowercase();
+
+    // 1. Privileged / irreversible wire ADB services.
+    for forbidden_wire in [
+        "root:",
+        "unroot:",
+        "remount:",
+        "remount",
+        "disable-verity:",
+        "disable-verity",
+        "enable-verity:",
+        "reboot:bootloader",
+        "reboot:recovery",
+        "reboot:fastboot",
+        "reboot:sideload",
+        "reboot:edl",
+        "sideload:",
+        "backup:",
+        "restore:",
+        "flashing:",
+    ] {
+        let exact_or_prefix = if forbidden_wire.ends_with(':') {
+            svc_lower.starts_with(forbidden_wire)
+        } else {
+            svc_lower == forbidden_wire || svc_lower.starts_with(&format!("{forbidden_wire}:"))
+        };
+        if exact_or_prefix {
+            return Some(format!(
+                "M20-ADB: privileged/irreversible ADB service `{forbidden_wire}` denied"
+            ));
+        }
+    }
+
+    // 2. Inspect both wire service body and command summary for sensitive system/ADB paths.
+    let body = strip_adb_service_prefix(svc_trim);
+    let body_lower = body.to_ascii_lowercase();
+    let combined = if sum_lower.is_empty() || sum_lower == svc_lower {
+        body_lower.clone()
+    } else {
+        format!("{body_lower} {sum_lower}")
+    };
+
+    for sensitive_path in [
+        "/data/system",
+        "/data/misc/adb",
+        "adb_keys",
+        "/dev/block",
+        "/system/priv-app",
+        "/system/xbin",
+        "/vendor/bin",
+        "/etc/hosts",
+    ] {
+        if svc_lower.contains(sensitive_path) || combined.contains(sensitive_path) {
+            return Some(format!(
+                "M20-ADB: access to protected system/credential path `{sensitive_path}` denied"
+            ));
+        }
+    }
+
+    // `sync:SEND` targeting system/vendor/data partitions outside `/data/local/tmp/`.
+    if svc_lower.starts_with("sync:send") || svc_lower.starts_with("sync:snd2") {
+        for bad_prefix in ["/system/", "/vendor/", "/product/", "/apex/", "/data/data/", "/data/user/"] {
+            if svc_lower.contains(bad_prefix) || combined.contains(bad_prefix) {
+                return Some(format!(
+                    "M20-ADB: sync write to protected partition `{bad_prefix}` denied"
+                ));
+            }
+        }
+    }
+
+    // 3. Tokenize shell segments across `;`, `&&`, `||`, `|`, `\n` to inspect each subcommand cleanly.
+    let mut denied_apps: BTreeSet<String> = DEFAULT_CUA_DENIED_APPS
+        .iter()
+        .map(|s| normalize_app_token(s))
+        .collect();
+    for extra in EXTRA_DENIED_SECRET_MANAGERS {
+        denied_apps.insert((*extra).to_owned());
+    }
+
+    // Split on shell command separators (including command substitution `$(` and backticks)
+    // while keeping tokens intact for path/suffix inspection.
+    for clause in body
+        .split([';', '|', '\n', '`'])
+        .flat_map(|c| c.split("&&"))
+        .flat_map(|c| c.split("$("))
+    {
+        let raw_tokens: Vec<&str> = clause.split_whitespace().collect();
+        if raw_tokens.is_empty() {
+            continue;
+        }
+        let tokens: Vec<String> = raw_tokens.iter().map(|t| clean_shell_token(t)).collect();
+        let basenames: Vec<&str> = tokens
+            .iter()
+            .map(|t| t.rsplit(['/', '\\']).next().unwrap_or(t.as_str()))
+            .collect();
+
+        // Check destructive subcommand sequences (matching full paths like `/system/bin/pm`).
+        if contains_shell_token_pair(&tokens, "pm", "uninstall")
+            || contains_shell_token_pair(&tokens, "pm", "clear")
+            || contains_shell_token_pair(&tokens, "pm", "disable")
+            || contains_shell_token_pair(&tokens, "pm", "disable-user")
+            || contains_shell_token_pair(&tokens, "pm", "hide")
+        {
+            return Some(format!(
+                "M20-ADB: destructive package manager command `{}` denied",
+                tokens.iter().take(2).cloned().collect::<Vec<_>>().join(" ")
+            ));
+        }
+        if basenames.windows(3).any(|w| {
+            w[0] == "cmd"
+                && w[1] == "package"
+                && matches!(w[2], "uninstall" | "clear" | "disable" | "disable-user" | "hide")
+        }) {
+            return Some("M20-ADB: destructive `cmd package` mutation denied".to_owned());
+        }
+        if contains_shell_token_pair(&tokens, "reboot", "bootloader")
+            || contains_shell_token_pair(&tokens, "reboot", "recovery")
+            || contains_shell_token_pair(&tokens, "reboot", "fastboot")
+            || contains_shell_token_pair(&tokens, "reboot", "edl")
+            || basenames.iter().any(|b| *b == "reboot-bootloader")
+        {
+            return Some("M20-ADB: bootloader/recovery reboot denied".to_owned());
+        }
+        if basenames.iter().any(|b| {
+            matches!(
+                *b,
+                "locksettings"
+                    | "dpm"
+                    | "su"
+                    | "magisk"
+                    | "supersu"
+                    | "disable-verity"
+                    | "remount"
+                    | "master_clear"
+                    | "wipe_data"
+            )
+        }) {
+            return Some(format!(
+                "M20-ADB: privileged/destructive shell primitive in `{}` denied",
+                tokens[0]
+            ));
+        }
+        if basenames.windows(3).any(|w| {
+            w[0] == "settings"
+                && ((w[1] == "put" && matches!(w[2], "global" | "secure")) || w[1] == "delete")
+        }) {
+            return Some("M20-ADB: sensitive Android settings mutation denied".to_owned());
+        }
+        if contains_shell_token_pair(&tokens, "factory", "reset") {
+            return Some("M20-ADB: factory reset command denied".to_owned());
+        }
+
+        // Strict `rm` hygiene: allow ONLY non-recursive `rm` inside `/data/local/tmp/` with no `..`.
+        if let Some(rm_pos) = basenames.iter().position(|b| *b == "rm") {
+            let rm_args = &tokens[rm_pos + 1..];
+            let mut saw_path = false;
+            for arg in rm_args {
+                if arg.starts_with('-') {
+                    if arg == "--recursive"
+                        || (!arg.starts_with("--") && (arg.contains('r') || arg.contains('R')))
+                    {
+                        return Some("M20-ADB: recursive `rm -r/-rf` denied".to_owned());
+                    }
+                    continue;
+                }
+                saw_path = true;
+                if arg.contains("..") || !arg.starts_with("/data/local/tmp/") {
+                    return Some(format!(
+                        "M20-ADB: `rm` target `{arg}` outside `/data/local/tmp/` denied"
+                    ));
+                }
+            }
+            if !saw_path {
+                return Some("M20-ADB: `rm` without explicit `/data/local/tmp/` path denied".to_owned());
+            }
+        }
+
+        // M20 path-segment + multi-suffix hygiene across every token (catching `/Applications/1Password.app/...`,
+        // `terminal.exe.bat`, `/opt/bitwarden/launcher`, `com.agilebits.onepassword`, etc.).
+        for (idx, raw_tok) in raw_tokens.iter().enumerate() {
+            let cleaned = clean_shell_token(raw_tok);
+            if cleaned.is_empty() {
+                continue;
+            }
+            // Allow benign Android binder `cmd <allowed_service>` (NOT `cmd.exe` / `cmd.bat` / `/bin/cmd`).
+            if idx == 0
+                && cleaned == "cmd"
+                && tokens
+                    .get(1)
+                    .is_some_and(|sub| ALLOWED_ANDROID_CMD_SERVICES.contains(&sub.as_str()))
+            {
+                continue;
+            }
+            // Allow bare POSIX `sh` only if it isn't a multi-suffix/desktop bypass like `sh.exe` or `bash`,
+            // while still checking all subsequent arguments of that clause.
+            if cleaned == "sh" {
+                continue;
+            }
+            // Inspect dot-separated Android package segments as well as path segments (`/` / `\`).
+            let path_segs = normalized_app_segments(&cleaned);
+            for seg in path_segs {
+                if seg == "cmd" || seg == "sh" {
+                    // Only flag `cmd` / `sh` if raw token carried an executable suffix (e.g. `cmd.exe.bat`, `sh.bat`)
+                    // or explicit path prefix (`/bin/bash`, `/usr/bin/sh`).
+                    let has_exec_suffix = APP_SUFFIXES.iter().any(|sfx| cleaned.ends_with(sfx));
+                    let has_path_sep = cleaned.contains('/') || cleaned.contains('\\');
+                    if !has_exec_suffix && !has_path_sep {
+                        continue;
+                    }
+                }
+                if denied_apps.contains(seg.as_str()) {
+                    return Some(format!(
+                        "M20-ADB: unconditionally denied app/shell token `{seg}` detected"
+                    ));
+                }
+                for dot_part in seg.split('.') {
+                    let stripped = strip_app_suffixes(dot_part);
+                    if matches!(
+                        stripped,
+                        "1password"
+                            | "onepassword"
+                            | "agilebits"
+                            | "bitwarden"
+                            | "keepass"
+                            | "keepassxc"
+                            | "dashlane"
+                            | "lastpass"
+                            | "keychain"
+                            | "vaultwarden"
+                    ) {
+                        return Some(format!(
+                            "M20-ADB: unconditionally denied secret-manager package `{stripped}` detected"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// Evaluates `CUA-016` branch hygiene plus LMAX, deadline, S1, KillSwitch, and BLAKE3 audit checks.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
@@ -415,6 +765,36 @@ pub fn run_gap_doctor(
     fast_path_enabled: bool,
     micro_batch_enabled: bool,
     response_cache_enabled: bool,
+) -> GapDoctorReport {
+    run_gap_doctor_with_adb(
+        gap_cfg,
+        cua_ctrl,
+        audit_ok,
+        audit_entries,
+        router_id,
+        using_s1,
+        fast_path_enabled,
+        micro_batch_enabled,
+        response_cache_enabled,
+        None,
+    )
+}
+
+/// Extended GAP `v1.5.1` doctor report including Native Rust ADB Control-Plane and Cedar transport
+/// policy hook diagnostics.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn run_gap_doctor_with_adb(
+    gap_cfg: &GapConfig,
+    cua_ctrl: &CuaSessionControl,
+    audit_ok: bool,
+    audit_entries: usize,
+    router_id: &str,
+    using_s1: bool,
+    fast_path_enabled: bool,
+    micro_batch_enabled: bool,
+    response_cache_enabled: bool,
+    adb_ctx: Option<&AdbDoctorContext>,
 ) -> GapDoctorReport {
     let mut checks = Vec::new();
     let mut push = |name: &str, ok: bool, severity: &str, detail: String| {
@@ -612,6 +992,36 @@ pub fn run_gap_doctor(
             true,
             "ok",
             "0 optional browser/computer branches mounted (Android omni_cute CUA active)".to_owned(),
+        );
+    }
+
+    // 7. Native Rust ADB Control-Plane & Cedar transport policy hook checks
+    if let Some(adb) = adb_ctx {
+        let cp_ok = !adb.enabled || adb.uds_active || adb.tcp_5037_bound;
+        push(
+            "adb.control_plane",
+            cp_ok,
+            if cp_ok { "ok" } else { "warn" },
+            format!(
+                "enabled={}, owner={}, mode={}, uds_active={}, tcp5037_bound={}, bloom(checks={}, hits={}, rotations={})",
+                adb.enabled,
+                adb.owner,
+                adb.mode,
+                adb.uds_active,
+                adb.tcp_5037_bound,
+                adb.bloom_checks,
+                adb.bloom_hits,
+                adb.bloom_rotations
+            ),
+        );
+        push(
+            "adb.policy_hook",
+            adb.policy_hook_mounted,
+            if adb.policy_hook_mounted { "ok" } else { "fail" },
+            format!(
+                "mounted={}, cedar_profile={}, blocked_by_policy={}, m20_hygiene=active",
+                adb.policy_hook_mounted, adb.cedar_profile, adb.blocked_by_policy
+            ),
         );
     }
 

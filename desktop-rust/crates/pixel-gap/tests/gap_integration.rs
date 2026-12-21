@@ -2402,3 +2402,222 @@ fn l_m20_validate_gap_config_rejects_cua_path_and_multi_suffix_bypasses() {
         );
     }
 }
+
+#[test]
+fn m_native_adb_cedar_hot_reload_m20_audit_chain_and_graphql_control_plane() {
+    use pixel_core::adb_filter::{AdbActionRequest, AdbPolicyHook, ClientLane};
+    use pixel_gap::{GapAdbPolicyHook, detect_m20_adb_violation};
+
+    // 1. Verify M20 ADB violation detector catches destructive commands & path/multi-suffix bypasses
+    //    while allowing legitimate Android automation & Studio primitives.
+    for bad in [
+        "shell:pm uninstall com.example.app",
+        "shell:pm clear com.example.app",
+        "shell:rm -rf /sdcard/DCIM",
+        "shell:rm -f /data/system/locksettings.db",
+        "shell:rm -f /data/local/tmp/../../system/build.prop",
+        "shell:reboot bootloader",
+        "reboot:recovery",
+        "root:",
+        "remount:",
+        "shell:cat /data/misc/adb/adb_keys",
+        "sync:SEND:/system/priv-app/evil.apk",
+        "shell:am start -n /Applications/1Password.app/Contents/MacOS/helper",
+        "shell:terminal.exe.bat",
+        "shell:am start com.agilebits.onepassword",
+        "shell:settings put global adb_enabled 0",
+        "shell:/system/bin/pm uninstall com.example.app",
+        "shell:echo $(pm uninstall com.example.app)",
+        "shell:busybox rm -rf /sdcard",
+        "shell:echo `reboot bootloader`",
+    ] {
+        assert!(
+            detect_m20_adb_violation(bad, bad).is_some(),
+            "expected M20 ADB hygiene to block `{bad}`"
+        );
+    }
+    for ok in [
+        "shell:getprop ro.product.model",
+        "shell:input tap 500 800",
+        "shell:am start -a android.settings.SETTINGS",
+        "shell:cmd wifi status",
+        "shell:pm install -r '/data/local/tmp/pixel_mirror_install_1.apk'; rm -f '/data/local/tmp/pixel_mirror_install_1.apk'",
+        "shell:rm -f /data/local/tmp/omni_ui_dump.xml && uiautomator dump /data/local/tmp/omni_ui_dump.xml",
+        "tcpip:5555",
+        "localabstract:pixel_mirror_ctrl",
+        "host:pair:<REDACTED>:192.168.1.196:37123",
+    ] {
+        assert!(
+            detect_m20_adb_violation(ok, ok).is_none(),
+            "expected benign ADB command `{ok}` to pass M20 hygiene, got {:?}",
+            detect_m20_adb_violation(ok, ok)
+        );
+    }
+
+    // 2. Spawn GapAgentRuntime with embedded Native Rust ADB multiplexer + live Cedar PolicyStore
+    //    and verify ZERO FED-013 warnings and healthy doctor report including `adb.*` checks!
+    let bridge = SharedDeviceBridge::demo();
+    let rt = GapAgentRuntime::spawn(ephemeral_http_config(GapSafetyProfile::Standard), bridge)
+        .expect("spawn GapAgentRuntime with embedded native ADB mux");
+    assert!(
+        rt.warnings().is_empty(),
+        "expected ZERO warnings (including FED-013), got: {:?}",
+        rt.warnings()
+    );
+    let doc = rt.doctor_report();
+    assert!(doc.ok, "expected doctor_report().ok == true: {:?}", doc.checks);
+    assert!(
+        doc.checks.iter().any(|c| c.name == "adb.control_plane" && c.ok),
+        "missing healthy adb.control_plane doctor check: {:?}",
+        doc.checks
+    );
+    assert!(
+        doc.checks.iter().any(|c| c.name == "adb.policy_hook" && c.ok),
+        "missing healthy adb.policy_hook doctor check: {:?}",
+        doc.checks
+    );
+
+    // 3. Query GraphQL `adbControlPlaneStatus`, `adbLanes`, `adbBloomStats` (covering BOTH
+    //    Rust `pixel-mirror` and macOS Swift `GapSidecar.swift` exact field selections!).
+    let q = rt
+        .execute_graphql(
+            r#"{
+                adbControlPlaneStatus {
+                    owner mode udsActive udsPath udsEndpoint tcp5037Bound tcpAddr tcpEndpoint
+                    activeDevices usbDirectCount tlsDeviceCount
+                    omniSignedCount externalAdbCount realtimeDispatched bulkDispatched
+                    realtimePkts bulkPkts realtimePreemptions
+                    bloomChecks bloomHits bloomRotations
+                    bloom { checks hits prefilterHits replayRejects rotations generation }
+                    blockedByPolicy totalConnections cedarProfile safetyProfile policyHookMounted
+                }
+                adbLanes {
+                    laneId kind appId peerPid viaUds priority packetsHandled connId lane origin
+                }
+                adbBloomStats {
+                    checks hits prefilterHits replayRejects rotations generation
+                }
+            }"#,
+            Value::Null,
+        )
+        .expect("query native ADB control plane");
+    assert!(q.errors.is_empty(), "GraphQL ADB status errors: {:?}", q.errors);
+    let q_data = q.data.expect("ADB status data");
+    assert_eq!(q_data["adbControlPlaneStatus"]["owner"], "omni_rust");
+    assert_eq!(q_data["adbControlPlaneStatus"]["mode"], "rust_native");
+    assert_eq!(q_data["adbControlPlaneStatus"]["tcp5037Bound"], true);
+    assert_eq!(q_data["adbControlPlaneStatus"]["cedarProfile"], "Standard");
+    assert_eq!(q_data["adbControlPlaneStatus"]["safetyProfile"], "Standard");
+    assert_eq!(q_data["adbControlPlaneStatus"]["policyHookMounted"], true);
+    assert!(q_data["adbControlPlaneStatus"]["bloom"]["checks"].is_i64());
+    assert!(q_data["adbLanes"].is_array());
+
+    // 4. Test Cedar hot-reload at the transport hook (`GapAdbPolicyHook`):
+    //    Standard allows `shell:input tap`, denies `host:kill` & M20 `pm uninstall`;
+    //    Strict immediately denies `shell:input tap`, still allows `shell:getprop`;
+    //    AllowSecure immediately allows `host:kill`, while STILL denying M20 `pm uninstall`!
+    let hook = GapAdbPolicyHook::new(rt.guard().clone(), rt.policy_store().clone());
+    let mk_req = |svc: &str, is_mut: bool, flagged: bool| AdbActionRequest {
+        lane: ClientLane::OmniSigned {
+            app_id: "pixel-mirror-test".to_owned(),
+            peer_pid: Some(std::process::id()),
+            via_uds: true,
+        },
+        origin: "omni:pixel-mirror-test".to_owned(),
+        serial: "pixel-demo-01".to_owned(),
+        service: svc.to_owned(),
+        command_summary: svc.to_owned(),
+        is_mutating: is_mut,
+        prefilter_flagged: flagged,
+    };
+
+    assert!(hook.authorize_and_audit(&mk_req("shell:getprop ro.product.model", false, false)).allowed);
+    assert!(hook.authorize_and_audit(&mk_req("shell:input tap 100 200", true, false)).allowed);
+    assert!(!hook.authorize_and_audit(&mk_req("host:kill", true, true)).allowed);
+    assert!(!hook.authorize_and_audit(&mk_req("shell:pm uninstall com.bank", true, true)).allowed);
+
+    rt.set_safety_profile(GapSafetyProfile::Strict)
+        .expect("hot-reload Cedar to Strict");
+    assert!(hook.authorize_and_audit(&mk_req("shell:getprop ro.product.model", false, false)).allowed);
+    assert!(
+        !hook.authorize_and_audit(&mk_req("shell:input tap 100 200", true, false)).allowed,
+        "Strict Cedar profile must deny unapproved mutating ADB shell command"
+    );
+
+    rt.set_safety_profile(GapSafetyProfile::AllowSecure)
+        .expect("hot-reload Cedar to AllowSecure");
+    assert!(
+        hook.authorize_and_audit(&mk_req("host:kill", true, true)).allowed,
+        "AllowSecure Cedar profile should permit T2 host:kill"
+    );
+    assert!(
+        !hook.authorize_and_audit(&mk_req("shell:pm uninstall com.bank", true, true)).allowed,
+        "M20 hygiene must remain enforced even under AllowSecure"
+    );
+
+    // 5. Verify `adbTakeoverServer` rejects unapproved call, and succeeds when `approved: true`.
+    rt.set_safety_profile(GapSafetyProfile::Standard)
+        .expect("restore Standard");
+    let unapproved_takeover = rt
+        .execute_graphql(
+            "mutation { adbTakeoverServer { ok owner tcp5037Bound } }",
+            Value::Null,
+        )
+        .expect("unapproved adbTakeoverServer");
+    assert!(
+        !unapproved_takeover.errors.is_empty(),
+        "adbTakeoverServer without approved:true MUST be denied"
+    );
+    let approved_takeover = rt
+        .execute_graphql(
+            "mutation { adbTakeoverServer(approved: true) { ok previousOwner owner currentOwner tcp5037Bound tcpEndpoint udsActive udsEndpoint auditHash message } }",
+            Value::Null,
+        )
+        .expect("approved adbTakeoverServer");
+    assert!(
+        approved_takeover.errors.is_empty(),
+        "approved adbTakeoverServer errors: {:?}",
+        approved_takeover.errors
+    );
+    let tk_data = approved_takeover.data.expect("takeover data");
+    assert_eq!(tk_data["adbTakeoverServer"]["ok"], true);
+    assert_eq!(tk_data["adbTakeoverServer"]["owner"], "omni_rust");
+    assert_eq!(tk_data["adbTakeoverServer"]["currentOwner"], "omni_rust");
+    assert_eq!(tk_data["adbTakeoverServer"]["tcp5037Bound"], true);
+
+    // 6. Verify `adbPairNative` against a closed ephemeral loopback port fails cleanly AND
+    //    NEVER leaks the pairing code into audit records or GraphQL response!
+    let probe_l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe port");
+    let closed_port = probe_l.local_addr().unwrap().port();
+    drop(probe_l);
+    let secret_code = "948271";
+    let pair_mut = rt
+        .execute_graphql(
+            &format!(
+                "mutation {{ adbPairNative(address: \"127.0.0.1:{closed_port}\", pairingCode: \"{secret_code}\") {{ ok address deviceGuid latencyMs auditHash message }} }}"
+            ),
+            Value::Null,
+        )
+        .expect("adbPairNative mutation");
+    assert!(pair_mut.errors.is_empty(), "adbPairNative graphql errors: {:?}", pair_mut.errors);
+    let pair_data = pair_mut.data.expect("pair data");
+    assert_eq!(pair_data["adbPairNative"]["ok"], false);
+    assert!(
+        !pair_data.to_string().contains(secret_code),
+        "pairing code leaked in GraphQL response: {pair_data}"
+    );
+    for rec in rt.audit_log() {
+        assert!(
+            !rec.target.contains(secret_code) && !rec.reason.contains(secret_code),
+            "pairing code leaked in BLAKE3 audit record: {rec:?}"
+        );
+    }
+
+    // 7. Verify unified BLAKE3 hash chain across all GraphQL + ADB transport records is unbroken!
+    rt.guard()
+        .verify_chain()
+        .expect("unified BLAKE3 audit chain must remain unbroken");
+    assert!(rt.audit_log().len() >= 10);
+
+    rt.shutdown();
+}

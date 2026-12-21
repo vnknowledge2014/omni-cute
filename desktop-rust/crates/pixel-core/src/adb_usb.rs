@@ -57,7 +57,7 @@ impl HostSocket {
         }
     }
 
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_read_timeout(timeout),
             #[cfg(unix)]
@@ -65,7 +65,7 @@ impl HostSocket {
         }
     }
 
-    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+    pub(crate) fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_write_timeout(timeout),
             #[cfg(unix)]
@@ -313,6 +313,7 @@ impl Drop for HostAdbStream {
 pub enum AdbByteStream {
     Tcp(Arc<AdbStream>),
     Host(Arc<HostAdbStream>),
+    UsbDirect(Arc<crate::adb_usb_direct::UsbDirectStream>),
 }
 
 impl AdbByteStream {
@@ -320,6 +321,7 @@ impl AdbByteStream {
         match self {
             Self::Tcp(s) => s.write_all(buf),
             Self::Host(s) => s.write_all(buf),
+            Self::UsbDirect(s) => s.write_all(buf),
         }
     }
 
@@ -327,6 +329,7 @@ impl AdbByteStream {
         match self {
             Self::Tcp(s) => s.read_bytes(dst),
             Self::Host(s) => s.read_bytes(dst),
+            Self::UsbDirect(s) => s.read_bytes(dst),
         }
     }
 
@@ -334,6 +337,20 @@ impl AdbByteStream {
         match self {
             Self::Tcp(s) => s.read_exact(dst),
             Self::Host(s) => s.read_exact(dst),
+            Self::UsbDirect(s) => {
+                let mut rem = dst;
+                while !rem.is_empty() {
+                    let n = s.read_bytes(rem)?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "USB direct ADB stream EOF",
+                        ));
+                    }
+                    rem = &mut rem[n..];
+                }
+                Ok(())
+            }
         }
     }
 
@@ -341,6 +358,11 @@ impl AdbByteStream {
         match self {
             Self::Tcp(s) => s.read_be_u32(),
             Self::Host(s) => s.read_be_u32(),
+            Self::UsbDirect(_) => {
+                let mut b = [0u8; 4];
+                self.read_exact(&mut b)?;
+                Ok(u32::from_be_bytes(b))
+            }
         }
     }
 
@@ -348,6 +370,7 @@ impl AdbByteStream {
         match self {
             Self::Tcp(s) => s.close(),
             Self::Host(s) => s.close(),
+            Self::UsbDirect(s) => s.close(),
         }
     }
 }
@@ -364,21 +387,31 @@ impl From<Arc<HostAdbStream>> for AdbByteStream {
     }
 }
 
+impl From<Arc<crate::adb_usb_direct::UsbDirectStream>> for AdbByteStream {
+    fn from(s: Arc<crate::adb_usb_direct::UsbDirectStream>) -> Self {
+        Self::UsbDirect(s)
+    }
+}
+
 #[derive(Clone)]
 pub enum AdbSession {
     Tcp(Arc<AdbTcpClient>),
     Usb(Arc<AdbHostClient>),
+    UsbDirect(Arc<crate::adb_usb_direct::UsbDirectClient>),
 }
 
 impl AdbSession {
     pub fn is_usb(&self) -> bool {
-        matches!(self, Self::Usb(_))
+        matches!(self, Self::Usb(_) | Self::UsbDirect(_))
     }
 
     pub fn open_stream(&self, destination: &str, timeout: Duration) -> io::Result<AdbByteStream> {
         match self {
             Self::Tcp(c) => c.open_stream(destination, timeout).map(AdbByteStream::Tcp),
             Self::Usb(c) => c.open_stream(destination, timeout).map(AdbByteStream::Host),
+            Self::UsbDirect(c) => c
+                .open_stream(destination, timeout)
+                .map(AdbByteStream::UsbDirect),
         }
     }
 
@@ -386,6 +419,7 @@ impl AdbSession {
         match self {
             Self::Tcp(c) => c.exec_shell(command, timeout),
             Self::Usb(c) => c.exec_shell(command, timeout),
+            Self::UsbDirect(c) => c.exec_shell(command, timeout),
         }
     }
 
@@ -393,6 +427,10 @@ impl AdbSession {
         match self {
             Self::Tcp(c) => c.push_file_sync(data, remote_path, unix_mode),
             Self::Usb(c) => c.push_file_sync(data, remote_path, unix_mode),
+            Self::UsbDirect(c) => {
+                let stream = AdbByteStream::UsbDirect(c.open_stream("sync:", Duration::from_secs(6))?);
+                stream_sync_push(&stream, data, remote_path, unix_mode)
+            }
         }
     }
 
@@ -400,6 +438,11 @@ impl AdbSession {
         match self {
             Self::Tcp(c) => c.pull_file_sync(remote_path),
             Self::Usb(c) => c.pull_file_sync(remote_path),
+            Self::UsbDirect(_) => {
+                let mut out = Vec::new();
+                self.pull_file_sync_to(remote_path, &mut out)?;
+                Ok(out)
+            }
         }
     }
 
@@ -407,6 +450,10 @@ impl AdbSession {
         match self {
             Self::Tcp(c) => c.pull_file_sync_to(remote_path, dst),
             Self::Usb(c) => c.pull_file_sync_to(remote_path, dst),
+            Self::UsbDirect(c) => {
+                let stream = AdbByteStream::UsbDirect(c.open_stream("sync:", Duration::from_secs(6))?);
+                stream_sync_pull_to(&stream, remote_path, dst)
+            }
         }
     }
 
@@ -414,6 +461,10 @@ impl AdbSession {
         match self {
             Self::Tcp(c) => c.list_dir_sync(remote_dir),
             Self::Usb(c) => c.list_dir_sync(remote_dir),
+            Self::UsbDirect(c) => {
+                let stream = AdbByteStream::UsbDirect(c.open_stream("sync:", Duration::from_secs(6))?);
+                stream_sync_list_dir(&stream, remote_dir)
+            }
         }
     }
 
@@ -429,6 +480,25 @@ impl AdbSession {
             Self::Usb(c) => c
                 .open_localabstract_with_retry(socket_name, timeout)
                 .map(AdbByteStream::Host),
+            Self::UsbDirect(c) => {
+                let deadline = Instant::now() + timeout;
+                let dest = format!("localabstract:{socket_name}");
+                while Instant::now() < deadline {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if let Ok(s) = c.open_stream(&dest, rem.min(Duration::from_millis(1200))) {
+                        let wrapped = AdbByteStream::UsbDirect(s);
+                        if matches!(wrapped.read_be_u32(), Ok(0x5544_5041)) {
+                            return Ok(wrapped);
+                        }
+                        wrapped.close();
+                    }
+                    std::thread::sleep(Duration::from_millis(90));
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("Timeout waiting for USB Direct {dest} UDPA handshake"),
+                ))
+            }
         }
     }
 
@@ -444,6 +514,20 @@ impl AdbSession {
             Self::Usb(c) => c
                 .open_localabstract_raw_with_retry(socket_name, timeout)
                 .map(AdbByteStream::Host),
+            Self::UsbDirect(c) => {
+                let deadline = Instant::now() + timeout;
+                let dest = format!("localabstract:{socket_name}");
+                while Instant::now() < deadline {
+                    if let Ok(s) = c.open_stream(&dest, Duration::from_millis(1200)) {
+                        return Ok(AdbByteStream::UsbDirect(s));
+                    }
+                    std::thread::sleep(Duration::from_millis(70));
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("Timeout waiting for USB Direct {dest}"),
+                ))
+            }
         }
     }
 
@@ -451,6 +535,17 @@ impl AdbSession {
         match self {
             Self::Tcp(c) => c.install_apk(apk_bytes),
             Self::Usb(c) => c.install_apk(apk_bytes),
+            Self::UsbDirect(_) => {
+                static USB_APK_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let id = USB_APK_SEQ.fetch_add(1, Ordering::Relaxed);
+                let remote = format!("/data/local/tmp/pixel_mirror_usb_install_{id}.apk");
+                self.push_file_sync(apk_bytes, &remote, 0o644)?;
+                self.exec_shell(
+                    &format!("pm install -r '{remote}'; rm -f '{remote}'"),
+                    Duration::from_secs(60),
+                )
+            }
         }
     }
 
@@ -458,6 +553,10 @@ impl AdbSession {
         match self {
             Self::Tcp(c) => c.reset_display(),
             Self::Usb(c) => c.reset_display(),
+            Self::UsbDirect(_) => self.exec_shell(
+                "wm size reset; wm density reset; wm user-rotation free; cmd overlay disable com.android.internal.display.cutout.emulation.noCutout || true",
+                Duration::from_secs(5),
+            ),
         }
     }
 
@@ -465,6 +564,9 @@ impl AdbSession {
         match self {
             Self::Tcp(c) => c.reboot(),
             Self::Usb(c) => c.reboot(),
+            Self::UsbDirect(_) => {
+                self.exec_shell("svc power reboot || reboot", Duration::from_secs(4))
+            }
         }
     }
 
@@ -472,6 +574,7 @@ impl AdbSession {
         match self {
             Self::Tcp(c) => c.close(),
             Self::Usb(c) => c.close(),
+            Self::UsbDirect(c) => c.close(),
         }
     }
 }
@@ -680,8 +783,9 @@ impl AdbHostClient {
     }
 }
 
-/// Connects to a Wi-Fi ADB target (`ip:port`), preferring the local `adb` host daemon (`127.0.0.1:5037`)
-/// to prevent TCP `:5555` contention with `adb`, falling back to direct `AdbTcpClient` for IPv4 `:5555`.
+/// Connects to a Wi-Fi ADB target (`ip:port`), passively checking `~/.omni-cute/adb.sock` or an
+/// already-running `:5037` daemon first (NEVER spawning external `adb`), and falling back directly
+/// to native pure-Rust [`AdbTcpClient::connect_tls_or_plain`] (TLS 1.3 `A_STLS` or plaintext `:5555`).
 pub fn connect_wifi_preferred(
     ip: &str,
     port: u16,
@@ -689,22 +793,28 @@ pub fn connect_wifi_preferred(
     on_waiting_auth: Option<&dyn Fn()>,
 ) -> Result<AdbSession, String> {
     let target = crate::discovery::format_host_port(ip, port);
-    let _ = adb_host_connect(&target);
-    if let Ok(c) = AdbHostClient::connect(&target) {
-        if c.exec_shell("echo ok", Duration::from_secs(2))
-            .map(|s| s.contains("ok"))
-            .unwrap_or(false)
-        {
-            return Ok(AdbSession::Usb(Arc::new(c)));
-        }
-        c.close();
+    let auth = AdbSessionAuth::load_default_or_create().ok();
+    let uds = default_uds_socket_path();
+    let addr = default_adb_host_addr();
+    let host_client = AdbHostClient::with_uds_and_addr(uds, addr, target.clone(), auth, false);
+    if host_client
+        .exec_shell("echo ok", Duration::from_secs(2))
+        .map(|s| s.contains("ok"))
+        .unwrap_or(false)
+    {
+        return Ok(AdbSession::Usb(Arc::new(host_client)));
     }
-    if port == 5555 && !ip.contains(':') {
-        let (crypto, _) = crate::adb_crypto::AdbCrypto::load_default_or_create()?;
-        let c = AdbTcpClient::connect(ip, port, &crypto, tcp_fallback_timeout, on_waiting_auth)?;
-        return Ok(AdbSession::Tcp(Arc::new(c)));
-    }
-    Err(format!("Không kết nối được ADB tới {target}"))
+    host_client.close();
+
+    let (crypto, _) = crate::adb_crypto::AdbCrypto::load_default_or_create()?;
+    let c = AdbTcpClient::connect_tls_or_plain(
+        ip,
+        port,
+        &crypto,
+        tcp_fallback_timeout,
+        on_waiting_auth,
+    )?;
+    Ok(AdbSession::Tcp(Arc::new(c)))
 }
 
 /// Connects an [`AdbSession`] through an `ORLY v2` Outbound Reverse Relay registered agent.
@@ -914,7 +1024,7 @@ pub fn find_adb_executable() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn send_host_cmd<W: Write>(sock: &mut W, cmd: &str) -> io::Result<()> {
+pub(crate) fn send_host_cmd<W: Write>(sock: &mut W, cmd: &str) -> io::Result<()> {
     let bytes = cmd.as_bytes();
     if bytes.len() > 0xFFFF {
         return Err(io::Error::new(
@@ -928,7 +1038,7 @@ fn send_host_cmd<W: Write>(sock: &mut W, cmd: &str) -> io::Result<()> {
     sock.flush()
 }
 
-fn read_host_status<R: Read>(sock: &mut R) -> io::Result<()> {
+pub(crate) fn read_host_status<R: Read>(sock: &mut R) -> io::Result<()> {
     let mut tag = [0u8; 4];
     sock.read_exact(&mut tag)?;
     if &tag == b"OKAY" {
@@ -950,7 +1060,7 @@ fn read_host_status<R: Read>(sock: &mut R) -> io::Result<()> {
     ))
 }
 
-fn read_host_string_payload<R: Read>(sock: &mut R) -> io::Result<String> {
+pub(crate) fn read_host_string_payload<R: Read>(sock: &mut R) -> io::Result<String> {
     let mut len_hex = [0u8; 4];
     sock.read_exact(&mut len_hex)?;
     let len_str = std::str::from_utf8(&len_hex)

@@ -1,18 +1,23 @@
 #[cfg(feature = "gap-agent")]
 mod imp {
     use crate::v7_prefs::{resolve_effective_gap_ipc_path, GapSecrets, V7Prefs};
-    use pixel_core::{ControlClient, DeviceHealth, NotificationPayload, SavedDevice, SecureUiSnapshot};
+    use pixel_core::{
+        AdbServerOwner, AdbSessionAuth, ControlClient, DeviceHealth, NotificationPayload,
+        SavedDevice, SecureUiSnapshot, default_uds_socket_path, probe_adb_server_owner,
+        query_adb_server_metrics, ADB_HOST_DEFAULT_PORT,
+    };
     use pixel_gap::{
-        AuditRecord, DeviceSnapshot, GapAgentConfig, GapAgentRuntime, GapAgentStatus,
-        GapBrowserCuaConfig, GapComputerCuaConfig, GapLlmConfig, GapRouterConfig, GapSafetyProfile,
-        LiveAdbDeviceBridge, LlmClient, LlmHealthCheck, MockDeviceBridge, S1ProviderPreset,
-        SecureUiTree, SharedDeviceBridge, canonical_s1_provider_id, test_s1_connection_blocking,
+        AdbControlPlaneSnapshot, AuditRecord, DeviceSnapshot, GapAgentConfig, GapAgentRuntime,
+        GapAgentStatus, GapBrowserCuaConfig, GapComputerCuaConfig, GapLlmConfig, GapRouterConfig,
+        GapSafetyProfile, LiveAdbDeviceBridge, LlmClient, LlmHealthCheck, MockDeviceBridge,
+        S1ProviderPreset, SecureUiTree, SharedDeviceBridge, canonical_s1_provider_id,
+        test_s1_connection_blocking,
     };
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
     use std::path::PathBuf;
     use std::sync::{mpsc, Arc};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     pub struct AsyncPromptOutcome {
         pub title: String,
@@ -34,6 +39,9 @@ mod imp {
         pub last_prompt_allowed: Option<bool>,
         pub last_llm_health: Option<LlmHealthCheck>,
         pub console_log: String,
+        pub cached_adb_status: AdbControlPlaneSnapshot,
+        last_adb_poll: Instant,
+        pub show_adb_takeover_confirm: bool,
     }
 
     fn hhmmss_utc() -> String {
@@ -64,6 +72,48 @@ mod imp {
                 last_prompt_allowed: None,
                 last_llm_health: None,
                 console_log: String::new(),
+                cached_adb_status: AdbControlPlaneSnapshot {
+                    owner: "none".to_string(),
+                    mode: "rust_uds_only".to_string(),
+                    uds_active: false,
+                    uds_path: default_uds_socket_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    tcp_5037_bound: false,
+                    tcp_addr: format!("127.0.0.1:{ADB_HOST_DEFAULT_PORT}"),
+                    active_devices: 0,
+                    omni_signed_count: 0,
+                    external_adb_count: 0,
+                    realtime_dispatched: 0,
+                    bulk_dispatched: 0,
+                    realtime_preemptions: 0,
+                    bloom_checks: 0,
+                    bloom_hits: 0,
+                    bloom_prefilter_hits: 0,
+                    bloom_replay_rejects: 0,
+                    bloom_rotations: 0,
+                    bloom_generation: 0,
+                    usb_direct_count: 0,
+                    tls_device_count: 0,
+                    blocked_by_policy: 0,
+                    total_connections: 0,
+                    cedar_profile: "Standard".to_string(),
+                    policy_hook_mounted: false,
+                },
+                last_adb_poll: Instant::now() - Duration::from_secs(10),
+                show_adb_takeover_confirm: false,
+            }
+        }
+
+        pub fn refresh_adb_status_if_due(&mut self, prefs: &V7Prefs, force: bool) {
+            let interval = if self.runtime.is_some() {
+                Duration::from_millis(800)
+            } else {
+                Duration::from_secs(3)
+            };
+            if force || self.last_adb_poll.elapsed() >= interval {
+                self.cached_adb_status = self.adb_status(prefs);
+                self.last_adb_poll = Instant::now();
             }
         }
 
@@ -93,6 +143,78 @@ mod imp {
 
         pub fn status(&self) -> Option<GapAgentStatus> {
             self.runtime.as_ref().map(|rt| rt.status())
+        }
+
+        /// Returns a live Native Rust ADB Control-Plane snapshot (directly from the embedded
+        /// runtime if running, or via fast passive probe of `:5037` + `~/.omni-cute/adb.sock`).
+        pub fn adb_status(&self, prefs: &V7Prefs) -> AdbControlPlaneSnapshot {
+            if let Some(rt) = &self.runtime {
+                return rt.adb_status();
+            }
+            probe_passive_adb_status(&prefs.gap_safety_profile)
+        }
+
+        pub fn query_gql_adb_status_async(&mut self) {
+            self.query_graphql_async(
+                "GraphQL { adbControlPlaneStatus, adbLanes, adbBloomStats }",
+                "{ adbControlPlaneStatus { owner mode udsActive udsPath udsEndpoint tcp5037Bound tcpEndpoint activeDevices omniSignedCount externalAdbCount realtimeDispatched bulkDispatched realtimePkts bulkPkts realtimePreemptions bloomChecks bloomHits bloomRotations bloom { checks hits prefilterHits replayRejects rotations generation } blockedByPolicy cedarProfile safetyProfile policyHookMounted } adbLanes { laneId kind appId peerPid viaUds priority packetsHandled } adbBloomStats { checks hits prefilterHits replayRejects rotations generation } }",
+            );
+        }
+
+        /// Explicitly executes opt-in graceful `:5037` takeover on a background thread.
+        pub fn adb_takeover_async(&mut self, prefs: &V7Prefs, secrets: &GapSecrets) {
+            if self.prompt_in_flight {
+                return;
+            }
+            if !self.is_running() {
+                if let Err(e) = self.start_with_secrets(prefs, secrets) {
+                    self.last_error = Some(format!("Không thể khởi chạy GAP để takeover: {e}"));
+                    return;
+                }
+            }
+            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
+                return;
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.async_rx = Some(rx);
+            self.prompt_in_flight = true;
+            self.last_error = None;
+            std::thread::Builder::new()
+                .name("gap-ui-adb-takeover".to_string())
+                .spawn(move || {
+                    let outcome = match rt.adb_takeover(true) {
+                        Ok(res) => {
+                            let body = serde_json::to_string_pretty(&res)
+                                .unwrap_or_else(|_| res.message.clone());
+                            AsyncPromptOutcome {
+                                title: format!(
+                                    "ADB Takeover :5037 ({} -> {})",
+                                    res.previous_owner, res.owner
+                                ),
+                                output: body,
+                                allowed: Some(res.ok),
+                                error: None,
+                                health: None,
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            AsyncPromptOutcome {
+                                title: "ADB Takeover :5037 failed".to_string(),
+                                output: serde_json::to_string_pretty(&serde_json::json!({
+                                    "ok": false,
+                                    "error": msg
+                                }))
+                                .unwrap_or_else(|_| msg.clone()),
+                                allowed: Some(false),
+                                error: Some(msg),
+                                health: None,
+                            }
+                        }
+                    };
+                    let _ = tx.send(outcome);
+                })
+                .ok();
         }
 
         #[allow(dead_code)]
@@ -796,6 +918,10 @@ mod imp {
                         self.append_log(&outcome.title, &outcome.output);
                     }
                     self.last_error = outcome.error;
+                    if let Some(rt) = &self.runtime {
+                        self.cached_adb_status = rt.adb_status();
+                        self.last_adb_poll = Instant::now();
+                    }
                     true
                 }
                 Err(mpsc::TryRecvError::Empty) => false,
@@ -988,8 +1114,83 @@ mod imp {
             cua_max_actions,
             browser_cua,
             computer_cua,
+            enable_adb_mux: prefs.adb_auto_start_uds,
+            adb_tcp_addr: Some(SocketAddr::from(([127, 0, 0, 1], ADB_HOST_DEFAULT_PORT))),
+            adb_uds_path: if cfg!(unix) {
+                default_uds_socket_path()
+            } else {
+                None
+            },
             ..GapAgentConfig::default()
         })
+    }
+
+    /// Passively probes `:5037` and private `~/.omni-cute/adb.sock` without spawning external `adb`.
+    pub fn probe_passive_adb_status(profile_pref: &str) -> AdbControlPlaneSnapshot {
+        let tcp_addr = SocketAddr::from(([127, 0, 0, 1], ADB_HOST_DEFAULT_PORT));
+        let uds_path = if cfg!(unix) {
+            default_uds_socket_path()
+        } else {
+            None
+        };
+        let auth = AdbSessionAuth::load_default_or_create().ok();
+        let tcp_owner = probe_adb_server_owner(tcp_addr, auth.as_ref());
+        #[cfg(unix)]
+        let uds_active = uds_path.as_deref().is_some_and(|p| {
+            pixel_core::probe_adb_uds_owner(p, auth.as_ref()) == AdbServerOwner::OmniRustDaemon
+        });
+        #[cfg(not(unix))]
+        let uds_active = false;
+        let metrics = query_adb_server_metrics(uds_path.as_deref(), tcp_addr, auth.as_ref()).ok();
+        let tcp_5037_bound = tcp_owner == AdbServerOwner::OmniRustDaemon;
+        let (owner, mode) = match tcp_owner {
+            AdbServerOwner::OmniRustDaemon => ("omni_rust".to_string(), "rust_native".to_string()),
+            AdbServerOwner::ExternalGoogleAdb => (
+                "external_google_adb".to_string(),
+                "hybrid_android_studio".to_string(),
+            ),
+            AdbServerOwner::NotRunning => (
+                if uds_active { "omni_rust" } else { "none" }.to_string(),
+                "rust_uds_only".to_string(),
+            ),
+        };
+        let cedar_profile = GapSafetyProfile::parse(profile_pref)
+            .unwrap_or(GapSafetyProfile::Standard)
+            .as_str()
+            .to_string();
+        AdbControlPlaneSnapshot {
+            owner,
+            mode,
+            uds_active,
+            uds_path: uds_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            tcp_5037_bound,
+            tcp_addr: tcp_addr.to_string(),
+            active_devices: metrics.as_ref().map_or(0, |m| m.active_devices),
+            omni_signed_count: metrics.as_ref().map_or(0, |m| m.omni_signed_count),
+            external_adb_count: metrics.as_ref().map_or(0, |m| m.external_adb_count),
+            realtime_dispatched: metrics.as_ref().map_or(0, |m| m.realtime_dispatched),
+            bulk_dispatched: metrics.as_ref().map_or(0, |m| m.bulk_dispatched),
+            realtime_preemptions: metrics.as_ref().map_or(0, |m| m.realtime_preemptions),
+            bloom_checks: metrics.as_ref().map_or(0, |m| m.bloom_stats.checks),
+            bloom_hits: metrics.as_ref().map_or(0, |m| {
+                m.bloom_stats
+                    .prefilter_hits
+                    .saturating_add(m.bloom_stats.replay_rejects)
+            }),
+            bloom_prefilter_hits: metrics.as_ref().map_or(0, |m| m.bloom_stats.prefilter_hits),
+            bloom_replay_rejects: metrics.as_ref().map_or(0, |m| m.bloom_stats.replay_rejects),
+            bloom_rotations: metrics.as_ref().map_or(0, |m| m.bloom_stats.rotations),
+            bloom_generation: metrics.as_ref().map_or(0, |m| m.bloom_stats.generation),
+            usb_direct_count: 0,
+            tls_device_count: 0,
+            blocked_by_policy: metrics.as_ref().map_or(0, |m| m.blocked_by_policy),
+            total_connections: metrics.as_ref().map_or(0, |m| m.total_connections),
+            cedar_profile,
+            policy_hook_mounted: tcp_5037_bound || uds_active,
+        }
     }
 
     pub fn build_router_config_from_prefs(prefs: &V7Prefs) -> Option<GapRouterConfig> {
@@ -1103,18 +1304,27 @@ mod imp {
         let _ = rt.reset_kill_switch();
         let diff = rt
             .execute_graphql(
-                "{ screenTreeDiff(deviceId: \"pixel-demo-01\") { baseSeq nextSeq removed } }",
+                "{ screenTreeDiff(deviceId: \"pixel-demo-01\") { baseSeq nextSeq removed } adbControlPlaneStatus { owner mode udsActive tcp5037Bound cedarProfile policyHookMounted } }",
                 serde_json::Value::Null,
             )
-            .map_err(|e| format!("GAP v1.5.1 screenTreeDiff failed: {e}"))?;
+            .map_err(|e| format!("GAP v1.5.1 screenTreeDiff/adbControlPlaneStatus failed: {e}"))?;
         if !diff.errors.is_empty() {
             rt.shutdown();
-            return Err(format!("GAP v1.5.1 screenTreeDiff errors: {:?}", diff.errors));
+            return Err(format!("GAP v1.5.1 GraphQL errors: {:?}", diff.errors));
+        }
+        if diff
+            .data
+            .as_ref()
+            .and_then(|d| d["adbControlPlaneStatus"]["policyHookMounted"].as_bool())
+            != Some(true)
+        {
+            rt.shutdown();
+            return Err("GAP Native ADB policyHookMounted expected true".to_string());
         }
         let ep = status.http_endpoint.unwrap_or_default();
         rt.shutdown();
         Ok(format!(
-            "GAP v1.5.1 gateway ({ep}) + CUA + LMAX + GraphQL + A2A + Cedar Strict/Standard + BLAKE3 audit OK"
+            "GAP v1.5.1 gateway ({ep}) + Native ADB Mux + CUA + LMAX + GraphQL + A2A + Cedar Strict/Standard + BLAKE3 audit OK"
         ))
     }
 

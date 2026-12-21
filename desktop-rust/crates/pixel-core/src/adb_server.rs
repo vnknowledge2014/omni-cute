@@ -85,6 +85,8 @@ impl From<&ClientLane> for LanePriority {
 pub struct DualLaneStats {
     pub realtime_dispatched: u64,
     pub bulk_dispatched: u64,
+    #[serde(default)]
+    pub realtime_preemptions: u64,
     pub realtime_queued: usize,
     pub bulk_queued: usize,
     pub realtime_rejected: u64,
@@ -98,6 +100,7 @@ struct SchedulerState<T> {
     closed: bool,
     realtime_dispatched: u64,
     bulk_dispatched: u64,
+    realtime_preemptions: u64,
     realtime_rejected: u64,
     bulk_rejected: u64,
 }
@@ -131,6 +134,7 @@ impl<T> DualLaneScheduler<T> {
                 closed: false,
                 realtime_dispatched: 0,
                 bulk_dispatched: 0,
+                realtime_preemptions: 0,
                 realtime_rejected: 0,
                 bulk_rejected: 0,
             }),
@@ -263,6 +267,7 @@ impl<T> DualLaneScheduler<T> {
                 if st.consecutive_realtime < self.realtime_weight {
                     st.consecutive_realtime += 1;
                     st.realtime_dispatched = st.realtime_dispatched.saturating_add(1);
+                    st.realtime_preemptions = st.realtime_preemptions.saturating_add(1);
                     st.realtime.pop_front().map(|v| (LanePriority::Realtime, v))
                 } else {
                     st.consecutive_realtime = 0;
@@ -316,6 +321,7 @@ impl<T> DualLaneScheduler<T> {
         DualLaneStats {
             realtime_dispatched: st.realtime_dispatched,
             bulk_dispatched: st.bulk_dispatched,
+            realtime_preemptions: st.realtime_preemptions,
             realtime_queued: st.realtime.len(),
             bulk_queued: st.bulk.len(),
             realtime_rejected: st.realtime_rejected,
@@ -618,6 +624,16 @@ pub struct AdbServerMetrics {
     pub bloom_stats: BloomStats,
     pub realtime_pkts: u64,
     pub bulk_pkts: u64,
+    #[serde(default)]
+    pub realtime_dispatched: u64,
+    #[serde(default)]
+    pub bulk_dispatched: u64,
+    #[serde(default)]
+    pub realtime_preemptions: u64,
+    #[serde(default)]
+    pub omni_signed_count: u64,
+    #[serde(default)]
+    pub external_adb_count: u64,
     pub blocked_by_policy: u64,
     pub total_connections: u64,
 }
@@ -731,6 +747,8 @@ struct ServerShared {
     next_conn_id: AtomicU64,
     realtime_pkts: AtomicU64,
     bulk_pkts: AtomicU64,
+    omni_signed_total: AtomicU64,
+    external_adb_total: AtomicU64,
     blocked_by_policy: AtomicU64,
     total_connections: AtomicU64,
     shutdown: AtomicBool,
@@ -790,18 +808,39 @@ impl ServerShared {
             .values()
             .cloned()
             .collect();
-        let active_devices = self
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .devices
-            .len();
+        let (active_devices, sched_rt, sched_bulk, sched_preemptions) = {
+            let reg = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut rt = 0u64;
+            let mut bulk = 0u64;
+            let mut pre = 0u64;
+            for dev in reg.devices.values() {
+                let st = dev.scheduler_stats();
+                rt = rt.saturating_add(st.realtime_dispatched);
+                bulk = bulk.saturating_add(st.bulk_dispatched);
+                pre = pre.saturating_add(st.realtime_preemptions);
+            }
+            (reg.devices.len(), rt, bulk, pre)
+        };
 
         let owner = if self.tcp_addr.is_some() {
             AdbServerOwner::OmniRustDaemon.as_str().to_owned()
         } else {
             "omni_uds_passive".to_owned()
         };
+
+        let realtime_pkts = self.realtime_pkts.load(Ordering::Relaxed);
+        let bulk_pkts = self.bulk_pkts.load(Ordering::Relaxed);
+        let active_omni = active_lanes
+            .iter()
+            .filter(|l| l.lane == "omni_signed")
+            .count() as u64;
+        let active_ext = active_lanes
+            .iter()
+            .filter(|l| l.lane != "omni_signed")
+            .count() as u64;
 
         AdbServerMetrics {
             owner,
@@ -810,8 +849,19 @@ impl ServerShared {
             active_lanes,
             active_devices,
             bloom_stats,
-            realtime_pkts: self.realtime_pkts.load(Ordering::Relaxed),
-            bulk_pkts: self.bulk_pkts.load(Ordering::Relaxed),
+            realtime_pkts,
+            bulk_pkts,
+            realtime_dispatched: realtime_pkts.saturating_add(sched_rt),
+            bulk_dispatched: bulk_pkts.saturating_add(sched_bulk),
+            realtime_preemptions: sched_preemptions,
+            omni_signed_count: self
+                .omni_signed_total
+                .load(Ordering::Relaxed)
+                .max(active_omni),
+            external_adb_count: self
+                .external_adb_total
+                .load(Ordering::Relaxed)
+                .max(active_ext),
             blocked_by_policy: self.blocked_by_policy.load(Ordering::Relaxed),
             total_connections: self.total_connections.load(Ordering::Relaxed),
         }
@@ -1035,6 +1085,8 @@ impl AdbServerHandle {
             next_conn_id: AtomicU64::new(1),
             realtime_pkts: AtomicU64::new(0),
             bulk_pkts: AtomicU64::new(0),
+            omni_signed_total: AtomicU64::new(0),
+            external_adb_total: AtomicU64::new(0),
             blocked_by_policy: AtomicU64::new(0),
             total_connections: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
@@ -1328,6 +1380,93 @@ pub fn graceful_takeover_5037(
     }
 }
 
+/// Queries live [`AdbServerMetrics`] via `host:omni-status` over private UDS (preferred) or TCP `addr`.
+/// Never spawns external `adb`.
+pub fn query_adb_server_metrics(
+    uds_path: Option<&Path>,
+    addr: SocketAddr,
+    auth: Option<&AdbSessionAuth>,
+) -> io::Result<AdbServerMetrics> {
+    let (mut sock, _) = crate::adb_usb::connect_preferred_adb_host(
+        uds_path,
+        addr,
+        Duration::from_millis(500),
+        auth,
+        "omni-status-probe",
+        false,
+    )?;
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+    crate::adb_usb::send_host_cmd(&mut sock, "host:omni-status")?;
+    crate::adb_usb::read_host_status(&mut sock)?;
+    let body = crate::adb_usb::read_host_string_payload(&mut sock)?;
+    serde_json::from_str::<AdbServerMetrics>(&body).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid omni-status JSON: {e}"),
+        )
+    })
+}
+
+fn default_native_pair_handler(addr: &str, password: &str) -> Result<String, String> {
+    let (crypto, _) = crate::adb_crypto::AdbCrypto::load_default_or_create()?;
+    let res = crate::adb_pair::adb_pair_native(addr, password, &crypto, Duration::from_secs(15))?;
+    Ok(format!(
+        "Successfully paired to {} [guid={}]",
+        res.peer_addr, res.device_guid
+    ))
+}
+
+fn default_native_connect_handler(shared: &Arc<ServerShared>, target: &str) -> Result<String, String> {
+    let (host, port) = crate::discovery::split_host_port(target, 5555);
+    if host.trim().is_empty() || port == 0 {
+        return Err(format!("invalid connect target `{target}`"));
+    }
+    let (crypto, _) = crate::adb_crypto::AdbCrypto::load_default_or_create()?;
+    let client = Arc::new(AdbTcpClient::connect_tls_or_plain(
+        &host,
+        port,
+        &crypto,
+        Duration::from_secs(5),
+        None,
+    )?);
+    let canonical = crate::discovery::format_host_port(&host, port);
+    let mut model = String::new();
+    let mut product = String::new();
+    let mut device = String::new();
+    for tok in client.device_banner.split(';') {
+        if let Some(v) = tok.strip_prefix("ro.product.model=") {
+            model = v.trim().to_owned();
+        } else if let Some(v) = tok.strip_prefix("ro.product.name=") {
+            product = v.trim().to_owned();
+        } else if let Some(v) = tok.strip_prefix("ro.product.device=") {
+            device = v.trim().to_owned();
+        }
+    }
+    let info = UsbAdbDevice {
+        serial: canonical.clone(),
+        state: "device".to_owned(),
+        model,
+        product,
+        device,
+        transport_id: String::new(),
+        usb_path: String::new(),
+    };
+    let managed = ManagedAdbDevice::new(info, false, Arc::new(TcpAdbDeviceBackend::new(client)));
+    let mut reg = shared
+        .registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tid = reg.next_transport_id;
+    reg.next_transport_id = reg.next_transport_id.saturating_add(1);
+    let mut dev = managed;
+    dev.info.transport_id = tid.to_string();
+    reg.devices.insert(canonical.clone(), Arc::new(dev));
+    reg.generation = reg.generation.saturating_add(1);
+    shared.registry_cv.notify_all();
+    Ok(format!("connected to {canonical}"))
+}
+
 // ---------------------------------------------------------------------------
 // Secure Unix Domain Socket Binding & Cleanup
 // ---------------------------------------------------------------------------
@@ -1592,6 +1731,7 @@ fn handle_client_connection(
 
     let mut lane = ClientLane::ExternalAdb { peer_pid };
     let mut authenticated = false;
+    let mut counted_external = false;
     let mut selected_device: Option<Arc<ManagedAdbDevice>> = None;
 
     loop {
@@ -1632,6 +1772,7 @@ fn handle_client_connection(
                 Ok(upgraded) => {
                     lane = upgraded;
                     authenticated = true;
+                    shared.omni_signed_total.fetch_add(1, Ordering::Relaxed);
                     register_active_lane(shared, conn_id, &lane);
                     shared.record_lane_packet(&lane, 1);
                     if write_okay(conn).is_err() {
@@ -1645,6 +1786,11 @@ fn handle_client_connection(
                     return;
                 }
             }
+        }
+
+        if !authenticated && !counted_external {
+            counted_external = true;
+            shared.external_adb_total.fetch_add(1, Ordering::Relaxed);
         }
 
         // Device-transport service mode (after `host:transport*` succeeded on this socket).
@@ -1749,9 +1895,14 @@ fn handle_client_connection(
                         let _ = write_fail(conn, &err);
                     }
                 },
-                None => {
-                    let _ = write_fail(conn, "no native connect backend attached");
-                }
+                None => match default_native_connect_handler(shared, target) {
+                    Ok(msg) => {
+                        let _ = write_okay_payload(conn, msg.as_bytes());
+                    }
+                    Err(err) => {
+                        let _ = write_fail(conn, &err);
+                    }
+                },
             }
             return;
         }
@@ -1827,7 +1978,7 @@ fn handle_client_connection(
                 .clone();
             let outcome = match handler {
                 Some(h) => h(&addr_part, &pwd_part),
-                None => Err("native pairing handler not attached".to_owned()),
+                None => default_native_pair_handler(&addr_part, &pwd_part),
             };
             pwd_part.zeroize();
             match outcome {
@@ -2582,6 +2733,7 @@ mod tests {
         let stats = sched.stats();
         assert_eq!(stats.realtime_dispatched, 20);
         assert_eq!(stats.bulk_dispatched, 50);
+        assert_eq!(stats.realtime_preemptions, 20);
 
         // Verify bounded capacity enforcement (OOM DoS protection).
         let tiny = DualLaneScheduler::<u32>::new(2, 2);
@@ -3311,5 +3463,54 @@ mod tests {
         t_bulk.join().unwrap();
         assert_eq!(rt_seen, 80);
         assert_eq!(bulk_seen, 40);
+    }
+
+    #[test]
+    fn default_native_pair_handler_invoked_and_metrics_query_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "omni-native-pair-metrics-{}-{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let auth = AdbSessionAuth::ephemeral();
+        let uds = dir.join("adb.sock");
+        let cfg = AdbServerConfig::ephemeral(
+            if cfg!(unix) { Some(uds.clone()) } else { None },
+            auth.clone(),
+        );
+        let server = AdbServerHandle::start_permissive(cfg).unwrap();
+        let tcp_addr = server.tcp_addr().unwrap();
+
+        // Bind an ephemeral closed port so native `adb_pair_native` fails fast with connection refused
+        // (proving default native pairing handler ran instead of "native pairing handler not attached").
+        let probe_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = probe_l.local_addr().unwrap().port();
+        drop(probe_l);
+
+        let mut c = TcpStream::connect(tcp_addr).unwrap();
+        let _ = c.set_read_timeout(Some(Duration::from_secs(3)));
+        send_cmd(&mut c, &format!("host:pair:123456:127.0.0.1:{closed_port}"));
+        let (tag, err) = read_tag_and_payload(&mut c);
+        assert_eq!(&tag, b"FAIL");
+        assert!(
+            !err.contains("native pairing handler not attached"),
+            "host:pair must wire natively to adb_pair_native, got: {err}"
+        );
+
+        let metrics = query_adb_server_metrics(
+            if cfg!(unix) { Some(&uds) } else { None },
+            tcp_addr,
+            Some(&auth),
+        )
+        .unwrap();
+        assert_eq!(metrics.owner, "omni_rust_daemon");
+        assert!(metrics.omni_signed_count >= 1);
+        assert!(metrics.external_adb_count >= 1);
+        assert!(metrics.realtime_dispatched >= 1);
+        assert!(metrics.bulk_dispatched >= 1);
+
+        server.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
