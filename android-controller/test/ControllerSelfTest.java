@@ -3593,8 +3593,8 @@ public final class ControllerSelfTest {
                     int[] cnxn = readAdbPkt(rawIn);
                     assertEq(AdbTcpClient.A_CNXN, cnxn[0], "STLS mock expected initial plaintext A_CNXN");
 
-                    // Trigger TLS 1.3 upgrade via A_STLS
-                    writeAdbPkt(rawOut, AdbTcpClient.A_STLS, AdbTcpClient.STLS_VERSION, 0, null);
+                    // Trigger TLS 1.3 upgrade via A_STLS (advertise STLS_VERSION + 1 to verify forward-compat negotiation)
+                    writeAdbPkt(rawOut, AdbTcpClient.A_STLS, AdbTcpClient.STLS_VERSION + 1, 0, null);
 
                     int[] clientStls = readAdbPkt(rawIn);
                     assertEq(AdbTcpClient.A_STLS, clientStls[0], "STLS mock expected client A_STLS ack");

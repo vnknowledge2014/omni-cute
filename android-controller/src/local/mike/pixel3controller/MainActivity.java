@@ -2127,6 +2127,7 @@ public final class MainActivity extends Activity {
         final AtomicReference<String> activeQrPassword = new AtomicReference<>("");
         final AtomicReference<Bitmap> activeQrBitmap = new AtomicReference<>(null);
         final Map<String, MdnsUnicastProbe.ServiceRecord> discoveredEndpoints = new LinkedHashMap<>();
+        final Set<String> attemptedQrKeys = Collections.synchronizedSet(new HashSet<>());
 
         final boolean fromScannedQr = prefilledService != null && !prefilledService.trim().isEmpty()
                 && prefilledPassword != null && !prefilledPassword.trim().isEmpty();
@@ -2224,6 +2225,7 @@ public final class MainActivity extends Activity {
         Button regenQrBtn = makePillButton("Tạo mã QR mới", R.drawable.ic_ui_refresh_cw, ACCENT_SLATE, TEXT_PRIMARY);
         regenQrBtn.setOnClickListener(v -> {
             if (pairingInFlight.get()) return;
+            attemptedQrKeys.clear();
             activeQrService.set("studio-" + randomPairingToken(10, false));
             activeQrPassword.set(randomPairingToken(22, true));
             renderQrNow.run();
@@ -2381,7 +2383,7 @@ public final class MainActivity extends Activity {
                             Toast.makeText(MainActivity.this,
                                     "Đã ghép nối thành công: " + savedName + " (" + savedHost + ":" + savedPort + ")",
                                     Toast.LENGTH_LONG).show();
-                            if (dialogActive.get() && dialog.isShowing()) {
+                            if (dialogActive.get() && !isFinishing() && !isDestroyed() && dialog.isShowing()) {
                                 dialog.dismiss();
                             }
                         });
@@ -2493,7 +2495,10 @@ public final class MainActivity extends Activity {
                 }
 
                 if (qrMatch != null && !pairingInFlight.get()) {
-                    launchPairPipeline.accept(qrMatch.host, qrMatch.port, activeQrPassword.get());
+                    String qrKey = qrMatch.host + ":" + qrMatch.port + ":" + wantedSvc.toLowerCase(Locale.US);
+                    if (attemptedQrKeys.add(qrKey)) {
+                        launchPairPipeline.accept(qrMatch.host, qrMatch.port, activeQrPassword.get());
+                    }
                 }
 
                 try {
@@ -2506,8 +2511,10 @@ public final class MainActivity extends Activity {
 
         dialog.setOnDismissListener(d -> {
             dialogActive.set(false);
+            attemptedQrKeys.clear();
             activeQrPassword.set("");
             codeInput.setText("");
+            qrImg.setImageDrawable(null);
             Bitmap bmp = activeQrBitmap.getAndSet(null);
             if (bmp != null && !bmp.isRecycled()) {
                 bmp.recycle();

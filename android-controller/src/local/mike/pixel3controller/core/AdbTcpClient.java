@@ -522,7 +522,7 @@ public final class AdbTcpClient implements Closeable {
                         if (upgradedToTls) {
                             throw new IOException("Unexpected duplicate A_STLS packet");
                         }
-                        if (pkt.arg0 != STLS_VERSION) {
+                        if (Integer.compareUnsigned(pkt.arg0, STLS_VERSION) < 0) {
                             throw new IOException("Unsupported ADB STLS version: 0x" + Integer.toHexString(pkt.arg0));
                         }
                         if (!AdbX509Cert.isTls13Available()) {
