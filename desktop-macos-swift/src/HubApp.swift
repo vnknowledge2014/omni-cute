@@ -6070,15 +6070,30 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             var tcpipOk = false
             var errorText = ""
             var props: DeviceDetails?
+            var connSerialHint: String?
+            var connModelHint: String?
 
             if preferNative && device.usbTarget == nil {
+                // If host is missing or IPv6, query IPv4 `wlanIP` BEFORE `tcpip5555` restarts `adbd` on the TLS port.
+                if fallbackHost.isEmpty || fallbackHost.contains(":") {
+                    let preConn = NativeAdbHelper.connect(
+                        addr: target,
+                        transport: (device.wifiTransport == .tls) ? .tls : .auto,
+                        enableTcpip5555: false,
+                        timeoutMs: 10_000
+                    )
+                    if preConn.ok {
+                        props = NativeAdbHelper.queryDeviceProps(serial: target, timeoutMs: 4_000)
+                    }
+                }
                 let connRes = NativeAdbHelper.connect(
                     addr: target,
                     transport: (device.wifiTransport == .tls) ? .tls : .auto,
                     enableTcpip5555: true,
                     timeoutMs: 12_000
                 )
-                props = NativeAdbHelper.queryDeviceProps(serial: target, timeoutMs: 4_000)
+                connSerialHint = connRes.serial
+                connModelHint = connRes.model
                 tcpipOk = connRes.ok && connRes.tcpip5555
                 errorText = connRes.error ?? ""
             } else {
@@ -6107,13 +6122,18 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 if !resolvedIP.isEmpty {
                     let tcpTarget = formatAdbTarget(host: resolvedIP, port: 5555)
                     if preferNative {
-                        _ = NativeAdbHelper.connect(addr: tcpTarget, transport: .tcp, enableTcpip5555: false, timeoutMs: 8_000)
+                        let tcpConn = NativeAdbHelper.connect(addr: tcpTarget, transport: .tcp, enableTcpip5555: false, timeoutMs: 8_000)
+                        if connSerialHint == nil { connSerialHint = tcpConn.serial }
+                        if connModelHint == nil { connModelHint = tcpConn.model }
+                        if props == nil && tcpConn.ok {
+                            props = NativeAdbHelper.queryDeviceProps(serial: tcpTarget, timeoutMs: 4_000)
+                        }
                     } else {
                         _ = runCommand(adbPath, ["connect", tcpTarget])
                     }
                     self.store.upsertDevice(
-                        serial: props?.serial ?? device.serial,
-                        model: props?.model ?? device.model,
+                        serial: props?.serial ?? connSerialHint ?? device.serial,
+                        model: props?.model ?? connModelHint ?? device.model,
                         androidVersion: props?.androidVersion ?? device.androidVersion,
                         hardware: props?.hardware ?? device.hardware,
                         ip: resolvedIP,
@@ -6503,7 +6523,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 transport: isUSB ? "USB" : device.wifiTransport.label
             )
 
-            _ = runCommand(adbPath, ["-s", adbTarget, "shell", "input", "keyevent", "KEYCODE_WAKEUP"])
+            if preferNative {
+                _ = NativeAdbHelper.execShell(serial: adbTarget, command: "input keyevent KEYCODE_WAKEUP", timeoutMs: 3_000)
+            } else {
+                _ = runCommand(adbPath, ["-s", adbTarget, "shell", "input", "keyevent", "KEYCODE_WAKEUP"])
+            }
 
             var args: [String] = [
                 "-s", adbTarget,
@@ -7500,6 +7524,49 @@ struct MirrorHubEntry {
                       parsedProps.hardware == "crosshatch",
                       parsedProps.wlanIP == "192.168.1.196" else {
                     fputs("ERROR: parseGetpropAndIpOutput read-only parser check failed\n", stderr)
+                    exit(1)
+                }
+
+                // 8b. Hardware serial normalization (reject ip:port, normalize adb-<serial>-<suffix>)
+                guard normalizeHardwareSerial("192.168.1.196:5555") == nil,
+                      normalizeHardwareSerial("[2001:db8::1]:42027") == nil,
+                      normalizeHardwareSerial("adb-8B2Y0SWD9-vJpVJf") == "8B2Y0SWD9",
+                      normalizeHardwareSerial("8B2Y0SWD9") == "8B2Y0SWD9" else {
+                    fputs("ERROR: normalizeHardwareSerial check failed\n", stderr)
+                    exit(1)
+                }
+
+                // 8c. Deterministic single-owner pipe capture (no readabilityHandler truncation/race)
+                let bigPayload = String(repeating: "A", count: 24_000)
+                let pipeRes = NativeAdbHelper.runProcessBounded(
+                    executablePath: "/bin/sh",
+                    arguments: ["-c", "printf '%s' \"\(bigPayload)\"; printf 'err_ok' >&2"],
+                    timeoutMs: 3_000
+                )
+                guard !pipeRes.timedOut,
+                      pipeRes.status == 0,
+                      pipeRes.stdoutString == bigPayload,
+                      pipeRes.stderrString == "err_ok" else {
+                    fputs("ERROR: NativeAdbHelper.runProcessBounded pipe capture check failed (len=\(pipeRes.stdout.count), err=\(pipeRes.stderrString))\n", stderr)
+                    exit(1)
+                }
+
+                // 8d. Trusted executable validator (reject /tmp, world-writable, and symlinks when required)
+                let fmCheck = FileManager.default
+                let tmpBinDir = fmCheck.temporaryDirectory.appendingPathComponent("omni-trust-check-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+                try? fmCheck.createDirectory(at: tmpBinDir, withIntermediateDirectories: true)
+                let wwFile = tmpBinDir.appendingPathComponent("world-writable-bin")
+                let linkFile = tmpBinDir.appendingPathComponent("symlink-bin")
+                try? Data("#!/bin/sh\nexit 0\n".utf8).write(to: wwFile)
+                _ = Darwin.chmod(wwFile.path, 0o777)
+                try? fmCheck.createSymbolicLink(atPath: linkFile.path, withDestinationPath: "/usr/bin/true")
+                let trustOk = GapSidecarManager.isTrustedExecutable(atPath: "/usr/bin/true", rejectSymlink: true)
+                    && !GapSidecarManager.isTrustedExecutable(atPath: wwFile.path, rejectSymlink: true)
+                    && !GapSidecarManager.isTrustedExecutable(atPath: linkFile.path, rejectSymlink: true)
+                    && !GapSidecarManager.isTrustedExecutable(atPath: "/tmp/pixel-mirror", rejectSymlink: false)
+                try? fmCheck.removeItem(at: tmpBinDir)
+                guard trustOk else {
+                    fputs("ERROR: GapSidecarManager.isTrustedExecutable security check failed\n", stderr)
                     exit(1)
                 }
 

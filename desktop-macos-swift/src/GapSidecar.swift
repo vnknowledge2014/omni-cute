@@ -347,34 +347,92 @@ final class GapSidecarManager {
         return process?.isRunning == true
     }
 
+    static func isTrustedExecutable(atPath path: String, rejectSymlink: Bool) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.hasPrefix("/") else { return false }
+
+        func isTempPath(_ p: String) -> Bool {
+            p == "/tmp" || p.hasPrefix("/tmp/") || p == "/private/tmp" || p.hasPrefix("/private/tmp/")
+        }
+
+        let stdPath = URL(fileURLWithPath: trimmed).standardized.path
+        guard !isTempPath(stdPath) else { return false }
+
+        var lst = stat()
+        guard Darwin.lstat(trimmed, &lst) == 0 else { return false }
+        let lType = lst.st_mode & S_IFMT
+        if rejectSymlink {
+            guard lType == S_IFREG else { return false }
+        }
+
+        let resolvedPath = URL(fileURLWithPath: trimmed).resolvingSymlinksInPath().standardized.path
+        guard !isTempPath(resolvedPath) else { return false }
+
+        var st = stat()
+        guard Darwin.lstat(resolvedPath, &st) == 0 else { return false }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        guard (st.st_mode & 0o002) == 0 else { return false }
+        let euid = Darwin.geteuid()
+        guard st.st_uid == euid || st.st_uid == 0 else { return false }
+        guard Darwin.access(resolvedPath, X_OK) == 0 else { return false }
+
+        let parentPath = URL(fileURLWithPath: resolvedPath).deletingLastPathComponent().resolvingSymlinksInPath().standardized.path
+        var parentSt = stat()
+        guard Darwin.lstat(parentPath, &parentSt) == 0,
+              (parentSt.st_mode & S_IFMT) == S_IFDIR,
+              (parentSt.st_mode & 0o002) == 0 else {
+            return false
+        }
+        return true
+    }
+
     static func resolveBinaryPath() -> String? {
         let fm = FileManager.default
-        var candidates: [String] = [
+        let home = fm.homeDirectoryForCurrentUser.path
+        let bundlePath = Bundle.main.bundlePath
+        let isInstalledBundle = bundlePath.hasPrefix("/Applications/")
+            || bundlePath.hasPrefix("\(home)/Applications/")
+
+        // 1. Bundled sidecar helpers (strictly non-symlink regular files).
+        var strictCandidates: [String] = [
             Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/pixel-mirror-gap").path,
         ]
-        // Dev fallback to `desktop-rust/target/release/pixel-mirror` relative to bundle/exec/cwd.
-        let bundleParent = Bundle.main.bundleURL.deletingLastPathComponent()
-        candidates.append(bundleParent.appendingPathComponent("desktop-rust/target/release/pixel-mirror").path)
-        candidates.append(bundleParent.deletingLastPathComponent().appendingPathComponent("desktop-rust/target/release/pixel-mirror").path)
         if let execArg = CommandLine.arguments.first, !execArg.isEmpty {
             let execDir = URL(fileURLWithPath: execArg).resolvingSymlinksInPath().deletingLastPathComponent()
-            candidates.append(execDir.appendingPathComponent("../Helpers/pixel-mirror-gap").standardized.path)
-            candidates.append(execDir.appendingPathComponent("../../desktop-rust/target/release/pixel-mirror").standardized.path)
-            candidates.append(execDir.appendingPathComponent("../../../desktop-rust/target/release/pixel-mirror").standardized.path)
+            strictCandidates.append(execDir.appendingPathComponent("../Helpers/pixel-mirror-gap").standardized.path)
         }
-        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
-        candidates.append(cwd.appendingPathComponent("desktop-rust/target/release/pixel-mirror").path)
-        candidates.append(cwd.deletingLastPathComponent().appendingPathComponent("desktop-rust/target/release/pixel-mirror").path)
-        candidates += [
+
+        // 2. Dev repo fallbacks ONLY outside installed /Applications bundles (never follow symlinks or CWD hijack).
+        if !isInstalledBundle {
+            let bundleParent = Bundle.main.bundleURL.deletingLastPathComponent()
+            strictCandidates.append(bundleParent.appendingPathComponent("desktop-rust/target/release/pixel-mirror").path)
+            strictCandidates.append(bundleParent.deletingLastPathComponent().appendingPathComponent("desktop-rust/target/release/pixel-mirror").path)
+            if let execArg = CommandLine.arguments.first, !execArg.isEmpty {
+                let execDir = URL(fileURLWithPath: execArg).resolvingSymlinksInPath().deletingLastPathComponent()
+                strictCandidates.append(execDir.appendingPathComponent("../../desktop-rust/target/release/pixel-mirror").standardized.path)
+                strictCandidates.append(execDir.appendingPathComponent("../../../desktop-rust/target/release/pixel-mirror").standardized.path)
+            }
+            let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+            strictCandidates.append(cwd.appendingPathComponent("desktop-rust/target/release/pixel-mirror").path)
+            strictCandidates.append(cwd.deletingLastPathComponent().appendingPathComponent("desktop-rust/target/release/pixel-mirror").path)
+        }
+
+        for path in strictCandidates where isTrustedExecutable(atPath: path, rejectSymlink: true) {
+            return path
+        }
+
+        // 3. Installed system/user paths (allow trusted Homebrew symlinks while validating resolved target & parent).
+        let installedCandidates: [String] = [
             "/Applications/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror",
             fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror").path,
             "/usr/local/bin/pixel-mirror",
             "/opt/homebrew/bin/pixel-mirror",
             fm.homeDirectoryForCurrentUser.appendingPathComponent(".cargo/bin/pixel-mirror").path
         ]
-        for path in candidates where fm.isExecutableFile(atPath: path) {
+        for path in installedCandidates where isTrustedExecutable(atPath: path, rejectSymlink: false) {
             return path
         }
+
         let whichProc = Process()
         whichProc.executableURL = URL(fileURLWithPath: "/usr/bin/which")
         whichProc.arguments = ["pixel-mirror"]
@@ -385,7 +443,7 @@ final class GapSidecarManager {
             whichProc.waitUntilExit()
             let raw = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !raw.isEmpty && fm.isExecutableFile(atPath: raw) {
+            if !raw.isEmpty && isTrustedExecutable(atPath: raw, rejectSymlink: false) {
                 return raw
             }
         }
@@ -811,7 +869,7 @@ enum NativeAdbHelper {
         return args
     }
 
-    private struct HelperExecResult {
+    struct HelperExecResult {
         let status: Int32
         let stdout: Data
         let stderr: Data
@@ -826,15 +884,79 @@ enum NativeAdbHelper {
         }
     }
 
-    private static func runHelper(
+    private final class ReaderStopFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _stopped = false
+
+        var stopped: Bool {
+            lock.lock()
+            let v = _stopped
+            lock.unlock()
+            return v
+        }
+
+        func stop() {
+            lock.lock()
+            _stopped = true
+            lock.unlock()
+        }
+    }
+
+    private final class PipeBufferBox: @unchecked Sendable {
+        var data = Data()
+    }
+
+    private static func readFdBounded(
+        fd: Int32,
+        into box: PipeBufferBox,
+        stopFlag: ReaderStopFlag,
+        hardDeadline: Date,
+        maxBytes: Int
+    ) {
+        guard fd >= 0 else { return }
+        var tmp = [UInt8](repeating: 0, count: 8192)
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        while true {
+            pfd.revents = 0
+            let pr = poll(&pfd, 1, 25)
+            if pr > 0 {
+                if (pfd.revents & Int16(POLLIN | POLLHUP)) != 0 {
+                    let n = Darwin.read(fd, &tmp, tmp.count)
+                    if n > 0 {
+                        if box.data.count < maxBytes {
+                            let take = min(n, maxBytes - box.data.count)
+                            box.data.append(contentsOf: tmp[0..<take])
+                        }
+                        continue
+                    } else if n == 0 {
+                        break // Clean EOF
+                    } else if errno == EINTR || errno == EAGAIN {
+                        continue
+                    } else {
+                        break
+                    }
+                }
+                if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 {
+                    break
+                }
+            } else if pr < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if stopFlag.stopped || Date() >= hardDeadline {
+                break
+            }
+        }
+    }
+
+    static func runProcessBounded(
+        executablePath: String,
         arguments: [String],
         extraEnv: [String: String] = [:],
         timeoutMs: Int
-    ) -> HelperExecResult? {
-        guard let binPath = binaryPath else { return nil }
-
+    ) -> HelperExecResult {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: binPath)
+        process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
 
         var env = ProcessInfo.processInfo.environment
@@ -852,40 +974,10 @@ enum NativeAdbHelper {
         process.standardError = errPipe
         process.standardInput = FileHandle.nullDevice
 
-        let ioLock = NSLock()
-        var outData = Data()
-        var errData = Data()
-
-        let outHandle = outPipe.fileHandleForReading
-        let errHandle = errPipe.fileHandleForReading
-
-        outHandle.readabilityHandler = { fh in
-            let chunk = fh.availableData
-            if chunk.isEmpty {
-                fh.readabilityHandler = nil
-                return
-            }
-            ioLock.lock()
-            if outData.count < maxOutputBytes {
-                let remaining = maxOutputBytes - outData.count
-                outData.append(chunk.prefix(remaining))
-            }
-            ioLock.unlock()
-        }
-
-        errHandle.readabilityHandler = { fh in
-            let chunk = fh.availableData
-            if chunk.isEmpty {
-                fh.readabilityHandler = nil
-                return
-            }
-            ioLock.lock()
-            if errData.count < maxOutputBytes {
-                let remaining = maxOutputBytes - errData.count
-                errData.append(chunk.prefix(remaining))
-            }
-            ioLock.unlock()
-        }
+        let outReadHandle = outPipe.fileHandleForReading
+        let errReadHandle = errPipe.fileHandleForReading
+        let outWriteHandle = outPipe.fileHandleForWriting
+        let errWriteHandle = errPipe.fileHandleForWriting
 
         let exitSem = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in
@@ -895,8 +987,10 @@ enum NativeAdbHelper {
         do {
             try process.run()
         } catch {
-            outHandle.readabilityHandler = nil
-            errHandle.readabilityHandler = nil
+            try? outWriteHandle.close()
+            try? errWriteHandle.close()
+            try? outReadHandle.close()
+            try? errReadHandle.close()
             return HelperExecResult(
                 status: 127,
                 stdout: Data(),
@@ -905,8 +999,32 @@ enum NativeAdbHelper {
             )
         }
 
+        // Close parent write ends immediately so EOF reaches our dedicated readers deterministically.
+        try? outWriteHandle.close()
+        try? errWriteHandle.close()
+
+        let clampedTimeoutMs = max(200, timeoutMs)
+        let stopFlag = ReaderStopFlag()
+        let outBox = PipeBufferBox()
+        let errBox = PipeBufferBox()
+        let outFd = outReadHandle.fileDescriptor
+        let errFd = errReadHandle.fileDescriptor
+        let hardDeadline = Date().addingTimeInterval(Double(clampedTimeoutMs) / 1000.0 + 1.0)
+        let ioGroup = DispatchGroup()
+
+        ioGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            readFdBounded(fd: outFd, into: outBox, stopFlag: stopFlag, hardDeadline: hardDeadline, maxBytes: maxOutputBytes)
+            ioGroup.leave()
+        }
+        ioGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            readFdBounded(fd: errFd, into: errBox, stopFlag: stopFlag, hardDeadline: hardDeadline, maxBytes: maxOutputBytes)
+            ioGroup.leave()
+        }
+
         let timedOut: Bool
-        let deadline = DispatchTime.now() + .milliseconds(max(200, timeoutMs))
+        let deadline = DispatchTime.now() + .milliseconds(clampedTimeoutMs)
         if exitSem.wait(timeout: deadline) == .timedOut {
             timedOut = true
             if process.isRunning {
@@ -916,48 +1034,39 @@ enum NativeAdbHelper {
                     _ = exitSem.wait(timeout: .now() + .milliseconds(300))
                 }
             }
+            stopFlag.stop()
         } else {
             timedOut = false
-        }
-
-        outHandle.readabilityHandler = nil
-        errHandle.readabilityHandler = nil
-
-        // Drain any buffered bytes in the pipe with a bounded non-blocking poll so a
-        // detached grandchild inheriting stdout/stderr can NEVER hang the helper call.
-        func drainBounded(fd: Int32, into buffer: inout Data) {
-            guard fd >= 0, buffer.count < maxOutputBytes else { return }
-            var tmp = [UInt8](repeating: 0, count: 4096)
-            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            while buffer.count < maxOutputBytes {
-                pfd.revents = 0
-                let pr = poll(&pfd, 1, 40)
-                if pr <= 0 || (pfd.revents & Int16(POLLIN)) == 0 {
-                    break
-                }
-                let n = Darwin.read(fd, &tmp, min(tmp.count, maxOutputBytes - buffer.count))
-                if n <= 0 { break }
-                buffer.append(contentsOf: tmp[0..<n])
+            // Allow deterministic EOF drain; if an orphaned grandchild keeps the pipe open, bound wait to 250ms.
+            if ioGroup.wait(timeout: .now() + .milliseconds(250)) == .timedOut {
+                stopFlag.stop()
             }
         }
 
-        ioLock.lock()
-        if !timedOut {
-            drainBounded(fd: outHandle.fileDescriptor, into: &outData)
-            drainBounded(fd: errHandle.fileDescriptor, into: &errData)
-        }
-        let finalOut = outData
-        let finalErr = errData
-        ioLock.unlock()
-
-        try? outHandle.close()
-        try? errHandle.close()
+        // Single-owner barrier: both reader threads strictly finish before closing FDs or reading buffers.
+        ioGroup.wait()
+        try? outReadHandle.close()
+        try? errReadHandle.close()
 
         return HelperExecResult(
             status: timedOut ? 124 : process.terminationStatus,
-            stdout: finalOut,
-            stderr: finalErr,
+            stdout: outBox.data,
+            stderr: errBox.data,
             timedOut: timedOut
+        )
+    }
+
+    private static func runHelper(
+        arguments: [String],
+        extraEnv: [String: String] = [:],
+        timeoutMs: Int
+    ) -> HelperExecResult? {
+        guard let binPath = binaryPath else { return nil }
+        return runProcessBounded(
+            executablePath: binPath,
+            arguments: arguments,
+            extraEnv: extraEnv,
+            timeoutMs: timeoutMs
         )
     }
 

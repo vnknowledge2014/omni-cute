@@ -1216,6 +1216,18 @@ func toggleAWDLViaOsascript(enabled: Bool) -> (Bool, String) {
     }
 }
 
+func normalizeHardwareSerial(_ raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if trimmed.hasPrefix("adb-") {
+        return extractSerialFromMDNSName(trimmed)
+    }
+    if splitHostPort(trimmed) != nil {
+        return nil
+    }
+    return trimmed
+}
+
 func extractSerialFromMDNSName(_ name: String) -> String? {
     guard name.hasPrefix("adb-") else { return nil }
     let rest = String(name.dropFirst(4))
@@ -2240,12 +2252,16 @@ final class DeviceScanner: @unchecked Sendable {
                 var transport: TransportKind = .usb
                 var ip = item.ip
                 var port = item.port
-                var serialFromID: String? = item.serial.isEmpty ? nil : item.serial
+                var serialFromID: String? = normalizeHardwareSerial(item.serial)
 
                 let tLower = item.transport.lowercased()
                 if tLower == "tls" || id.hasPrefix("adb-") {
                     transport = .tls
-                    if serialFromID == nil { serialFromID = extractSerialFromMDNSName(id) }
+                    if serialFromID == nil { serialFromID = normalizeHardwareSerial(id) }
+                    if let hp = splitHostPort(id) {
+                        if ip.isEmpty { ip = hp.host }
+                        if port == 0 { port = hp.port }
+                    }
                 } else if tLower == "tcp" || tLower == "tcpip" || tLower == "wifi" {
                     if let hp = splitHostPort(id) {
                         if ip.isEmpty { ip = hp.host }
@@ -2258,7 +2274,7 @@ final class DeviceScanner: @unchecked Sendable {
                     transport = (port == 5555) ? .tcpip : .tls
                 } else {
                     transport = .usb
-                    if serialFromID == nil { serialFromID = id }
+                    if serialFromID == nil { serialFromID = normalizeHardwareSerial(id) }
                 }
 
                 lock.lock()
@@ -2477,16 +2493,26 @@ final class DeviceScanner: @unchecked Sendable {
             let useNativeBridge = preferNative
             DispatchQueue.global(qos: .utility).async {
                 if useNativeBridge {
+                    var preProps: DeviceDetails?
+                    if fallbackHost.isEmpty || fallbackHost.contains(":") {
+                        let preConn = NativeAdbHelper.connect(
+                            addr: tlsTarget,
+                            transport: .tls,
+                            enableTcpip5555: false,
+                            timeoutMs: 10_000
+                        )
+                        if preConn.ok {
+                            preProps = NativeAdbHelper.queryDeviceProps(serial: tlsTarget, timeoutMs: 4_000)
+                        }
+                    }
                     let connRes = NativeAdbHelper.connect(
                         addr: tlsTarget,
                         transport: .tls,
                         enableTcpip5555: true,
                         timeoutMs: 12_000
                     )
-                    guard connRes.ok else { return }
-                    let props = NativeAdbHelper.queryDeviceProps(serial: tlsTarget)
-                    let wlanIP = props?.wlanIP ?? ""
-                    guard connRes.tcpip5555 else { return }
+                    guard connRes.ok && connRes.tcpip5555 else { return }
+                    let wlanIP = preProps?.wlanIP ?? ""
 
                     var chosenHost = ""
                     let deadline = Date().addingTimeInterval(2.0)
@@ -2502,12 +2528,13 @@ final class DeviceScanner: @unchecked Sendable {
                     }
                     if !chosenHost.isEmpty {
                         let target5555 = formatAdbTarget(host: chosenHost, port: 5555)
-                        _ = NativeAdbHelper.connect(addr: target5555, transport: .tcp, enableTcpip5555: false, timeoutMs: 8_000)
+                        let tcpConn = NativeAdbHelper.connect(addr: target5555, transport: .tcp, enableTcpip5555: false, timeoutMs: 8_000)
+                        let postProps = preProps ?? (tcpConn.ok ? NativeAdbHelper.queryDeviceProps(serial: target5555, timeoutMs: 4_000) : nil)
                         storeRef.upsertDevice(
-                            serial: props?.serial ?? connRes.serial ?? saved.serial,
-                            model: props?.model ?? connRes.model ?? saved.model,
-                            androidVersion: props?.androidVersion ?? saved.androidVersion,
-                            hardware: props?.hardware ?? saved.hardware,
+                            serial: postProps?.serial ?? tcpConn.serial ?? connRes.serial ?? saved.serial,
+                            model: postProps?.model ?? tcpConn.model ?? connRes.model ?? saved.model,
+                            androidVersion: postProps?.androidVersion ?? saved.androidVersion,
+                            hardware: postProps?.hardware ?? saved.hardware,
                             ip: chosenHost,
                             port: 5555,
                             transport: "Wi-Fi TCP"

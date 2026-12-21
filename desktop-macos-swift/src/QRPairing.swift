@@ -505,8 +505,29 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
         var resolvedWlanIP = ""
         var tcpipEnabled = false
 
+        let hp = splitHostPort(foundAddr)
         if !foundAddr.isEmpty {
-            // 100% Native Rust TLS 1.3 (A_STLS) connect + enable tcpip:5555 in one call.
+            // If endpoint is IPv6-only, query IPv4 `wlanIP` BEFORE `tcpip5555` restarts `adbd` on the TLS port.
+            let needsPreRestartProps = (hp?.host.contains(":") == true)
+            if needsPreRestartProps {
+                let preConn = NativeAdbHelper.connect(
+                    addr: foundAddr,
+                    transport: .tls,
+                    enableTcpip5555: false,
+                    timeoutMs: 10_000
+                )
+                if let s = preConn.serial, !s.isEmpty { resolvedSerial = s }
+                if let m = preConn.model, !m.isEmpty { resolvedModel = m }
+                if preConn.ok, let props = NativeAdbHelper.queryDeviceProps(serial: foundAddr, timeoutMs: 4_000) {
+                    if !props.serial.isEmpty { resolvedSerial = props.serial }
+                    if !props.model.isEmpty { resolvedModel = props.model }
+                    resolvedAndroid = props.androidVersion
+                    resolvedHardware = props.hardware
+                    resolvedWlanIP = props.wlanIP
+                }
+            }
+
+            // 100% Native Rust TLS 1.3 (A_STLS) connect + enable tcpip:5555.
             let connRes = NativeAdbHelper.connect(
                 addr: foundAddr,
                 transport: .tls,
@@ -517,7 +538,9 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
             if let m = connRes.model, !m.isEmpty { resolvedModel = m }
             tcpipEnabled = connRes.tcpip5555
 
-            if connRes.ok, let props = NativeAdbHelper.queryDeviceProps(serial: foundAddr, timeoutMs: 4_000) {
+            // Only query the TLS endpoint if tcpip:5555 did NOT restart adbd (otherwise query on :5555 below).
+            if connRes.ok && !tcpipEnabled && resolvedAndroid.isEmpty,
+               let props = NativeAdbHelper.queryDeviceProps(serial: foundAddr, timeoutMs: 4_000) {
                 if !props.serial.isEmpty { resolvedSerial = props.serial }
                 if !props.model.isEmpty { resolvedModel = props.model }
                 resolvedAndroid = props.androidVersion
@@ -526,7 +549,6 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
             }
         }
 
-        let hp = splitHostPort(foundAddr)
         let targetIP = !resolvedWlanIP.isEmpty
             ? resolvedWlanIP
             : ((hp?.host.isEmpty == false) ? (hp?.host ?? pairedIP) : pairedIP)
@@ -554,12 +576,13 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
                 )
                 if let s = tcpConn.serial, !s.isEmpty { resolvedSerial = s }
                 if let m = tcpConn.model, !m.isEmpty { resolvedModel = m }
-                if resolvedAndroid.isEmpty || resolvedHardware.isEmpty,
+                if resolvedAndroid.isEmpty || resolvedHardware.isEmpty || resolvedWlanIP.isEmpty,
                    let props = NativeAdbHelper.queryDeviceProps(serial: tcpTarget, timeoutMs: 4_000) {
                     if !props.serial.isEmpty { resolvedSerial = props.serial }
                     if !props.model.isEmpty { resolvedModel = props.model }
                     if resolvedAndroid.isEmpty { resolvedAndroid = props.androidVersion }
                     if resolvedHardware.isEmpty { resolvedHardware = props.hardware }
+                    if resolvedWlanIP.isEmpty { resolvedWlanIP = props.wlanIP }
                 }
                 activeTarget = tcpTarget
                 finalPort = 5555
