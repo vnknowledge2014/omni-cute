@@ -345,10 +345,21 @@ impl GapAgentRuntime {
         } else {
             None
         };
-        let adb_session_auth = if is_ephemeral_runtime {
+        let isolated_ephemeral_adb = is_ephemeral_runtime
+            && config.adb_uds_path.is_none()
+            && config.adb_tcp_addr.is_none();
+        let adb_session_auth = if isolated_ephemeral_adb {
             AdbSessionAuth::ephemeral()
         } else {
-            AdbSessionAuth::load_default_or_create().unwrap_or_else(|_| AdbSessionAuth::ephemeral())
+            match AdbSessionAuth::load_default_or_create() {
+                Ok(auth) => auth,
+                Err(e) if config.enable_adb_mux => {
+                    return Err(RuntimeError::Config(format!(
+                        "failed to load persistent ADB session auth key (~/.omni-cute/adb-session.key): {e}"
+                    )));
+                }
+                Err(_) => AdbSessionAuth::ephemeral(),
+            }
         };
         let adb_control = if config.enable_adb_mux {
             match AdbControlPlaneHandle::start_passive(

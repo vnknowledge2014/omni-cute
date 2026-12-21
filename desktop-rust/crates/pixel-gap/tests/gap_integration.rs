@@ -2664,3 +2664,62 @@ fn m_native_adb_cedar_hot_reload_m20_audit_chain_and_graphql_control_plane() {
 
     rt.shutdown();
 }
+
+#[cfg(unix)]
+#[test]
+fn n_gap_runtime_explicit_uds_uses_persistent_session_auth_key() {
+    use pixel_core::adb_filter::AdbSessionAuth;
+    use pixel_core::adb_server::query_adb_server_metrics;
+
+    // Mirrors `pixel-mirror agent serve` and GUI `GapHost`: `state_dir: None` with an explicit
+    // `adb_uds_path` MUST authenticate using persistent `AdbSessionAuth::load_default_or_create()`,
+    // NOT a mismatched ephemeral in-memory key!
+    let persistent_auth =
+        AdbSessionAuth::load_default_or_create().expect("load persistent ADB session key");
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() % 1_000_000_000);
+    let short_dir = std::env::temp_dir().join(format!("pg-auth-{}-{nanos}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&short_dir);
+    let uds_path = short_dir.join("adb.sock");
+
+    let mut cfg = ephemeral_http_config(GapSafetyProfile::Standard);
+    cfg.state_dir = None;
+    cfg.enable_adb_mux = true;
+    cfg.adb_uds_path = Some(uds_path.clone());
+    cfg.adb_tcp_addr = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+
+    let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::demo())
+        .expect("spawn GapAgentRuntime with explicit UDS path");
+    let tcp_addr = rt
+        .adb_control()
+        .bound_tcp_addr()
+        .expect("embedded ADB mux should bind ephemeral TCP");
+
+    let metrics = query_adb_server_metrics(Some(&uds_path), tcp_addr, Some(&persistent_auth))
+        .expect("CLI/Swift persistent session key MUST authenticate against runtime UDS");
+    assert!(
+        metrics.omni_signed_count >= 1,
+        "expected omni_signed_count >= 1, got {:?}",
+        metrics
+    );
+    assert!(
+        metrics.bloom_stats.checks >= 1,
+        "expected bloom_stats.checks >= 1, got {:?}",
+        metrics.bloom_stats
+    );
+    assert!(
+        metrics.realtime_dispatched >= 1,
+        "expected realtime_dispatched >= 1, got {:?}",
+        metrics
+    );
+    assert!(
+        metrics.active_lanes.iter().any(|l| l.packets_handled >= 1),
+        "expected active lane with packets_handled >= 1, got {:?}",
+        metrics.active_lanes
+    );
+
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(&short_dir);
+}
