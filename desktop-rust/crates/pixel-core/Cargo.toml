@@ -6,14 +6,23 @@ description = "Cross-platform ADB TCP, LMAX UDP video+FEC, control ring, Continu
 
 [dependencies]
 base64 = "0.22"
+curve25519-dalek = "4"
 dirs = "5"
 if-addrs = "0.13"
 mdns-sd = "0.11"
 num-bigint-dig = "0.8"
 qrcode = "0.14"
 rand = "0.8"
+ring = "0.17"
 rsa = { version = "0.9", features = ["sha1"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha1 = "0.10"
 socket2 = { version = "0.5", features = ["all"] }
+subtle = "2"
+zeroize = "1"
+
+[dev-dependencies]
+x509-parser = "0.18"

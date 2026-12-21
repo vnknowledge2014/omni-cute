@@ -1,5 +1,7 @@
 pub mod adb;
 pub mod adb_crypto;
+pub mod adb_pair;
+pub mod adb_tls;
 pub mod adb_usb;
 pub mod audio_proto;
 pub mod continuity;
@@ -12,8 +14,23 @@ pub mod reed_solomon;
 pub mod tunnel;
 pub mod video;
 
-pub use adb::{AdbStream, AdbTcpClient, RemoteFile};
+pub use adb::{
+    AdbStream, AdbTcpClient, RemoteFile, ADB_MAX_PAYLOAD, CONNECT_VERSION_SKIP_CHECKSUM,
+};
 pub use adb_crypto::AdbCrypto;
+pub use adb_pair::{
+    adb_pair_native, adb_pair_over_stream, decode_device_guid_peer_info,
+    encode_rsa_pubkey_peer_info, PairingAes128Gcm, PairingPacketHeader, PairingResult, Spake25519,
+    Spake2Role, ADB_EXPORTED_KEY_LABEL, ADB_EXPORTED_KEY_SIZE, ADB_PAIRING_HKDF_INFO,
+    ADB_SPAKE2_CLIENT_NAME, ADB_SPAKE2_SERVER_NAME, MAX_PAIRING_PAYLOAD_SIZE, PAIRING_HEADER_SIZE,
+    PAIRING_PACKET_TYPE_PEER_INFO, PAIRING_PACKET_TYPE_SPAKE2_MSG, PAIRING_PACKET_VERSION,
+    PEER_INFO_SIZE, PEER_INFO_TYPE_ADB_DEVICE_GUID, PEER_INFO_TYPE_ADB_RSA_PUB_KEY,
+};
+pub use adb_tls::{
+    build_adb_tls_client_config, AdbServerCertVerifier, AdbTlsClient,
+    ADB_INITIAL_DELAYED_ACK_BYTES, ADB_MODERN_BANNER, ADB_TLS_MAX_PAYLOAD, A_STLS, STLS_VERSION,
+    STLS_VERSION_MIN,
+};
 pub use adb_usb::{
     detect_usb_direct_iface_ips, list_usb_devices, select_usb_direct_iface_ips_from,
     AdbByteStream, AdbHostClient, AdbSession, HostAdbStream, UsbAdbDevice, ADB_TCP_BUF_SIZE,
