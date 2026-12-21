@@ -541,9 +541,34 @@ pub fn default_uds_socket_path() -> Option<PathBuf> {
     default_omni_cute_dir().map(|d| d.join("adb.sock"))
 }
 
+/// Rejects shared world-writable temporary directories (`/tmp`, `/private/tmp`) for private
+/// ADB session keys and UDS sockets (prevents pre-creation and symlink-race attacks).
+pub fn reject_shared_tmp_path(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let s = path.to_string_lossy();
+        if s == "/tmp"
+            || s.starts_with("/tmp/")
+            || s == "/private/tmp"
+            || s.starts_with("/private/tmp/")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing shared /tmp path for private ADB state: {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let _ = path;
+    Ok(())
+}
+
 /// Verifies (or creates with `0o700` permissions) a private local state directory,
-/// strictly rejecting symlinks and non-owner directories on Unix.
+/// strictly rejecting symlinks, shared `/tmp` paths, and non-owner directories on Unix.
 pub fn ensure_secure_dir(dir: &Path) -> io::Result<()> {
+    reject_shared_tmp_path(dir)?;
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -608,11 +633,15 @@ pub fn ensure_secure_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Validates that an existing private Unix Domain Socket path is NOT a symlink,
-/// is a socket owned by the current user, and has `0o600` (no group/other) permissions.
+/// Validates that an existing private Unix Domain Socket path is NOT in shared `/tmp`,
+/// NOT a symlink, has a secure `0o700`-owned parent directory, is a socket owned by the
+/// current user, and has `0o600` (no group/other) permissions.
 #[cfg(unix)]
 pub fn validate_secure_uds_socket(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    reject_shared_tmp_path(path)?;
+    let euid = unsafe { libc::geteuid() };
 
     if let Some(parent) = path.parent() {
         let pmeta = fs::symlink_metadata(parent)?;
@@ -620,6 +649,27 @@ pub fn validate_secure_uds_socket(path: &Path) -> io::Result<()> {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("Refusing UDS under symlinked parent: {}", parent.display()),
+            ));
+        }
+        if pmeta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "UDS parent dir {} owned by uid {}, expected {}",
+                    parent.display(),
+                    pmeta.uid(),
+                    euid
+                ),
+            ));
+        }
+        if (pmeta.mode() & 0o077) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "UDS parent dir {} has unsafe permissions {:o} (expected 0700)",
+                    parent.display(),
+                    pmeta.mode() & 0o777
+                ),
             ));
         }
     }
@@ -637,7 +687,6 @@ pub fn validate_secure_uds_socket(path: &Path) -> io::Result<()> {
             format!("Path is not a Unix domain socket: {}", path.display()),
         ));
     }
-    let euid = unsafe { libc::geteuid() };
     if meta.uid() != euid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -1313,14 +1362,17 @@ impl AdbPolicyHook for PermissiveAuditHook {
     }
 }
 
-/// Redacts sensitive credentials (`host:pair:<addr>:<pass>`, `host:omni-hello:...`)
+/// Redacts sensitive credentials (`host:pair:<password>:<addr>`, `host:omni-hello:...`)
 /// before a service string is passed to [`AdbPolicyHook`] or written to audit logs.
+///
+/// Matches AOSP `adb pair` wire order (`host:pair:<password>:<address>` so IPv6 `[...]:port`
+/// parses unambiguously via `split_once(':')`).
 #[must_use]
 pub fn redact_adb_service_secrets(service: &str) -> String {
     let trimmed = service.trim();
     if let Some(rest) = trimmed.strip_prefix("host:pair:") {
-        return match rest.rsplit_once(':') {
-            Some((addr, _pwd)) => format!("host:pair:{addr}:<REDACTED>"),
+        return match rest.split_once(':') {
+            Some((_pwd, addr)) => format!("host:pair:<REDACTED>:{addr}"),
             None => "host:pair:<REDACTED>".to_owned(),
         };
     }
@@ -1512,22 +1564,31 @@ fn classify_shell_command(raw_cmd: &str) -> (bool, bool) {
         return (true, true);
     }
 
-    // Any command substitution, newline, or write redirection (other than harmless 2>/dev/null)
-    // is treated fail-closed as mutating + sensitive.
-    if cmd.contains('`') || cmd.contains("$(") || cmd.contains('\n') || cmd.contains('\r') {
+    // Fail closed on ANY backslash escape (prevents escaped-quote smuggling like `\" ; pm uninstall`),
+    // command substitution, or embedded newlines.
+    if cmd.contains('\\')
+        || cmd.contains('`')
+        || cmd.contains("$(")
+        || cmd.contains('\n')
+        || cmd.contains('\r')
+    {
         return (true, true);
     }
 
-    // Strip benign `2>/dev/null` stderr suppression before checking remaining redirections.
-    let scrubbed = cmd.replace("2>/dev/null", " ");
+    // Strip ONLY token-bounded `2>/dev/null` stderr suppression before rejecting all remaining `>`/`<`.
+    let scrubbed = strip_token_bounded_devnull_redirect(cmd);
     if scrubbed.contains('>') || scrubbed.contains('<') {
         return (true, true);
     }
 
-    // Split on `;`, `&&`, `||`, `|` and require EVERY segment to pass the strict read-only allowlist.
+    // Split on `;`, `&&`, `||`, `|` — fail closed on unclosed quotes!
+    let Some(segments) = split_shell_segments(&scrubbed) else {
+        return (true, true);
+    };
+
     let mut any_sensitive = false;
     let mut segment_count = 0usize;
-    for part in split_shell_segments(&scrubbed) {
+    for part in segments {
         let seg = part.trim();
         if seg.is_empty() {
             continue;
@@ -1548,7 +1609,33 @@ fn classify_shell_command(raw_cmd: &str) -> (bool, bool) {
     (false, any_sensitive)
 }
 
-fn split_shell_segments(s: &str) -> Vec<&str> {
+fn strip_token_bounded_devnull_redirect(cmd: &str) -> String {
+    const NEEDLE: &str = "2>/dev/null";
+    let bytes = cmd.as_bytes();
+    let mut out = String::with_capacity(cmd.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(NEEDLE.as_bytes()) {
+            let left_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            let after = i + NEEDLE.len();
+            let right_ok = after == bytes.len()
+                || bytes[after].is_ascii_whitespace()
+                || matches!(bytes[after], b';' | b'|' | b'&');
+            if left_ok && right_ok {
+                out.push(' ');
+                i = after;
+                continue;
+            }
+        }
+        // Safe UTF-8 char step
+        let ch = cmd[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn split_shell_segments(s: &str) -> Option<Vec<&str>> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
     let mut start = 0usize;
@@ -1589,10 +1676,14 @@ fn split_shell_segments(s: &str) -> Vec<&str> {
         }
         i += 1;
     }
+    if in_single || in_double {
+        // Unclosed quote => fail closed!
+        return None;
+    }
     if start < bytes.len() {
         out.push(&s[start..]);
     }
-    out
+    Some(out)
 }
 
 fn classify_single_shell_segment(seg: &str) -> (bool, bool) {
@@ -1605,8 +1696,11 @@ fn classify_single_shell_segment(seg: &str) -> (bool, bool) {
 
     match bin {
         "getprop" | "uname" | "id" | "whoami" | "pwd" | "date" | "uptime" | "ps" | "df"
-        | "free" | "echo" | "grep" | "egrep" | "head" | "tail" | "wc" | "cut" | "tr" | "sort"
-        | "uniq" | "ls" | "stat" | "ifconfig" | "netstat" | "ss" | "true" => {
+        | "free" | "echo" | "grep" | "egrep" | "head" | "tail" | "wc" | "cut" | "tr"
+        | "uniq" | "ls" | "stat" | "netstat" | "ss" | "true" => {
+            if tokens[1..].iter().any(|t| t.contains("..")) {
+                return (true, true);
+            }
             let sensitive_path = tokens[1..].iter().any(|t| {
                 let l = t.to_ascii_lowercase();
                 l.contains("/data/data")
@@ -1616,24 +1710,47 @@ fn classify_single_shell_segment(seg: &str) -> (bool, bool) {
             });
             (false, sensitive_path)
         }
+        "sort" => {
+            // Reject `sort -o <file>` / `--output=<file>` which writes to arbitrary files!
+            let has_output_flag = tokens[1..].iter().any(|t| {
+                *t == "-o"
+                    || t.starts_with("-o")
+                    || *t == "--output"
+                    || t.starts_with("--output=")
+                    || (t.starts_with('-') && !t.starts_with("--") && t.contains('o'))
+            });
+            if has_output_flag || tokens[1..].iter().any(|t| t.contains("..")) {
+                (true, true)
+            } else {
+                (false, false)
+            }
+        }
+        "ifconfig" => {
+            // Only `ifconfig` or `ifconfig <iface>` is read-only; `ifconfig wlan0 down` mutates!
+            if tokens.len() <= 2 {
+                (false, false)
+            } else {
+                (true, true)
+            }
+        }
         "cat" => {
-            // Only allow read-only `cat` on safe telemetry paths like `/proc/` or `/sys/class/power_supply`.
-            let all_safe = tokens.len() >= 2
-                && tokens[1..].iter().all(|p| {
-                    p.starts_with("/proc/")
-                        || p.starts_with("/sys/class/power_supply/")
-                        || p.starts_with("/sys/class/thermal/")
-                });
+            // Reject path traversal (`..`) fail-closed!
+            if tokens.len() < 2 || tokens[1..].iter().any(|p| p.contains("..")) {
+                return (true, true);
+            }
+            let all_safe = tokens[1..].iter().all(|p| {
+                p.starts_with("/proc/")
+                    || p.starts_with("/sys/class/power_supply/")
+                    || p.starts_with("/sys/class/thermal/")
+            });
             if all_safe {
                 (false, false)
             } else {
-                // Reading arbitrary files may expose secrets; treat as non-mutating but sensitive
-                // unless path traversal / unexpected flags appear.
                 let has_sensitive = tokens[1..].iter().any(|p| {
                     let l = p.to_ascii_lowercase();
                     l.contains("/data/") || l.contains("key") || l.contains("passwd")
                 });
-                (false, has_sensitive || tokens.len() < 2)
+                (false, has_sensitive)
             }
         }
         "dumpsys" => {
@@ -1677,8 +1794,14 @@ fn classify_single_shell_segment(seg: &str) -> (bool, bool) {
             }
         }
         "ip" => {
-            if matches!(arg1, "addr" | "a" | "route" | "r" | "link" | "neigh") && tokens.len() <= 3
-            {
+            // Require 3rd arg to be absent or `show`/`list` (blocks `ip route flush`, `ip link del`, etc.).
+            let sub_ok = matches!(arg1, "addr" | "a" | "route" | "r" | "link" | "neigh");
+            let arg2_ok = match tokens.get(2).copied() {
+                None => true,
+                Some("show" | "list") => tokens.len() == 3,
+                Some(_) => false,
+            };
+            if sub_ok && arg2_ok {
                 (false, false)
             } else {
                 (true, true)
@@ -1870,6 +1993,14 @@ mod tests {
             fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
             let err_perm = AdbSessionAuth::load_or_create_at(&key_path).unwrap_err();
             assert_eq!(err_perm.kind(), io::ErrorKind::PermissionDenied);
+
+            // Shared `/tmp` and `/private/tmp` paths MUST be rejected!
+            let err_tmp =
+                AdbSessionAuth::load_or_create_at(Path::new("/tmp/omni-adb-evil/adb-session.key"))
+                    .unwrap_err();
+            assert_eq!(err_tmp.kind(), io::ErrorKind::PermissionDenied);
+            let err_ptmp = ensure_secure_dir(Path::new("/private/tmp/omni-adb-evil")).unwrap_err();
+            assert_eq!(err_ptmp.kind(), io::ErrorKind::PermissionDenied);
         }
 
         let _ = fs::remove_dir_all(&base);
@@ -1880,6 +2011,12 @@ mod tests {
         // Read-only services
         assert_eq!(classify_adb_service_mutating("shell:getprop ro.product.model"), (false, false));
         assert_eq!(classify_adb_service_mutating("shell:dumpsys battery"), (false, false));
+        assert_eq!(classify_adb_service_mutating("shell:dumpsys battery 2>/dev/null"), (false, false));
+        assert_eq!(classify_adb_service_mutating("shell:cat /proc/meminfo"), (false, false));
+        assert_eq!(classify_adb_service_mutating("shell:ip addr"), (false, false));
+        assert_eq!(classify_adb_service_mutating("shell:ip route show"), (false, false));
+        assert_eq!(classify_adb_service_mutating("shell:ifconfig wlan0"), (false, false));
+        assert_eq!(classify_adb_service_mutating("shell:sort -u"), (false, false));
         assert_eq!(classify_adb_service_mutating("sync:LIST:/sdcard"), (false, false));
         assert_eq!(classify_adb_service_mutating("host:devices-l"), (false, false));
         assert_eq!(classify_adb_service_mutating("host:version"), (false, false));
@@ -1892,7 +2029,7 @@ mod tests {
         assert_eq!(classify_adb_service_mutating("tcpip:5555"), (true, true));
         assert_eq!(classify_adb_service_mutating("host:kill"), (true, true));
 
-        // Shell smuggling behind read-only prefix MUST classify as mutating!
+        // Shell smuggling & bypass resistance (all 5+ vectors MUST fail-closed as `(true, true)`)
         assert_eq!(
             classify_adb_service_mutating("shell:getprop ro.product.model; rm -rf /sdcard"),
             (true, true)
@@ -1903,6 +2040,32 @@ mod tests {
         );
         assert_eq!(
             classify_adb_service_mutating("shell:getprop $(reboot)"),
+            (true, true)
+        );
+        // 1. Escaped quote smuggling
+        assert_eq!(
+            classify_adb_service_mutating(r#"shell:echo \" ; pm uninstall com.victim"#),
+            (true, true)
+        );
+        // 2. Unclosed quote smuggling
+        assert_eq!(
+            classify_adb_service_mutating("shell:echo \"unclosed ; pm uninstall com.victim"),
+            (true, true)
+        );
+        // 3. Path traversal under /proc/
+        assert_eq!(
+            classify_adb_service_mutating("shell:cat /proc/../data/system/adb_keys"),
+            (true, true)
+        );
+        // 4. Mutating args on allowlisted ip/ifconfig/sort
+        assert_eq!(classify_adb_service_mutating("shell:ip route flush"), (true, true));
+        assert_eq!(classify_adb_service_mutating("shell:ip link del wlan0"), (true, true));
+        assert_eq!(classify_adb_service_mutating("shell:ifconfig wlan0 down"), (true, true));
+        assert_eq!(classify_adb_service_mutating("shell:sort -o /sdcard/pwn"), (true, true));
+        assert_eq!(classify_adb_service_mutating("shell:sort --output=/sdcard/pwn"), (true, true));
+        // 5. Non-token-bounded 2>/dev/null
+        assert_eq!(
+            classify_adb_service_mutating("shell:echo foo2>/dev/null"),
             (true, true)
         );
 
@@ -1931,10 +2094,14 @@ mod tests {
         assert_eq!(hook.count(), 2);
         assert_eq!(hook.last_hash(), d2.audit_hash);
 
-        // Secret redaction never leaks pairing password or BLAKE3 MAC into audit summaries.
-        let red_pair = redact_adb_service_secrets("host:pair:192.0.2.10:37123:849201");
-        assert_eq!(red_pair, "host:pair:192.0.2.10:37123:<REDACTED>");
-        assert!(!red_pair.contains("849201"));
+        // Secret redaction matches AOSP `host:pair:<password>:<address>` for both IPv4 & IPv6!
+        let red_pair_v4 = redact_adb_service_secrets("host:pair:849201:192.0.2.10:37123");
+        assert_eq!(red_pair_v4, "host:pair:<REDACTED>:192.0.2.10:37123");
+        assert!(!red_pair_v4.contains("849201"));
+
+        let red_pair_v6 = redact_adb_service_secrets("host:pair:296705:[2001:db8::1]:37888");
+        assert_eq!(red_pair_v6, "host:pair:<REDACTED>:[2001:db8::1]:37888");
+        assert!(!red_pair_v6.contains("296705"));
 
         let red_hello = redact_adb_service_secrets(
             "host:omni-hello:omni-gui:1750000000000:0011223344556677:deadbeef",

@@ -995,25 +995,36 @@ pub(crate) fn connect_preferred_adb_host(
     #[cfg(unix)]
     if let Some(p) = uds_path {
         if std::fs::symlink_metadata(p).is_ok() {
-            // If path exists on disk, validate strictly (rejecting symlinks or bad perms)
-            // rather than silently trusting an attacker-planted socket!
+            // If path exists on disk, validate strictly (rejecting symlinks, unsafe perms,
+            // or non-owner parent dir) rather than silently trusting an attacker-planted socket!
             match connect_uds_adb_secure(p, timeout) {
                 Ok(mut uds) => {
                     if let Some(a) = auth {
-                        if let Ok(hello) = a.build_omni_hello(app_id) {
-                            let _ = send_host_cmd(&mut uds, &hello);
-                            let _ = read_host_status(&mut uds);
-                        }
+                        let hello = a.build_omni_hello(app_id).map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("omni-hello build failed: {e}"),
+                            )
+                        })?;
+                        // Never ignore auth send/status errors on UDS (would return a dead/rejected socket!).
+                        send_host_cmd(&mut uds, &hello)?;
+                        read_host_status(&mut uds)?;
                     }
                     return Ok((HostSocket::Unix(uds), true));
                 }
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    // Never silently connect through an insecure/symlinked UDS, fall through only
-                    // if default path was stale; surface refusal via fallback to loopback TCP.
-                    let _ = e;
+                    // Never connect through an insecure/symlinked UDS; fall back to loopback TCP.
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    // Stale socket file without listener -> fall back to TCP :5037.
                 }
                 Err(_) => {
-                    // Stale socket file without listener -> fall back to TCP :5037.
+                    // Other transient UDS error -> fall back to TCP :5037.
                 }
             }
         }
@@ -1728,6 +1739,14 @@ mod tests {
         std::fs::set_permissions(&real_sock, std::fs::Permissions::from_mode(0o644)).unwrap();
         let err_perm = connect_uds_adb_secure(&real_sock, Duration::from_millis(200)).unwrap_err();
         assert_eq!(err_perm.kind(), io::ErrorKind::PermissionDenied);
+
+        // Restore 0o600 on socket, loosen parent dir to 0o755 -> MUST be rejected!
+        std::fs::set_permissions(&real_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err_parent =
+            connect_uds_adb_secure(&real_sock, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(err_parent.kind(), io::ErrorKind::PermissionDenied);
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         drop(_listener);
         let _ = std::fs::remove_dir_all(&base);

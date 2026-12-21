@@ -952,11 +952,40 @@ impl PipelinedBulkWriter {
             self.queue.submit(buf);
         }
         while self.queue.pending() > 0 {
-            let completion =
-                poll_future_until(self.queue.next_complete(), &self.parker, closed, deadline)?;
-            completion.into_result().map_err(io::Error::from)?;
+            match poll_future_until(self.queue.next_complete(), &self.parker, closed, deadline) {
+                Ok(completion) => {
+                    if let Err(err) = completion.into_result() {
+                        // Cancel & reap any remaining queued URBs so orphaned transfers never
+                        // desynchronize subsequent packets.
+                        self.cancel_and_reap(closed);
+                        return Err(io::Error::from(err));
+                    }
+                }
+                Err(e) => {
+                    self.cancel_and_reap(closed);
+                    return Err(e);
+                }
+            }
         }
         Ok(())
+    }
+
+    fn cancel_and_reap(&mut self, closed: &AtomicBool) {
+        self.queue.cancel_all();
+        let reap_deadline = Some(Instant::now() + Duration::from_millis(50));
+        let reap_flag = AtomicBool::new(false);
+        while self.queue.pending() > 0 && !closed.load(Ordering::SeqCst) {
+            if poll_future_until(
+                self.queue.next_complete(),
+                &self.parker,
+                &reap_flag,
+                reap_deadline,
+            )
+            .is_err()
+            {
+                break;
+            }
+        }
     }
 
     fn cancel_all(&mut self) {
@@ -1030,6 +1059,8 @@ impl UsbDirectStream {
                 .push_blocking(payload, Duration::from_secs(5))
                 .is_err()
             {
+                // Never silently drop stream bytes; close stream cleanly to preserve framing.
+                self.on_remote_closed();
                 return;
             }
         }

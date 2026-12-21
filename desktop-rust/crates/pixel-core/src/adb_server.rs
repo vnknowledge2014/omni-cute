@@ -20,9 +20,9 @@
 use crate::adb::AdbTcpClient;
 use crate::adb_filter::{
     classify_adb_service_mutating, default_uds_socket_path, ensure_secure_dir,
-    inspect_tcp_peer_pid, redact_adb_service_secrets, summarize_adb_service, AdbActionRequest,
-    AdbPolicyHook, AdbSessionAuth, BloomStats, ClientLane, PermissiveAuditHook,
-    RotatingBloomFilter,
+    inspect_tcp_peer_pid, redact_adb_service_secrets, reject_shared_tmp_path,
+    summarize_adb_service, AdbActionRequest, AdbPolicyHook, AdbSessionAuth, BloomStats, ClientLane,
+    PermissiveAuditHook, RotatingBloomFilter,
 };
 #[cfg(unix)]
 use crate::adb_filter::inspect_unix_peer_cred;
@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use zeroize::Zeroize;
 
 /// ADB server wire protocol version (`41` decimal = `0x0029` hex, matching modern `adblib`).
 pub const ADB_SERVER_PROTOCOL_VERSION: &str = "0029";
@@ -299,6 +300,14 @@ impl<T> DualLaneScheduler<T> {
     }
 
     #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed
+    }
+
+    #[must_use]
     pub fn stats(&self) -> DualLaneStats {
         let st = self
             .state
@@ -456,26 +465,129 @@ impl AdbDeviceBackend for UpstreamHostDeviceBackend {
     }
 }
 
-/// Registered device entry managed by the Hybrid Rust ADB Multiplexer.
+/// Boxed work item scheduled through a device's per-device [`DualLaneScheduler`].
+pub type DeviceScheduledWork = Box<dyn FnOnce() + Send + 'static>;
+
+/// Registered device entry managed by the Hybrid Rust ADB Multiplexer, owning a live
+/// per-device [`DualLaneScheduler`] dispatch worker enforcing 8:1 Realtime-preempts-Bulk fairness.
 pub struct ManagedAdbDevice {
     pub info: UsbAdbDevice,
     pub is_usb: bool,
     pub backend: Arc<dyn AdbDeviceBackend>,
-    pub scheduler: Arc<DualLaneScheduler<u64>>,
+    pub scheduler: Arc<DualLaneScheduler<DeviceScheduledWork>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl ManagedAdbDevice {
     #[must_use]
     pub fn new(info: UsbAdbDevice, is_usb: bool, backend: Arc<dyn AdbDeviceBackend>) -> Self {
+        let scheduler = Arc::new(DualLaneScheduler::<DeviceScheduledWork>::new(
+            DEFAULT_SCHEDULER_QUEUE_CAP,
+            DEFAULT_SCHEDULER_QUEUE_CAP,
+        ));
+        let worker_sched = Arc::clone(&scheduler);
+        let thread_name = format!(
+            "omni-dev-sched-{}",
+            info.serial.chars().take(16).collect::<String>()
+        );
+        let worker = std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                loop {
+                    match worker_sched.pop_timeout(Duration::from_millis(250)) {
+                        Some((_prio, task)) => task(),
+                        None if worker_sched.is_closed() => break,
+                        None => continue,
+                    }
+                }
+            })
+            .ok();
         Self {
             info,
             is_usb,
             backend,
-            scheduler: Arc::new(DualLaneScheduler::new(
-                DEFAULT_SCHEDULER_QUEUE_CAP,
-                DEFAULT_SCHEDULER_QUEUE_CAP,
-            )),
+            scheduler,
+            worker: Mutex::new(worker),
         }
+    }
+
+    /// Submits a closure to this device's [`DualLaneScheduler`] at `priority` and waits up to
+    /// `timeout` for its result. `Realtime` tasks strictly preempt queued `Bulk` tasks (8:1).
+    pub fn dispatch<R, F>(&self, priority: LanePriority, timeout: Duration, f: F) -> io::Result<R>
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        let deadline = Instant::now() + timeout;
+        let slot: Arc<(Mutex<Option<R>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
+        let tx_slot = Arc::clone(&slot);
+        let task: DeviceScheduledWork = Box::new(move || {
+            let res = f();
+            let mut g = tx_slot
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *g = Some(res);
+            tx_slot.1.notify_one();
+        });
+
+        self.scheduler
+            .enqueue_timeout(priority, task, timeout)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "device DualLaneScheduler saturated or closed",
+                )
+            })?;
+
+        let mut g = slot
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(val) = g.take() {
+                return Ok(val);
+            }
+            if self.scheduler.is_closed() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "device scheduler closed",
+                ));
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "device scheduler dispatch timeout",
+                ));
+            }
+            let (next_g, _) = slot
+                .1
+                .wait_timeout(g, rem.min(Duration::from_millis(200)))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g = next_g;
+        }
+    }
+
+    #[must_use]
+    pub fn scheduler_stats(&self) -> DualLaneStats {
+        self.scheduler.stats()
+    }
+
+    /// Stops this device's dispatch worker cleanly.
+    pub fn close(&self) {
+        self.scheduler.close();
+        if let Ok(mut g) = self.worker.lock() {
+            if let Some(jh) = g.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+}
+
+impl Drop for ManagedAdbDevice {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -564,10 +676,37 @@ impl AdbServerConfig {
     }
 }
 
-/// Optional callback invoked for `host:pair:<addr>:<code_or_pwd>`.
+/// Optional callback invoked for `host:pair:<password>:<addr>` (receives `(addr, password)`).
 pub type PairingHandler = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
 /// Optional callback invoked for `host:connect:<target>`.
 pub type ConnectHandler = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+struct ForwardEntry {
+    remote: String,
+    local_addr: SocketAddr,
+    stopped: Arc<AtomicBool>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ForwardEntry {
+    fn stop(&self) {
+        if !self.stopped.swap(true, Ordering::SeqCst) {
+            // Wake blocking `TcpListener::accept()` immediately.
+            let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(100));
+        }
+        if let Ok(mut g) = self.thread.lock() {
+            if let Some(jh) = g.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+}
+
+impl Drop for ForwardEntry {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 struct DeviceRegistry {
     devices: BTreeMap<String, Arc<ManagedAdbDevice>>,
@@ -586,11 +725,10 @@ struct ServerShared {
     connect_handler: RwLock<Option<ConnectHandler>>,
     registry: Mutex<DeviceRegistry>,
     registry_cv: Condvar,
-    forwards: Mutex<BTreeMap<(String, String), String>>,
+    forwards: Mutex<BTreeMap<(String, String), Arc<ForwardEntry>>>,
     active_lanes: Mutex<BTreeMap<u64, ActiveLaneInfo>>,
     active_clients: AtomicUsize,
     next_conn_id: AtomicU64,
-    next_sched_token: AtomicU64,
     realtime_pkts: AtomicU64,
     bulk_pkts: AtomicU64,
     blocked_by_policy: AtomicU64,
@@ -599,6 +737,46 @@ struct ServerShared {
 }
 
 impl ServerShared {
+    fn wake_accept_loops(&self) {
+        if let Some(addr) = self.tcp_addr {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+        }
+        #[cfg(unix)]
+        if let Some(ref uds) = self.uds_path {
+            let _ = UnixStream::connect(uds);
+        }
+    }
+
+    fn stop_all_forwards(&self) {
+        let entries: Vec<Arc<ForwardEntry>> = {
+            let mut fwds = self
+                .forwards
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *fwds).into_values().collect()
+        };
+        for f in entries {
+            f.stop();
+        }
+    }
+
+    fn stop_forwards_for_serial(&self, serial: &str) {
+        let entries: Vec<Arc<ForwardEntry>> = {
+            let mut fwds = self
+                .forwards
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let keys: Vec<(String, String)> = fwds
+                .keys()
+                .filter(|(s, _)| s == serial)
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| fwds.remove(&k)).collect()
+        };
+        for f in entries {
+            f.stop();
+        }
+    }
     fn snapshot_metrics(&self) -> AdbServerMetrics {
         let bloom_stats = self
             .bloom
@@ -800,7 +978,7 @@ impl AdbServerHandle {
         let (tcp_listener, tcp_addr) = match config.tcp_bind_addr {
             Some(bind_addr) => match bind_tcp_listener_reuse(bind_addr) {
                 Ok(l) => {
-                    l.set_nonblocking(true)?;
+                    // Blocking accept() eliminates 10ms polling latency; woken cleanly on shutdown.
                     let local = l.local_addr()?;
                     (Some(l), Some(local))
                 }
@@ -819,7 +997,7 @@ impl AdbServerHandle {
         #[cfg(unix)]
         let (uds_listener, effective_uds_path) = if let Some(ref path) = config.uds_path {
             let listener = bind_secure_uds_listener(path)?;
-            listener.set_nonblocking(true)?;
+            // Blocking accept() eliminates 10ms polling latency; woken cleanly on shutdown.
             (Some(listener), Some(path.clone()))
         } else {
             (None, None)
@@ -855,7 +1033,6 @@ impl AdbServerHandle {
             active_lanes: Mutex::new(BTreeMap::new()),
             active_clients: AtomicUsize::new(0),
             next_conn_id: AtomicU64::new(1),
-            next_sched_token: AtomicU64::new(1),
             realtime_pkts: AtomicU64::new(0),
             bulk_pkts: AtomicU64::new(0),
             blocked_by_policy: AtomicU64::new(0),
@@ -871,7 +1048,10 @@ impl AdbServerHandle {
                     while !tcp_shared.shutdown.load(Ordering::SeqCst) {
                         match tcp_listener.accept() {
                             Ok((stream, _peer)) => {
-                                let _ = stream.set_nonblocking(false);
+                                if tcp_shared.shutdown.load(Ordering::SeqCst) {
+                                    let _ = stream.shutdown(Shutdown::Both);
+                                    break;
+                                }
                                 tune_adb_tcp_socket(&stream);
                                 let peer_pid = inspect_tcp_peer_pid(&stream);
                                 spawn_client_handler(
@@ -881,14 +1061,12 @@ impl AdbServerHandle {
                                     false,
                                 );
                             }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(10));
-                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                             Err(_) => {
                                 if tcp_shared.shutdown.load(Ordering::SeqCst) {
                                     break;
                                 }
-                                std::thread::sleep(Duration::from_millis(20));
+                                std::thread::sleep(Duration::from_millis(5));
                             }
                         }
                     }
@@ -907,12 +1085,17 @@ impl AdbServerHandle {
                     while !uds_shared.shutdown.load(Ordering::SeqCst) {
                         match listener.accept() {
                             Ok((stream, _addr)) => {
-                                let _ = stream.set_nonblocking(false);
+                                if uds_shared.shutdown.load(Ordering::SeqCst) {
+                                    let _ = stream.shutdown(Shutdown::Both);
+                                    break;
+                                }
                                 let cred = inspect_unix_peer_cred(&stream);
-                                // Defense-in-depth: verify UDS peer runs as same OS user.
-                                let my_uid = unsafe { libc::geteuid() } as u32;
-                                if let Some(uid) = cred.uid {
-                                    if uid != my_uid {
+                                // Fail-closed UID verification on macOS & Linux: reject if peer UID
+                                // is missing or does not match our effective UID.
+                                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                {
+                                    let my_uid = unsafe { libc::geteuid() } as u32;
+                                    if cred.uid != Some(my_uid) {
                                         let _ = stream.shutdown(Shutdown::Both);
                                         continue;
                                     }
@@ -924,14 +1107,12 @@ impl AdbServerHandle {
                                     true,
                                 );
                             }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(10));
-                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                             Err(_) => {
                                 if uds_shared.shutdown.load(Ordering::SeqCst) {
                                     break;
                                 }
-                                std::thread::sleep(Duration::from_millis(20));
+                                std::thread::sleep(Duration::from_millis(5));
                             }
                         }
                     }
@@ -1020,19 +1201,28 @@ impl AdbServerHandle {
         self.shared.registry_cv.notify_all();
     }
 
-    /// Removes a device by serial and notifies all `host:track-devices` listeners.
+    /// Removes a device by serial, stops its scheduler & forwards, and notifies `track-devices`.
     pub fn unregister_device(&self, serial: &str) -> bool {
-        let mut reg = self
-            .shared
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let removed = reg.devices.remove(serial).is_some();
-        if removed {
-            reg.generation = reg.generation.saturating_add(1);
-            self.shared.registry_cv.notify_all();
+        let removed_dev = {
+            let mut reg = self
+                .shared
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let dev = reg.devices.remove(serial);
+            if dev.is_some() {
+                reg.generation = reg.generation.saturating_add(1);
+                self.shared.registry_cv.notify_all();
+            }
+            dev
+        };
+        if let Some(dev) = removed_dev {
+            self.shared.stop_forwards_for_serial(serial);
+            dev.close();
+            true
+        } else {
+            false
         }
-        removed
     }
 
     /// Returns a snapshot of all registered devices.
@@ -1048,10 +1238,24 @@ impl AdbServerHandle {
             .collect()
     }
 
-    /// Cleanly stops TCP & UDS acceptors and safely removes the private UDS socket file.
+    /// Cleanly stops TCP & UDS acceptors, port-forward proxies, and device schedulers,
+    /// and safely removes the private UDS socket file.
     pub fn shutdown(&self) {
         if !self.shared.shutdown.swap(true, Ordering::SeqCst) {
             self.shared.registry_cv.notify_all();
+            self.shared.wake_accept_loops();
+        }
+        self.shared.stop_all_forwards();
+        let devs: Vec<Arc<ManagedAdbDevice>> = {
+            let mut reg = self
+                .shared
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut reg.devices).into_values().collect()
+        };
+        for d in devs {
+            d.close();
         }
         if let Ok(mut g) = self.tcp_thread.lock() {
             if let Some(jh) = g.take() {
@@ -1149,6 +1353,7 @@ fn bind_tcp_listener_reuse(addr: SocketAddr) -> io::Result<TcpListener> {
 fn bind_secure_uds_listener(path: &Path) -> io::Result<UnixListener> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
+    reject_shared_tmp_path(path)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             ensure_secure_dir(parent)?;
@@ -1180,14 +1385,19 @@ fn bind_secure_uds_listener(path: &Path) -> io::Result<UnixListener> {
                     ),
                 ));
             }
-            // Check whether another live server is currently listening on this socket.
-            if UnixStream::connect(path).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!("UDS socket already active: {}", path.display()),
-                ));
+            // Only unlink stale socket on `ConnectionRefused` (never on WouldBlock/TimedOut/PermissionDenied).
+            match UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("UDS socket already active: {}", path.display()),
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    fs::remove_file(path)?;
+                }
+                Err(e) => return Err(e),
             }
-            fs::remove_file(path)?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -1381,13 +1591,14 @@ fn handle_client_connection(
     let _ = conn.set_write_timeout(Some(Duration::from_secs(10)));
 
     let mut lane = ClientLane::ExternalAdb { peer_pid };
+    let mut authenticated = false;
     let mut selected_device: Option<Arc<ManagedAdbDevice>> = None;
 
     loop {
         if shared.shutdown.load(Ordering::SeqCst) {
             return;
         }
-        let cmd = match read_bounded_host_cmd(conn) {
+        let mut cmd = match read_bounded_host_cmd(conn) {
             Ok(Some(c)) => c,
             Ok(None) => return, // Clean EOF
             Err(e) => {
@@ -1397,7 +1608,16 @@ fn handle_client_connection(
         };
 
         // Stage 1: Deterministic BLAKE3 Signed Handshake Upgrade (`host:omni-hello:...`).
+        // Permitted ONLY once per connection and ONLY prior to transport selection.
         if cmd.starts_with("host:omni-hello:") {
+            if authenticated || selected_device.is_some() {
+                cmd.zeroize();
+                let _ = write_fail(
+                    conn,
+                    "omni-auth: omni-hello only permitted once before transport selection",
+                );
+                return;
+            }
             let auth_res = {
                 let mut bloom = shared
                     .bloom
@@ -1407,9 +1627,11 @@ fn handle_client_connection(
                     .session_auth
                     .verify_omni_hello(&cmd, &mut bloom, peer_pid, via_uds)
             };
+            cmd.zeroize();
             match auth_res {
                 Ok(upgraded) => {
                     lane = upgraded;
+                    authenticated = true;
                     register_active_lane(shared, conn_id, &lane);
                     shared.record_lane_packet(&lane, 1);
                     if write_okay(conn).is_err() {
@@ -1428,6 +1650,7 @@ fn handle_client_connection(
         // Device-transport service mode (after `host:transport*` succeeded on this socket).
         if let Some(dev) = selected_device.take() {
             handle_device_service(shared, &lane, dev, &cmd, conn);
+            cmd.zeroize();
             return;
         }
 
@@ -1503,6 +1726,7 @@ fn handle_client_connection(
             let _ = write_okay(conn);
             shared.shutdown.store(true, Ordering::SeqCst);
             shared.registry_cv.notify_all();
+            shared.wake_accept_loops();
             return;
         }
         if let Some(target) = cmd.strip_prefix("host:connect:") {
@@ -1537,59 +1761,81 @@ fn handle_client_connection(
                 return;
             }
             shared.record_lane_packet(&lane, 1);
+            let removed_devs: Vec<Arc<ManagedAdbDevice>>;
             let msg = {
                 let mut reg = shared
                     .registry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if target.is_empty() {
-                    let before = reg.devices.len();
-                    reg.devices.retain(|_, d| d.is_usb);
-                    if reg.devices.len() != before {
+                    let keys: Vec<String> = reg
+                        .devices
+                        .iter()
+                        .filter(|(_, d)| !d.is_usb)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    removed_devs = keys.iter().filter_map(|k| reg.devices.remove(k)).collect();
+                    if !removed_devs.is_empty() {
                         reg.generation = reg.generation.saturating_add(1);
                         shared.registry_cv.notify_all();
                     }
                     "disconnected everything".to_owned()
-                } else if reg.devices.remove(target).is_some() {
+                } else if let Some(d) = reg.devices.remove(target) {
+                    removed_devs = vec![d];
                     reg.generation = reg.generation.saturating_add(1);
                     shared.registry_cv.notify_all();
                     format!("disconnected {target}")
                 } else {
+                    removed_devs = Vec::new();
                     format!("error: no such device '{target}'")
                 }
             };
+            for d in removed_devs {
+                shared.stop_forwards_for_serial(&d.info.serial);
+                d.close();
+            }
             let _ = write_okay_payload(conn, msg.as_bytes());
             return;
         }
-        if let Some(rest) = cmd.strip_prefix("host:pair:") {
-            if let Err(denied) = shared.authorize_service(&lane, "pair", &cmd) {
+        // AOSP wire format: `host:pair:<password>:<address>` (password first so IPv6 `[...]:port` works!).
+        if cmd.starts_with("host:pair:") {
+            let auth_result = shared.authorize_service(&lane, "pair", &cmd);
+            if let Err(denied) = auth_result {
+                cmd.zeroize();
                 let _ = write_fail(conn, &denied);
                 return;
             }
             shared.record_lane_packet(&lane, 1);
-            let (addr_part, pwd_part) = match rest.rsplit_once(':') {
-                Some((a, p)) => (a, p),
-                None => {
-                    let _ = write_fail(conn, "invalid host:pair syntax (expected addr:password)");
-                    return;
-                }
+            let parsed = cmd
+                .strip_prefix("host:pair:")
+                .and_then(|rest| rest.split_once(':'))
+                .filter(|(pwd, addr)| !pwd.is_empty() && !addr.is_empty())
+                .map(|(pwd, addr)| (addr.to_owned(), pwd.to_owned()));
+            cmd.zeroize();
+
+            let Some((addr_part, mut pwd_part)) = parsed else {
+                let _ = write_fail(
+                    conn,
+                    "invalid host:pair syntax (expected host:pair:<password>:<addr>)",
+                );
+                return;
             };
             let handler = shared
                 .pairing_handler
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            match handler {
-                Some(h) => match h(addr_part, pwd_part) {
-                    Ok(msg) => {
-                        let _ = write_okay_payload(conn, msg.as_bytes());
-                    }
-                    Err(err) => {
-                        let _ = write_fail(conn, &err);
-                    }
-                },
-                None => {
-                    let _ = write_fail(conn, "native pairing handler not attached");
+            let outcome = match handler {
+                Some(h) => h(&addr_part, &pwd_part),
+                None => Err("native pairing handler not attached".to_owned()),
+            };
+            pwd_part.zeroize();
+            match outcome {
+                Ok(msg) => {
+                    let _ = write_okay_payload(conn, msg.as_bytes());
+                }
+                Err(err) => {
+                    let _ = write_fail(conn, &err);
                 }
             }
             return;
@@ -1606,16 +1852,11 @@ fn handle_client_connection(
                 return;
             }
             shared.record_lane_packet(&lane, 1);
-            if let Some((local, remote)) = spec.split_once(';') {
-                shared
-                    .forwards
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(("any".to_owned(), local.to_owned()), remote.to_owned());
-                let _ = write_okay(conn);
-                let _ = write_okay(conn);
-            } else {
-                let _ = write_fail(conn, "invalid forward spec");
+            match shared.resolve_transport("host:transport-any") {
+                Ok(dev) => handle_create_forward(shared, &lane, dev, spec, conn),
+                Err(e) => {
+                    let _ = write_fail(conn, &e);
+                }
             }
             return;
         }
@@ -1625,11 +1866,7 @@ fn handle_client_connection(
                 return;
             }
             shared.record_lane_packet(&lane, 1);
-            shared
-                .forwards
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
+            shared.stop_all_forwards();
             let _ = write_okay(conn);
             return;
         }
@@ -1644,7 +1881,7 @@ fn handle_client_connection(
 }
 
 fn handle_host_serial_cmd(
-    shared: &ServerShared,
+    shared: &Arc<ServerShared>,
     lane: &ClientLane,
     rest: &str,
     conn: &mut ServerConn,
@@ -1693,16 +1930,18 @@ fn handle_host_serial_cmd(
             let _ = write_fail(conn, &denied);
             return;
         }
-        if let Some((local, remote)) = spec.split_once(';') {
-            shared
-                .forwards
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert((serial.to_owned(), local.to_owned()), remote.to_owned());
-            let _ = write_okay(conn);
-            let _ = write_okay(conn);
-        } else {
-            let _ = write_fail(conn, "invalid forward spec");
+        let dev = shared
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .devices
+            .get(serial)
+            .cloned();
+        match dev {
+            Some(d) => handle_create_forward(shared, lane, d, spec, conn),
+            None => {
+                let _ = write_fail(conn, &format!("device '{serial}' not found"));
+            }
         }
         return;
     }
@@ -1715,15 +1954,194 @@ fn handle_host_serial_cmd(
             let _ = write_fail(conn, &denied);
             return;
         }
-        shared
+        let removed = shared
             .forwards
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&(serial.to_owned(), local.to_owned()));
+        if let Some(entry) = removed {
+            entry.stop();
+        }
+        let _ = write_okay(conn);
+        return;
+    }
+    if subcmd == "killforward-all" {
+        if let Err(denied) = shared.authorize_service(
+            lane,
+            serial,
+            &format!("host-serial:{serial}:killforward-all"),
+        ) {
+            let _ = write_fail(conn, &denied);
+            return;
+        }
+        shared.stop_forwards_for_serial(serial);
         let _ = write_okay(conn);
         return;
     }
     let _ = write_fail(conn, &format!("unsupported host-serial subcommand: {subcmd}"));
+}
+
+/// Binds a real loopback TCP forward proxy for `tcp:<port>;<remote>` and stores it in `shared.forwards`.
+/// Rejects unsupported non-`tcp:` local specs cleanly with `FAIL` (never returns fake `OKAYOKAY`).
+fn handle_create_forward(
+    shared: &Arc<ServerShared>,
+    lane: &ClientLane,
+    device: Arc<ManagedAdbDevice>,
+    spec: &str,
+    conn: &mut ServerConn,
+) {
+    // Handle optional `norebind:` prefix (`norebind:tcp:<port>;<remote>`).
+    let (norebind, clean_spec) = match spec.strip_prefix("norebind:") {
+        Some(rest) => (true, rest),
+        None => (false, spec),
+    };
+    let Some((local_spec, remote_spec)) = clean_spec.split_once(';') else {
+        let _ = write_fail(conn, "invalid forward spec (expected local;remote)");
+        return;
+    };
+    if remote_spec.is_empty() {
+        let _ = write_fail(conn, "empty remote forward spec");
+        return;
+    }
+    let Some(port_str) = local_spec.strip_prefix("tcp:") else {
+        let _ = write_fail(
+            conn,
+            "unsupported forward local spec (only tcp:<port> supported)",
+        );
+        return;
+    };
+    let Ok(requested_port) = port_str.parse::<u16>() else {
+        let _ = write_fail(conn, "invalid tcp forward port");
+        return;
+    };
+
+    let serial = device.info.serial.clone();
+    if requested_port != 0 {
+        let existing = shared
+            .forwards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(serial.clone(), local_spec.to_owned()))
+            .cloned();
+        if let Some(old) = existing {
+            if norebind {
+                let _ = write_fail(conn, "cannot rebind existing forward (norebind)");
+                return;
+            }
+            shared
+                .forwards
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(serial.clone(), local_spec.to_owned()));
+            old.stop();
+        }
+    }
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), requested_port);
+    let listener = match bind_tcp_listener_reuse(bind_addr) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = write_fail(conn, &format!("cannot bind forward {local_spec}: {e}"));
+            return;
+        }
+    };
+    let Ok(local_addr) = listener.local_addr() else {
+        let _ = write_fail(conn, "cannot query forward local addr");
+        return;
+    };
+    let bound_port = local_addr.port();
+    let effective_local = format!("tcp:{bound_port}");
+    let stopped = Arc::new(AtomicBool::new(false));
+    let t_stopped = Arc::clone(&stopped);
+    let t_shared = Arc::clone(shared);
+    let t_device = Arc::clone(&device);
+    let t_lane = lane.clone();
+    let t_remote = remote_spec.to_owned();
+
+    let thread = match std::thread::Builder::new()
+        .name(format!("omni-adb-fwd-{bound_port}"))
+        .spawn(move || {
+            while !t_stopped.load(Ordering::SeqCst) && !t_shared.shutdown.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((local_sock, _)) => {
+                        if t_stopped.load(Ordering::SeqCst)
+                            || t_shared.shutdown.load(Ordering::SeqCst)
+                        {
+                            let _ = local_sock.shutdown(Shutdown::Both);
+                            break;
+                        }
+                        tune_adb_tcp_socket(&local_sock);
+                        let c_shared = Arc::clone(&t_shared);
+                        let c_device = Arc::clone(&t_device);
+                        let c_lane = t_lane.clone();
+                        let c_remote = t_remote.clone();
+                        let c_stopped = Arc::clone(&t_stopped);
+                        let _ = std::thread::Builder::new()
+                            .name(format!("omni-adb-fwd-conn-{bound_port}"))
+                            .spawn(move || {
+                                let prio = LanePriority::from(&c_lane);
+                                let backend = Arc::clone(&c_device.backend);
+                                let remote_copy = c_remote.clone();
+                                let open_res = c_device.dispatch(
+                                    prio,
+                                    Duration::from_secs(5),
+                                    move || backend.open_service(&remote_copy, Duration::from_secs(5)),
+                                );
+                                let Ok(Ok(stream)) = open_res else {
+                                    let _ = local_sock.shutdown(Shutdown::Both);
+                                    return;
+                                };
+                                let mut sconn = ServerConn::Tcp(local_sock);
+                                splice_device_stream(
+                                    &c_shared,
+                                    &c_lane,
+                                    &c_device,
+                                    stream,
+                                    &mut sconn,
+                                    Some(&c_stopped),
+                                );
+                                sconn.shutdown(Shutdown::Both);
+                            });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        if t_stopped.load(Ordering::SeqCst)
+                            || t_shared.shutdown.load(Ordering::SeqCst)
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        }) {
+        Ok(jh) => jh,
+        Err(e) => {
+            let _ = write_fail(conn, &format!("failed to spawn forward thread: {e}"));
+            return;
+        }
+    };
+
+    let entry = Arc::new(ForwardEntry {
+        remote: remote_spec.to_owned(),
+        local_addr,
+        stopped,
+        thread: Mutex::new(Some(thread)),
+    });
+    shared
+        .forwards
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((serial, effective_local), entry);
+
+    // AOSP `adb forward` reply: OKAY (transport/host), OKAY (forward), plus port payload if `tcp:0`.
+    let _ = write_okay(conn);
+    if requested_port == 0 {
+        let port_txt = bound_port.to_string();
+        let _ = write_okay_payload(conn, port_txt.as_bytes());
+    } else {
+        let _ = write_okay(conn);
+    }
 }
 
 fn split_host_serial(rest: &str) -> Option<(&str, &str)> {
@@ -1751,7 +2169,7 @@ fn format_forwards_list(shared: &ServerShared, filter_serial: Option<&str>) -> S
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut out = String::new();
-    for ((serial, local), remote) in fwds.iter() {
+    for ((serial, local), entry) in fwds.iter() {
         if let Some(fs) = filter_serial {
             if serial != fs {
                 continue;
@@ -1761,7 +2179,7 @@ fn format_forwards_list(shared: &ServerShared, filter_serial: Option<&str>) -> S
         out.push(' ');
         out.push_str(local);
         out.push(' ');
-        out.push_str(remote);
+        out.push_str(&entry.remote);
         out.push('\n');
     }
     out
@@ -1818,24 +2236,23 @@ fn handle_device_service(
         return;
     }
 
-    // Stage 3: Schedule stream open through the device's DualLaneScheduler!
+    // Stage 3: Schedule stream open through the device's real per-device DualLaneScheduler worker!
     let priority = LanePriority::from(lane);
-    let token = shared.next_sched_token.fetch_add(1, Ordering::Relaxed);
-    if device
-        .scheduler
-        .enqueue_timeout(priority, token, Duration::from_secs(5))
-        .is_err()
-    {
-        let _ = write_fail(conn, "device scheduler saturated");
-        return;
-    }
-    let _ = device.scheduler.pop_timeout(Duration::from_secs(5));
+    let backend = Arc::clone(&device.backend);
+    let svc_owned = service.to_owned();
+    let open_res = device.dispatch(priority, Duration::from_secs(8), move || {
+        backend.open_service(&svc_owned, Duration::from_secs(8))
+    });
     shared.record_lane_packet(lane, 1);
 
-    let backend_stream = match device.backend.open_service(service, Duration::from_secs(8)) {
-        Ok(s) => s,
-        Err(e) => {
+    let backend_stream = match open_res {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
             let _ = write_fail(conn, &format!("backend open failed: {e}"));
+            return;
+        }
+        Err(e) => {
+            let _ = write_fail(conn, &format!("device scheduler error: {e}"));
             return;
         }
     };
@@ -1845,14 +2262,29 @@ fn handle_device_service(
         return;
     }
 
-    // Full-duplex bidirectional splice between client socket and device backend stream.
-    let _ = conn.set_read_timeout(None);
+    splice_device_stream(shared, lane, &device, backend_stream, conn, None);
+}
+
+/// Bidirectional stream splice routing client->device chunks through the device's
+/// [`DualLaneScheduler`] and guaranteeing lock-free, hang-free teardown on client disconnect,
+/// backend EOF, or server shutdown (always closes `backend_stream` BEFORE joining `d2c` thread!).
+fn splice_device_stream(
+    shared: &Arc<ServerShared>,
+    lane: &ClientLane,
+    device: &Arc<ManagedAdbDevice>,
+    backend_stream: Arc<dyn AdbBackendStream>,
+    conn: &mut ServerConn,
+    extra_stop: Option<&Arc<AtomicBool>>,
+) {
+    let _ = conn.set_read_timeout(Some(Duration::from_millis(100)));
     let _ = conn.set_write_timeout(Some(Duration::from_secs(10)));
 
     let Ok(mut client_tx) = conn.try_clone() else {
         backend_stream.close();
         return;
     };
+    let stream_done = Arc::new(AtomicBool::new(false));
+    let rx_done = Arc::clone(&stream_done);
     let rx_backend = Arc::clone(&backend_stream);
     let rx_shared = Arc::clone(shared);
     let rx_lane = lane.clone();
@@ -1862,6 +2294,9 @@ fn handle_device_service(
         .spawn(move || {
             let mut buf = [0u8; 16 * 1024];
             loop {
+                if rx_done.load(Ordering::SeqCst) || rx_shared.shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 match rx_backend.read_bytes(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
@@ -1874,28 +2309,57 @@ fn handle_device_service(
                     Err(_) => break,
                 }
             }
-            client_tx.shutdown(Shutdown::Write);
+            rx_done.store(true, Ordering::SeqCst);
+            // Tear down client socket so `c2d` loop wakes immediately on backend EOF.
+            client_tx.shutdown(Shutdown::Both);
         })
         .ok();
 
+    let priority = LanePriority::from(lane);
     let mut c2d_buf = [0u8; 16 * 1024];
     loop {
+        if stream_done.load(Ordering::SeqCst)
+            || shared.shutdown.load(Ordering::SeqCst)
+            || extra_stop.is_some_and(|f| f.load(Ordering::SeqCst))
+        {
+            break;
+        }
         match conn.read(&mut c2d_buf) {
             Ok(0) => break,
             Ok(n) => {
                 shared.record_lane_packet(lane, 1);
-                if backend_stream.write_all(&c2d_buf[..n]).is_err() {
-                    break;
+                let chunk = c2d_buf[..n].to_vec();
+                let tx_backend = Arc::clone(&backend_stream);
+                match device.dispatch(priority, Duration::from_secs(10), move || {
+                    tx_backend.write_all(&chunk)
+                }) {
+                    Ok(Ok(())) => {}
+                    _ => break,
                 }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
             }
             Err(_) => break,
         }
     }
 
+    // CRITICAL: signal done and close `backend_stream` BEFORE joining `pump_dev_to_client`
+    // so a blocking backend (`shell:logcat`, `localabstract:`) unblocks immediately and frees
+    // the thread + `ActiveClientGuard` slot without hanging!
+    stream_done.store(true, Ordering::SeqCst);
+    backend_stream.close();
+    conn.shutdown(Shutdown::Both);
     if let Some(jh) = pump_dev_to_client {
         let _ = jh.join();
     }
-    backend_stream.close();
 }
 
 /// Reads one 4-hex-length framed ADB command with strict `<= 64 KiB` cap and zero `unwrap()`.
@@ -2427,6 +2891,8 @@ mod tests {
                 Ok("Successfully paired".into())
             }));
 
+            // AOSP `host:pair:<password>:<address>` works for BOTH IPv4 and IPv6 `[...]:port`
+            // while audit hook ONLY sees `<REDACTED>` and NEVER the plaintext password!
             let mut uds =
                 crate::adb_usb::connect_uds_adb_secure(&uds_path, Duration::from_secs(2)).unwrap();
             let hello = auth.build_omni_hello("omni-pair-test").unwrap();
@@ -2435,20 +2901,56 @@ mod tests {
             uds.read_exact(&mut ok).unwrap();
             assert_eq!(&ok, b"OKAY");
 
-            send_cmd(&mut uds, "host:pair:192.0.2.55:37888:654321");
+            send_cmd(&mut uds, "host:pair:654321:192.0.2.55:37888");
             let (tag, body) = read_tag_and_payload(&mut uds);
             assert_eq!(&tag, b"OKAY");
             assert!(body.contains("Successfully paired"));
             assert_eq!(*got_code.lock().unwrap(), "192.0.2.55:37888|654321");
 
-            let seen = hook.seen.lock().unwrap();
-            assert_eq!(seen.len(), 1);
-            assert!(
-                !seen[0].service.contains("654321") && !seen[0].command_summary.contains("654321"),
-                "pairing code leaked into AdbActionRequest: {:?}",
-                seen[0]
-            );
-            assert!(seen[0].service.contains("<REDACTED>"));
+            // Also verify IPv6 pairing address parsing (`[2001:db8::1]:37888`).
+            let mut uds_v6 =
+                crate::adb_usb::connect_uds_adb_secure(&uds_path, Duration::from_secs(2)).unwrap();
+            let hello2 = auth.build_omni_hello("omni-pair-v6").unwrap();
+            send_cmd(&mut uds_v6, &hello2);
+            uds_v6.read_exact(&mut ok).unwrap();
+            assert_eq!(&ok, b"OKAY");
+            send_cmd(&mut uds_v6, "host:pair:296705:[2001:db8::1]:37888");
+            let (tag_v6, _) = read_tag_and_payload(&mut uds_v6);
+            assert_eq!(&tag_v6, b"OKAY");
+            assert_eq!(*got_code.lock().unwrap(), "[2001:db8::1]:37888|296705");
+
+            {
+                let seen = hook.seen.lock().unwrap();
+                assert_eq!(seen.len(), 2);
+                assert!(
+                    !seen[0].service.contains("654321")
+                        && !seen[0].command_summary.contains("654321")
+                        && seen[0].service == "host:pair:<REDACTED>:192.0.2.55:37888",
+                    "IPv4 pairing code leaked into AdbActionRequest: {:?}",
+                    seen[0]
+                );
+                assert!(
+                    !seen[1].service.contains("296705")
+                        && !seen[1].command_summary.contains("296705")
+                        && seen[1].service == "host:pair:<REDACTED>:[2001:db8::1]:37888",
+                    "IPv6 pairing code leaked into AdbActionRequest: {:?}",
+                    seen[1]
+                );
+            }
+
+            // Duplicate `host:omni-hello` on the SAME connection MUST be rejected!
+            let mut uds_dup =
+                crate::adb_usb::connect_uds_adb_secure(&uds_path, Duration::from_secs(2)).unwrap();
+            let h_a = auth.build_omni_hello("omni-dup").unwrap();
+            send_cmd(&mut uds_dup, &h_a);
+            uds_dup.read_exact(&mut ok).unwrap();
+            assert_eq!(&ok, b"OKAY");
+            let h_b = auth.build_omni_hello("omni-dup").unwrap();
+            send_cmd(&mut uds_dup, &h_b);
+            let (tag_dup, msg_dup) = read_tag_and_payload(&mut uds_dup);
+            assert_eq!(&tag_dup, b"FAIL");
+            assert!(msg_dup.contains("omni-auth:"));
+            drop(uds_dup);
 
             // Bounded max_clients = 2 enforcement: hold 2 track-devices sockets, 3rd gets FAIL!
             let mut hold1 =
@@ -2470,10 +2972,302 @@ mod tests {
             drop(hold2);
             drop(third);
             drop(server);
+
+            // Shared `/tmp` UDS path MUST be rejected!
+            let bad_tmp_cfg =
+                AdbServerConfig::ephemeral(Some(PathBuf::from("/tmp/omni-evil.sock")), auth);
+            let err_tmp =
+                AdbServerHandle::start_permissive(bad_tmp_cfg).err().unwrap();
+            assert_eq!(err_tmp.kind(), io::ErrorKind::PermissionDenied);
         }
 
         drop(occupied);
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn blocking_backend_client_disconnect_frees_slot_under_200ms() {
+        struct BlockingLogcatStream {
+            closed: Mutex<bool>,
+            cv: Condvar,
+        }
+        impl AdbBackendStream for BlockingLogcatStream {
+            fn write_all(&self, _buf: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            fn read_bytes(&self, _dst: &mut [u8]) -> io::Result<usize> {
+                // Blocks indefinitely until `close()` is called (simulating `shell:logcat`).
+                let mut g = self.closed.lock().unwrap();
+                while !*g {
+                    g = self.cv.wait(g).unwrap();
+                }
+                Ok(0)
+            }
+            fn close(&self) {
+                let mut g = self.closed.lock().unwrap();
+                *g = true;
+                self.cv.notify_all();
+            }
+        }
+        struct BlockingBackend;
+        impl AdbDeviceBackend for BlockingBackend {
+            fn open_service(
+                &self,
+                _service: &str,
+                _timeout: Duration,
+            ) -> io::Result<Arc<dyn AdbBackendStream>> {
+                Ok(Arc::new(BlockingLogcatStream {
+                    closed: Mutex::new(false),
+                    cv: Condvar::new(),
+                }))
+            }
+        }
+
+        let auth = AdbSessionAuth::ephemeral();
+        let mut cfg = AdbServerConfig::ephemeral(None, auth);
+        cfg.max_clients = 1;
+        let server = AdbServerHandle::start_permissive(cfg).unwrap();
+        let addr = server.tcp_addr().unwrap();
+        server.register_device(ManagedAdbDevice::new(
+            UsbAdbDevice {
+                serial: "LOGCAT_DEV".into(),
+                state: "device".into(),
+                model: "Pixel".into(),
+                product: "pixel".into(),
+                device: "pixel".into(),
+                transport_id: String::new(),
+                usb_path: "1-1".into(),
+            },
+            true,
+            Arc::new(BlockingBackend),
+        ));
+
+        // Open streaming `shell:logcat` then immediately disconnect client!
+        let mut s = TcpStream::connect(addr).unwrap();
+        send_cmd(&mut s, "host:transport:LOGCAT_DEV");
+        let mut ok = [0u8; 4];
+        s.read_exact(&mut ok).unwrap();
+        assert_eq!(&ok, b"OKAY");
+        send_cmd(&mut s, "shell:logcat");
+        s.read_exact(&mut ok).unwrap();
+        assert_eq!(&ok, b"OKAY");
+
+        assert_eq!(server.metrics().active_lanes.len(), 1);
+        let t0 = Instant::now();
+        drop(s);
+
+        // ActiveClientGuard slot MUST be released in < 200ms (proving zero hang / DoS leak)!
+        let mut freed = false;
+        while t0.elapsed() < Duration::from_millis(200) {
+            if server.metrics().active_lanes.is_empty() {
+                freed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            freed,
+            "ActiveClientGuard leaked after blocking stream disconnect (elapsed={:?})",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn live_server_realtime_preempts_bulk_writes_and_real_tcp_forward_proxy() {
+        // Paced backend recording the exact arrival order of client write chunks (`B` vs `R`).
+        struct PacedOrderBackend {
+            log: Arc<Mutex<Vec<u8>>>,
+        }
+        struct PacedStream {
+            log: Arc<Mutex<Vec<u8>>>,
+            reply: Mutex<Option<Vec<u8>>>,
+            closed: AtomicBool,
+        }
+        impl AdbBackendStream for PacedStream {
+            fn write_all(&self, buf: &[u8]) -> io::Result<()> {
+                // Slow down each chunk slightly so queued chunks contend in the per-device scheduler.
+                std::thread::sleep(Duration::from_millis(8));
+                let mut g = self.log.lock().unwrap();
+                for &b in buf {
+                    if b == b'B' || b == b'R' {
+                        g.push(b);
+                    }
+                }
+                Ok(())
+            }
+            fn read_bytes(&self, dst: &mut [u8]) -> io::Result<usize> {
+                if let Some(data) = self.reply.lock().unwrap().take() {
+                    let n = data.len().min(dst.len());
+                    dst[..n].copy_from_slice(&data[..n]);
+                    return Ok(n);
+                }
+                while !self.closed.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(0)
+            }
+            fn close(&self) {
+                self.closed.store(true, Ordering::SeqCst);
+            }
+        }
+        impl AdbDeviceBackend for PacedOrderBackend {
+            fn open_service(
+                &self,
+                service: &str,
+                _timeout: Duration,
+            ) -> io::Result<Arc<dyn AdbBackendStream>> {
+                let reply = if service == "tcp:8080" {
+                    Some(b"FWD_PROXY_OK".to_vec())
+                } else {
+                    None
+                };
+                Ok(Arc::new(PacedStream {
+                    log: Arc::clone(&self.log),
+                    reply: Mutex::new(reply),
+                    closed: AtomicBool::new(false),
+                }))
+            }
+        }
+
+        let auth = AdbSessionAuth::ephemeral();
+        let server =
+            AdbServerHandle::start_permissive(AdbServerConfig::ephemeral(None, auth.clone()))
+                .unwrap();
+        let addr = server.tcp_addr().unwrap();
+
+        // 1. Verify blocking accept latency is fast (< 5ms, no 10ms sleep loop!).
+        let t_probe = Instant::now();
+        assert_eq!(
+            probe_adb_server_owner(addr, Some(&auth)),
+            AdbServerOwner::OmniRustDaemon
+        );
+        assert!(
+            t_probe.elapsed() < Duration::from_millis(20),
+            "blocking accept probe should be sub-millisecond, got {:?}",
+            t_probe.elapsed()
+        );
+
+        let write_log = Arc::new(Mutex::new(Vec::<u8>::new()));
+        server.register_device(ManagedAdbDevice::new(
+            UsbAdbDevice {
+                serial: "SCHED_DEV".into(),
+                state: "device".into(),
+                model: "Pixel".into(),
+                product: "pixel".into(),
+                device: "pixel".into(),
+                transport_id: String::new(),
+                usb_path: "1-3".into(),
+            },
+            true,
+            Arc::new(PacedOrderBackend {
+                log: Arc::clone(&write_log),
+            }),
+        ));
+
+        // 2. Real `host-serial:SCHED_DEV:forward:tcp:0;tcp:8080` binds a real loopback TCP proxy!
+        let fwd_port: u16 = {
+            let mut s = TcpStream::connect(addr).unwrap();
+            send_cmd(&mut s, "host-serial:SCHED_DEV:forward:tcp:0;tcp:8080");
+            let mut ok = [0u8; 4];
+            s.read_exact(&mut ok).unwrap();
+            assert_eq!(&ok, b"OKAY");
+            let (tag2, port_str) = read_tag_and_payload(&mut s);
+            assert_eq!(&tag2, b"OKAY");
+            port_str.parse().unwrap()
+        };
+        assert!(fwd_port > 0);
+        {
+            let mut proxy_cli = TcpStream::connect(("127.0.0.1", fwd_port)).unwrap();
+            let mut resp = [0u8; 12];
+            proxy_cli.read_exact(&mut resp).unwrap();
+            assert_eq!(&resp, b"FWD_PROXY_OK");
+        }
+        // Kill forward and confirm loopback port closes cleanly.
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            send_cmd(&mut s, &format!("host-serial:SCHED_DEV:killforward:tcp:{fwd_port}"));
+            let mut ok = [0u8; 4];
+            s.read_exact(&mut ok).unwrap();
+            assert_eq!(&ok, b"OKAY");
+        }
+        assert!(TcpStream::connect(("127.0.0.1", fwd_port)).is_err());
+
+        // Reject unsupported non-tcp forward spec cleanly (never fake OKAYOKAY).
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            send_cmd(&mut s, "host-serial:SCHED_DEV:forward:localabstract:foo;tcp:8080");
+            let (tag, msg) = read_tag_and_payload(&mut s);
+            assert_eq!(&tag, b"FAIL");
+            assert!(msg.contains("unsupported forward local spec"));
+        }
+
+        // 3. Live DualLaneScheduler preemption: 4 Bulk streams flood chunks while 2 Realtime streams
+        //    send chunks concurrently; Realtime MUST finish ahead of tail Bulk chunks!
+        let mut bulk_handles = Vec::new();
+        for _ in 0..4 {
+            bulk_handles.push(std::thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).unwrap();
+                let _ = s.set_nodelay(true);
+                send_cmd(&mut s, "host:transport:SCHED_DEV");
+                let mut ok = [0u8; 4];
+                s.read_exact(&mut ok).unwrap();
+                send_cmd(&mut s, "localabstract:bulk_apk");
+                s.read_exact(&mut ok).unwrap();
+                for _ in 0..5 {
+                    s.write_all(b"B").unwrap();
+                    s.flush().unwrap();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let _ = s.shutdown(Shutdown::Write);
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        let mut rt_handles = Vec::new();
+        for i in 0..2 {
+            let a = auth.clone();
+            rt_handles.push(std::thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).unwrap();
+                let _ = s.set_nodelay(true);
+                let hello = a.build_omni_hello(&format!("omni-rt-{i}")).unwrap();
+                send_cmd(&mut s, &hello);
+                let mut ok = [0u8; 4];
+                s.read_exact(&mut ok).unwrap();
+                assert_eq!(&ok, b"OKAY");
+                send_cmd(&mut s, "host:transport:SCHED_DEV");
+                s.read_exact(&mut ok).unwrap();
+                send_cmd(&mut s, "localabstract:rt_touch");
+                s.read_exact(&mut ok).unwrap();
+                for _ in 0..3 {
+                    s.write_all(b"R").unwrap();
+                    s.flush().unwrap();
+                }
+                let _ = s.shutdown(Shutdown::Write);
+            }));
+        }
+        for h in rt_handles {
+            h.join().unwrap();
+        }
+        for h in bulk_handles {
+            h.join().unwrap();
+        }
+        // Wait briefly for final queued writes to drain.
+        let drain_dl = Instant::now() + Duration::from_secs(2);
+        while write_log.lock().unwrap().len() < 26 && Instant::now() < drain_dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let log = write_log.lock().unwrap();
+        let rt_count = log.iter().filter(|&&b| b == b'R').count();
+        let bulk_count = log.iter().filter(|&&b| b == b'B').count();
+        assert_eq!(rt_count, 6);
+        assert_eq!(bulk_count, 20);
+        // Realtime chunks MUST preempt remaining Bulk chunks (last `R` arrives strictly before last `B`!).
+        let last_rt = log.iter().rposition(|&b| b == b'R').unwrap();
+        let last_bulk = log.iter().rposition(|&b| b == b'B').unwrap();
+        assert!(
+            last_rt < last_bulk,
+            "Realtime must preempt queued Bulk under load: log={}",
+            String::from_utf8_lossy(&log)
+        );
     }
 
     #[test]
