@@ -1,5 +1,8 @@
 import local.mike.pixel3controller.core.AdbCrypto;
+import local.mike.pixel3controller.core.AdbPairingClient;
+import local.mike.pixel3controller.core.AdbSpake2;
 import local.mike.pixel3controller.core.AdbTcpClient;
+import local.mike.pixel3controller.core.AdbX509Cert;
 import local.mike.pixel3controller.core.AudioStreamClient;
 import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
@@ -21,6 +24,9 @@ import local.mike.pixel3controller.core.VideoBitstreamParser;
 import local.mike.pixel3controller.core.VideoReassemblySlot;
 
 import javax.crypto.Cipher;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.SSLSocket;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
@@ -36,7 +42,11 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
+import java.security.SignatureException;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.security.interfaces.RSAPublicKey;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -78,7 +88,8 @@ public final class ControllerSelfTest {
         testAgentQrCodeEncoderVersionsAndZxingCrossCheck();
         testUnifiedDualRoleContinuityPeer();
         testMdnsUnicastProbeBuildAndParse();
-        System.out.println("OK: Omni-Cute v7.4 Unified All-in-One tests ALL PASSED (Controller + Agent Protocol + Dual-Role ContinuityPeer + Unicast-mDNS + RS-FEC + ORLY v1/v2 + QR V1-V12 + DismissedDeviceSet)");
+        testAdbX509AndSpake2PairingAndStls();
+        System.out.println("OK: Omni-Cute v7.4 Unified All-in-One tests ALL PASSED (Controller + Agent Protocol + Dual-Role ContinuityPeer + Unicast-mDNS + Native SPAKE2/TLS1.3 Pairing & STLS + RS-FEC + ORLY v1/v2 + QR V1-V12 + DismissedDeviceSet)");
     }
 
     private static void assertTrue(boolean cond, String msg) {
@@ -3263,6 +3274,461 @@ public final class ControllerSelfTest {
         }
     }
 
+    private static void testAdbX509AndSpake2PairingAndStls() throws Exception {
+        // 1. Self-signed X.509v3 DER certificate generation, JDK CertificateFactory parse, and RSA signature verification
+        AdbCrypto clientCrypto = AdbCrypto.generateEphemeral();
+        AdbCrypto otherCrypto = AdbCrypto.generateEphemeral();
+        byte[] der = AdbX509Cert.generateSelfSignedDer(clientCrypto);
+        assertTrue(der.length > 400 && der[0] == 0x30, "DER cert must start with ASN.1 SEQUENCE");
+
+        CertificateFactory cf = CertificateFactory.getInstance("X.509");
+        X509Certificate cert = (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(der));
+        assertEq(3, cert.getVersion(), "X.509 version must be v3");
+        assertTrue(cert.getSigAlgName().toUpperCase(java.util.Locale.US).contains("SHA256"),
+                "Unexpected X.509 signature algorithm: " + cert.getSigAlgName());
+        assertTrue(cert.getPublicKey().equals(clientCrypto.getPublicKey()), "X.509 public key mismatch");
+        assertTrue(cert.getBasicConstraints() >= 0, "BasicConstraints CA must be set");
+        boolean[] ku = cert.getKeyUsage();
+        assertTrue(ku != null && ku.length > 5 && ku[0] && ku[2] && ku[5], "KeyUsage bits mismatch");
+        cert.checkValidity();
+        cert.verify(clientCrypto.getPublicKey());
+
+        boolean rejectedWrongKey = false;
+        try {
+            cert.verify(otherCrypto.getPublicKey());
+        } catch (SignatureException expected) {
+            rejectedWrongKey = true;
+        }
+        assertTrue(rejectedWrongKey, "X.509 verify must reject unrelated public key");
+
+        // 2. BoringSSL Ed25519 SPAKE2 constants & Alice <-> Bob round-trip + wrong-password + DoS header cap
+        assertEq(16, AdbSpake2.ADB_CLIENT_NAME.length, "ADB_CLIENT_NAME len (incl. NUL)");
+        assertEq(0, AdbSpake2.ADB_CLIENT_NAME[15] & 0xFF, "ADB_CLIENT_NAME trailing NUL");
+        assertEq(16, AdbSpake2.ADB_SERVER_NAME.length, "ADB_SERVER_NAME len (incl. NUL)");
+        assertEq(0, AdbSpake2.ADB_SERVER_NAME[15] & 0xFF, "ADB_SERVER_NAME trailing NUL");
+        assertEq(32, AdbSpake2.HKDF_INFO.length, "HKDF_INFO len (no NUL)");
+        assertEq(32, AdbSpake2.K_M_BYTES.length, "K_M_BYTES len");
+        assertEq(32, AdbSpake2.K_N_BYTES.length, "K_N_BYTES len");
+        assertEq(10, AdbPairingClient.ADB_EXPORT_LABEL.getBytes(StandardCharsets.US_ASCII).length,
+                "ADB_EXPORT_LABEL must be 10 ASCII bytes incl. NUL");
+
+        // 2a. Exact BoringSSL spake25519.cc deterministic vector (cross-verified with live Pixel 3 XL)
+        {
+            byte[] vecPw = new byte[6 + 64];
+            System.arraycopy("123456".getBytes(StandardCharsets.US_ASCII), 0, vecPw, 0, 6);
+            for (int i = 0; i < 64; i++) vecPw[6 + i] = (byte) i;
+            byte[] xa = new byte[64];
+            byte[] xb = new byte[64];
+            Arrays.fill(xa, (byte) 0x11);
+            Arrays.fill(xb, (byte) 0x22);
+
+            byte[] expPa = hexToBytes("e24a22e895375f3449ee318faf0a57b6cbdc7e2cac90354f2e988316099c6615");
+            byte[] expPb = hexToBytes("e972fae2cb51943c37f0f2f1ad744fa092ea8802051e338df70f70a91f1e967b");
+            byte[] expKey = hexToBytes(
+                    "e64b8c8a760d86d048bcf7dfa0c8140eb81948ff49524cc8eba15950cb73ff7d"
+                    + "69a068d424db0bfa9487bb887759275f1e1bd496277b00fc204739eb1dedd9e0");
+
+            try (AdbSpake2 aliceVec = AdbSpake2.forAdbClient();
+                 AdbSpake2 bobVec = AdbSpake2.forAdbServer()) {
+                byte[] pa = aliceVec.generateMessageDeterministicForTest(vecPw, xa);
+                byte[] pb = bobVec.generateMessageDeterministicForTest(vecPw, xb);
+                assertTrue(Arrays.equals(expPa, pa), "BoringSSL SPAKE2 deterministic Alice msg mismatch");
+                assertTrue(Arrays.equals(expPb, pb), "BoringSSL SPAKE2 deterministic Bob msg mismatch");
+                byte[] kA = aliceVec.processMessage(pb);
+                byte[] kB = bobVec.processMessage(pa);
+                assertTrue(Arrays.equals(expKey, kA), "BoringSSL SPAKE2 deterministic Alice key mismatch");
+                assertTrue(Arrays.equals(expKey, kB), "BoringSSL SPAKE2 deterministic Bob key mismatch");
+            }
+        }
+
+        byte[] exportedMock = new byte[64];
+        for (int i = 0; i < 64; i++) exportedMock[i] = (byte) (0xA0 ^ (i * 3 + 7));
+        byte[] pwGood = "482913".getBytes(StandardCharsets.UTF_8);
+        byte[] pwBad = "482914".getBytes(StandardCharsets.UTF_8);
+        byte[] combinedGood = new byte[pwGood.length + exportedMock.length];
+        System.arraycopy(pwGood, 0, combinedGood, 0, pwGood.length);
+        System.arraycopy(exportedMock, 0, combinedGood, pwGood.length, exportedMock.length);
+        byte[] combinedBad = new byte[pwBad.length + exportedMock.length];
+        System.arraycopy(pwBad, 0, combinedBad, 0, pwBad.length);
+        System.arraycopy(exportedMock, 0, combinedBad, pwBad.length, exportedMock.length);
+        byte[] combinedReversed = new byte[exportedMock.length + pwGood.length];
+        System.arraycopy(exportedMock, 0, combinedReversed, 0, exportedMock.length);
+        System.arraycopy(pwGood, 0, combinedReversed, exportedMock.length, pwGood.length);
+
+        byte[] keyAlice;
+        byte[] keyBob;
+        try (AdbSpake2 alice = AdbSpake2.forAdbClient();
+             AdbSpake2 bob = AdbSpake2.forAdbServer()) {
+            byte[] msgA = alice.generateMessage(combinedGood);
+            byte[] msgB = bob.generateMessage(combinedGood);
+            assertEq(32, msgA.length, "Alice SPAKE2 msg len");
+            assertEq(32, msgB.length, "Bob SPAKE2 msg len");
+            assertTrue(!Arrays.equals(msgA, msgB), "Alice & Bob SPAKE2 messages must differ");
+            keyAlice = alice.processMessage(msgB);
+            keyBob = bob.processMessage(msgA);
+            assertEq(64, keyAlice.length, "SPAKE2 derived key len");
+            assertTrue(Arrays.equals(keyAlice, keyBob), "Alice & Bob SPAKE2 shared key mismatch");
+        }
+
+        // AES-128-GCM PeerInfo round-trip & monotonic nonce check
+        try (AdbSpake2.PairingCipher cA = new AdbSpake2.PairingCipher(keyAlice);
+             AdbSpake2.PairingCipher cB = new AdbSpake2.PairingCipher(keyBob)) {
+            byte[] pubPayload = clientCrypto.encodeAdbPublicKeyPayload("test-device");
+            byte[] peerPlain = AdbSpake2.PeerInfo.encodeRsaPublicKey(pubPayload);
+            assertEq(AdbSpake2.PEER_INFO_SIZE, peerPlain.length, "PeerInfo size must be 8192");
+            byte[] ct1 = cA.encrypt(peerPlain);
+            assertEq(AdbSpake2.PEER_INFO_SIZE + 16, ct1.length, "AES-GCM ciphertext overhead must be 16B");
+            byte[] pt1 = cB.decrypt(ct1);
+            assertTrue(Arrays.equals(peerPlain, pt1), "PeerInfo AES-GCM round-trip mismatch");
+            AdbSpake2.PeerInfo decoded = AdbSpake2.PeerInfo.decode(pt1);
+            assertEq(AdbSpake2.PEER_INFO_TYPE_RSA_PUB_KEY, decoded.type, "PeerInfo RSA type mismatch");
+            assertTrue(decoded.value.endsWith(" test-device"), "PeerInfo RSA pubkey label mismatch");
+
+            byte[] ct2 = cA.encrypt(peerPlain);
+            assertTrue(!Arrays.equals(ct1, ct2), "Monotonic AES-GCM nonce must produce distinct ciphertext");
+            byte[] pt2 = cB.decrypt(ct2);
+            assertTrue(Arrays.equals(peerPlain, pt2), "Second AES-GCM packet decrypt mismatch");
+        }
+
+        // Wrong password rejection
+        try (AdbSpake2 alice = AdbSpake2.forAdbClient();
+             AdbSpake2 bob = AdbSpake2.forAdbServer()) {
+            byte[] msgA = alice.generateMessage(combinedGood);
+            byte[] msgB = bob.generateMessage(combinedBad);
+            byte[] kA = alice.processMessage(msgB);
+            byte[] kB = bob.processMessage(msgA);
+            assertTrue(!Arrays.equals(kA, kB), "Wrong password must derive distinct SPAKE2 keys");
+            try (AdbSpake2.PairingCipher cA = new AdbSpake2.PairingCipher(kA);
+                 AdbSpake2.PairingCipher cB = new AdbSpake2.PairingCipher(kB)) {
+                byte[] ct = cA.encrypt(AdbSpake2.PeerInfo.encodeDeviceGuid("guid-1"));
+                boolean badTag = false;
+                try {
+                    cB.decrypt(ct);
+                } catch (GeneralSecurityException expected) {
+                    badTag = true;
+                }
+                assertTrue(badTag, "Wrong SPAKE2 password must fail AES-128-GCM auth tag");
+            }
+        }
+
+        // Reversed concatenation rejection
+        try (AdbSpake2 alice = AdbSpake2.forAdbClient();
+             AdbSpake2 bob = AdbSpake2.forAdbServer()) {
+            byte[] msgA = alice.generateMessage(combinedGood);
+            byte[] msgB = bob.generateMessage(combinedReversed);
+            byte[] kA = alice.processMessage(msgB);
+            byte[] kB = bob.processMessage(msgA);
+            assertTrue(!Arrays.equals(kA, kB), "Reversed password||exported concatenation must mismatch");
+        }
+
+        // Malformed / off-curve SPAKE2 point rejection
+        try (AdbSpake2 alice = AdbSpake2.forAdbClient()) {
+            alice.generateMessage(combinedGood);
+            byte[] badPt = new byte[32];
+            Arrays.fill(badPt, (byte) 0xFF);
+            boolean badPointRejected = false;
+            try {
+                alice.processMessage(badPt);
+            } catch (GeneralSecurityException expected) {
+                badPointRejected = true;
+            }
+            assertTrue(badPointRejected, "Non-canonical y >= p SPAKE2 point must be rejected");
+        }
+
+        // Oversized PairingPacketHeader DoS rejection (> 16384 BEFORE allocation)
+        byte[] oversizedHdr = new byte[]{1, 1, 0, 0, 0x40, 0x01}; // 16385 > 16384
+        boolean oversizedRejected = false;
+        try {
+            AdbSpake2.readHeader(new ByteArrayInputStream(oversizedHdr));
+        } catch (IOException expected) {
+            oversizedRejected = true;
+        }
+        assertTrue(oversizedRejected, "PairingPacketHeader > 16384 must be rejected before allocation");
+
+        byte[] u32MaxHdr = new byte[]{1, 1, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF};
+        boolean u32MaxRejected = false;
+        try {
+            AdbSpake2.PairingPacketHeader.decode(u32MaxHdr);
+        } catch (IOException expected) {
+            u32MaxRejected = true;
+        }
+        assertTrue(u32MaxRejected, "PairingPacketHeader u32 max must be rejected");
+
+        byte[] badVerHdr = new byte[]{2, 0, 0, 0, 0, 32};
+        boolean badVerRejected = false;
+        try {
+            AdbSpake2.PairingPacketHeader.decode(badVerHdr);
+        } catch (IOException expected) {
+            badVerRejected = true;
+        }
+        assertTrue(badVerRejected, "PairingPacketHeader version != 1 must be rejected");
+
+        // 3. Full Loopback TLS 1.3 AdbPairingClient round-trip (happy path + wrong PIN + TLS 1.2 downgrade rejection)
+        final String testPin = "739204";
+        final String expectedGuid = "adb-PIXEL_FOLD_TEST_GUID_99";
+        AdbPairingClient.TlsKeyExporter mockExporter = (sock, label, context, length) -> {
+            assertEq(AdbPairingClient.ADB_EXPORT_LABEL, label, "Exporter label mismatch");
+            assertTrue(context == null, "Exporter context must be null");
+            assertEq(64, length, "Exporter length must be 64");
+            assertEq("TLSv1.3", sock.getSession().getProtocol(), "Exporter socket must be TLSv1.3");
+            return exportedMock.clone();
+        };
+
+        SSLContext serverSslCtx = AdbX509Cert.createAdbTls13Context(otherCrypto);
+        try (SSLServerSocket pairingSs = (SSLServerSocket) serverSslCtx.getServerSocketFactory()
+                .createServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            pairingSs.setEnabledProtocols(new String[]{"TLSv1.3"});
+            int pairPort = pairingSs.getLocalPort();
+            AtomicReference<String> serverSawPubKey = new AtomicReference<>("");
+            AtomicReference<Throwable> serverErr = new AtomicReference<>(null);
+
+            Thread srvThread = new Thread(() -> {
+                // Handle 2 connections: #1 valid PIN, #2 wrong PIN
+                for (int conn = 0; conn < 2; conn++) {
+                    try (SSLSocket s = (SSLSocket) pairingSs.accept()) {
+                        s.setSoTimeout(5000);
+                        s.startHandshake();
+                        InputStream in = s.getInputStream();
+                        OutputStream out = s.getOutputStream();
+
+                        byte[] srvPin = testPin.getBytes(StandardCharsets.UTF_8);
+                        byte[] srvCombined = new byte[srvPin.length + exportedMock.length];
+                        System.arraycopy(srvPin, 0, srvCombined, 0, srvPin.length);
+                        System.arraycopy(exportedMock, 0, srvCombined, srvPin.length, exportedMock.length);
+
+                        try (AdbSpake2 bob = AdbSpake2.forAdbServer()) {
+                            AdbSpake2.PairingPacketHeader cliHdr = AdbSpake2.readHeader(in);
+                            assertEq(AdbSpake2.PACKET_TYPE_SPAKE2_MSG, cliHdr.type, "Server expected SPAKE2_MSG");
+                            byte[] cliMsg = AdbSpake2.readPayload(in, cliHdr);
+
+                            byte[] srvMsg = bob.generateMessage(srvCombined);
+                            AdbSpake2.writePacket(out, AdbSpake2.PACKET_TYPE_SPAKE2_MSG, srvMsg);
+
+                            byte[] shared = bob.processMessage(cliMsg);
+                            try (AdbSpake2.PairingCipher cipher = new AdbSpake2.PairingCipher(shared)) {
+                                AdbSpake2.PairingPacketHeader peerHdr = AdbSpake2.readHeader(in);
+                                assertEq(AdbSpake2.PACKET_TYPE_PEER_INFO, peerHdr.type, "Server expected PEER_INFO");
+                                byte[] cliEncPeer = AdbSpake2.readPayload(in, peerHdr);
+                                byte[] cliPlain;
+                                try {
+                                    cliPlain = cipher.decrypt(cliEncPeer);
+                                } catch (GeneralSecurityException wrongPin) {
+                                    // Send bogus/encrypted reply with server key so client fails AEAD decryption too
+                                    byte[] srvEnc = cipher.encrypt(AdbSpake2.PeerInfo.encodeDeviceGuid(expectedGuid));
+                                    AdbSpake2.writePacket(out, AdbSpake2.PACKET_TYPE_PEER_INFO, srvEnc);
+                                    continue;
+                                }
+                                AdbSpake2.PeerInfo cliInfo = AdbSpake2.PeerInfo.decode(cliPlain);
+                                assertEq(AdbSpake2.PEER_INFO_TYPE_RSA_PUB_KEY, cliInfo.type, "Client PeerInfo type");
+                                serverSawPubKey.set(cliInfo.value);
+
+                                byte[] srvEnc = cipher.encrypt(AdbSpake2.PeerInfo.encodeDeviceGuid(expectedGuid));
+                                AdbSpake2.writePacket(out, AdbSpake2.PACKET_TYPE_PEER_INFO, srvEnc);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        if (conn == 0) {
+                            serverErr.set(t);
+                        }
+                    }
+                }
+            }, "mock-adb-pairing-srv");
+            srvThread.setDaemon(true);
+            srvThread.start();
+
+            AdbPairingClient.PairingResult res = AdbPairingClient.pair(
+                    "127.0.0.1", pairPort, testPin, "pixel-fold-unit",
+                    clientCrypto, mockExporter, null, 5000);
+            assertEq(expectedGuid, res.peerGuid, "PairingResult peerGuid mismatch");
+            assertTrue(serverErr.get() == null, "Mock pairing server error: " + serverErr.get());
+            assertTrue(serverSawPubKey.get().endsWith(" pixel-fold-unit"),
+                    "Server did not receive client ADB RSA public key: " + serverSawPubKey.get());
+
+            boolean wrongPinFailed = false;
+            try {
+                AdbPairingClient.pair("127.0.0.1", pairPort, "000000", "pixel-fold-unit",
+                        clientCrypto, mockExporter, null, 5000);
+            } catch (GeneralSecurityException | IOException expected) {
+                wrongPinFailed = true;
+            }
+            assertTrue(wrongPinFailed, "AdbPairingClient must reject wrong pairing code");
+            srvThread.join(3000L);
+        }
+
+        // TLS 1.2 downgrade rejection test
+        try (SSLServerSocket tls12Ss = (SSLServerSocket) serverSslCtx.getServerSocketFactory()
+                .createServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            tls12Ss.setEnabledProtocols(new String[]{"TLSv1.2"});
+            int tls12Port = tls12Ss.getLocalPort();
+            Thread t12 = new Thread(() -> {
+                try (SSLSocket s = (SSLSocket) tls12Ss.accept()) {
+                    s.setSoTimeout(3000);
+                    s.startHandshake();
+                } catch (Throwable ignored) {}
+            });
+            t12.setDaemon(true);
+            t12.start();
+            boolean downgradedRejected = false;
+            try {
+                AdbPairingClient.pair("127.0.0.1", tls12Port, testPin, clientCrypto, mockExporter, null, 4000);
+            } catch (IOException | GeneralSecurityException expected) {
+                downgradedRejected = true;
+            }
+            assertTrue(downgradedRejected, "AdbPairingClient must reject TLS 1.2 downgrade");
+            t12.join(2000L);
+        }
+
+        // 4. Full Loopback AdbTcpClient A_STLS TLS 1.3 mock server round-trip
+        try (ServerSocket stlsSs = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            int stlsPort = stlsSs.getLocalPort();
+            AtomicBoolean serverVerifiedClientCert = new AtomicBoolean(false);
+            AtomicReference<Throwable> stlsSrvErr = new AtomicReference<>(null);
+
+            Thread stlsThread = new Thread(() -> {
+                try (Socket raw = stlsSs.accept()) {
+                    raw.setSoTimeout(5000);
+                    InputStream rawIn = raw.getInputStream();
+                    OutputStream rawOut = raw.getOutputStream();
+
+                    int[] cnxn = readAdbPkt(rawIn);
+                    assertEq(AdbTcpClient.A_CNXN, cnxn[0], "STLS mock expected initial plaintext A_CNXN");
+
+                    // Trigger TLS 1.3 upgrade via A_STLS
+                    writeAdbPkt(rawOut, AdbTcpClient.A_STLS, AdbTcpClient.STLS_VERSION, 0, null);
+
+                    int[] clientStls = readAdbPkt(rawIn);
+                    assertEq(AdbTcpClient.A_STLS, clientStls[0], "STLS mock expected client A_STLS ack");
+                    assertEq(AdbTcpClient.STLS_VERSION, clientStls[1], "STLS mock expected STLS_VERSION");
+
+                    SSLSocket tlsSock = (SSLSocket) serverSslCtx.getSocketFactory()
+                            .createSocket(raw, "127.0.0.1", raw.getPort(), true);
+                    tlsSock.setUseClientMode(false);
+                    tlsSock.setNeedClientAuth(true);
+                    tlsSock.setEnabledProtocols(new String[]{"TLSv1.3"});
+                    tlsSock.startHandshake();
+
+                    java.security.cert.Certificate[] peerCerts = tlsSock.getSession().getPeerCertificates();
+                    assertTrue(peerCerts != null && peerCerts.length >= 1, "STLS server expected client cert");
+                    assertTrue(peerCerts[0].getPublicKey().equals(clientCrypto.getPublicKey()),
+                            "STLS client cert public key mismatch");
+                    serverVerifiedClientCert.set(true);
+
+                    InputStream tlsIn = tlsSock.getInputStream();
+                    OutputStream tlsOut = tlsSock.getOutputStream();
+                    writeAdbPkt(tlsOut, AdbTcpClient.A_CNXN, AdbTcpClient.CONNECT_VERSION, 65536,
+                            "device::ro.product.model=Pixel_9_Pro;\0".getBytes(StandardCharsets.UTF_8));
+
+                    int nextRemote = 500;
+                    while (true) {
+                        byte[][] pkt;
+                        try {
+                            pkt = readAdbPktWithData(tlsIn);
+                        } catch (EOFException done) {
+                            break;
+                        }
+                        int cmd = readIntLE(pkt[0], 0);
+                        int arg0 = readIntLE(pkt[0], 4);
+                        if (cmd == AdbTcpClient.A_OPEN) {
+                            String dest = new String(pkt[1], StandardCharsets.UTF_8).replace("\0", "");
+                            int rid = nextRemote++;
+                            writeAdbPkt(tlsOut, AdbTcpClient.A_OKAY, rid, arg0, null);
+                            if ("shell:getprop ro.product.model".equals(dest)) {
+                                writeAdbPkt(tlsOut, AdbTcpClient.A_WRTE, rid, arg0,
+                                        "Pixel 9 Pro\n".getBytes(StandardCharsets.UTF_8));
+                                writeAdbPkt(tlsOut, AdbTcpClient.A_CLSE, rid, arg0, null);
+                            } else if ("tcpip:5555".equals(dest)) {
+                                writeAdbPkt(tlsOut, AdbTcpClient.A_WRTE, rid, arg0,
+                                        "restarting in TCP mode port: 5555\n".getBytes(StandardCharsets.UTF_8));
+                                writeAdbPkt(tlsOut, AdbTcpClient.A_CLSE, rid, arg0, null);
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    stlsSrvErr.set(t);
+                }
+            }, "mock-adb-stls-srv");
+            stlsThread.setDaemon(true);
+            stlsThread.start();
+
+            try (AdbTcpClient tlsClient = AdbTcpClient.connect("127.0.0.1", stlsPort, clientCrypto, 5000, null)) {
+                assertTrue(tlsClient.isTlsUpgraded(), "AdbTcpClient must report tlsUpgraded == true");
+                assertTrue(serverVerifiedClientCert.get(), "STLS server must verify client X.509 certificate");
+                assertTrue(tlsClient.getDeviceBanner().contains("Pixel_9_Pro"), "STLS banner mismatch");
+                String model = tlsClient.execShellCommand("getprop ro.product.model", 3000L).trim();
+                assertEq("Pixel 9 Pro", model, "STLS encrypted shell output mismatch");
+                String tcpipOut = tlsClient.enableTcpip5555(3000L);
+                assertTrue(tcpipOut.contains("5555"), "STLS tcpip:5555 output mismatch: " + tcpipOut);
+            }
+            stlsThread.join(3000L);
+            assertTrue(stlsSrvErr.get() == null, "Mock STLS server error: " + stlsSrvErr.get());
+        }
+
+        // 5. Repeated A_AUTH AUTH_TOKEN DoS rejection in AdbTcpClient
+        try (ServerSocket authLoopSs = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            int authLoopPort = authLoopSs.getLocalPort();
+            Thread tLoop = new Thread(() -> {
+                try (Socket s = authLoopSs.accept()) {
+                    s.setSoTimeout(3000);
+                    InputStream in = s.getInputStream();
+                    OutputStream out = s.getOutputStream();
+                    readAdbPkt(in); // CNXN
+                    byte[] tok = new byte[20];
+                    for (int i = 0; i < 4; i++) {
+                        writeAdbPkt(out, AdbTcpClient.A_AUTH, AdbTcpClient.AUTH_TOKEN, 0, tok);
+                        readAdbPktWithData(in);
+                    }
+                } catch (Throwable ignored) {}
+            });
+            tLoop.setDaemon(true);
+            tLoop.start();
+            boolean loopRejected = false;
+            try {
+                AdbTcpClient.connect("127.0.0.1", authLoopPort, clientCrypto, 3000, null);
+            } catch (IOException expected) {
+                loopRejected = expected.getMessage() != null && expected.getMessage().contains("Repeated");
+            }
+            assertTrue(loopRejected, "AdbTcpClient must reject repeated AUTH_TOKEN DoS loop");
+            tLoop.join(2000L);
+        }
+
+        // 6. Slowloris wall-clock deadline enforcement in AdbPairingClient
+        try (SSLServerSocket slowSs = (SSLServerSocket) serverSslCtx.getServerSocketFactory()
+                .createServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            slowSs.setEnabledProtocols(new String[]{"TLSv1.3"});
+            int slowPort = slowSs.getLocalPort();
+            Thread tSlow = new Thread(() -> {
+                try (SSLSocket s = (SSLSocket) slowSs.accept()) {
+                    s.setSoTimeout(3000);
+                    s.startHandshake();
+                    InputStream in = s.getInputStream();
+                    AdbSpake2.PairingPacketHeader h = AdbSpake2.readHeader(in);
+                    AdbSpake2.readPayload(in, h);
+                    OutputStream out = s.getOutputStream();
+                    // Trickle 1 byte every 200ms so total > 700ms deadline
+                    byte[] hdr = new byte[]{1, 0, 0, 0, 0, 32};
+                    for (byte b : hdr) {
+                        out.write(b);
+                        out.flush();
+                        Thread.sleep(200L);
+                    }
+                } catch (Throwable ignored) {}
+            });
+            tSlow.setDaemon(true);
+            tSlow.start();
+            long t0 = System.currentTimeMillis();
+            boolean slowTimedOut = false;
+            try {
+                AdbPairingClient.pair("127.0.0.1", slowPort, testPin, clientCrypto, mockExporter, null, 700);
+            } catch (IOException expected) {
+                slowTimedOut = true;
+            }
+            long elapsed = System.currentTimeMillis() - t0;
+            assertTrue(slowTimedOut && elapsed < 2500L,
+                    "AdbPairingClient slowloris deadline failed (timedOut=" + slowTimedOut + ", elapsed=" + elapsed + "ms)");
+            tSlow.join(2000L);
+        }
+    }
+
     private static byte[] buildMockCompressedMdnsReply(
             String svcType, String instance, String host, int port, byte[] ipv4
     ) {
@@ -3350,5 +3816,15 @@ public final class ControllerSelfTest {
         b[off + 1] = (byte) ((v >>> 16) & 0xFF);
         b[off + 2] = (byte) ((v >>> 8) & 0xFF);
         b[off + 3] = (byte) (v & 0xFF);
+    }
+
+    private static byte[] hexToBytes(String hex) {
+        byte[] out = new byte[hex.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            int hi = Character.digit(hex.charAt(i * 2), 16);
+            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
     }
 }

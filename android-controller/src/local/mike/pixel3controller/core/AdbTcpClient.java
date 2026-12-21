@@ -1,5 +1,7 @@
 package local.mike.pixel3controller.core;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
@@ -33,13 +35,16 @@ public final class AdbTcpClient implements Closeable {
     public static final int A_CLSE = 0x45534c43;
     public static final int A_WRTE = 0x45545257;
     public static final int A_AUTH = 0x48545541;
+    public static final int A_STLS = 0x534c5453;
 
     public static final int AUTH_TOKEN = 1;
     public static final int AUTH_SIGNATURE = 2;
     public static final int AUTH_RSAPUBLICKEY = 3;
 
     public static final int CONNECT_VERSION = 0x01000000;
+    public static final int STLS_VERSION = 0x01000000;
     public static final int DEFAULT_MAXDATA = 256 * 1024;
+    public static final int MAX_PACKET_PAYLOAD = 1024 * 1024;
     private static final int SYNC_CHUNK_MAX = 16 * 1024;
     private static final byte[] EOF_MARKER = new byte[0];
 
@@ -273,13 +278,15 @@ public final class AdbTcpClient implements Closeable {
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final int maxPayload;
     private final String deviceBanner;
+    private final boolean tlsUpgraded;
 
-    private AdbTcpClient(Socket socket, InputStream in, OutputStream out, int maxPayload, String banner) {
+    private AdbTcpClient(Socket socket, InputStream in, OutputStream out, int maxPayload, String banner, boolean tlsUpgraded) {
         this.socket = socket;
         this.in = in;
         this.out = out;
         this.maxPayload = maxPayload;
         this.deviceBanner = banner;
+        this.tlsUpgraded = tlsUpgraded;
         Thread rxThread = new Thread(this::demuxLoop, "adb-rx");
         rxThread.setDaemon(true);
         rxThread.start();
@@ -287,6 +294,10 @@ public final class AdbTcpClient implements Closeable {
 
     public String getDeviceBanner() {
         return deviceBanner;
+    }
+
+    public boolean isTlsUpgraded() {
+        return tlsUpgraded;
     }
 
     public static HandshakeProbeResult probeAuthChallenge(String host, int port, int timeoutMs) throws IOException {
@@ -476,36 +487,91 @@ public final class AdbTcpClient implements Closeable {
             configureLowLatencySocket(sock);
             sock.setSoTimeout(authTimeoutMs);
 
-            InputStream sockIn = new BufferedInputStream(sock.getInputStream());
+            // Keep raw unbuffered stream during handshake so zero bytes are over-read before A_STLS TLS upgrade.
+            InputStream sockIn = sock.getInputStream();
             OutputStream sockOut = sock.getOutputStream();
 
             byte[] cnxnData = "host::\0".getBytes(StandardCharsets.US_ASCII);
+            boolean upgradedToTls = false;
+            long handshakeDeadlineMs = System.currentTimeMillis() + Math.max(1000L, authTimeoutMs);
             try {
                 writePacket(sockOut, A_CNXN, CONNECT_VERSION, DEFAULT_MAXDATA, cnxnData);
 
-                boolean sentPubKey = false;
+                int authTokenCount = 0;
                 while (true) {
+                    long remMs = handshakeDeadlineMs - System.currentTimeMillis();
+                    if (remMs <= 0L) {
+                        throw new IOException("ADB handshake timeout after " + authTimeoutMs + "ms");
+                    }
+                    sock.setSoTimeout((int) Math.min(Integer.MAX_VALUE, remMs));
                     AdbPacket pkt = readPacket(sockIn);
                     if (pkt.cmd == A_CNXN) {
                         sock.setSoTimeout(0);
                         int maxP = Math.min(DEFAULT_MAXDATA, Math.max(4096, pkt.arg1));
                         String banner = new String(pkt.data, StandardCharsets.UTF_8);
-                        return new AdbTcpClient(sock, sockIn, sockOut, maxP, banner);
+                        return new AdbTcpClient(
+                                sock,
+                                new BufferedInputStream(sockIn),
+                                sockOut,
+                                maxP,
+                                banner,
+                                upgradedToTls
+                        );
                     }
-                    if (pkt.cmd == A_AUTH && pkt.arg0 == AUTH_TOKEN) {
-                        if (!sentPubKey) {
-                            sentPubKey = true;
+                    if (pkt.cmd == A_STLS) {
+                        if (upgradedToTls) {
+                            throw new IOException("Unexpected duplicate A_STLS packet");
+                        }
+                        if (pkt.arg0 != STLS_VERSION) {
+                            throw new IOException("Unsupported ADB STLS version: 0x" + Integer.toHexString(pkt.arg0));
+                        }
+                        if (!AdbX509Cert.isTls13Available()) {
+                            throw new IOException("ADB TLS 1.3 (STLS) requires TLSv1.3 support (Android 10+ / API 29+)");
+                        }
+                        writePacket(sockOut, A_STLS, STLS_VERSION, 0, null);
+
+                        String peerHost = (sock.getInetAddress() != null)
+                                ? sock.getInetAddress().getHostAddress()
+                                : "localhost";
+                        int peerPort = sock.getPort();
+                        SSLContext sslCtx = AdbX509Cert.createAdbTls13Context(crypto);
+                        SSLSocket sslSock = (SSLSocket) sslCtx.getSocketFactory()
+                                .createSocket(sock, peerHost, peerPort, true);
+                        sslSock.setUseClientMode(true);
+                        sslSock.setEnabledProtocols(new String[]{"TLSv1.3"});
+                        long tlsRem = handshakeDeadlineMs - System.currentTimeMillis();
+                        if (tlsRem <= 0L) {
+                            sslSock.close();
+                            throw new IOException("ADB STLS handshake timeout");
+                        }
+                        sslSock.setSoTimeout((int) Math.min(Integer.MAX_VALUE, tlsRem));
+                        sock = sslSock;
+                        sslSock.startHandshake();
+                        String negotiated = sslSock.getSession().getProtocol();
+                        if (!"TLSv1.3".equals(negotiated)) {
+                            throw new IOException("ADB STLS requires TLSv1.3, negotiated: " + negotiated);
+                        }
+                        sockIn = sslSock.getInputStream();
+                        sockOut = sslSock.getOutputStream();
+                        upgradedToTls = true;
+                    } else if (pkt.cmd == A_AUTH && pkt.arg0 == AUTH_TOKEN) {
+                        if (upgradedToTls) {
+                            throw new IOException("Unexpected A_AUTH after A_STLS upgrade");
+                        }
+                        authTokenCount++;
+                        if (authTokenCount == 1) {
                             byte[] sig = crypto.signToken(pkt.data);
                             writePacket(sockOut, A_AUTH, AUTH_SIGNATURE, 0, sig);
-                        } else {
+                        } else if (authTokenCount == 2) {
                             if (listener != null) {
                                 listener.onWaitingForDeviceAuthorization();
                             }
                             byte[] pub = crypto.encodeAdbPublicKeyPayload("pixel3-controller");
                             writePacket(sockOut, A_AUTH, AUTH_RSAPUBLICKEY, 0, pub);
+                        } else {
+                            throw new IOException("Repeated ADB AUTH_TOKEN challenge after public key sent");
                         }
                     } else {
-                        sock.close();
                         throw new IOException("Unexpected ADB handshake command: 0x" + Integer.toHexString(pkt.cmd));
                     }
                 }
@@ -522,6 +588,9 @@ public final class AdbTcpClient implements Closeable {
                     continue;
                 }
                 throw eof;
+            } catch (IOException | GeneralSecurityException | RuntimeException err) {
+                try { sock.close(); } catch (IOException ignored) {}
+                throw err;
             }
         }
         throw (lastEof != null) ? lastEof : new EOFException("ADB handshake failed");
@@ -561,6 +630,26 @@ public final class AdbTcpClient implements Closeable {
                 bos.write(buf, 0, n);
             }
             return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    /**
+     * Switches remote {@code adbd} to persistent TCP port 5555 (used to bridge an ephemeral
+     * Android 11–16 Wireless Debugging TLS session to `:5555`).
+     */
+    public String enableTcpip5555(long timeoutMs) throws IOException {
+        try (AdbStream stream = openStream("tcpip:5555", timeoutMs)) {
+            if (stream == null) {
+                throw new IOException("ADB tcpip:5555 stream rejected");
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            int n;
+            while ((n = stream.readBytes(buf, 0, buf.length)) != -1) {
+                bos.write(buf, 0, n);
+                if (bos.size() >= 4096) break;
+            }
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8).trim();
         }
     }
 
@@ -871,7 +960,7 @@ public final class AdbTcpClient implements Closeable {
         if (magic != ~cmd) {
             throw new IOException("Invalid ADB packet magic: cmd=0x" + Integer.toHexString(cmd));
         }
-        if (len < 0 || len > 4 * 1024 * 1024) {
+        if (len < 0 || len > MAX_PACKET_PAYLOAD) {
             throw new IOException("Invalid ADB packet payload size: " + len);
         }
         byte[] data = new byte[len];
