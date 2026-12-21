@@ -8,7 +8,7 @@ use crate::EMBEDDED_SERVER_JAR;
 use pixel_core::adb::AdbTcpClient;
 use pixel_core::adb_crypto::AdbCrypto;
 use pixel_core::adb_filter::{
-    default_uds_socket_path, AdbSessionAuth, PermissiveAuditHook, RotatingBloomFilter,
+    default_uds_socket_path, scrub_secret_text, AdbSessionAuth, RotatingBloomFilter,
 };
 use pixel_core::adb_pair::{adb_pair_native, Spake25519, Spake2Role};
 use pixel_core::adb_server::{
@@ -16,7 +16,7 @@ use pixel_core::adb_server::{
 };
 use pixel_core::adb_tls::AdbTlsClient;
 use pixel_core::adb_usb::{
-    connect_wifi_preferred, list_adb_host_wireless_devices, list_all_host_devices_preferred,
+    connect_wifi_preferred, list_adb_host_wireless_devices, list_all_host_devices_hybrid,
     list_usb_devices, probe_adb_server_owner, AdbHostClient, AdbServerOwner, AdbSession,
     ADB_HOST_DEFAULT_PORT,
 };
@@ -2617,11 +2617,13 @@ fn cmd_adb_pair(args: &[String]) -> i32 {
     let (crypto, _) = match AdbCrypto::load_default_or_create() {
         Ok(v) => v,
         Err(e) => {
+            let safe_err = scrub_secret_text(&e, code.as_str());
             drop(code);
-            return emit_err(format!("ADB key init failed: {e}"), 0);
+            return emit_err(format!("ADB key init failed: {safe_err}"), 0);
         }
     };
-    let pair_res = adb_pair_native(&addr, code.as_str(), &crypto, Duration::from_secs(15));
+    let pair_res = adb_pair_native(&addr, code.as_str(), &crypto, Duration::from_secs(15))
+        .map_err(|e| scrub_secret_text(&e, code.as_str()));
     drop(code);
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -2818,13 +2820,13 @@ fn cmd_adb_devices(args: &[String]) -> i32 {
     let mut entries: Vec<serde_json::Value> = Vec::new();
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
-    if let Ok(devs) = list_all_host_devices_preferred(uds_path.as_deref(), tcp_addr, auth.as_ref(), false) {
-        let transport = if owner == AdbServerOwner::ExternalGoogleAdb {
-            "host_5037"
-        } else {
-            "uds"
-        };
-        for d in devs {
+    if let Ok(devs) = list_all_host_devices_hybrid(uds_path.as_deref(), tcp_addr, auth.as_ref(), false) {
+        for (d, from_uds) in devs {
+            let transport = if from_uds || owner == AdbServerOwner::OmniRustDaemon {
+                "uds"
+            } else {
+                "host_5037"
+            };
             if seen.insert(d.serial.clone()) {
                 entries.push(serde_json::json!({
                     "serial": d.serial,
@@ -3027,8 +3029,31 @@ fn cmd_adb_server(args: &[String]) -> i32 {
     }
 }
 
+fn build_cli_adb_policy_hook(
+    profile_str: &str,
+) -> Result<Arc<dyn pixel_core::adb_filter::AdbPolicyHook>, String> {
+    #[cfg(feature = "gap-agent")]
+    {
+        let profile = pixel_gap::GapSafetyProfile::parse(profile_str)
+            .unwrap_or(pixel_gap::GapSafetyProfile::Standard);
+        let guard = pixel_gap::SensitiveActionGuard::new(profile);
+        let store = profile.compile_policy_store().map_err(|e| {
+            format!("Cedar policy compilation failed for `{profile}` (failing closed): {e}")
+        })?;
+        let ps = Arc::new(store);
+        guard.attach_policy_store(Arc::clone(&ps));
+        Ok(Arc::new(pixel_gap::GapAdbPolicyHook::new(guard, ps)))
+    }
+    #[cfg(not(feature = "gap-agent"))]
+    {
+        let _ = profile_str;
+        Ok(Arc::new(pixel_core::adb_filter::PermissiveAuditHook::new()))
+    }
+}
+
 fn cmd_adb_server_serve(args: &[String]) -> i32 {
     let mut uds_only = false;
+    let mut takeover_mode = false;
     let mut tcp_addr_str = format!("127.0.0.1:{ADB_HOST_DEFAULT_PORT}");
     let mut uds_override: Option<std::path::PathBuf> = None;
     let mut profile_str = V7Prefs::load_default().gap_safety_profile;
@@ -3037,6 +3062,10 @@ fn cmd_adb_server_serve(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--uds-only" => {
                 uds_only = true;
+                i += 1;
+            }
+            "--takeover" => {
+                takeover_mode = true;
                 i += 1;
             }
             "--addr" if i + 1 < args.len() => {
@@ -3080,43 +3109,52 @@ fn cmd_adb_server_serve(args: &[String]) -> i32 {
             None
         }
     });
-    let mut cfg = AdbServerConfig::ephemeral(uds_path, session_auth);
-    cfg.tcp_bind_addr = tcp_bind_addr;
-    cfg.allow_passive_uds_fallback = true;
-
-    #[cfg(feature = "gap-agent")]
-    let policy_hook: Arc<dyn pixel_core::adb_filter::AdbPolicyHook> = {
-        let profile = pixel_gap::GapSafetyProfile::parse(&profile_str)
-            .unwrap_or(pixel_gap::GapSafetyProfile::Standard);
-        let guard = pixel_gap::SensitiveActionGuard::new(profile);
-        match profile.compile_policy_store() {
-            Ok(store) => {
-                let ps = Arc::new(store);
-                guard.attach_policy_store(Arc::clone(&ps));
-                Arc::new(pixel_gap::GapAdbPolicyHook::new(guard, ps))
-            }
-            Err(_) => Arc::new(PermissiveAuditHook::new()),
-        }
-    };
-    #[cfg(not(feature = "gap-agent"))]
-    let policy_hook: Arc<dyn pixel_core::adb_filter::AdbPolicyHook> = {
-        let _ = &profile_str;
-        Arc::new(PermissiveAuditHook::new())
-    };
-
-    let srv = match AdbServerHandle::start(cfg, policy_hook) {
-        Ok(s) => s,
+    let policy_hook = match build_cli_adb_policy_hook(&profile_str) {
+        Ok(h) => h,
         Err(e) => {
-            eprintln!("FAIL starting Native Rust ADB server: {e}");
+            eprintln!("FAIL initializing ADB Cedar policy hook: {e}");
             return 1;
         }
     };
+
+    let mut cfg = AdbServerConfig::ephemeral(uds_path, session_auth.clone());
+    cfg.tcp_bind_addr = tcp_bind_addr;
+    cfg.allow_passive_uds_fallback = !takeover_mode;
+
+    let srv = if takeover_mode {
+        let Some(target_addr) = tcp_bind_addr else {
+            eprintln!("FAIL `--takeover` cannot be combined with `--uds-only`");
+            return 1;
+        };
+        match graceful_takeover_5037(target_addr, cfg, policy_hook) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("FAIL taking over {target_addr}: {e}");
+                return 1;
+            }
+        }
+    } else {
+        match AdbServerHandle::start(cfg, policy_hook) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("FAIL starting Native Rust ADB server: {e}");
+                return 1;
+            }
+        }
+    };
     let m = srv.metrics();
+    let owner_str = if m.tcp_addr.is_some() {
+        "omni_rust"
+    } else {
+        let probe_addr = tcp_bind_addr
+            .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], ADB_HOST_DEFAULT_PORT)));
+        contract_owner_str(probe_adb_server_owner(probe_addr, Some(&session_auth)))
+    };
     println!(
         "{}",
         serde_json::json!({
             "ok": true,
-            "owner": if m.tcp_addr.is_some() { "omni_rust" } else { "external_google_adb" },
+            "owner": owner_str,
             "tcpAddr": m.tcp_addr,
             "udsPath": m.uds_path,
             "cedarProfile": canonical_cedar_profile_label(&profile_str),
@@ -3241,7 +3279,7 @@ fn try_graphql_takeover_via_running_gap(http_spec: &str) -> Option<(bool, String
     );
     stream.write_all(req.as_bytes()).ok()?;
     let mut resp = Vec::new();
-    let _ = stream.read_to_end(&mut resp);
+    let _ = stream.take(256 * 1024).read_to_end(&mut resp);
     let raw = String::from_utf8_lossy(&resp);
     let json_body = raw.split_once("\r\n\r\n").map(|(_, b)| b.trim())?;
     let val: serde_json::Value = serde_json::from_str(json_body).ok()?;
@@ -3351,104 +3389,131 @@ fn cmd_adb_server_takeover(args: &[String]) -> i32 {
         return if ok { 0 } else { 1 };
     }
 
-    // 2. Standalone CLI path: execute graceful handoff of external Google adb, then spawn a
-    //    detached `pixel-mirror adb-server serve` daemon so `:5037` remains bound after CLI exit.
+    // 2. Standalone CLI path:
+    //    - With `--no-daemon`: execute one-shot takeover in-process with the real Cedar policy hook.
+    //    - Default: spawn detached `pixel-mirror adb-server serve --takeover` directly so the
+    //      long-lived daemon performs `graceful_takeover_5037` with ZERO TOCTOU release gap and
+    //      real Cedar enforcement from byte 0!
+    let emit_takeover_err = |msg: String| -> i32 {
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "previousOwner": prev_str,
+                    "owner": prev_str,
+                    "tcp5037Bound": false,
+                    "error": msg,
+                })
+            );
+        } else {
+            eprintln!("FAIL: {msg}");
+        }
+        1
+    };
+
     let session_auth = match AdbSessionAuth::load_default_or_create() {
         Ok(a) => a,
-        Err(e) => {
-            let msg = format!("ADB session auth init failed: {e}");
-            if json_mode {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "ok": false,
-                        "previousOwner": prev_str,
-                        "owner": prev_str,
-                        "tcp5037Bound": false,
-                        "error": msg,
-                    })
-                );
-            } else {
-                eprintln!("FAIL: {msg}");
-            }
-            return 1;
-        }
+        Err(e) => return emit_takeover_err(format!("ADB session auth init failed: {e}")),
     };
-    let uds_path = if cfg!(unix) {
-        default_uds_socket_path()
-    } else {
-        None
-    };
-    let mut cfg = AdbServerConfig::ephemeral(uds_path, session_auth.clone());
-    cfg.tcp_bind_addr = Some(tcp_addr);
-    cfg.allow_passive_uds_fallback = false;
-    match graceful_takeover_5037(tcp_addr, cfg, Arc::new(PermissiveAuditHook::new())) {
-        Ok(tmp_srv) => {
-            // Release temporary handle and immediately hand off to detached daemon unless `--no-daemon`.
-            tmp_srv.shutdown();
-            let mut daemon_bound = true;
-            if !no_daemon {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe)
-                        .args([
-                            "adb-server",
-                            "serve",
-                            "--profile",
-                            &prefs.gap_safety_profile,
-                        ])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                    daemon_bound = false;
-                    let deadline = Instant::now() + Duration::from_millis(1200);
-                    while Instant::now() < deadline {
-                        if probe_adb_server_owner(tcp_addr, Some(&session_auth))
-                            == AdbServerOwner::OmniRustDaemon
-                        {
-                            daemon_bound = true;
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
+
+    if no_daemon {
+        let policy_hook = match build_cli_adb_policy_hook(&prefs.gap_safety_profile) {
+            Ok(h) => h,
+            Err(e) => return emit_takeover_err(e),
+        };
+        let uds_path = if cfg!(unix) {
+            default_uds_socket_path()
+        } else {
+            None
+        };
+        let mut cfg = AdbServerConfig::ephemeral(uds_path, session_auth);
+        cfg.tcp_bind_addr = Some(tcp_addr);
+        cfg.allow_passive_uds_fallback = false;
+        return match graceful_takeover_5037(tcp_addr, cfg, policy_hook) {
+            Ok(srv) => {
+                srv.shutdown();
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": true,
+                            "previousOwner": prev_str,
+                            "owner": "omni_rust",
+                            "tcp5037Bound": true,
+                            "error": serde_json::Value::Null,
+                        })
+                    );
+                } else {
+                    println!("OK: One-shot Native Rust ADB takeover verified ({prev_str} -> omni_rust)");
                 }
+                0
             }
-            if json_mode {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "ok": daemon_bound,
-                        "previousOwner": prev_str,
-                        "owner": if daemon_bound { "omni_rust" } else { "none" },
-                        "tcp5037Bound": daemon_bound,
-                        "error": if daemon_bound { serde_json::Value::Null } else { serde_json::json!("detached adb-server daemon did not become ready in time") },
-                    })
-                );
-            } else if daemon_bound {
-                println!("OK: Native Rust ADB daemon took over 127.0.0.1:5037 from `{prev_str}`");
-            } else {
-                eprintln!("FAIL: detached adb-server daemon did not become ready in time");
-            }
-            if daemon_bound { 0 } else { 1 }
+            Err(e) => emit_takeover_err(format!("graceful_takeover_5037 failed: {e}")),
+        };
+    }
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return emit_takeover_err(format!("failed to resolve current executable: {e}")),
+    };
+    let mut child = match std::process::Command::new(exe)
+        .args([
+            "adb-server",
+            "serve",
+            "--takeover",
+            "--addr",
+            &tcp_addr.to_string(),
+            "--profile",
+            &prefs.gap_safety_profile,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return emit_takeover_err(format!("failed to spawn detached adb-server daemon: {e}")),
+    };
+
+    let mut daemon_bound = false;
+    let mut child_exited_err: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline {
+        if probe_adb_server_owner(tcp_addr, Some(&session_auth)) == AdbServerOwner::OmniRustDaemon {
+            daemon_bound = true;
+            break;
         }
-        Err(e) => {
-            let msg = format!("graceful_takeover_5037 failed: {e}");
-            if json_mode {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "ok": false,
-                        "previousOwner": prev_str,
-                        "owner": prev_str,
-                        "tcp5037Bound": false,
-                        "error": msg,
-                    })
-                );
-            } else {
-                eprintln!("FAIL: {msg}");
-            }
-            1
+        if let Ok(Some(status)) = child.try_wait() {
+            child_exited_err = Some(format!(
+                "detached adb-server daemon exited early with status {status}"
+            ));
+            break;
         }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    if daemon_bound {
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "previousOwner": prev_str,
+                    "owner": "omni_rust",
+                    "tcp5037Bound": true,
+                    "error": serde_json::Value::Null,
+                })
+            );
+        } else {
+            println!("OK: Native Rust ADB daemon took over 127.0.0.1:5037 from `{prev_str}`");
+        }
+        0
+    } else {
+        emit_takeover_err(
+            child_exited_err
+                .unwrap_or_else(|| "detached adb-server daemon did not become ready in time".to_string()),
+        )
     }
 }
 

@@ -10,7 +10,7 @@ use pixel_core::adb_crypto::AdbCrypto;
 use pixel_core::adb_filter::{AdbSessionAuth, default_uds_socket_path};
 use pixel_core::adb_usb::{
     AdbByteStream, AdbHostClient, AdbServerOwner, AdbTrackDevicesWatcher, UsbAdbDevice,
-    list_all_host_devices_preferred, probe_adb_server_owner,
+    list_all_host_devices_hybrid, probe_adb_server_owner,
 };
 use pixel_core::adb_usb_direct::{
     UsbDirectClient, UsbDirectDeviceInfo, scan_usb_adb_devices, should_claim_usb_direct,
@@ -343,7 +343,12 @@ impl LiveAdbDeviceBridge {
         };
 
         let uds_active = self.enable_host_adb && self.uds_is_active();
-        let host_devices: Vec<UsbAdbDevice> = if self.enable_host_adb {
+        let host_owner = if self.enable_host_adb {
+            probe_adb_server_owner(self.adb_host_addr, self.session_auth.as_ref())
+        } else {
+            AdbServerOwner::NotRunning
+        };
+        let host_devices: Vec<(UsbAdbDevice, bool)> = if self.enable_host_adb {
             self.ensure_track_watcher_started();
             let tracked = self
                 .watcher_guard
@@ -353,17 +358,32 @@ impl LiveAdbDeviceBridge {
                 .as_ref()
                 .map(AdbTrackDevicesWatcher::snapshot)
                 .unwrap_or_default();
-            if !tracked.is_empty() {
-                tracked
-            } else {
-                list_all_host_devices_preferred(
+            let mut merged: Vec<(UsbAdbDevice, bool)> = Vec::new();
+            let mut seen_serials: BTreeSet<String> = BTreeSet::new();
+            for d in tracked {
+                if seen_serials.insert(d.serial.clone()) {
+                    merged.push((d, uds_active));
+                }
+            }
+            // In Hybrid Android Studio coexistence mode (passive UDS + external Google adb on :5037)
+            // or whenever tracker snapshot is empty, merge BOTH UDS and passive :5037 devices!
+            if merged.is_empty()
+                || (uds_active && host_owner == AdbServerOwner::ExternalGoogleAdb)
+            {
+                if let Ok(hybrid) = list_all_host_devices_hybrid(
                     self.adb_uds_path.as_deref(),
                     self.adb_host_addr,
                     self.session_auth.as_ref(),
                     false,
-                )
-                .unwrap_or_default()
+                ) {
+                    for (d, from_uds) in hybrid {
+                        if seen_serials.insert(d.serial.clone()) {
+                            merged.push((d, from_uds));
+                        }
+                    }
+                }
             }
+            merged
         } else {
             Vec::new()
         };
@@ -374,7 +394,7 @@ impl LiveAdbDeviceBridge {
 
         // 1. Tier 1 / Tier 4a: Register ready devices reported by OmniUds or passive :5037 daemon
         //    (preferring USB over TCP when both exist; NEVER auto-spawning external `adb`).
-        for hd in &host_devices {
+        for (hd, from_uds) in &host_devices {
             if !hd.is_ready() {
                 continue;
             }
@@ -446,7 +466,7 @@ impl LiveAdbDeviceBridge {
                 }
             };
             if replace_route {
-                let kind = if uds_active {
+                let kind = if *from_uds {
                     AdbRouteKind::OmniUds {
                         adb_serial: hd.serial.clone(),
                         ip: eff_ip,
@@ -477,7 +497,11 @@ impl LiveAdbDeviceBridge {
         // 2. Tier 2: Pure-Rust `nusb` USB direct enumeration — STRICTLY gated by
         //    `should_claim_usb_direct(owner)` so we NEVER steal USB interfaces from Android Studio!
         if self.enable_native_usb {
-            let owner = probe_adb_server_owner(self.adb_host_addr, self.session_auth.as_ref());
+            let owner = if self.enable_host_adb {
+                host_owner
+            } else {
+                probe_adb_server_owner(self.adb_host_addr, self.session_auth.as_ref())
+            };
             if should_claim_usb_direct(owner)
                 && let Ok(usb_devs) = scan_usb_adb_devices()
             {
@@ -823,14 +847,37 @@ impl LiveAdbDeviceBridge {
                 adb_serial,
                 ip,
                 port,
+            } => {
+                let host_client = AdbHostClient::with_uds_and_addr(
+                    self.adb_uds_path.clone(),
+                    self.adb_host_addr,
+                    adb_serial.clone(),
+                    self.session_auth.clone(),
+                    false,
+                );
+                match host_client.exec_shell(cmd, timeout) {
+                    Ok(out) => Ok(out),
+                    Err(host_err) => {
+                        if !ip.is_empty() && port > 0 {
+                            self.exec_shell_direct_tcp(canonical_id, &ip, port, cmd, timeout)
+                                .map_err(|tcp_err| {
+                                    format!("{host_err}; native TLS/TCP fallback: {tcp_err}")
+                                })
+                        } else {
+                            Err(format!("ADB UDS/host shell failed on `{adb_serial}`: {host_err}"))
+                        }
+                    }
+                }
             }
-            | AdbRouteKind::HostAdb {
+            AdbRouteKind::HostAdb {
                 adb_serial,
                 ip,
                 port,
             } => {
+                // Device was discovered on passive TCP `:5037` (e.g. Android Studio Google adb);
+                // connect straight to `adb_host_addr` without going through passive UDS.
                 let host_client = AdbHostClient::with_uds_and_addr(
-                    self.adb_uds_path.clone(),
+                    None,
                     self.adb_host_addr,
                     adb_serial.clone(),
                     self.session_auth.clone(),
@@ -877,10 +924,23 @@ impl LiveAdbDeviceBridge {
             return Err(format!("device `{canonical_id}` has no active ADB route"));
         };
         let stream: AdbByteStream = match route.kind {
-            AdbRouteKind::OmniUds { adb_serial, .. }
-            | AdbRouteKind::HostAdb { adb_serial, .. } => {
+            AdbRouteKind::OmniUds { adb_serial, .. } => {
                 let host_client = AdbHostClient::with_uds_and_addr(
                     self.adb_uds_path.clone(),
+                    self.adb_host_addr,
+                    adb_serial,
+                    self.session_auth.clone(),
+                    false,
+                );
+                let hs = host_client
+                    .open_stream(destination, timeout)
+                    .map_err(|e| format!("open `{destination}` failed: {e}"))?;
+                hs.set_read_timeout(Some(timeout));
+                AdbByteStream::Host(hs)
+            }
+            AdbRouteKind::HostAdb { adb_serial, .. } => {
+                let host_client = AdbHostClient::with_uds_and_addr(
+                    None,
                     self.adb_host_addr,
                     adb_serial,
                     self.session_auth.clone(),

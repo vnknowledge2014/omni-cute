@@ -1252,13 +1252,19 @@ impl Connector for OmniCuteDeviceConnector {
             } else {
                 let started = std::time::Instant::now();
                 let (crypto, _) = pixel_core::adb_crypto::AdbCrypto::load_default_or_create()
-                    .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Internal, e))?;
+                    .map_err(|e| {
+                        NgcErrorInfo::new(
+                            NgcErrorCode::Internal,
+                            pixel_core::scrub_secret_text(&e, pairing_code.as_str()),
+                        )
+                    })?;
                 let res = pixel_core::adb_pair::adb_pair_native(
                     address,
                     pairing_code.trim(),
                     &crypto,
                     Duration::from_secs(15),
-                );
+                )
+                .map_err(|e| pixel_core::scrub_secret_text(&e, pairing_code.as_str()));
                 drop(pairing_code);
                 let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 match res {

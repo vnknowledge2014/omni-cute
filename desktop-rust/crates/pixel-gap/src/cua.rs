@@ -474,21 +474,111 @@ fn strip_adb_service_prefix(svc: &str) -> &str {
     s
 }
 
-fn contains_shell_token_pair(tokens: &[String], first: &str, second: &str) -> bool {
-    tokens.windows(2).any(|w| {
-        let b0 = w[0].rsplit(['/', '\\']).next().unwrap_or(w[0].as_str());
-        b0 == first && w[1] == second
-    })
+fn deescape_posix_shell_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn clean_shell_token(raw: &str) -> String {
-    raw.trim_matches(|c: char| {
-        matches!(
-            c,
-            '\'' | '"' | '`' | '(' | ')' | '{' | '}' | ';' | ',' | '$'
-        )
-    })
-    .to_ascii_lowercase()
+    let trimmed = raw
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '\'' | '"' | '`' | '(' | ')' | '{' | '}' | ';' | ',' | '$'
+            )
+        })
+        .to_ascii_lowercase();
+    deescape_posix_shell_token(&trimmed)
+}
+
+/// Normalizes a Unix path by collapsing repeated `//`, removing `/./` segments, and resolving `..`.
+fn normalize_unix_path(raw: &str) -> String {
+    let unescaped = deescape_posix_shell_token(
+        raw.trim_matches(|c: char| matches!(c, '\'' | '"' | ';' | ',' | ')' | '(')),
+    )
+    .to_ascii_lowercase();
+    let absolute = unescaped.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for part in unescaped.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let _ = stack.pop();
+            }
+            seg => stack.push(seg),
+        }
+    }
+    if absolute {
+        format!("/{}", stack.join("/"))
+    } else {
+        stack.join("/")
+    }
+}
+
+/// Extracts and normalizes all Unix path-like substrings (including `of=/dev/mmcblk0`,
+/// `sync:SEND:/data/./data/...`, and quoted/escaped arguments) for canonical M20 prefix checks.
+fn extract_normalized_unix_paths(text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for piece in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, ';' | '|' | '&' | '\n' | '\r' | '`' | '\'' | '"')
+    }) {
+        let p = piece.trim();
+        if p.is_empty() {
+            continue;
+        }
+        // Check whole token and any suffix after `=` (e.g., `of=/dev/mmcblk0`) or `:` (e.g., `sync:SEND:/data/./data/x`).
+        if p.contains('/') {
+            paths.push(normalize_unix_path(p));
+        }
+        if let Some((_, rhs)) = p.split_once('=')
+            && rhs.contains('/')
+        {
+            paths.push(normalize_unix_path(rhs));
+        }
+        if let Some(idx) = p.find('/') {
+            paths.push(normalize_unix_path(&p[idx..]));
+        }
+    }
+    paths
+}
+
+fn token_basename(tok: &str) -> &str {
+    tok.rsplit(['/', '\\']).next().unwrap_or(tok)
+}
+
+fn contains_shell_token_pair(tokens: &[String], first: &str, second: &str) -> bool {
+    tokens
+        .windows(2)
+        .any(|w| token_basename(&w[0]) == first && w[1] == second)
+}
+
+/// Checks whether `cmd` appears in `tokens` followed (possibly after flags like `--user 0` or `-k`)
+/// by any subcommand in `forbidden_subs`.
+fn contains_cmd_with_flagged_subcommand(
+    tokens: &[String],
+    cmd: &str,
+    forbidden_subs: &[&str],
+) -> bool {
+    for (idx, tok) in tokens.iter().enumerate() {
+        if token_basename(tok) == cmd {
+            for arg in &tokens[idx + 1..] {
+                if forbidden_subs.contains(&arg.as_str()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// M20 ADB transport & shell hygiene detector shared by [`crate::policy::GapAdbPolicyHook`].
@@ -496,12 +586,17 @@ fn clean_shell_token(raw: &str) -> String {
 /// Unconditionally rejects:
 /// - Privileged/irreversible wire ADB services (`root:`, `remount`, `disable-verity`,
 ///   `reboot:bootloader`, `reboot:recovery`, `sideload:`, `backup:`, `restore:`, `flashing:`)
-/// - Destructive Android shell primitives (`pm uninstall`, `pm clear`, `pm disable`, `pm hide`,
-///   `reboot bootloader`/`recovery`, `locksettings`, `dpm`, `settings put global`/`secure`,
-///   `settings delete`, `su`, `magisk`, `factory reset`, `master_clear`, recursive `rm -rf` or
-///   `rm` targeting outside `/data/local/tmp/` or containing `..`)
-/// - Sensitive system/ADB credential paths (`/data/system`, `/data/misc/adb`, `adb_keys`,
-///   `/dev/block`, `/system/priv-app`, `/system/xbin`, `/vendor/bin`, `/etc/hosts`) in shell or `sync:`
+/// - Destructive Android shell primitives (`pm [--user N] uninstall|clear|disable|hide`,
+///   `cmd package [--user N] uninstall|clear|disable|hide`, `cmd lock_settings`,
+///   `cmd device_policy`, `reboot bootloader`/`recovery`, `locksettings`, `dpm`,
+///   `settings [--user N] put global`/`secure`, `settings delete`, `su`, `magisk`,
+///   `factory reset`, `master_clear` / `android.intent.action.MASTER_CLEAR`,
+///   `android.intent.action.FACTORY_RESET`, recursive `rm -rf` or `rm` targeting outside
+///   `/data/local/tmp/` or containing `..`), including backslash-escape (`p\m`), single-`&`,
+///   `\r`, `$(...)`, and backtick smuggling attempts
+/// - Sensitive system/ADB credential paths & raw block devices (canonicalized to defeat `//` and
+///   `/./` tricks: `/data/system`, `/data/misc/adb`, `adb_keys`, `/dev/block`, `/dev/mmcblk`,
+///   `/system/priv-app`, `/system/xbin`, `/vendor/bin`, `/etc/hosts`) in shell or `sync:`
 /// - M20 path-segment & multi-suffix bypasses referencing denied secret managers / desktop shells
 ///   from [`DEFAULT_CUA_DENIED_APPS`] (e.g. `/Applications/1Password.app/Contents/MacOS/helper`,
 ///   `terminal.exe.bat`, `bitwarden`, `keepassxc`) while preserving benign Android `cmd <service>`
@@ -543,7 +638,8 @@ pub fn detect_m20_adb_violation(service: &str, command_summary: &str) -> Option<
         }
     }
 
-    // 2. Inspect both wire service body and command summary for sensitive system/ADB paths.
+    // 2. Inspect both wire service body and command summary (including canonicalized paths) for
+    //    sensitive system/ADB paths, raw block devices, and factory-reset broadcast actions.
     let body = strip_adb_service_prefix(svc_trim);
     let body_lower = body.to_ascii_lowercase();
     let combined = if sum_lower.is_empty() || sum_lower == svc_lower {
@@ -551,36 +647,72 @@ pub fn detect_m20_adb_violation(service: &str, command_summary: &str) -> Option<
     } else {
         format!("{body_lower} {sum_lower}")
     };
+    let deescaped_combined = deescape_posix_shell_token(&combined);
+    let mut norm_paths = extract_normalized_unix_paths(svc_trim);
+    norm_paths.extend(extract_normalized_unix_paths(&combined));
+
+    for factory_action in [
+        "android.intent.action.master_clear",
+        "android.intent.action.factory_reset",
+    ] {
+        if svc_lower.contains(factory_action) || deescaped_combined.contains(factory_action) {
+            return Some(format!(
+                "M20-ADB: destructive broadcast action `{factory_action}` denied"
+            ));
+        }
+    }
 
     for sensitive_path in [
         "/data/system",
         "/data/misc/adb",
         "adb_keys",
         "/dev/block",
+        "/dev/mmcblk",
         "/system/priv-app",
         "/system/xbin",
         "/vendor/bin",
         "/etc/hosts",
     ] {
-        if svc_lower.contains(sensitive_path) || combined.contains(sensitive_path) {
+        if svc_lower.contains(sensitive_path)
+            || combined.contains(sensitive_path)
+            || deescaped_combined.contains(sensitive_path)
+            || norm_paths.iter().any(|p| p.contains(sensitive_path))
+        {
             return Some(format!(
                 "M20-ADB: access to protected system/credential path `{sensitive_path}` denied"
             ));
         }
     }
 
-    // `sync:SEND` targeting system/vendor/data partitions outside `/data/local/tmp/`.
+    // `sync:SEND` targeting system/vendor/data partitions outside `/data/local/tmp/` (with canonicalized paths).
     if svc_lower.starts_with("sync:send") || svc_lower.starts_with("sync:snd2") {
-        for bad_prefix in ["/system/", "/vendor/", "/product/", "/apex/", "/data/data/", "/data/user/"] {
-            if svc_lower.contains(bad_prefix) || combined.contains(bad_prefix) {
+        if svc_lower.contains("..") || combined.contains("..") {
+            return Some("M20-ADB: path traversal `..` in sync write denied".to_owned());
+        }
+        for bad_prefix in [
+            "/system",
+            "/vendor",
+            "/product",
+            "/apex",
+            "/data/data",
+            "/data/user",
+        ] {
+            let bad_slash = format!("{bad_prefix}/");
+            if svc_lower.contains(&bad_slash)
+                || combined.contains(&bad_slash)
+                || norm_paths
+                    .iter()
+                    .any(|p| p == bad_prefix || p.starts_with(&bad_slash))
+            {
                 return Some(format!(
-                    "M20-ADB: sync write to protected partition `{bad_prefix}` denied"
+                    "M20-ADB: sync write to protected partition `{bad_slash}` denied"
                 ));
             }
         }
     }
 
-    // 3. Tokenize shell segments across `;`, `&&`, `||`, `|`, `\n` to inspect each subcommand cleanly.
+    // 3. Tokenize shell segments across `;`, `&&`, `&`, `||`, `|`, `\n`, `\r`, `` ` ``, `$(`
+    //    to inspect every subcommand cleanly (including single-`&` without spaces!).
     let mut denied_apps: BTreeSet<String> = DEFAULT_CUA_DENIED_APPS
         .iter()
         .map(|s| normalize_app_token(s))
@@ -589,11 +721,8 @@ pub fn detect_m20_adb_violation(service: &str, command_summary: &str) -> Option<
         denied_apps.insert((*extra).to_owned());
     }
 
-    // Split on shell command separators (including command substitution `$(` and backticks)
-    // while keeping tokens intact for path/suffix inspection.
     for clause in body
-        .split([';', '|', '\n', '`'])
-        .flat_map(|c| c.split("&&"))
+        .split([';', '|', '&', '\n', '\r', '`'])
         .flat_map(|c| c.split("$("))
     {
         let raw_tokens: Vec<&str> = clause.split_whitespace().collect();
@@ -601,30 +730,58 @@ pub fn detect_m20_adb_violation(service: &str, command_summary: &str) -> Option<
             continue;
         }
         let tokens: Vec<String> = raw_tokens.iter().map(|t| clean_shell_token(t)).collect();
-        let basenames: Vec<&str> = tokens
-            .iter()
-            .map(|t| t.rsplit(['/', '\\']).next().unwrap_or(t.as_str()))
-            .collect();
+        let basenames: Vec<&str> = tokens.iter().map(|t| token_basename(t)).collect();
 
-        // Check destructive subcommand sequences (matching full paths like `/system/bin/pm`).
-        if contains_shell_token_pair(&tokens, "pm", "uninstall")
-            || contains_shell_token_pair(&tokens, "pm", "clear")
-            || contains_shell_token_pair(&tokens, "pm", "disable")
-            || contains_shell_token_pair(&tokens, "pm", "disable-user")
-            || contains_shell_token_pair(&tokens, "pm", "hide")
-        {
+        // Check destructive `pm` subcommands (flag-tolerant: catches `pm --user 0 uninstall`, `p\m uninstall`, `/system/bin/pm clear`).
+        if contains_cmd_with_flagged_subcommand(
+            &tokens,
+            "pm",
+            &["uninstall", "clear", "disable", "disable-user", "hide"],
+        ) {
             return Some(format!(
                 "M20-ADB: destructive package manager command `{}` denied",
-                tokens.iter().take(2).cloned().collect::<Vec<_>>().join(" ")
+                tokens.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
             ));
         }
-        if basenames.windows(3).any(|w| {
-            w[0] == "cmd"
-                && w[1] == "package"
-                && matches!(w[2], "uninstall" | "clear" | "disable" | "disable-user" | "hide")
-        }) {
-            return Some("M20-ADB: destructive `cmd package` mutation denied".to_owned());
+
+        // Check destructive `cmd` binder invocations (`cmd lock_settings`, `cmd device_policy`,
+        // `cmd package [--user 0] uninstall|clear|disable|hide`, `cmd settings ...`).
+        for (idx, b) in basenames.iter().enumerate() {
+            if *b == "cmd" {
+                let rest = &tokens[idx + 1..];
+                let svc_arg = rest.first().map(String::as_str);
+                if matches!(svc_arg, Some("lock_settings" | "device_policy")) {
+                    return Some(format!(
+                        "M20-ADB: privileged binder service `cmd {}` denied",
+                        svc_arg.unwrap_or("")
+                    ));
+                }
+                if svc_arg == Some("package")
+                    && rest.iter().skip(1).any(|a| {
+                        matches!(
+                            a.as_str(),
+                            "uninstall" | "clear" | "disable" | "disable-user" | "hide"
+                        )
+                    })
+                {
+                    return Some("M20-ADB: destructive `cmd package` mutation denied".to_owned());
+                }
+                if svc_arg == Some("settings") {
+                    let has_put = rest.iter().skip(1).any(|a| a == "put");
+                    let has_sens = rest
+                        .iter()
+                        .skip(1)
+                        .any(|a| matches!(a.as_str(), "global" | "secure"));
+                    let has_del = rest.iter().skip(1).any(|a| a == "delete");
+                    if (has_put && has_sens) || has_del {
+                        return Some(
+                            "M20-ADB: sensitive `cmd settings` mutation denied".to_owned(),
+                        );
+                    }
+                }
+            }
         }
+
         if contains_shell_token_pair(&tokens, "reboot", "bootloader")
             || contains_shell_token_pair(&tokens, "reboot", "recovery")
             || contains_shell_token_pair(&tokens, "reboot", "fastboot")
@@ -652,17 +809,28 @@ pub fn detect_m20_adb_violation(service: &str, command_summary: &str) -> Option<
                 tokens[0]
             ));
         }
-        if basenames.windows(3).any(|w| {
-            w[0] == "settings"
-                && ((w[1] == "put" && matches!(w[2], "global" | "secure")) || w[1] == "delete")
-        }) {
-            return Some("M20-ADB: sensitive Android settings mutation denied".to_owned());
+
+        // Flag-tolerant `settings` check (catches `settings --user 0 put global ...` and `settings --user 0 delete ...`).
+        for (idx, b) in basenames.iter().enumerate() {
+            if *b == "settings" {
+                let rest = &tokens[idx + 1..];
+                let has_put = rest.iter().any(|a| a == "put");
+                let has_sens = rest
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "global" | "secure"));
+                let has_del = rest.iter().any(|a| a == "delete");
+                if (has_put && has_sens) || has_del {
+                    return Some("M20-ADB: sensitive Android settings mutation denied".to_owned());
+                }
+            }
         }
+
         if contains_shell_token_pair(&tokens, "factory", "reset") {
             return Some("M20-ADB: factory reset command denied".to_owned());
         }
 
-        // Strict `rm` hygiene: allow ONLY non-recursive `rm` inside `/data/local/tmp/` with no `..`.
+        // Strict `rm` hygiene: allow ONLY non-recursive `rm` inside `/data/local/tmp/` with no `..`
+        // (normalized to defeat `/data//local/tmp/../../system` or `/data/./local/...`).
         if let Some(rm_pos) = basenames.iter().position(|b| *b == "rm") {
             let rm_args = &tokens[rm_pos + 1..];
             let mut saw_path = false;
@@ -676,7 +844,8 @@ pub fn detect_m20_adb_violation(service: &str, command_summary: &str) -> Option<
                     continue;
                 }
                 saw_path = true;
-                if arg.contains("..") || !arg.starts_with("/data/local/tmp/") {
+                let norm = normalize_unix_path(arg);
+                if arg.contains("..") || !norm.starts_with("/data/local/tmp/") {
                     return Some(format!(
                         "M20-ADB: `rm` target `{arg}` outside `/data/local/tmp/` denied"
                     ));
@@ -687,9 +856,17 @@ pub fn detect_m20_adb_violation(service: &str, command_summary: &str) -> Option<
             }
         }
 
-        // M20 path-segment + multi-suffix hygiene across every token (catching `/Applications/1Password.app/...`,
-        // `terminal.exe.bat`, `/opt/bitwarden/launcher`, `com.agilebits.onepassword`, etc.).
+        // M20 path-segment + multi-suffix hygiene across every token (checking BOTH raw token for
+        // Windows `\` path segments AND de-escaped token for POSIX `\` obfuscation!).
         for (idx, raw_tok) in raw_tokens.iter().enumerate() {
+            let raw_trimmed = raw_tok
+                .trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        '\'' | '"' | '`' | '(' | ')' | '{' | '}' | ';' | ',' | '$'
+                    )
+                })
+                .to_ascii_lowercase();
             let cleaned = clean_shell_token(raw_tok);
             if cleaned.is_empty() {
                 continue;
@@ -697,6 +874,7 @@ pub fn detect_m20_adb_violation(service: &str, command_summary: &str) -> Option<
             // Allow benign Android binder `cmd <allowed_service>` (NOT `cmd.exe` / `cmd.bat` / `/bin/cmd`).
             if idx == 0
                 && cleaned == "cmd"
+                && raw_trimmed == "cmd"
                 && tokens
                     .get(1)
                     .is_some_and(|sub| ALLOWED_ANDROID_CMD_SERVICES.contains(&sub.as_str()))
@@ -705,17 +883,24 @@ pub fn detect_m20_adb_violation(service: &str, command_summary: &str) -> Option<
             }
             // Allow bare POSIX `sh` only if it isn't a multi-suffix/desktop bypass like `sh.exe` or `bash`,
             // while still checking all subsequent arguments of that clause.
-            if cleaned == "sh" {
+            if cleaned == "sh" && raw_trimmed == "sh" {
                 continue;
             }
-            // Inspect dot-separated Android package segments as well as path segments (`/` / `\`).
-            let path_segs = normalized_app_segments(&cleaned);
+            // Inspect BOTH raw path segments (preserving `\` for Windows paths) AND de-escaped segments.
+            let mut path_segs = normalized_app_segments(&raw_trimmed);
+            for s in normalized_app_segments(&cleaned) {
+                if !path_segs.contains(&s) {
+                    path_segs.push(s);
+                }
+            }
             for seg in path_segs {
                 if seg == "cmd" || seg == "sh" {
-                    // Only flag `cmd` / `sh` if raw token carried an executable suffix (e.g. `cmd.exe.bat`, `sh.bat`)
-                    // or explicit path prefix (`/bin/bash`, `/usr/bin/sh`).
-                    let has_exec_suffix = APP_SUFFIXES.iter().any(|sfx| cleaned.ends_with(sfx));
-                    let has_path_sep = cleaned.contains('/') || cleaned.contains('\\');
+                    let has_exec_suffix = APP_SUFFIXES
+                        .iter()
+                        .any(|sfx| raw_trimmed.ends_with(sfx) || cleaned.ends_with(sfx));
+                    let has_path_sep = raw_trimmed.contains('/')
+                        || raw_trimmed.contains('\\')
+                        || cleaned.contains('/');
                     if !has_exec_suffix && !has_path_sep {
                         continue;
                     }

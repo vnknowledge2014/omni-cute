@@ -743,6 +743,96 @@ impl GapAdbPolicyHook {
     }
 }
 
+fn has_unbalanced_quotes(s: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    for ch in s.chars() {
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '"' && !in_single {
+            in_double = !in_double;
+        }
+    }
+    in_single || in_double
+}
+
+fn has_single_background_ampersand(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_single_clause_reversible_adb_mutation(clause: &str) -> bool {
+    let raw_tokens: Vec<&str> = clause.split_whitespace().collect();
+    if raw_tokens.is_empty() {
+        return true;
+    }
+    let tokens: Vec<String> = raw_tokens
+        .iter()
+        .map(|t| {
+            t.trim_matches(|c: char| matches!(c, '\'' | '"'))
+                .to_ascii_lowercase()
+        })
+        .collect();
+    let cmd = tokens[0].rsplit('/').next().unwrap_or(tokens[0].as_str());
+    match cmd {
+        "input" | "monkey" | "wm" | "screencap" | "uiautomator" | "run-as" | "getprop"
+        | "dumpsys" | "logcat" | "echo" | "cat" | "ls" | "stat" | "mkdir" | "chmod" | "rm" => {
+            true
+        }
+        "am" => matches!(
+            tokens.get(1).map(String::as_str),
+            Some("start" | "start-activity" | "startservice" | "force-stop" | "kill" | "broadcast")
+        ),
+        "pm" => {
+            let sub = tokens
+                .iter()
+                .skip(1)
+                .find(|t| !t.starts_with('-'))
+                .map(String::as_str);
+            matches!(sub, Some("install" | "list" | "path"))
+        }
+        "settings" => {
+            let non_flags: Vec<&str> = tokens
+                .iter()
+                .skip(1)
+                .filter(|t| !t.starts_with('-'))
+                .map(String::as_str)
+                .collect();
+            matches!(non_flags.first().copied(), Some("get" | "list"))
+                || (non_flags.first().copied() == Some("put")
+                    && non_flags.get(1).copied() == Some("system"))
+        }
+        "cmd" => match tokens.get(1).map(String::as_str) {
+            Some(
+                "wifi" | "overlay" | "activity" | "window" | "statusbar" | "notification"
+                | "clipboard" | "deviceidle" | "power" | "display" | "audio" | "media_session"
+                | "shortcut" | "input_method",
+            ) => true,
+            Some("package") => {
+                let sub = tokens
+                    .iter()
+                    .skip(2)
+                    .find(|t| !t.starts_with('-'))
+                    .map(String::as_str);
+                matches!(sub, Some("install" | "list" | "path"))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn is_reversible_adb_mutation(redacted_service: &str) -> bool {
     let svc = redacted_service.trim();
     let lower = svc.to_ascii_lowercase();
@@ -785,34 +875,38 @@ fn is_reversible_adb_mutation(redacted_service: &str) -> bool {
     };
 
     if let Some(body) = shell_body {
-        let first_word = body
-            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&'))
-            .find(|s| !s.is_empty())
-            .unwrap_or("");
-        return matches!(
-            first_word,
-            "input"
-                | "am"
-                | "monkey"
-                | "wm"
-                | "screencap"
-                | "uiautomator"
-                | "run-as"
-                | "getprop"
-                | "dumpsys"
-                | "logcat"
-                | "echo"
-                | "cat"
-                | "ls"
-                | "stat"
-                | "mkdir"
-                | "chmod"
-                | "rm"
-                | "cmd"
-        ) || body.starts_with("pm install")
-            || body.starts_with("pm list")
-            || body.starts_with("pm path")
-            || body.starts_with("settings put system");
+        // Reject shell metacharacters that can smuggle hidden commands/redirections/background jobs:
+        // command substitution `$(` / `` ` ``, redirections `>` / `<`, backslash escapes `\`,
+        // single background `&`, or unbalanced quotes.
+        if body.is_empty()
+            || body.contains("$(")
+            || body.contains('`')
+            || body.contains('>')
+            || body.contains('<')
+            || body.contains('\\')
+            || has_single_background_ampersand(body)
+            || has_unbalanced_quotes(body)
+        {
+            return false;
+        }
+
+        // Split ALL clauses across `;`, `&&`, `||`, `|`, `\n`, `\r` and require EVERY clause
+        // to satisfy the strict reversible allowlist.
+        let mut saw_clause = false;
+        for clause in body
+            .split([';', '|', '\n', '\r'])
+            .flat_map(|c| c.split("&&"))
+        {
+            let trimmed = clause.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            saw_clause = true;
+            if !is_single_clause_reversible_adb_mutation(trimmed) {
+                return false;
+            }
+        }
+        return saw_clause;
     }
 
     false
@@ -865,6 +959,13 @@ impl AdbPolicyHook for GapAdbPolicyHook {
                 TrustTier::T1
             };
             (AuthzAction::Execute, trust, SideEffectLevel::None)
+        } else if req.prefilter_flagged {
+            // Rotating Bloom prefilter-flagged mutations MUST NEVER downgrade to T1/Reversible!
+            (
+                AuthzAction::Mutate,
+                TrustTier::T2,
+                SideEffectLevel::Irreversible,
+            )
         } else if is_reversible_adb_mutation(&safe_service) {
             (
                 AuthzAction::Mutate,

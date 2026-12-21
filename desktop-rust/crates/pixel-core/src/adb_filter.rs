@@ -1386,6 +1386,17 @@ pub fn redact_adb_service_secrets(service: &str) -> String {
     trimmed.to_owned()
 }
 
+/// Defensively scrubs any occurrence of `secret` (e.g. a pairing code) from an error/log string,
+/// replacing it with `<REDACTED>`. No-op if `secret.trim()` is empty.
+#[must_use]
+pub fn scrub_secret_text(text: &str, secret: &str) -> String {
+    let needle = secret.trim();
+    if needle.is_empty() || !text.contains(needle) {
+        return text.to_owned();
+    }
+    text.replace(needle, "<REDACTED>")
+}
+
 /// Produces a compact, single-line secret-redacted summary of an ADB service string for audit logs.
 #[must_use]
 pub fn summarize_adb_service(service: &str) -> String {

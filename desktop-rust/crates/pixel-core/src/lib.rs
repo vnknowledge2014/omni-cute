@@ -24,9 +24,9 @@ pub use adb::{
 pub use adb_crypto::AdbCrypto;
 pub use adb_filter::{
     classify_adb_service_mutating, default_omni_cute_dir, default_session_key_path,
-    default_uds_socket_path, redact_adb_service_secrets, summarize_adb_service, AdbActionRequest,
-    AdbPolicyDecision, AdbPolicyHook, AdbSessionAuth, AuthError, BloomStats, ClientLane,
-    PeerCredentials, PermissiveAuditHook, RotatingBloomFilter,
+    default_uds_socket_path, redact_adb_service_secrets, scrub_secret_text, summarize_adb_service,
+    AdbActionRequest, AdbPolicyDecision, AdbPolicyHook, AdbSessionAuth, AuthError, BloomStats,
+    ClientLane, PeerCredentials, PermissiveAuditHook, RotatingBloomFilter,
 };
 pub use adb_pair::{
     adb_pair_native, adb_pair_over_stream, decode_device_guid_peer_info,
@@ -50,10 +50,10 @@ pub use adb_tls::{
 #[cfg(unix)]
 pub use adb_usb::probe_adb_uds_owner;
 pub use adb_usb::{
-    connect_wifi_preferred, detect_usb_direct_iface_ips, list_all_host_devices_preferred,
-    list_usb_devices, probe_adb_server_owner, select_usb_direct_iface_ips_from, AdbByteStream,
-    AdbHostClient, AdbServerOwner, AdbSession, AdbTrackDevicesWatcher, HostAdbStream, UsbAdbDevice,
-    ADB_HOST_DEFAULT_PORT, ADB_TCP_BUF_SIZE,
+    connect_wifi_preferred, detect_usb_direct_iface_ips, list_all_host_devices_hybrid,
+    list_all_host_devices_preferred, list_usb_devices, probe_adb_server_owner,
+    select_usb_direct_iface_ips_from, AdbByteStream, AdbHostClient, AdbServerOwner, AdbSession,
+    AdbTrackDevicesWatcher, HostAdbStream, UsbAdbDevice, ADB_HOST_DEFAULT_PORT, ADB_TCP_BUF_SIZE,
 };
 pub use adb_usb_direct::{
     needs_usb_zlp, plan_usb_out_transfers, scan_usb_adb_devices, should_claim_usb_direct,

@@ -177,7 +177,10 @@ impl AdbLaneSnapshot {
                 );
                 m.insert("viaUds".to_owned(), json!(l.via_uds));
                 m.insert("priority".to_owned(), json!(priority));
-                m.insert("packetsHandled".to_owned(), json!(0));
+                m.insert(
+                    "packetsHandled".to_owned(),
+                    json!(i32::try_from(l.packets_handled).unwrap_or(i32::MAX)),
+                );
                 m.insert(
                     "connId".to_owned(),
                     json!(i32::try_from(l.conn_id).unwrap_or(i32::MAX)),
@@ -556,8 +559,8 @@ impl AdbControlPlaneHandle {
                 bloom_replay_rejects: m.bloom_stats.replay_rejects,
                 bloom_rotations: m.bloom_stats.rotations,
                 bloom_generation: m.bloom_stats.generation,
-                usb_direct_count: 0,
-                tls_device_count: 0,
+                usb_direct_count: m.usb_direct_count,
+                tls_device_count: m.tls_device_count,
                 blocked_by_policy: m.blocked_by_policy,
                 total_connections: m.total_connections,
                 cedar_profile,
@@ -616,8 +619,8 @@ impl AdbControlPlaneHandle {
             bloom_replay_rejects: m.as_ref().map_or(0, |x| x.bloom_stats.replay_rejects),
             bloom_rotations: m.as_ref().map_or(0, |x| x.bloom_stats.rotations),
             bloom_generation: m.as_ref().map_or(0, |x| x.bloom_stats.generation),
-            usb_direct_count: 0,
-            tls_device_count: 0,
+            usb_direct_count: m.as_ref().map_or(0, |x| x.usb_direct_count),
+            tls_device_count: m.as_ref().map_or(0, |x| x.tls_device_count),
             blocked_by_policy: m.as_ref().map_or(0, |x| x.blocked_by_policy),
             total_connections: m.as_ref().map_or(0, |x| x.total_connections),
             cedar_profile,
@@ -701,9 +704,11 @@ impl AdbControlPlaneHandle {
             return Err("pairing code must not be empty".to_owned());
         }
         let started = Instant::now();
-        let (crypto, _) = AdbCrypto::load_default_or_create()?;
-        let res = adb_pair_native(clean_addr, pairing_code.trim(), &crypto, timeout);
-        // Drop pairing_code immediately after handshake to zeroize memory ASAP.
+        let (crypto, _) = AdbCrypto::load_default_or_create()
+            .map_err(|e| pixel_core::scrub_secret_text(&e, pairing_code.as_str()))?;
+        let res = adb_pair_native(clean_addr, pairing_code.trim(), &crypto, timeout)
+            .map_err(|e| pixel_core::scrub_secret_text(&e, pairing_code.as_str()));
+        // Drop pairing_code immediately after handshake + defensive error scrubbing to zeroize memory ASAP.
         drop(pairing_code);
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let redacted_target = format!("host:pair:<REDACTED>:{clean_addr}");

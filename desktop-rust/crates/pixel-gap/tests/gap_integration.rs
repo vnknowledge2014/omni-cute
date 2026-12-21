@@ -2430,6 +2430,25 @@ fn m_native_adb_cedar_hot_reload_m20_audit_chain_and_graphql_control_plane() {
         "shell:echo $(pm uninstall com.example.app)",
         "shell:busybox rm -rf /sdcard",
         "shell:echo `reboot bootloader`",
+        // Single-`&` without spaces & `\r` smuggling:
+        "shell:echo hi&pm uninstall com.bank",
+        "shell:echo hi&rm -rf /sdcard",
+        "shell:echo hi&su -c id",
+        "shell:echo hi\rpm uninstall com.bank",
+        // Non-canonical sensitive paths & raw block devices:
+        "shell:cat /data//system/locksettings.db",
+        "shell:cat /data/./misc/adb/adb_keys",
+        "sync:SEND:/data/./data/com.bank/db",
+        "shell:dd if=/dev/zero of=/dev/mmcblk0",
+        // Flag-separated subcommands, POSIX backslash escapes, binder & factory reset broadcasts:
+        "shell:pm --user 0 uninstall com.bank",
+        "shell:cmd package --user 0 uninstall com.bank",
+        "shell:p\\m uninstall com.bank",
+        "shell:cmd lock_settings set-disabled true",
+        "shell:cmd device_policy list-owners",
+        "shell:am broadcast -a android.intent.action.MASTER_CLEAR",
+        "shell:am broadcast -a android.intent.action.FACTORY_RESET",
+        "shell:settings --user 0 put global adb_enabled 0",
     ] {
         assert!(
             detect_m20_adb_violation(bad, bad).is_some(),
@@ -2535,6 +2554,30 @@ fn m_native_adb_cedar_hot_reload_m20_audit_chain_and_graphql_control_plane() {
     assert!(hook.authorize_and_audit(&mk_req("shell:input tap 100 200", true, false)).allowed);
     assert!(!hook.authorize_and_audit(&mk_req("host:kill", true, true)).allowed);
     assert!(!hook.authorize_and_audit(&mk_req("shell:pm uninstall com.bank", true, true)).allowed);
+
+    // Cedar Standard bypass regression checks:
+    // Compound commands with benign first word + unrestricted second clause MUST be DENIED,
+    // and prefilter-flagged mutations MUST NEVER downgrade to T1/Reversible!
+    for bypass_cmd in [
+        "shell:echo ok; dd if=/dev/zero of=/sdcard/x",
+        "shell:echo ok; reboot",
+        "shell:echo ok && pm grant com.evil android.permission.READ_SMS",
+        "shell:echo ok && svc wifi disable",
+        "shell:echo ok && setprop persist.sys.usb.config none",
+        "shell:echo ok > /sdcard/pwn",
+        "shell:input tap 1 2 & id",
+    ] {
+        assert!(
+            !hook.authorize_and_audit(&mk_req(bypass_cmd, true, false)).allowed,
+            "Cedar Standard MUST deny compound/redirection bypass `{bypass_cmd}`"
+        );
+    }
+    assert!(
+        !hook
+            .authorize_and_audit(&mk_req("shell:input tap 100 200", true, true))
+            .allowed,
+        "prefilter_flagged mutation MUST NEVER downgrade to T1/Reversible under Standard"
+    );
 
     rt.set_safety_profile(GapSafetyProfile::Strict)
         .expect("hot-reload Cedar to Strict");

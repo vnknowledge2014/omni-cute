@@ -654,7 +654,7 @@ impl AdbHostClient {
                 "ADB host client is closed",
             ));
         }
-        let (mut sock, _via_uds) = connect_preferred_adb_host(
+        let (mut sock, via_uds) = connect_preferred_adb_host(
             self.uds_path.as_deref(),
             self.addr,
             timeout.min(Duration::from_secs(5)),
@@ -667,8 +667,43 @@ impl AdbHostClient {
         let _ = sock.set_write_timeout(Some(timeout));
 
         let transport_cmd = format!("host:transport:{}", self.serial);
-        send_host_cmd(&mut sock, &transport_cmd)?;
-        read_host_status(&mut sock)?;
+        let transport_res = send_host_cmd(&mut sock, &transport_cmd)
+            .and_then(|()| read_host_status(&mut sock));
+        if let Err(uds_err) = transport_res {
+            if via_uds {
+                // Hybrid Android Studio coexistence fallback: passive `~/.omni-cute/adb.sock`
+                // may not hold USB/:5555 devices owned by external Google `adb` on `:5037`.
+                let mut tcp = connect_adb_host(
+                    self.addr,
+                    timeout.min(Duration::from_secs(5)),
+                    false,
+                )?;
+                tune_adb_tcp_socket(&tcp);
+                let _ = tcp.set_read_timeout(Some(timeout));
+                let _ = tcp.set_write_timeout(Some(timeout));
+                if let Some(auth) = self.session_auth.as_ref() {
+                    if let Ok(hello) = auth.build_omni_hello(&self.app_id) {
+                        if !(send_host_cmd(&mut tcp, &hello).is_ok()
+                            && read_host_status(&mut tcp).is_ok())
+                        {
+                            tcp = connect_adb_host(
+                                self.addr,
+                                timeout.min(Duration::from_secs(5)),
+                                false,
+                            )?;
+                            tune_adb_tcp_socket(&tcp);
+                            let _ = tcp.set_read_timeout(Some(timeout));
+                            let _ = tcp.set_write_timeout(Some(timeout));
+                        }
+                    }
+                }
+                sock = HostSocket::Tcp(tcp);
+                send_host_cmd(&mut sock, &transport_cmd)?;
+                read_host_status(&mut sock)?;
+            } else {
+                return Err(uds_err);
+            }
+        }
 
         send_host_cmd(&mut sock, destination)?;
         read_host_status(&mut sock)?;
@@ -1185,6 +1220,96 @@ pub fn list_all_host_devices_preferred(
     read_host_status(&mut sock)?;
     let payload = read_host_string_payload(&mut sock)?;
     Ok(parse_all_devices_l(&payload))
+}
+
+/// Hybrid device listing that merges devices from BOTH private UDS (`~/.omni-cute/adb.sock`)
+/// and passive TCP `addr` (`127.0.0.1:5037`) when Android Studio / external Google `adb` owns
+/// `:5037` alongside a passive Rust UDS daemon.
+///
+/// Returns `(device, from_uds)` tuples deduplicated by `serial` (UDS entries take precedence).
+pub fn list_all_host_devices_hybrid(
+    uds_path: Option<&Path>,
+    addr: SocketAddr,
+    auth: Option<&AdbSessionAuth>,
+    auto_spawn: bool,
+) -> io::Result<Vec<(UsbAdbDevice, bool)>> {
+    let mut merged: Vec<(UsbAdbDevice, bool)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut any_ok = false;
+    let mut last_err: Option<io::Error> = None;
+
+    // 1. Query private UDS directly if available.
+    #[cfg(unix)]
+    let mut uds_queried = false;
+    #[cfg(not(unix))]
+    let uds_queried = false;
+
+    #[cfg(unix)]
+    if let Some(p) = uds_path {
+        if let Ok(mut uds) = connect_uds_adb_secure(p, Duration::from_millis(500)) {
+            let auth_ok = match auth {
+                Some(a) => match a.build_omni_hello(DEFAULT_OMNI_APP_ID) {
+                    Ok(hello) => {
+                        send_host_cmd(&mut uds, &hello).is_ok() && read_host_status(&mut uds).is_ok()
+                    }
+                    Err(_) => false,
+                },
+                None => true,
+            };
+            if auth_ok {
+                let _ = uds.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = uds.set_write_timeout(Some(Duration::from_secs(2)));
+                let res = send_host_cmd(&mut uds, "host:devices-l")
+                    .and_then(|()| read_host_status(&mut uds))
+                    .and_then(|()| read_host_string_payload(&mut uds));
+                match res {
+                    Ok(payload) => {
+                        any_ok = true;
+                        uds_queried = true;
+                        for d in parse_all_devices_l(&payload) {
+                            if seen.insert(d.serial.clone()) {
+                                merged.push((d, true));
+                            }
+                        }
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+    }
+
+    // 2. Also query TCP `addr` when UDS was not active OR when external Google `adb` owns `:5037`
+    //    (passive Hybrid coexistence so Android Studio USB/`:5555` devices never disappear!).
+    let need_tcp = !uds_queried
+        || probe_adb_server_owner(addr, auth) == AdbServerOwner::ExternalGoogleAdb;
+    if need_tcp {
+        match list_all_host_devices_at(addr, auto_spawn) {
+            Ok(devs) => {
+                any_ok = true;
+                for d in devs {
+                    if seen.insert(d.serial.clone()) {
+                        merged.push((d, false));
+                    }
+                }
+            }
+            Err(e) => {
+                if !any_ok {
+                    last_err = Some(e);
+                }
+            }
+        }
+    }
+
+    if any_ok {
+        Ok(merged)
+    } else {
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "no ADB host server reachable over UDS or TCP",
+            )
+        }))
+    }
 }
 
 /// Fast (< 0.2ms on loopback) probe identifying whether `addr` (`127.0.0.1:5037`) is

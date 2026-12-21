@@ -40,6 +40,8 @@ mod imp {
         pub last_llm_health: Option<LlmHealthCheck>,
         pub console_log: String,
         pub cached_adb_status: AdbControlPlaneSnapshot,
+        adb_poll_rx: Option<mpsc::Receiver<AdbControlPlaneSnapshot>>,
+        adb_poll_in_flight: bool,
         last_adb_poll: Instant,
         pub show_adb_takeover_confirm: bool,
     }
@@ -100,20 +102,61 @@ mod imp {
                     cedar_profile: "Standard".to_string(),
                     policy_hook_mounted: false,
                 },
+                adb_poll_rx: None,
+                adb_poll_in_flight: false,
                 last_adb_poll: Instant::now() - Duration::from_secs(10),
                 show_adb_takeover_confirm: false,
             }
         }
 
+        /// Non-blocking 60fps UI refresh: drains any completed background ADB probe snapshot
+        /// and spawns a single off-UI-thread worker when the refresh interval expires.
         pub fn refresh_adb_status_if_due(&mut self, prefs: &V7Prefs, force: bool) {
+            if let Some(rx) = &self.adb_poll_rx {
+                match rx.try_recv() {
+                    Ok(snap) => {
+                        self.cached_adb_status = snap;
+                        self.adb_poll_rx = None;
+                        self.adb_poll_in_flight = false;
+                        self.last_adb_poll = Instant::now();
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.adb_poll_rx = None;
+                        self.adb_poll_in_flight = false;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if self.adb_poll_in_flight {
+                return;
+            }
             let interval = if self.runtime.is_some() {
                 Duration::from_millis(800)
             } else {
                 Duration::from_secs(3)
             };
             if force || self.last_adb_poll.elapsed() >= interval {
-                self.cached_adb_status = self.adb_status(prefs);
+                let (tx, rx) = mpsc::sync_channel(1);
+                self.adb_poll_rx = Some(rx);
+                self.adb_poll_in_flight = true;
                 self.last_adb_poll = Instant::now();
+                let rt_opt = self.runtime.as_ref().map(Arc::clone);
+                let profile = prefs.gap_safety_profile.clone();
+                if std::thread::Builder::new()
+                    .name("gap-ui-adb-poll".to_string())
+                    .spawn(move || {
+                        let snap = if let Some(rt) = rt_opt {
+                            rt.adb_status()
+                        } else {
+                            probe_passive_adb_status(&profile)
+                        };
+                        let _ = tx.send(snap);
+                    })
+                    .is_err()
+                {
+                    self.adb_poll_rx = None;
+                    self.adb_poll_in_flight = false;
+                }
             }
         }
 
@@ -147,6 +190,7 @@ mod imp {
 
         /// Returns a live Native Rust ADB Control-Plane snapshot (directly from the embedded
         /// runtime if running, or via fast passive probe of `:5037` + `~/.omni-cute/adb.sock`).
+        #[allow(dead_code)]
         pub fn adb_status(&self, prefs: &V7Prefs) -> AdbControlPlaneSnapshot {
             if let Some(rt) = &self.runtime {
                 return rt.adb_status();
@@ -1184,8 +1228,8 @@ mod imp {
             bloom_replay_rejects: metrics.as_ref().map_or(0, |m| m.bloom_stats.replay_rejects),
             bloom_rotations: metrics.as_ref().map_or(0, |m| m.bloom_stats.rotations),
             bloom_generation: metrics.as_ref().map_or(0, |m| m.bloom_stats.generation),
-            usb_direct_count: 0,
-            tls_device_count: 0,
+            usb_direct_count: metrics.as_ref().map_or(0, |m| m.usb_direct_count),
+            tls_device_count: metrics.as_ref().map_or(0, |m| m.tls_device_count),
             blocked_by_policy: metrics.as_ref().map_or(0, |m| m.blocked_by_policy),
             total_connections: metrics.as_ref().map_or(0, |m| m.total_connections),
             cedar_profile,

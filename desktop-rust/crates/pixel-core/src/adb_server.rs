@@ -479,6 +479,7 @@ pub type DeviceScheduledWork = Box<dyn FnOnce() + Send + 'static>;
 pub struct ManagedAdbDevice {
     pub info: UsbAdbDevice,
     pub is_usb: bool,
+    pub is_tls: bool,
     pub backend: Arc<dyn AdbDeviceBackend>,
     pub scheduler: Arc<DualLaneScheduler<DeviceScheduledWork>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -511,10 +512,17 @@ impl ManagedAdbDevice {
         Self {
             info,
             is_usb,
+            is_tls: false,
             backend,
             scheduler,
             worker: Mutex::new(worker),
         }
+    }
+
+    #[must_use]
+    pub const fn with_tls(mut self, is_tls: bool) -> Self {
+        self.is_tls = is_tls;
+        self
     }
 
     /// Submits a closure to this device's [`DualLaneScheduler`] at `priority` and waits up to
@@ -610,6 +618,8 @@ pub struct ActiveLaneInfo {
     pub app_id: Option<String>,
     pub peer_pid: Option<u32>,
     pub via_uds: bool,
+    #[serde(default)]
+    pub packets_handled: u64,
 }
 
 /// JSON-serializable telemetry snapshot returned by [`AdbServerHandle::metrics`] and
@@ -621,6 +631,10 @@ pub struct AdbServerMetrics {
     pub uds_path: Option<String>,
     pub active_lanes: Vec<ActiveLaneInfo>,
     pub active_devices: usize,
+    #[serde(default)]
+    pub usb_direct_count: usize,
+    #[serde(default)]
+    pub tls_device_count: usize,
     pub bloom_stats: BloomStats,
     pub realtime_pkts: u64,
     pub bulk_pkts: u64,
@@ -742,7 +756,7 @@ struct ServerShared {
     registry: Mutex<DeviceRegistry>,
     registry_cv: Condvar,
     forwards: Mutex<BTreeMap<(String, String), Arc<ForwardEntry>>>,
-    active_lanes: Mutex<BTreeMap<u64, ActiveLaneInfo>>,
+    active_lanes: Mutex<BTreeMap<u64, (ActiveLaneInfo, Arc<AtomicU64>)>>,
     active_clients: AtomicUsize,
     next_conn_id: AtomicU64,
     realtime_pkts: AtomicU64,
@@ -806,9 +820,13 @@ impl ServerShared {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .cloned()
+            .map(|(info, pkts)| {
+                let mut cloned = info.clone();
+                cloned.packets_handled = pkts.load(Ordering::Relaxed);
+                cloned
+            })
             .collect();
-        let (active_devices, sched_rt, sched_bulk, sched_preemptions) = {
+        let (active_devices, usb_direct_count, tls_device_count, sched_rt, sched_bulk, sched_preemptions) = {
             let reg = self
                 .registry
                 .lock()
@@ -816,13 +834,21 @@ impl ServerShared {
             let mut rt = 0u64;
             let mut bulk = 0u64;
             let mut pre = 0u64;
+            let mut usb_cnt = 0usize;
+            let mut tls_cnt = 0usize;
             for dev in reg.devices.values() {
+                if dev.is_usb {
+                    usb_cnt += 1;
+                }
+                if dev.is_tls {
+                    tls_cnt += 1;
+                }
                 let st = dev.scheduler_stats();
                 rt = rt.saturating_add(st.realtime_dispatched);
                 bulk = bulk.saturating_add(st.bulk_dispatched);
                 pre = pre.saturating_add(st.realtime_preemptions);
             }
-            (reg.devices.len(), rt, bulk, pre)
+            (reg.devices.len(), usb_cnt, tls_cnt, rt, bulk, pre)
         };
 
         let owner = if self.tcp_addr.is_some() {
@@ -848,11 +874,15 @@ impl ServerShared {
             uds_path: self.uds_path.as_ref().map(|p| p.display().to_string()),
             active_lanes,
             active_devices,
+            usb_direct_count,
+            tls_device_count,
             bloom_stats,
             realtime_pkts,
             bulk_pkts,
-            realtime_dispatched: realtime_pkts.saturating_add(sched_rt),
-            bulk_dispatched: bulk_pkts.saturating_add(sched_bulk),
+            // Avoid double-counting frames that already incremented `realtime_pkts`/`bulk_pkts`
+            // during device scheduler dispatch, while still reflecting direct scheduler dispatches.
+            realtime_dispatched: realtime_pkts.max(sched_rt),
+            bulk_dispatched: bulk_pkts.max(sched_bulk),
             realtime_preemptions: sched_preemptions,
             omni_signed_count: self
                 .omni_signed_total
@@ -1000,7 +1030,10 @@ impl ServerShared {
         Err(format!("unsupported transport selector: {selector}"))
     }
 
-    fn record_lane_packet(&self, lane: &ClientLane, count: u64) {
+    fn record_lane_packet(&self, lane: &ClientLane, conn_pkts: Option<&Arc<AtomicU64>>, count: u64) {
+        if let Some(counter) = conn_pkts {
+            counter.fetch_add(count, Ordering::Relaxed);
+        }
         if lane.is_realtime() {
             self.realtime_pkts.fetch_add(count, Ordering::Relaxed);
         } else {
@@ -1409,8 +1442,10 @@ pub fn query_adb_server_metrics(
 }
 
 fn default_native_pair_handler(addr: &str, password: &str) -> Result<String, String> {
-    let (crypto, _) = crate::adb_crypto::AdbCrypto::load_default_or_create()?;
-    let res = crate::adb_pair::adb_pair_native(addr, password, &crypto, Duration::from_secs(15))?;
+    let (crypto, _) = crate::adb_crypto::AdbCrypto::load_default_or_create()
+        .map_err(|e| crate::adb_filter::scrub_secret_text(&e, password))?;
+    let res = crate::adb_pair::adb_pair_native(addr, password, &crypto, Duration::from_secs(15))
+        .map_err(|e| crate::adb_filter::scrub_secret_text(&e, password))?;
     Ok(format!(
         "Successfully paired to {} [guid={}]",
         res.peer_addr, res.device_guid
@@ -1452,7 +1487,9 @@ fn default_native_connect_handler(shared: &Arc<ServerShared>, target: &str) -> R
         transport_id: String::new(),
         usb_path: String::new(),
     };
-    let managed = ManagedAdbDevice::new(info, false, Arc::new(TcpAdbDeviceBackend::new(client)));
+    let is_tls = client.is_tls();
+    let managed = ManagedAdbDevice::new(info, false, Arc::new(TcpAdbDeviceBackend::new(client)))
+        .with_tls(is_tls);
     let mut reg = shared
         .registry
         .lock()
@@ -1669,7 +1706,7 @@ fn spawn_client_handler(
     shared.total_connections.fetch_add(1, Ordering::Relaxed);
 
     let initial_lane = ClientLane::ExternalAdb { peer_pid };
-    register_active_lane(&shared, conn_id, &initial_lane);
+    let conn_pkts = register_active_lane(&shared, conn_id, &initial_lane);
 
     let guard = ActiveClientGuard {
         shared: Arc::clone(&shared),
@@ -1680,7 +1717,7 @@ fn spawn_client_handler(
         .name(format!("omni-adb-cli-{conn_id}"))
         .spawn(move || {
             let _guard = guard;
-            handle_client_connection(&shared, conn_id, &mut conn, peer_pid, via_uds);
+            handle_client_connection(&shared, conn_id, &conn_pkts, &mut conn, peer_pid, via_uds);
             conn.shutdown(Shutdown::Both);
         })
         .is_err()
@@ -1689,7 +1726,11 @@ fn spawn_client_handler(
     }
 }
 
-fn register_active_lane(shared: &ServerShared, conn_id: u64, lane: &ClientLane) {
+fn register_active_lane(
+    shared: &ServerShared,
+    conn_id: u64,
+    lane: &ClientLane,
+) -> Arc<AtomicU64> {
     let info = match lane {
         ClientLane::OmniSigned {
             app_id,
@@ -1702,6 +1743,7 @@ fn register_active_lane(shared: &ServerShared, conn_id: u64, lane: &ClientLane) 
             app_id: Some(app_id.clone()),
             peer_pid: *peer_pid,
             via_uds: *via_uds,
+            packets_handled: 0,
         },
         ClientLane::ExternalAdb { peer_pid } => ActiveLaneInfo {
             conn_id,
@@ -1710,18 +1752,25 @@ fn register_active_lane(shared: &ServerShared, conn_id: u64, lane: &ClientLane) 
             app_id: None,
             peer_pid: *peer_pid,
             via_uds: false,
+            packets_handled: 0,
         },
     };
-    shared
+    let mut map = shared
         .active_lanes
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(conn_id, info);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let counter = map
+        .get(&conn_id)
+        .map(|(_, c)| Arc::clone(c))
+        .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+    map.insert(conn_id, (info, Arc::clone(&counter)));
+    counter
 }
 
 fn handle_client_connection(
     shared: &Arc<ServerShared>,
     conn_id: u64,
+    conn_pkts: &Arc<AtomicU64>,
     conn: &mut ServerConn,
     peer_pid: Option<u32>,
     via_uds: bool,
@@ -1773,8 +1822,8 @@ fn handle_client_connection(
                     lane = upgraded;
                     authenticated = true;
                     shared.omni_signed_total.fetch_add(1, Ordering::Relaxed);
-                    register_active_lane(shared, conn_id, &lane);
-                    shared.record_lane_packet(&lane, 1);
+                    let _ = register_active_lane(shared, conn_id, &lane);
+                    shared.record_lane_packet(&lane, Some(conn_pkts), 1);
                     if write_okay(conn).is_err() {
                         return;
                     }
@@ -1795,42 +1844,42 @@ fn handle_client_connection(
 
         // Device-transport service mode (after `host:transport*` succeeded on this socket).
         if let Some(dev) = selected_device.take() {
-            handle_device_service(shared, &lane, dev, &cmd, conn);
+            handle_device_service(shared, &lane, Some(conn_pkts), dev, &cmd, conn);
             cmd.zeroize();
             return;
         }
 
         // Host commands
         if cmd == "host:version" {
-            shared.record_lane_packet(&lane, 1);
+            shared.record_lane_packet(&lane, Some(conn_pkts), 1);
             let _ = write_okay_payload(conn, ADB_SERVER_PROTOCOL_VERSION.as_bytes());
             return;
         }
         if cmd == "host:features" || cmd == "host:host-features" {
-            shared.record_lane_packet(&lane, 1);
+            shared.record_lane_packet(&lane, Some(conn_pkts), 1);
             let _ = write_okay_payload(conn, ADB_SERVER_HOST_FEATURES.as_bytes());
             return;
         }
         if cmd == "host:devices" {
-            shared.record_lane_packet(&lane, 1);
+            shared.record_lane_packet(&lane, Some(conn_pkts), 1);
             let body = shared.format_devices_payload(false);
             let _ = write_okay_payload(conn, body.as_bytes());
             return;
         }
         if cmd == "host:devices-l" {
-            shared.record_lane_packet(&lane, 1);
+            shared.record_lane_packet(&lane, Some(conn_pkts), 1);
             let body = shared.format_devices_payload(true);
             let _ = write_okay_payload(conn, body.as_bytes());
             return;
         }
         if cmd == "host:track-devices" || cmd == "host:track-devices-l" {
-            shared.record_lane_packet(&lane, 1);
+            shared.record_lane_packet(&lane, Some(conn_pkts), 1);
             let long = cmd == "host:track-devices-l";
-            handle_track_devices(shared, &lane, conn, long);
+            handle_track_devices(shared, &lane, Some(conn_pkts), conn, long);
             return;
         }
         if cmd == "host:omni-status" {
-            shared.record_lane_packet(&lane, 1);
+            shared.record_lane_packet(&lane, Some(conn_pkts), 1);
             let metrics = shared.snapshot_metrics();
             match serde_json::to_vec(&metrics) {
                 Ok(json) => {
@@ -1848,7 +1897,7 @@ fn handle_client_connection(
             || cmd.starts_with("host:transport:")
             || cmd.starts_with("host:transport-id:")
         {
-            shared.record_lane_packet(&lane, 1);
+            shared.record_lane_packet(&lane, Some(conn_pkts), 1);
             match shared.resolve_transport(&cmd) {
                 Ok(dev) => {
                     if write_okay(conn).is_err() {
@@ -1868,7 +1917,7 @@ fn handle_client_connection(
                 let _ = write_fail(conn, &denied);
                 return;
             }
-            shared.record_lane_packet(&lane, 1);
+            shared.record_lane_packet(&lane, Some(conn_pkts), 1);
             let _ = write_okay(conn);
             shared.shutdown.store(true, Ordering::SeqCst);
             shared.registry_cv.notify_all();
@@ -1880,7 +1929,7 @@ fn handle_client_connection(
                 let _ = write_fail(conn, &denied);
                 return;
             }
-            shared.record_lane_packet(&lane, 1);
+            shared.record_lane_packet(&lane, Some(conn_pkts), 1);
             let handler = shared
                 .connect_handler
                 .read()
@@ -1911,7 +1960,7 @@ fn handle_client_connection(
                 let _ = write_fail(conn, &denied);
                 return;
             }
-            shared.record_lane_packet(&lane, 1);
+            shared.record_lane_packet(&lane, Some(conn_pkts), 1);
             let removed_devs: Vec<Arc<ManagedAdbDevice>>;
             let msg = {
                 let mut reg = shared
@@ -1956,7 +2005,7 @@ fn handle_client_connection(
                 let _ = write_fail(conn, &denied);
                 return;
             }
-            shared.record_lane_packet(&lane, 1);
+            shared.record_lane_packet(&lane, Some(conn_pkts), 1);
             let parsed = cmd
                 .strip_prefix("host:pair:")
                 .and_then(|rest| rest.split_once(':'))
@@ -1979,7 +2028,8 @@ fn handle_client_connection(
             let outcome = match handler {
                 Some(h) => h(&addr_part, &pwd_part),
                 None => default_native_pair_handler(&addr_part, &pwd_part),
-            };
+            }
+            .map_err(|err| crate::adb_filter::scrub_secret_text(&err, &pwd_part));
             pwd_part.zeroize();
             match outcome {
                 Ok(msg) => {
@@ -1992,7 +2042,7 @@ fn handle_client_connection(
             return;
         }
         if cmd == "host:list-forward" {
-            shared.record_lane_packet(&lane, 1);
+            shared.record_lane_packet(&lane, Some(conn_pkts), 1);
             let body = format_forwards_list(shared, None);
             let _ = write_okay_payload(conn, body.as_bytes());
             return;
@@ -2002,7 +2052,7 @@ fn handle_client_connection(
                 let _ = write_fail(conn, &denied);
                 return;
             }
-            shared.record_lane_packet(&lane, 1);
+            shared.record_lane_packet(&lane, Some(conn_pkts), 1);
             match shared.resolve_transport("host:transport-any") {
                 Ok(dev) => handle_create_forward(shared, &lane, dev, spec, conn),
                 Err(e) => {
@@ -2016,13 +2066,13 @@ fn handle_client_connection(
                 let _ = write_fail(conn, &denied);
                 return;
             }
-            shared.record_lane_packet(&lane, 1);
+            shared.record_lane_packet(&lane, Some(conn_pkts), 1);
             shared.stop_all_forwards();
             let _ = write_okay(conn);
             return;
         }
         if let Some(rest) = cmd.strip_prefix("host-serial:") {
-            handle_host_serial_cmd(shared, &lane, rest, conn);
+            handle_host_serial_cmd(shared, &lane, Some(conn_pkts), rest, conn);
             return;
         }
 
@@ -2034,6 +2084,7 @@ fn handle_client_connection(
 fn handle_host_serial_cmd(
     shared: &Arc<ServerShared>,
     lane: &ClientLane,
+    conn_pkts: Option<&Arc<AtomicU64>>,
     rest: &str,
     conn: &mut ServerConn,
 ) {
@@ -2042,7 +2093,7 @@ fn handle_host_serial_cmd(
         let _ = write_fail(conn, "malformed host-serial command");
         return;
     };
-    shared.record_lane_packet(lane, 1);
+    shared.record_lane_packet(lane, conn_pkts, 1);
     if subcmd == "features" {
         let _ = write_okay_payload(conn, ADB_SERVER_HOST_FEATURES.as_bytes());
         return;
@@ -2246,6 +2297,7 @@ fn handle_create_forward(
                                 splice_device_stream(
                                     &c_shared,
                                     &c_lane,
+                                    None,
                                     &c_device,
                                     stream,
                                     &mut sconn,
@@ -2339,6 +2391,7 @@ fn format_forwards_list(shared: &ServerShared, filter_serial: Option<&str>) -> S
 fn handle_track_devices(
     shared: &ServerShared,
     lane: &ClientLane,
+    conn_pkts: Option<&Arc<AtomicU64>>,
     conn: &mut ServerConn,
     long: bool,
 ) {
@@ -2367,7 +2420,7 @@ fn handle_track_devices(
             (g, shared.format_devices_payload(long))
         };
         last_gen = gen_now;
-        shared.record_lane_packet(lane, 1);
+        shared.record_lane_packet(lane, conn_pkts, 1);
         if write_hex_frame(conn, body.as_bytes()).is_err() {
             return;
         }
@@ -2377,6 +2430,7 @@ fn handle_track_devices(
 fn handle_device_service(
     shared: &Arc<ServerShared>,
     lane: &ClientLane,
+    conn_pkts: Option<&Arc<AtomicU64>>,
     device: Arc<ManagedAdbDevice>,
     service: &str,
     conn: &mut ServerConn,
@@ -2394,7 +2448,7 @@ fn handle_device_service(
     let open_res = device.dispatch(priority, Duration::from_secs(8), move || {
         backend.open_service(&svc_owned, Duration::from_secs(8))
     });
-    shared.record_lane_packet(lane, 1);
+    shared.record_lane_packet(lane, conn_pkts, 1);
 
     let backend_stream = match open_res {
         Ok(Ok(s)) => s,
@@ -2413,7 +2467,7 @@ fn handle_device_service(
         return;
     }
 
-    splice_device_stream(shared, lane, &device, backend_stream, conn, None);
+    splice_device_stream(shared, lane, conn_pkts, &device, backend_stream, conn, None);
 }
 
 /// Bidirectional stream splice routing client->device chunks through the device's
@@ -2422,6 +2476,7 @@ fn handle_device_service(
 fn splice_device_stream(
     shared: &Arc<ServerShared>,
     lane: &ClientLane,
+    conn_pkts: Option<&Arc<AtomicU64>>,
     device: &Arc<ManagedAdbDevice>,
     backend_stream: Arc<dyn AdbBackendStream>,
     conn: &mut ServerConn,
@@ -2439,6 +2494,7 @@ fn splice_device_stream(
     let rx_backend = Arc::clone(&backend_stream);
     let rx_shared = Arc::clone(shared);
     let rx_lane = lane.clone();
+    let rx_conn_pkts = conn_pkts.cloned();
 
     let pump_dev_to_client = std::thread::Builder::new()
         .name("omni-adb-d2c".into())
@@ -2451,7 +2507,7 @@ fn splice_device_stream(
                 match rx_backend.read_bytes(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        rx_shared.record_lane_packet(&rx_lane, 1);
+                        rx_shared.record_lane_packet(&rx_lane, rx_conn_pkts.as_ref(), 1);
                         if client_tx.write_all(&buf[..n]).is_err() {
                             break;
                         }
@@ -2478,7 +2534,7 @@ fn splice_device_stream(
         match conn.read(&mut c2d_buf) {
             Ok(0) => break,
             Ok(n) => {
-                shared.record_lane_packet(lane, 1);
+                shared.record_lane_packet(lane, conn_pkts, 1);
                 let chunk = c2d_buf[..n].to_vec();
                 let tx_backend = Arc::clone(&backend_stream);
                 match device.dispatch(priority, Duration::from_secs(10), move || {
@@ -3507,10 +3563,135 @@ mod tests {
         assert_eq!(metrics.owner, "omni_rust_daemon");
         assert!(metrics.omni_signed_count >= 1);
         assert!(metrics.external_adb_count >= 1);
-        assert!(metrics.realtime_dispatched >= 1);
-        assert!(metrics.bulk_dispatched >= 1);
+        assert_eq!(metrics.realtime_dispatched, metrics.realtime_pkts);
+        assert_eq!(metrics.bulk_dispatched, metrics.bulk_pkts);
+        assert!(
+            metrics.active_lanes.iter().any(|l| l.packets_handled >= 1),
+            "active lane must report real non-zero packets_handled: {:?}",
+            metrics.active_lanes
+        );
 
         server.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hybrid_passive_uds_merges_external_5037_devices_and_open_stream_falls_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "omni-hybrid-fb-{}-{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let auth = AdbSessionAuth::ephemeral();
+        let uds = dir.join("adb.sock");
+
+        // 1. Start a mock external Google `adb` server on ephemeral loopback TCP (rejects omni-hello,
+        //    serves `host:devices-l` with a USB device + handles `host:transport:PIXEL-STUDIO-USB-01` -> `shell:*`).
+        let mock_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_tcp_addr = mock_listener.local_addr().unwrap();
+        let mock_stop = Arc::new(AtomicBool::new(false));
+        let mock_stop_t = Arc::clone(&mock_stop);
+        let mock_thread = std::thread::spawn(move || {
+            let _ = mock_listener.set_nonblocking(true);
+            while !mock_stop_t.load(Ordering::SeqCst) {
+                match mock_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut selected = false;
+                        loop {
+                            let mut len_hex = [0u8; 4];
+                            if s.read_exact(&mut len_hex).is_err() {
+                                break;
+                            }
+                            let Ok(len_str) = std::str::from_utf8(&len_hex) else {
+                                break;
+                            };
+                            let Ok(n) = usize::from_str_radix(len_str, 16) else {
+                                break;
+                            };
+                            let mut buf = vec![0u8; n];
+                            if s.read_exact(&mut buf).is_err() {
+                                break;
+                            }
+                            let cmd = String::from_utf8_lossy(&buf);
+                            if cmd.starts_with("host:omni-hello:") || cmd == "host:omni-status" {
+                                let msg = b"unknown host service";
+                                let _ = s.write_all(format!("FAIL{:04x}", msg.len()).as_bytes());
+                                let _ = s.write_all(msg);
+                                break;
+                            } else if cmd == "host:version" {
+                                let _ = s.write_all(b"OKAY00040029");
+                                break;
+                            } else if cmd == "host:devices-l" {
+                                let body = b"PIXEL-STUDIO-USB-01 device product:crosshatch model:Pixel_3_XL device:crosshatch transport_id:7\n";
+                                let _ = s.write_all(format!("OKAY{:04x}", body.len()).as_bytes());
+                                let _ = s.write_all(body);
+                                break;
+                            } else if cmd == "host:transport:PIXEL-STUDIO-USB-01" {
+                                selected = true;
+                                let _ = s.write_all(b"OKAY");
+                            } else if selected && cmd.starts_with("shell:") {
+                                let _ = s.write_all(b"OKAYPixel 3 XL\n");
+                                break;
+                            } else {
+                                let msg = b"device not found";
+                                let _ = s.write_all(format!("FAIL{:04x}", msg.len()).as_bytes());
+                                let _ = s.write_all(msg);
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // 2. Start a passive UDS-only Rust ADB server (0 devices registered — simulating Hybrid mode).
+        let mut cfg = AdbServerConfig::ephemeral(Some(uds.clone()), auth.clone());
+        cfg.tcp_bind_addr = None;
+        cfg.allow_passive_uds_fallback = true;
+        let passive_uds = AdbServerHandle::start_permissive(cfg).unwrap();
+
+        assert_eq!(
+            probe_adb_server_owner(mock_tcp_addr, Some(&auth)),
+            AdbServerOwner::ExternalGoogleAdb
+        );
+
+        // 3. Hybrid listing MUST merge the mock Google adb USB device even though passive UDS is empty!
+        let merged = crate::adb_usb::list_all_host_devices_hybrid(
+            Some(&uds),
+            mock_tcp_addr,
+            Some(&auth),
+            false,
+        )
+        .unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].0.serial, "PIXEL-STUDIO-USB-01");
+        assert!(!merged[0].1, "device came from external :5037, not UDS");
+
+        // 4. AdbHostClient configured with passive UDS MUST fall back cleanly to TCP :5037 on FAIL!
+        let host_cli = AdbHostClient::with_uds_and_addr(
+            Some(uds.clone()),
+            mock_tcp_addr,
+            "PIXEL-STUDIO-USB-01",
+            Some(auth),
+            false,
+        );
+        let out = host_cli
+            .exec_shell("getprop ro.product.model", Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(out.trim(), "Pixel 3 XL");
+
+        passive_uds.shutdown();
+        mock_stop.store(true, Ordering::SeqCst);
+        let _ = mock_thread.join();
         let _ = fs::remove_dir_all(&dir);
     }
 }

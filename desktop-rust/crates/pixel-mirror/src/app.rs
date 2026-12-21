@@ -413,9 +413,14 @@ fn run_adb_pair_native_with_timeout(
     let secret = zeroize::Zeroizing::new(pass.trim().to_string());
     let (crypto, _) = match pixel_core::adb_crypto::AdbCrypto::load_default_or_create() {
         Ok(v) => v,
-        Err(e) => return (false, format!("ADB key init failed: {e}")),
+        Err(e) => {
+            let safe = pixel_core::scrub_secret_text(&e, secret.as_str());
+            drop(secret);
+            return (false, format!("ADB key init failed: {safe}"));
+        }
     };
-    let res = pixel_core::adb_pair::adb_pair_native(addr, secret.as_str(), &crypto, timeout);
+    let res = pixel_core::adb_pair::adb_pair_native(addr, secret.as_str(), &crypto, timeout)
+        .map_err(|e| pixel_core::scrub_secret_text(&e, secret.as_str()));
     drop(secret);
     match res {
         Ok(paired) => (
