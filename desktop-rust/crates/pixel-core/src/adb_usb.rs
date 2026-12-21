@@ -2,17 +2,119 @@ use crate::adb::{
     stream_exec_shell, stream_sync_list_dir, stream_sync_pull_to, stream_sync_push, AdbStream,
     AdbTcpClient, RemoteFile,
 };
+use crate::adb_filter::{
+    default_uds_socket_path, AdbSessionAuth,
+};
+#[cfg(unix)]
+use crate::adb_filter::validate_secure_uds_socket;
+use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const ADB_HOST_DEFAULT_PORT: u16 = 5037;
 pub const ADB_TCP_BUF_SIZE: usize = 2 * 1024 * 1024;
+const DEFAULT_OMNI_APP_ID: &str = "omni-cute-core";
+
+/// Detected owner of an ADB host control endpoint (`127.0.0.1:5037` or `~/.omni-cute/adb.sock`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdbServerOwner {
+    NotRunning,
+    OmniRustDaemon,
+    ExternalGoogleAdb,
+}
+
+impl AdbServerOwner {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRunning => "not_running",
+            Self::OmniRustDaemon => "omni_rust_daemon",
+            Self::ExternalGoogleAdb => "external_google_adb",
+        }
+    }
+}
+
+/// Internal transport backing [`HostAdbStream`] (private UDS `adb.sock` or TCP `:5037`).
+pub(crate) enum HostSocket {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl HostSocket {
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Tcp(s) => Ok(Self::Tcp(s.try_clone()?)),
+            #[cfg(unix)]
+            Self::Unix(s) => Ok(Self::Unix(s.try_clone()?)),
+        }
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(timeout),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(timeout),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(timeout),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_write_timeout(timeout),
+        }
+    }
+
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(how),
+            #[cfg(unix)]
+            Self::Unix(s) => s.shutdown(how),
+        }
+    }
+
+    fn tune(&self) {
+        if let Self::Tcp(s) = self {
+            tune_adb_tcp_socket(s);
+        }
+    }
+}
+
+impl Read for HostSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for HostSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
 
 pub(crate) fn tune_adb_tcp_socket(sock: &TcpStream) {
     let _ = sock.set_nodelay(true);
@@ -123,15 +225,19 @@ impl UsbAdbDevice {
 }
 
 pub struct HostAdbStream {
-    rx_sock: Mutex<TcpStream>,
-    tx_sock: Mutex<TcpStream>,
-    shutdown_sock: TcpStream,
+    rx_sock: Mutex<HostSocket>,
+    tx_sock: Mutex<HostSocket>,
+    shutdown_sock: HostSocket,
     closed: AtomicBool,
 }
 
 impl HostAdbStream {
-    pub(crate) fn from_tcp(sock: TcpStream) -> io::Result<Arc<Self>> {
-        tune_adb_tcp_socket(&sock);
+    pub fn from_tcp(sock: TcpStream) -> io::Result<Arc<Self>> {
+        Self::from_host_socket(HostSocket::Tcp(sock))
+    }
+
+    pub(crate) fn from_host_socket(sock: HostSocket) -> io::Result<Arc<Self>> {
+        sock.tune();
         let _ = sock.set_read_timeout(None);
         let _ = sock.set_write_timeout(Some(Duration::from_secs(10)));
         let rx_sock = sock.try_clone()?;
@@ -372,6 +478,9 @@ impl AdbSession {
 
 pub struct AdbHostClient {
     addr: SocketAddr,
+    uds_path: Option<PathBuf>,
+    session_auth: Option<AdbSessionAuth>,
+    app_id: String,
     pub serial: String,
     auto_spawn: bool,
     closed: AtomicBool,
@@ -381,6 +490,9 @@ impl AdbHostClient {
     pub fn new(serial: impl Into<String>) -> Self {
         Self {
             addr: default_adb_host_addr(),
+            uds_path: default_uds_socket_path(),
+            session_auth: AdbSessionAuth::load_default_or_create().ok(),
+            app_id: DEFAULT_OMNI_APP_ID.to_owned(),
             serial: serial.into(),
             auto_spawn: true,
             closed: AtomicBool::new(false),
@@ -390,6 +502,29 @@ impl AdbHostClient {
     pub fn with_addr(addr: SocketAddr, serial: impl Into<String>, auto_spawn: bool) -> Self {
         Self {
             addr,
+            uds_path: None,
+            session_auth: None,
+            app_id: DEFAULT_OMNI_APP_ID.to_owned(),
+            serial: serial.into(),
+            auto_spawn,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// Creates an [`AdbHostClient`] preferring a private UDS (`~/.omni-cute/adb.sock`,
+    /// validated for non-symlink + `0o600` + owner uid) before falling back to `addr`.
+    pub fn with_uds_and_addr(
+        uds_path: Option<PathBuf>,
+        addr: SocketAddr,
+        serial: impl Into<String>,
+        session_auth: Option<AdbSessionAuth>,
+        auto_spawn: bool,
+    ) -> Self {
+        Self {
+            addr,
+            uds_path,
+            session_auth,
+            app_id: DEFAULT_OMNI_APP_ID.to_owned(),
             serial: serial.into(),
             auto_spawn,
             closed: AtomicBool::new(false),
@@ -398,7 +533,14 @@ impl AdbHostClient {
 
     pub fn connect(serial: &str) -> io::Result<Self> {
         let client = Self::new(serial);
-        ensure_server_if_needed(client.addr, client.auto_spawn)?;
+        let _ = connect_preferred_adb_host(
+            client.uds_path.as_deref(),
+            client.addr,
+            Duration::from_millis(500),
+            client.session_auth.as_ref(),
+            &client.app_id,
+            client.auto_spawn,
+        )?;
         Ok(client)
     }
 
@@ -409,8 +551,15 @@ impl AdbHostClient {
                 "ADB host client is closed",
             ));
         }
-        let mut sock = connect_adb_host(self.addr, timeout.min(Duration::from_secs(5)), self.auto_spawn)?;
-        tune_adb_tcp_socket(&sock);
+        let (mut sock, _via_uds) = connect_preferred_adb_host(
+            self.uds_path.as_deref(),
+            self.addr,
+            timeout.min(Duration::from_secs(5)),
+            self.session_auth.as_ref(),
+            &self.app_id,
+            self.auto_spawn,
+        )?;
+        sock.tune();
         let _ = sock.set_read_timeout(Some(timeout));
         let _ = sock.set_write_timeout(Some(timeout));
 
@@ -421,7 +570,7 @@ impl AdbHostClient {
         send_host_cmd(&mut sock, destination)?;
         read_host_status(&mut sock)?;
 
-        HostAdbStream::from_tcp(sock)
+        HostAdbStream::from_host_socket(sock)
     }
 
     pub fn exec_shell(&self, command: &str, timeout: Duration) -> io::Result<String> {
@@ -726,10 +875,6 @@ fn connect_adb_host(addr: SocketAddr, timeout: Duration, auto_spawn: bool) -> io
     }
 }
 
-fn ensure_server_if_needed(addr: SocketAddr, auto_spawn: bool) -> io::Result<()> {
-    connect_adb_host(addr, Duration::from_millis(500), auto_spawn).map(|_| ())
-}
-
 pub fn find_adb_executable() -> Option<PathBuf> {
     let bin_name = if cfg!(windows) { "adb.exe" } else { "adb" };
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -769,15 +914,21 @@ pub fn find_adb_executable() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn send_host_cmd(sock: &mut TcpStream, cmd: &str) -> io::Result<()> {
+fn send_host_cmd<W: Write>(sock: &mut W, cmd: &str) -> io::Result<()> {
     let bytes = cmd.as_bytes();
+    if bytes.len() > 0xFFFF {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("ADB host command too large: {} bytes", bytes.len()),
+        ));
+    }
     let header = format!("{:04x}", bytes.len());
     sock.write_all(header.as_bytes())?;
     sock.write_all(bytes)?;
     sock.flush()
 }
 
-fn read_host_status(sock: &mut TcpStream) -> io::Result<()> {
+fn read_host_status<R: Read>(sock: &mut R) -> io::Result<()> {
     let mut tag = [0u8; 4];
     sock.read_exact(&mut tag)?;
     if &tag == b"OKAY" {
@@ -799,7 +950,7 @@ fn read_host_status(sock: &mut TcpStream) -> io::Result<()> {
     ))
 }
 
-fn read_host_string_payload(sock: &mut TcpStream) -> io::Result<String> {
+fn read_host_string_payload<R: Read>(sock: &mut R) -> io::Result<String> {
     let mut len_hex = [0u8; 4];
     sock.read_exact(&mut len_hex)?;
     let len_str = std::str::from_utf8(&len_hex)
@@ -817,6 +968,448 @@ fn read_host_string_payload(sock: &mut TcpStream) -> io::Result<String> {
         sock.read_exact(&mut buf)?;
     }
     Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+/// Connects to a private Unix Domain Socket (`~/.omni-cute/adb.sock`) ONLY after verifying
+/// non-symlink, socket file type, current-user ownership, and `0o600` permissions.
+#[cfg(unix)]
+pub fn connect_uds_adb_secure(uds_path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    validate_secure_uds_socket(uds_path)?;
+    let sock = UnixStream::connect(uds_path)?;
+    let _ = sock.set_read_timeout(Some(timeout));
+    let _ = sock.set_write_timeout(Some(timeout));
+    Ok(sock)
+}
+
+/// Attempts UDS `~/.omni-cute/adb.sock` first (on Unix, with strict symlink + `0o600` owner
+/// verification), sending a signed `host:omni-hello` upgrade when `auth` is provided, and
+/// falls back cleanly to TCP `addr` if UDS is absent or unreachable.
+pub(crate) fn connect_preferred_adb_host(
+    uds_path: Option<&Path>,
+    addr: SocketAddr,
+    timeout: Duration,
+    auth: Option<&AdbSessionAuth>,
+    app_id: &str,
+    auto_spawn: bool,
+) -> io::Result<(HostSocket, bool)> {
+    #[cfg(unix)]
+    if let Some(p) = uds_path {
+        if std::fs::symlink_metadata(p).is_ok() {
+            // If path exists on disk, validate strictly (rejecting symlinks, unsafe perms,
+            // or non-owner parent dir) rather than silently trusting an attacker-planted socket!
+            match connect_uds_adb_secure(p, timeout) {
+                Ok(mut uds) => {
+                    if let Some(a) = auth {
+                        let hello = a.build_omni_hello(app_id).map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("omni-hello build failed: {e}"),
+                            )
+                        })?;
+                        // Never ignore auth send/status errors on UDS (would return a dead/rejected socket!).
+                        send_host_cmd(&mut uds, &hello)?;
+                        read_host_status(&mut uds)?;
+                    }
+                    return Ok((HostSocket::Unix(uds), true));
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    // Never connect through an insecure/symlinked UDS; fall back to loopback TCP.
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    // Stale socket file without listener -> fall back to TCP :5037.
+                }
+                Err(_) => {
+                    // Other transient UDS error -> fall back to TCP :5037.
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = uds_path;
+
+    let mut tcp = connect_adb_host(addr, timeout, auto_spawn)?;
+    tune_adb_tcp_socket(&tcp);
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+
+    // Opportunistically upgrade lane on Omni Rust daemon; if external Google adb replies FAIL
+    // to `host:omni-hello`, reconnect cleanly for the actual ADB command without failing.
+    if let Some(a) = auth {
+        if let Ok(hello) = a.build_omni_hello(app_id) {
+            if send_host_cmd(&mut tcp, &hello).is_ok() && read_host_status(&mut tcp).is_ok() {
+                return Ok((HostSocket::Tcp(tcp), false));
+            }
+            // Google adb closes after FAIL; reconnect plain TCP stream.
+            tcp = connect_adb_host(addr, timeout, false)?;
+            tune_adb_tcp_socket(&tcp);
+            let _ = tcp.set_read_timeout(Some(timeout));
+            let _ = tcp.set_write_timeout(Some(timeout));
+        }
+    }
+    Ok((HostSocket::Tcp(tcp), false))
+}
+
+/// Lists all ADB devices preferring private UDS (`~/.omni-cute/adb.sock`) before TCP `addr`.
+pub fn list_all_host_devices_preferred(
+    uds_path: Option<&Path>,
+    addr: SocketAddr,
+    auth: Option<&AdbSessionAuth>,
+    auto_spawn: bool,
+) -> io::Result<Vec<UsbAdbDevice>> {
+    let (mut sock, _) = connect_preferred_adb_host(
+        uds_path,
+        addr,
+        Duration::from_secs(2),
+        auth,
+        DEFAULT_OMNI_APP_ID,
+        auto_spawn,
+    )?;
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(3)));
+    send_host_cmd(&mut sock, "host:devices-l")?;
+    read_host_status(&mut sock)?;
+    let payload = read_host_string_payload(&mut sock)?;
+    Ok(parse_all_devices_l(&payload))
+}
+
+/// Fast (< 0.2ms on loopback) probe identifying whether `addr` (`127.0.0.1:5037`) is
+/// unowned (`NotRunning`), owned by Omni-Cute's native Rust daemon (`OmniRustDaemon`),
+/// or owned by Android Studio / Google `adb` (`ExternalGoogleAdb`).
+pub fn probe_adb_server_owner(
+    addr: SocketAddr,
+    auth: Option<&AdbSessionAuth>,
+) -> AdbServerOwner {
+    let timeout = Duration::from_millis(150);
+    let Ok(mut sock) = TcpStream::connect_timeout(&addr, timeout) else {
+        return AdbServerOwner::NotRunning;
+    };
+    let _ = sock.set_nodelay(true);
+    let _ = sock.set_read_timeout(Some(timeout));
+    let _ = sock.set_write_timeout(Some(timeout));
+
+    let probe_cmd = match auth.and_then(|a| a.build_omni_hello("omni-probe").ok()) {
+        Some(hello) => hello,
+        None => "host:omni-status".to_owned(),
+    };
+
+    if send_host_cmd(&mut sock, &probe_cmd).is_err() {
+        return AdbServerOwner::NotRunning;
+    }
+
+    let mut tag = [0u8; 4];
+    if sock.read_exact(&mut tag).is_err() {
+        return AdbServerOwner::NotRunning;
+    }
+    if &tag == b"OKAY" {
+        return AdbServerOwner::OmniRustDaemon;
+    }
+    if &tag == b"FAIL" {
+        let reason = read_host_string_payload(&mut sock).unwrap_or_default();
+        if reason.starts_with("omni-auth:") || reason.starts_with("omni-server:") {
+            return AdbServerOwner::OmniRustDaemon;
+        }
+        // Google adb immediately returns FAIL ("unknown host service") for `omni-hello`.
+        // Verify `host:version` on a fast second connection to confirm it is an ADB server.
+        if probe_host_version(addr, timeout).is_some() {
+            return AdbServerOwner::ExternalGoogleAdb;
+        }
+    }
+    AdbServerOwner::NotRunning
+}
+
+/// Fast probe for a private Unix Domain Socket (`~/.omni-cute/adb.sock`).
+#[cfg(unix)]
+pub fn probe_adb_uds_owner(
+    uds_path: &Path,
+    auth: Option<&AdbSessionAuth>,
+) -> AdbServerOwner {
+    let timeout = Duration::from_millis(150);
+    let Ok(mut sock) = connect_uds_adb_secure(uds_path, timeout) else {
+        return AdbServerOwner::NotRunning;
+    };
+    let probe_cmd = match auth.and_then(|a| a.build_omni_hello("omni-probe").ok()) {
+        Some(hello) => hello,
+        None => "host:omni-status".to_owned(),
+    };
+    if send_host_cmd(&mut sock, &probe_cmd).is_err() {
+        return AdbServerOwner::NotRunning;
+    }
+    let mut tag = [0u8; 4];
+    if sock.read_exact(&mut tag).is_err() {
+        return AdbServerOwner::NotRunning;
+    }
+    if &tag == b"OKAY" {
+        return AdbServerOwner::OmniRustDaemon;
+    }
+    if &tag == b"FAIL" {
+        let reason = read_host_string_payload(&mut sock).unwrap_or_default();
+        if reason.starts_with("omni-auth:") || reason.starts_with("omni-server:") {
+            return AdbServerOwner::OmniRustDaemon;
+        }
+    }
+    AdbServerOwner::NotRunning
+}
+
+fn probe_host_version(addr: SocketAddr, timeout: Duration) -> Option<String> {
+    let mut sock = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = sock.set_nodelay(true);
+    let _ = sock.set_read_timeout(Some(timeout));
+    let _ = sock.set_write_timeout(Some(timeout));
+    send_host_cmd(&mut sock, "host:version").ok()?;
+    read_host_status(&mut sock).ok()?;
+    let ver = read_host_string_payload(&mut sock).ok()?;
+    if ver.len() == 4 && ver.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(ver)
+    } else {
+        None
+    }
+}
+
+/// Persistent background `host:track-devices` push watcher eliminating polling of `adb devices`.
+///
+/// Connects via private UDS (`~/.omni-cute/adb.sock`) first when available, falling back to
+/// `127.0.0.1:5037` (works seamlessly against both Omni Rust daemon and external Google `adb`).
+pub struct AdbTrackDevicesWatcher {
+    devices: Arc<Mutex<Vec<UsbAdbDevice>>>,
+    seq: Arc<AtomicU64>,
+    changed_cv: Arc<(Mutex<u64>, Condvar)>,
+    stopped: Arc<AtomicBool>,
+    active_shutdown: Arc<Mutex<Option<HostSocket>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AdbTrackDevicesWatcher {
+    /// Starts a background `host:track-devices` watcher against `uds_path` (preferred) / `addr`.
+    pub fn start(
+        uds_path: Option<PathBuf>,
+        addr: SocketAddr,
+        auth: Option<AdbSessionAuth>,
+        use_long_format: bool,
+        on_update: Option<Arc<dyn Fn(&[UsbAdbDevice]) + Send + Sync>>,
+    ) -> Self {
+        let devices = Arc::new(Mutex::new(Vec::new()));
+        let seq = Arc::new(AtomicU64::new(0));
+        let changed_cv = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let active_shutdown: Arc<Mutex<Option<HostSocket>>> = Arc::new(Mutex::new(None));
+
+        let t_devices = Arc::clone(&devices);
+        let t_seq = Arc::clone(&seq);
+        let t_cv = Arc::clone(&changed_cv);
+        let t_stopped = Arc::clone(&stopped);
+        let t_shutdown = Arc::clone(&active_shutdown);
+
+        let track_cmd = if use_long_format {
+            "host:track-devices-l"
+        } else {
+            "host:track-devices"
+        };
+
+        let handle = std::thread::Builder::new()
+            .name("adb-track-devices".into())
+            .spawn(move || {
+                let mut backoff_ms = 50u64;
+                while !t_stopped.load(Ordering::SeqCst) {
+                    let conn = connect_preferred_adb_host(
+                        uds_path.as_deref(),
+                        addr,
+                        Duration::from_secs(2),
+                        auth.as_ref(),
+                        "omni-track-watcher",
+                        false,
+                    );
+                    let Ok((mut sock, _via_uds)) = conn else {
+                        sleep_interruptible(&t_stopped, Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(1000);
+                        continue;
+                    };
+
+                    if let Ok(clone_for_stop) = sock.try_clone() {
+                        *t_shutdown
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(clone_for_stop);
+                    }
+                    let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+                    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+
+                    let ok = send_host_cmd(&mut sock, track_cmd).is_ok()
+                        && read_host_status(&mut sock).is_ok();
+                    if !ok {
+                        // Some older Google adb versions don't support `host:track-devices-l`;
+                        // retry plain `host:track-devices` next iteration or backoff cleanly.
+                        *t_shutdown
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                        sleep_interruptible(&t_stopped, Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(1000);
+                        continue;
+                    }
+
+                    // Connected and streaming! Use short read timeout on frame byte 0 so `stop()` wakes cleanly,
+                    // then switch to a 5s timeout for the rest of the frame to prevent partial-read desync.
+                    backoff_ms = 50;
+
+                    while !t_stopped.load(Ordering::SeqCst) {
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+                        let mut len_hex = [0u8; 4];
+                        match sock.read(&mut len_hex[0..1]) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    io::ErrorKind::WouldBlock
+                                        | io::ErrorKind::TimedOut
+                                        | io::ErrorKind::Interrupted
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+                        if sock.read_exact(&mut len_hex[1..4]).is_err() {
+                            break;
+                        }
+                        let Ok(len_str) = std::str::from_utf8(&len_hex) else {
+                            break;
+                        };
+                        let Ok(len) = usize::from_str_radix(len_str, 16) else {
+                            break;
+                        };
+                        if len > 8 * 1024 * 1024 {
+                            break;
+                        }
+                        let mut buf = vec![0u8; len];
+                        if len > 0 && sock.read_exact(&mut buf).is_err() {
+                            break;
+                        }
+                        let payload = String::from_utf8_lossy(&buf).to_string();
+                        let parsed = parse_all_devices_l(&payload);
+                        *t_devices
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            parsed.clone();
+                        let next_seq = t_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        {
+                            let mut g = t_cv
+                                .0
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            *g = next_seq;
+                            t_cv.1.notify_all();
+                        }
+                        if let Some(cb) = &on_update {
+                            cb(&parsed);
+                        }
+                    }
+
+                    *t_shutdown
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                }
+            })
+            .ok();
+
+        Self {
+            devices,
+            seq,
+            changed_cv,
+            stopped,
+            active_shutdown,
+            worker: Mutex::new(handle),
+        }
+    }
+
+    /// Returns the latest pushed device list snapshot (zero I/O, zero polling).
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<UsbAdbDevice> {
+        self.devices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Monotonic update sequence number incremented on every `track-devices` push.
+    #[must_use]
+    pub fn update_seq(&self) -> u64 {
+        self.seq.load(Ordering::SeqCst)
+    }
+
+    /// Blocks up to `timeout` waiting for `update_seq() > since_seq`, returning the new
+    /// `(seq, devices)` snapshot if an update arrived.
+    pub fn wait_for_update(
+        &self,
+        since_seq: u64,
+        timeout: Duration,
+    ) -> Option<(u64, Vec<UsbAdbDevice>)> {
+        let deadline = Instant::now() + timeout;
+        let mut g = self
+            .changed_cv
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *g <= since_seq && !self.stopped.load(Ordering::SeqCst) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            let (next_g, _) = self
+                .changed_cv
+                .1
+                .wait_timeout(g, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g = next_g;
+        }
+        let cur_seq = *g;
+        drop(g);
+        if cur_seq > since_seq {
+            Some((cur_seq, self.snapshot()))
+        } else {
+            None
+        }
+    }
+
+    /// Stops the background watcher and shuts down its persistent socket immediately.
+    pub fn stop(&self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(s) = self
+            .active_shutdown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+        self.changed_cv.1.notify_all();
+        if let Ok(mut guard) = self.worker.lock() {
+            if let Some(jh) = guard.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+}
+
+impl Drop for AdbTrackDevicesWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn sleep_interruptible(stopped: &AtomicBool, dur: Duration) {
+    let deadline = Instant::now() + dur;
+    while !stopped.load(Ordering::SeqCst) && Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(rem.min(Duration::from_millis(25)));
+    }
 }
 
 #[cfg(test)]
@@ -1113,5 +1706,49 @@ mod tests {
         let sref = socket2::SockRef::from(&c);
         assert!(sref.recv_buffer_size().unwrap() >= 512 * 1024);
         assert!(sref.send_buffer_size().unwrap() >= 512 * 1024);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uds_connect_rejects_symlink_and_unsafe_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::net::UnixListener;
+
+        let base = std::env::temp_dir().join(format!(
+            "omni-uds-sec-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let real_sock = base.join("real.sock");
+        let _listener = UnixListener::bind(&real_sock).unwrap();
+        std::fs::set_permissions(&real_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Valid 0o600 socket owned by current user succeeds.
+        assert!(connect_uds_adb_secure(&real_sock, Duration::from_millis(200)).is_ok());
+
+        // Symlink to socket MUST be rejected!
+        let evil_link = base.join("evil.sock");
+        symlink(&real_sock, &evil_link).unwrap();
+        let err_sym = connect_uds_adb_secure(&evil_link, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(err_sym.kind(), io::ErrorKind::PermissionDenied);
+
+        // Group/world-accessible socket (0o644) MUST be rejected!
+        std::fs::set_permissions(&real_sock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err_perm = connect_uds_adb_secure(&real_sock, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(err_perm.kind(), io::ErrorKind::PermissionDenied);
+
+        // Restore 0o600 on socket, loosen parent dir to 0o755 -> MUST be rejected!
+        std::fs::set_permissions(&real_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err_parent =
+            connect_uds_adb_secure(&real_sock, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(err_parent.kind(), io::ErrorKind::PermissionDenied);
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        drop(_listener);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

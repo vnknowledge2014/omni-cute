@@ -6,11 +6,13 @@ description = "Cross-platform ADB TCP, LMAX UDP video+FEC, control ring, Continu
 
 [dependencies]
 base64 = "0.22"
+blake3 = "1.8.9"
 curve25519-dalek = "4"
 dirs = "5"
 if-addrs = "0.13"
 mdns-sd = "0.11"
 num-bigint-dig = "0.8"
+nusb = "0.1"
 qrcode = "0.14"
 rand = "0.8"
 ring = "0.17"
@@ -23,6 +25,9 @@ sha1 = "0.10"
 socket2 = { version = "0.5", features = ["all"] }
 subtle = "2"
 zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 x509-parser = "0.18"
