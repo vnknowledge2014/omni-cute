@@ -88,6 +88,7 @@ RESOLVED_GAP_SIDECAR=""
 for cand in \
   "${GAP_SIDECAR_BIN:-}" \
   "$REPO_ROOT/dist/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror" \
+  "$REPO_ROOT/desktop-rust/target/release/pixel-mirror" \
   "/Applications/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror" \
   "$HOME/Applications/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror"
 do

@@ -349,8 +349,23 @@ final class GapSidecarManager {
 
     static func resolveBinaryPath() -> String? {
         let fm = FileManager.default
-        let candidates: [String] = [
+        var candidates: [String] = [
             Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/pixel-mirror-gap").path,
+        ]
+        // Dev fallback to `desktop-rust/target/release/pixel-mirror` relative to bundle/exec/cwd.
+        let bundleParent = Bundle.main.bundleURL.deletingLastPathComponent()
+        candidates.append(bundleParent.appendingPathComponent("desktop-rust/target/release/pixel-mirror").path)
+        candidates.append(bundleParent.deletingLastPathComponent().appendingPathComponent("desktop-rust/target/release/pixel-mirror").path)
+        if let execArg = CommandLine.arguments.first, !execArg.isEmpty {
+            let execDir = URL(fileURLWithPath: execArg).resolvingSymlinksInPath().deletingLastPathComponent()
+            candidates.append(execDir.appendingPathComponent("../Helpers/pixel-mirror-gap").standardized.path)
+            candidates.append(execDir.appendingPathComponent("../../desktop-rust/target/release/pixel-mirror").standardized.path)
+            candidates.append(execDir.appendingPathComponent("../../../desktop-rust/target/release/pixel-mirror").standardized.path)
+        }
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+        candidates.append(cwd.appendingPathComponent("desktop-rust/target/release/pixel-mirror").path)
+        candidates.append(cwd.deletingLastPathComponent().appendingPathComponent("desktop-rust/target/release/pixel-mirror").path)
+        candidates += [
             "/Applications/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror",
             fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror").path,
             "/usr/local/bin/pixel-mirror",
@@ -747,5 +762,813 @@ final class GapSidecarManager {
         let kenv = prefs.gapS1ApiKeyEnv.trimmingCharacters(in: .whitespacesAndNewlines)
         if s1Preset.showsAuthFields && !kenv.isEmpty { args += ["--s1-key-env", kenv] }
         runCliProbe(args: args, secrets: secrets, completion: completion)
+    }
+}
+
+// MARK: - Native Rust ADB Helper (`pixel-mirror-gap` CLI + GAP GraphQL Control-Plane)
+
+enum NativeAdbHelper {
+    enum ConnectTransport: String, Sendable {
+        case tls = "tls"
+        case tcp = "tcp"
+        case auto = "auto"
+    }
+
+    static let pairCodeEnvKey = "OMNI_CUTE_PAIR_CODE"
+    private static let maxOutputBytes = 2 * 1024 * 1024
+
+    static var binaryPath: String? {
+        GapSidecarManager.resolveBinaryPath()
+    }
+
+    static var isAvailable: Bool {
+        binaryPath != nil
+    }
+
+    static func redactSecret(_ text: String, secret: String) -> String {
+        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return text }
+        return text.replacingOccurrences(of: trimmed, with: "<REDACTED>")
+    }
+
+    static func buildPairCommand(addr: String) -> (args: [String], codeEnvKey: String) {
+        let cleanAddr = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+        // SECURITY: NEVER pass pairing code in argv; ALWAYS pass via OMNI_CUTE_PAIR_CODE env var.
+        return (["adb", "pair", "--addr", cleanAddr, "--code-env", pairCodeEnvKey, "--json"], pairCodeEnvKey)
+    }
+
+    static func buildConnectArgs(
+        addr: String,
+        transport: ConnectTransport = .tls,
+        enableTcpip5555: Bool = true
+    ) -> [String] {
+        let cleanAddr = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+        var args = ["adb", "connect", "--addr", cleanAddr, "--\(transport.rawValue)"]
+        if enableTcpip5555 {
+            args.append("--tcpip5555")
+        }
+        args.append("--json")
+        return args
+    }
+
+    private struct HelperExecResult {
+        let status: Int32
+        let stdout: Data
+        let stderr: Data
+        let timedOut: Bool
+
+        var stdoutString: String {
+            String(data: stdout, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+
+        var stderrString: String {
+            String(data: stderr, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+    }
+
+    private static func runHelper(
+        arguments: [String],
+        extraEnv: [String: String] = [:],
+        timeoutMs: Int
+    ) -> HelperExecResult? {
+        guard let binPath = binaryPath else { return nil }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binPath)
+        process.arguments = arguments
+
+        var env = ProcessInfo.processInfo.environment
+        let currentPath = env["PATH"] ?? ""
+        env["PATH"] = runtimePATHPrefix + currentPath
+        env.removeValue(forKey: pairCodeEnvKey)
+        for (k, v) in extraEnv {
+            env[k] = v
+        }
+        process.environment = env
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        process.standardInput = FileHandle.nullDevice
+
+        let ioLock = NSLock()
+        var outData = Data()
+        var errData = Data()
+
+        let outHandle = outPipe.fileHandleForReading
+        let errHandle = errPipe.fileHandleForReading
+
+        outHandle.readabilityHandler = { fh in
+            let chunk = fh.availableData
+            if chunk.isEmpty {
+                fh.readabilityHandler = nil
+                return
+            }
+            ioLock.lock()
+            if outData.count < maxOutputBytes {
+                let remaining = maxOutputBytes - outData.count
+                outData.append(chunk.prefix(remaining))
+            }
+            ioLock.unlock()
+        }
+
+        errHandle.readabilityHandler = { fh in
+            let chunk = fh.availableData
+            if chunk.isEmpty {
+                fh.readabilityHandler = nil
+                return
+            }
+            ioLock.lock()
+            if errData.count < maxOutputBytes {
+                let remaining = maxOutputBytes - errData.count
+                errData.append(chunk.prefix(remaining))
+            }
+            ioLock.unlock()
+        }
+
+        let exitSem = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSem.signal()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            outHandle.readabilityHandler = nil
+            errHandle.readabilityHandler = nil
+            return HelperExecResult(
+                status: 127,
+                stdout: Data(),
+                stderr: Data(error.localizedDescription.utf8),
+                timedOut: false
+            )
+        }
+
+        let timedOut: Bool
+        let deadline = DispatchTime.now() + .milliseconds(max(200, timeoutMs))
+        if exitSem.wait(timeout: deadline) == .timedOut {
+            timedOut = true
+            if process.isRunning {
+                process.terminate()
+                if exitSem.wait(timeout: .now() + .milliseconds(300)) == .timedOut && process.isRunning {
+                    _ = Darwin.kill(process.processIdentifier, SIGKILL)
+                    _ = exitSem.wait(timeout: .now() + .milliseconds(300))
+                }
+            }
+        } else {
+            timedOut = false
+        }
+
+        outHandle.readabilityHandler = nil
+        errHandle.readabilityHandler = nil
+
+        // Drain any buffered bytes in the pipe with a bounded non-blocking poll so a
+        // detached grandchild inheriting stdout/stderr can NEVER hang the helper call.
+        func drainBounded(fd: Int32, into buffer: inout Data) {
+            guard fd >= 0, buffer.count < maxOutputBytes else { return }
+            var tmp = [UInt8](repeating: 0, count: 4096)
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            while buffer.count < maxOutputBytes {
+                pfd.revents = 0
+                let pr = poll(&pfd, 1, 40)
+                if pr <= 0 || (pfd.revents & Int16(POLLIN)) == 0 {
+                    break
+                }
+                let n = Darwin.read(fd, &tmp, min(tmp.count, maxOutputBytes - buffer.count))
+                if n <= 0 { break }
+                buffer.append(contentsOf: tmp[0..<n])
+            }
+        }
+
+        ioLock.lock()
+        if !timedOut {
+            drainBounded(fd: outHandle.fileDescriptor, into: &outData)
+            drainBounded(fd: errHandle.fileDescriptor, into: &errData)
+        }
+        let finalOut = outData
+        let finalErr = errData
+        ioLock.unlock()
+
+        try? outHandle.close()
+        try? errHandle.close()
+
+        return HelperExecResult(
+            status: timedOut ? 124 : process.terminationStatus,
+            stdout: finalOut,
+            stderr: finalErr,
+            timedOut: timedOut
+        )
+    }
+
+    static func extractJsonPayloadData(from raw: Data) -> Data? {
+        guard !raw.isEmpty else { return nil }
+        if (try? JSONSerialization.jsonObject(with: raw, options: [])) != nil {
+            return raw
+        }
+        guard let text = String(data: raw, encoding: .utf8) else { return nil }
+        for line in text.split(whereSeparator: \.isNewline).reversed() {
+            let trimmed = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard (trimmed.hasPrefix("{") && trimmed.hasSuffix("}"))
+                || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) else { continue }
+            let d = Data(trimmed.utf8)
+            if (try? JSONSerialization.jsonObject(with: d, options: [])) != nil {
+                return d
+            }
+        }
+        if let first = text.firstIndex(of: "{"), let last = text.lastIndex(of: "}"), first < last {
+            let slice = Data(String(text[first...last]).utf8)
+            if (try? JSONSerialization.jsonObject(with: slice, options: [])) != nil {
+                return slice
+            }
+        }
+        return nil
+    }
+
+    private static func uint64Value(_ raw: Any?) -> UInt64 {
+        if let u = raw as? UInt64 { return u }
+        if let i = raw as? Int, i >= 0 { return UInt64(i) }
+        if let n = raw as? NSNumber {
+            let v = n.int64Value
+            return v >= 0 ? UInt64(v) : 0
+        }
+        return 0
+    }
+
+    private static func nonEmptyString(_ raw: Any?) -> String? {
+        guard let s = raw as? String else { return nil }
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    // MARK: - Structured JSON Parsers (CLI & GraphQL)
+
+    static func parsePairJson(_ data: Data, fallbackAddr: String = "") -> NativeAdbPairResult? {
+        guard let jsonData = extractJsonPayloadData(from: data),
+              let obj = try? JSONSerialization.jsonObject(with: jsonData, options: []) as? [String: Any],
+              let ok = obj["ok"] as? Bool else {
+            return nil
+        }
+        let addr = nonEmptyString(obj["addr"]) ?? fallbackAddr
+        let guid = nonEmptyString(obj["deviceGuid"] ?? obj["peerGuid"])
+        let latency = uint64Value(obj["latencyMs"])
+        let err = nonEmptyString(obj["error"] ?? obj["message"])
+        return NativeAdbPairResult(
+            ok: ok,
+            addr: addr,
+            deviceGuid: guid,
+            latencyMs: latency,
+            error: ok ? nil : err
+        )
+    }
+
+    static func parseConnectJson(_ data: Data, fallbackAddr: String = "") -> NativeAdbConnectResult? {
+        guard let jsonData = extractJsonPayloadData(from: data),
+              let obj = try? JSONSerialization.jsonObject(with: jsonData, options: []) as? [String: Any],
+              let ok = obj["ok"] as? Bool else {
+            return nil
+        }
+        let addr = nonEmptyString(obj["addr"]) ?? fallbackAddr
+        let transport = nonEmptyString(obj["transport"]) ?? "tls"
+        let model = nonEmptyString(obj["model"])
+        let serial = nonEmptyString(obj["serial"])
+        let tcpip5555 = (obj["tcpip5555"] as? Bool) ?? false
+        let latency = uint64Value(obj["latencyMs"])
+        let err = nonEmptyString(obj["error"] ?? obj["message"])
+        return NativeAdbConnectResult(
+            ok: ok,
+            addr: addr,
+            transport: transport,
+            model: model,
+            serial: serial,
+            tcpip5555: tcpip5555,
+            latencyMs: latency,
+            error: ok ? nil : err
+        )
+    }
+
+    static func parseTakeoverJson(_ data: Data) -> NativeAdbTakeoverResult? {
+        guard let jsonData = extractJsonPayloadData(from: data),
+              let root = try? JSONSerialization.jsonObject(with: jsonData, options: []) as? [String: Any] else {
+            return nil
+        }
+        let obj: [String: Any]
+        if root["data"] != nil || root["errors"] != nil {
+            guard let gData = root["data"] as? [String: Any],
+                  let receipt = gData["adbTakeoverServer"] as? [String: Any] else {
+                return nil
+            }
+            obj = receipt
+        } else {
+            guard root["ok"] != nil else { return nil }
+            obj = root
+        }
+        guard let ok = obj["ok"] as? Bool else { return nil }
+        let prev = nonEmptyString(obj["previousOwner"]) ?? "unknown"
+        let owner = nonEmptyString(obj["owner"] ?? obj["currentOwner"]) ?? (ok ? "omni_rust" : "unknown")
+        let tcpEndpoint = nonEmptyString(obj["tcpEndpoint"])
+        let bound = (obj["tcp5037Bound"] as? Bool) ?? (ok && (tcpEndpoint != nil || owner.lowercased().contains("omni")))
+        let auditHash = nonEmptyString(obj["auditHash"])
+        let err = ok ? nil : (nonEmptyString(obj["error"] ?? obj["message"]))
+        return NativeAdbTakeoverResult(
+            ok: ok,
+            previousOwner: prev,
+            owner: owner,
+            tcp5037Bound: bound,
+            auditHash: auditHash,
+            error: err
+        )
+    }
+
+    static func parseDevicesOutput(_ data: Data) -> [NativeAdbDeviceInfo]? {
+        if let jsonData = extractJsonPayloadData(from: data),
+           let parsed = try? JSONSerialization.jsonObject(with: jsonData, options: []) {
+            let items: [[String: Any]]?
+            if let arr = parsed as? [[String: Any]] {
+                items = arr
+            } else if let obj = parsed as? [String: Any], let arr = obj["devices"] as? [[String: Any]] {
+                items = arr
+            } else {
+                items = nil
+            }
+            if let items {
+                return items.compactMap { dict in
+                    let serial = nonEmptyString(dict["serial"] ?? dict["id"]) ?? ""
+                    let addr = nonEmptyString(dict["addr"] ?? dict["target"] ?? dict["endpoint"]) ?? serial
+                    guard !serial.isEmpty || !addr.isEmpty else { return nil }
+                    let state = nonEmptyString(dict["state"]) ?? ((dict["online"] as? Bool) == false ? "offline" : "device")
+                    let model = nonEmptyString(dict["model"]) ?? ""
+                    let transport = nonEmptyString(dict["transport"] ?? dict["kind"]) ?? ""
+                    var ip = nonEmptyString(dict["ip"]) ?? ""
+                    var port = (dict["port"] as? NSNumber)?.intValue ?? 0
+                    if let hp = splitHostPort(addr) {
+                        if ip.isEmpty { ip = hp.host }
+                        if port == 0 { port = hp.port }
+                    }
+                    return NativeAdbDeviceInfo(
+                        serial: serial,
+                        addr: addr,
+                        state: state,
+                        model: model,
+                        transport: transport,
+                        ip: ip,
+                        port: port
+                    )
+                }
+            }
+        }
+
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        var out: [NativeAdbDeviceInfo] = []
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("List of devices") || line.hasPrefix("*") { continue }
+            let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard fields.count >= 2 else { continue }
+            let id = fields[0]
+            let state = fields[1]
+            var model = ""
+            for f in fields.dropFirst(2) where f.hasPrefix("model:") {
+                model = String(f.dropFirst(6)).replacingOccurrences(of: "_", with: " ")
+            }
+            let hp = splitHostPort(id)
+            let transport: String
+            if id.hasPrefix("adb-") {
+                transport = "tls"
+            } else if let hp {
+                transport = hp.port == 5555 ? "tcp" : "tls"
+            } else {
+                transport = "usb"
+            }
+            out.append(NativeAdbDeviceInfo(
+                serial: id.hasPrefix("adb-") ? (extractSerialFromMDNSName(id) ?? id) : (hp == nil ? id : ""),
+                addr: id,
+                state: state,
+                model: model,
+                transport: transport,
+                ip: hp?.host ?? "",
+                port: hp?.port ?? 0
+            ))
+        }
+        return out
+    }
+
+    // MARK: - Native CLI Operations
+
+    static func pair(addr: String, code: String, timeoutMs: Int = 15_000) -> NativeAdbPairResult {
+        let cleanAddr = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanAddr.isEmpty, !cleanCode.isEmpty else {
+            return NativeAdbPairResult(
+                ok: false,
+                addr: cleanAddr,
+                deviceGuid: nil,
+                latencyMs: 0,
+                error: "Địa chỉ hoặc mã ghép nối trống."
+            )
+        }
+        let cmd = buildPairCommand(addr: cleanAddr)
+        guard let res = runHelper(
+            arguments: cmd.args,
+            extraEnv: [cmd.codeEnvKey: cleanCode],
+            timeoutMs: timeoutMs
+        ) else {
+            return NativeAdbPairResult(
+                ok: false,
+                addr: cleanAddr,
+                deviceGuid: nil,
+                latencyMs: 0,
+                error: "Không tìm thấy helper Native Rust ADB (pixel-mirror-gap)."
+            )
+        }
+        if let parsed = parsePairJson(res.stdout, fallbackAddr: cleanAddr) {
+            let safeErr = parsed.error.map { redactSecret($0, secret: cleanCode) }
+            return NativeAdbPairResult(
+                ok: parsed.ok,
+                addr: parsed.addr,
+                deviceGuid: parsed.deviceGuid,
+                latencyMs: parsed.latencyMs,
+                error: safeErr
+            )
+        }
+        let rawErr: String
+        if res.timedOut {
+            rawErr = "Hết thời gian chờ ghép nối Native Rust ADB (\(timeoutMs)ms)."
+        } else if !res.stderrString.isEmpty {
+            rawErr = res.stderrString
+        } else if !res.stdoutString.isEmpty {
+            rawErr = res.stdoutString
+        } else {
+            rawErr = "Native Rust ADB pair trả về mã \(res.status)."
+        }
+        return NativeAdbPairResult(
+            ok: false,
+            addr: cleanAddr,
+            deviceGuid: nil,
+            latencyMs: 0,
+            error: redactSecret(rawErr, secret: cleanCode)
+        )
+    }
+
+    static func connect(
+        addr: String,
+        transport: ConnectTransport = .tls,
+        enableTcpip5555: Bool = true,
+        timeoutMs: Int = 12_000
+    ) -> NativeAdbConnectResult {
+        let cleanAddr = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanAddr.isEmpty else {
+            return NativeAdbConnectResult(
+                ok: false,
+                addr: "",
+                transport: transport.rawValue,
+                model: nil,
+                serial: nil,
+                tcpip5555: false,
+                latencyMs: 0,
+                error: "Địa chỉ kết nối ADB trống."
+            )
+        }
+        let args = buildConnectArgs(addr: cleanAddr, transport: transport, enableTcpip5555: enableTcpip5555)
+        guard let res = runHelper(arguments: args, timeoutMs: timeoutMs) else {
+            return NativeAdbConnectResult(
+                ok: false,
+                addr: cleanAddr,
+                transport: transport.rawValue,
+                model: nil,
+                serial: nil,
+                tcpip5555: false,
+                latencyMs: 0,
+                error: "Không tìm thấy helper Native Rust ADB (pixel-mirror-gap)."
+            )
+        }
+        if let parsed = parseConnectJson(res.stdout, fallbackAddr: cleanAddr) {
+            return parsed
+        }
+        let errText = res.timedOut
+            ? "Hết thời gian chờ kết nối ADB (\(timeoutMs)ms)."
+            : (!res.stderrString.isEmpty ? res.stderrString : (!res.stdoutString.isEmpty ? res.stdoutString : "Native Rust ADB connect trả về mã \(res.status)."))
+        return NativeAdbConnectResult(
+            ok: false,
+            addr: cleanAddr,
+            transport: transport.rawValue,
+            model: nil,
+            serial: nil,
+            tcpip5555: false,
+            latencyMs: 0,
+            error: errText
+        )
+    }
+
+    static func listDevices(timeoutMs: Int = 5_000) -> [NativeAdbDeviceInfo]? {
+        guard let res = runHelper(arguments: ["adb", "devices", "--json"], timeoutMs: timeoutMs),
+              res.status == 0 else {
+            return nil
+        }
+        return parseDevicesOutput(res.stdout)
+    }
+
+    static func execShell(
+        serial: String,
+        command: String,
+        timeoutMs: Int = 6_000
+    ) -> (status: Int32, stdout: String, stderr: String)? {
+        let cleanSerial = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSerial.isEmpty, !command.isEmpty else { return nil }
+        guard let res = runHelper(
+            arguments: ["adb", "shell", "--serial", cleanSerial, "--", command],
+            timeoutMs: timeoutMs
+        ) else {
+            return nil
+        }
+        return (res.status, res.stdoutString, res.stderrString)
+    }
+
+    static func queryDeviceProps(serial: String, timeoutMs: Int = 5_000) -> DeviceDetails? {
+        // Pure read-only commands with zero shell metacharacters — passes Cedar Strict + M20 hygiene.
+        guard let propRes = execShell(serial: serial, command: "getprop", timeoutMs: timeoutMs),
+              propRes.status == 0, !propRes.stdout.isEmpty else {
+            return nil
+        }
+        let ipRes = execShell(serial: serial, command: "ip addr show", timeoutMs: min(3_000, timeoutMs))
+        let ipOut = (ipRes?.status == 0) ? (ipRes?.stdout ?? "") : ""
+        return parseGetpropAndIpOutput(getpropOut: propRes.stdout, ipOut: ipOut)
+    }
+
+    static func serverStatusCLI(timeoutMs: Int = 4_000) -> AdbControlPlaneSnapshot {
+        guard let res = runHelper(arguments: ["adb-server", "status", "--json"], timeoutMs: timeoutMs) else {
+            var snap = AdbControlPlaneSnapshot.initialPlaceholder
+            snap.error = "Không tìm thấy helper pixel-mirror-gap."
+            return snap
+        }
+        if let jsonData = extractJsonPayloadData(from: res.stdout),
+           let parsed = AdbControlPlaneSnapshot.fromCliJsonData(jsonData) {
+            return parsed
+        }
+        var snap = AdbControlPlaneSnapshot.initialPlaceholder
+        snap.error = res.timedOut
+            ? "Hết thời gian kiểm tra ADB Control-Plane."
+            : (!res.stderrString.isEmpty ? res.stderrString : "Không đọc được trạng thái ADB Control-Plane.")
+        return snap
+    }
+
+    static func serverTakeoverCLI(approved: Bool, timeoutMs: Int = 8_000) -> NativeAdbTakeoverResult {
+        // Fail-closed guard: NEVER execute takeover without explicit user approval.
+        guard approved else {
+            return NativeAdbTakeoverResult(
+                ok: false,
+                previousOwner: "unknown",
+                owner: "unknown",
+                tcp5037Bound: false,
+                auditHash: nil,
+                error: "Takeover bị từ chối: cần xác nhận từ người dùng."
+            )
+        }
+        guard let res = runHelper(
+            arguments: ["adb-server", "takeover", "--approve", "--json"],
+            timeoutMs: timeoutMs
+        ) else {
+            return NativeAdbTakeoverResult(
+                ok: false,
+                previousOwner: "unknown",
+                owner: "unknown",
+                tcp5037Bound: false,
+                auditHash: nil,
+                error: "Không tìm thấy helper Native Rust ADB (pixel-mirror-gap)."
+            )
+        }
+        if let parsed = parseTakeoverJson(res.stdout) {
+            return parsed
+        }
+        let errText = res.timedOut
+            ? "Hết thời gian chờ chuyển quyền ADB :5037 (\(timeoutMs)ms)."
+            : (!res.stderrString.isEmpty ? res.stderrString : (!res.stdoutString.isEmpty ? res.stdoutString : "Takeover trả về mã \(res.status)."))
+        return NativeAdbTakeoverResult(
+            ok: false,
+            previousOwner: "unknown",
+            owner: "unknown",
+            tcp5037Bound: false,
+            auditHash: nil,
+            error: errText
+        )
+    }
+
+    // MARK: - GAP GraphQL Control-Plane Helpers
+
+    static let gqlControlPlaneCombinedQuery = """
+    { adbControlPlaneStatus { owner tcpEndpoint udsEndpoint udsActive usbDirectCount tlsDeviceCount activeDevices realtimePkts bulkPkts blockedByPolicy safetyProfile bloom { checks prefilterHits replayRejects rotations generation } } adbLanes { laneId kind appId peerPid viaUds priority packetsHandled } adbBloomStats { checks prefilterHits replayRejects rotations generation } }
+    """
+
+    static let gqlAdbLanesQuery = """
+    { adbLanes { laneId kind appId peerPid viaUds priority packetsHandled } }
+    """
+
+    static let gqlAdbBloomStatsQuery = """
+    { adbBloomStats { checks prefilterHits replayRejects rotations generation } }
+    """
+
+    static let gqlTakeoverMutation = """
+    mutation { adbTakeoverServer(approved: true) { ok previousOwner currentOwner tcpEndpoint udsEndpoint message auditHash } }
+    """
+
+    static func queryAdbControlPlaneStatus(
+        baseURL: String,
+        safetyProfile: GapSafetyProfile = .standard,
+        completion: @escaping (Result<AdbControlPlaneSnapshot, Error>) -> Void
+    ) {
+        GapGatewayClient.executeGraphQL(
+            baseURL: baseURL,
+            query: gqlControlPlaneCombinedQuery,
+            safetyProfile: safetyProfile
+        ) { result in
+            switch result {
+            case .success(let snap):
+                guard (200...299).contains(snap.httpStatus),
+                      let data = snap.bodyPrettyJson.data(using: .utf8),
+                      let parsed = AdbControlPlaneSnapshot.fromGraphQLData(data) else {
+                    completion(.failure(NSError(
+                        domain: "NativeAdbHelper",
+                        code: 10,
+                        userInfo: [NSLocalizedDescriptionKey: "GAP GraphQL adbControlPlaneStatus HTTP \(snap.httpStatus)"]
+                    )))
+                    return
+                }
+                completion(.success(parsed))
+            case .failure(let err):
+                completion(.failure(err))
+            }
+        }
+    }
+
+    static func queryAdbLanes(
+        baseURL: String,
+        safetyProfile: GapSafetyProfile = .standard,
+        completion: @escaping (Result<[AdbLaneInfo], Error>) -> Void
+    ) {
+        GapGatewayClient.executeGraphQL(
+            baseURL: baseURL,
+            query: gqlAdbLanesQuery,
+            safetyProfile: safetyProfile
+        ) { result in
+            switch result {
+            case .success(let snap):
+                guard (200...299).contains(snap.httpStatus),
+                      let data = snap.bodyPrettyJson.data(using: .utf8),
+                      let lanes = AdbControlPlaneSnapshot.parseLanes(fromGraphQLData: data) else {
+                    completion(.failure(NSError(
+                        domain: "NativeAdbHelper",
+                        code: 11,
+                        userInfo: [NSLocalizedDescriptionKey: "GAP GraphQL adbLanes HTTP \(snap.httpStatus)"]
+                    )))
+                    return
+                }
+                completion(.success(lanes))
+            case .failure(let err):
+                completion(.failure(err))
+            }
+        }
+    }
+
+    static func queryAdbBloomStats(
+        baseURL: String,
+        safetyProfile: GapSafetyProfile = .standard,
+        completion: @escaping (Result<AdbBloomStatsSnapshot, Error>) -> Void
+    ) {
+        GapGatewayClient.executeGraphQL(
+            baseURL: baseURL,
+            query: gqlAdbBloomStatsQuery,
+            safetyProfile: safetyProfile
+        ) { result in
+            switch result {
+            case .success(let snap):
+                guard (200...299).contains(snap.httpStatus),
+                      let data = snap.bodyPrettyJson.data(using: .utf8),
+                      let stats = AdbControlPlaneSnapshot.parseBloomStats(fromGraphQLData: data) else {
+                    completion(.failure(NSError(
+                        domain: "NativeAdbHelper",
+                        code: 12,
+                        userInfo: [NSLocalizedDescriptionKey: "GAP GraphQL adbBloomStats HTTP \(snap.httpStatus)"]
+                    )))
+                    return
+                }
+                completion(.success(stats))
+            case .failure(let err):
+                completion(.failure(err))
+            }
+        }
+    }
+
+    static func mutateAdbTakeoverServer(
+        baseURL: String,
+        approved: Bool,
+        safetyProfile: GapSafetyProfile = .standard,
+        completion: @escaping (Result<NativeAdbTakeoverResult, Error>) -> Void
+    ) {
+        guard approved else {
+            DispatchQueue.main.async {
+                completion(.failure(NSError(
+                    domain: "NativeAdbHelper",
+                    code: 13,
+                    userInfo: [NSLocalizedDescriptionKey: "Takeover bị từ chối: cần xác nhận từ người dùng."]
+                )))
+            }
+            return
+        }
+        GapGatewayClient.executeGraphQL(
+            baseURL: baseURL,
+            query: gqlTakeoverMutation,
+            safetyProfile: safetyProfile
+        ) { result in
+            switch result {
+            case .success(let snap):
+                guard (200...299).contains(snap.httpStatus),
+                      let data = snap.bodyPrettyJson.data(using: .utf8),
+                      let parsed = parseTakeoverJson(data) else {
+                    completion(.failure(NSError(
+                        domain: "NativeAdbHelper",
+                        code: 14,
+                        userInfo: [NSLocalizedDescriptionKey: "GAP GraphQL adbTakeoverServer HTTP \(snap.httpStatus)"]
+                    )))
+                    return
+                }
+                completion(.success(parsed))
+            case .failure(let err):
+                completion(.failure(err))
+            }
+        }
+    }
+
+    static func fetchControlPlaneStatus(
+        gatewayURL: String,
+        safetyProfile: GapSafetyProfile,
+        preferGraphQL: Bool,
+        completion: @escaping (AdbControlPlaneSnapshot) -> Void
+    ) {
+        if preferGraphQL {
+            queryAdbControlPlaneStatus(baseURL: gatewayURL, safetyProfile: safetyProfile) { res in
+                switch res {
+                case .success(let snap):
+                    completion(snap)
+                case .failure:
+                    DispatchQueue.global(qos: .utility).async {
+                        let cliSnap = serverStatusCLI()
+                        DispatchQueue.main.async {
+                            completion(cliSnap)
+                        }
+                    }
+                }
+            }
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let cliSnap = serverStatusCLI()
+            DispatchQueue.main.async {
+                completion(cliSnap)
+            }
+        }
+    }
+
+    static func performTakeover(
+        gatewayURL: String,
+        safetyProfile: GapSafetyProfile,
+        approved: Bool,
+        preferGraphQL: Bool,
+        completion: @escaping (NativeAdbTakeoverResult) -> Void
+    ) {
+        guard approved else {
+            DispatchQueue.main.async {
+                completion(NativeAdbTakeoverResult(
+                    ok: false,
+                    previousOwner: "unknown",
+                    owner: "unknown",
+                    tcp5037Bound: false,
+                    auditHash: nil,
+                    error: "Takeover bị từ chối: cần xác nhận từ người dùng."
+                ))
+            }
+            return
+        }
+        if preferGraphQL {
+            mutateAdbTakeoverServer(baseURL: gatewayURL, approved: true, safetyProfile: safetyProfile) { res in
+                switch res {
+                case .success(let receipt):
+                    completion(receipt)
+                case .failure:
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let cliRes = serverTakeoverCLI(approved: true)
+                        DispatchQueue.main.async {
+                            completion(cliRes)
+                        }
+                    }
+                }
+            }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let cliRes = serverTakeoverCLI(approved: true)
+            DispatchQueue.main.async {
+                completion(cliRes)
+            }
+        }
     }
 }

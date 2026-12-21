@@ -41,6 +41,7 @@ private final class QRPairingSessionState: @unchecked Sendable {
     private var _password: String = ""
     private var _attemptInProgress: Bool = false
     private var _sessionFinished: Bool = false
+    private var _attemptedTargetKeys: Set<String> = []
 
     func reset() -> (sessionID: Int, serviceName: String, password: String, payload: String) {
         lock.lock()
@@ -50,6 +51,7 @@ private final class QRPairingSessionState: @unchecked Sendable {
         _password = randomAlnum(12)
         _attemptInProgress = false
         _sessionFinished = false
+        _attemptedTargetKeys.removeAll()
         let payload = "WIFI:T:ADB;S:\(_serviceName);P:\(_password);;"
         return (_sessionID, _serviceName, _password, payload)
     }
@@ -60,10 +62,11 @@ private final class QRPairingSessionState: @unchecked Sendable {
         return (_sessionID, _serviceName, _password, _attemptInProgress || _sessionFinished)
     }
 
-    func tryBeginAttempt(for sessionID: Int) -> (serviceName: String, password: String)? {
+    func tryBeginAttempt(for sessionID: Int, targetKey: String) -> (serviceName: String, password: String)? {
         lock.lock()
         defer { lock.unlock() }
         guard sessionID == _sessionID, !_attemptInProgress, !_sessionFinished else { return nil }
+        guard _attemptedTargetKeys.insert(targetKey).inserted else { return nil }
         _attemptInProgress = true
         return (_serviceName, _password)
     }
@@ -203,7 +206,8 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
         let targets = extractSortedNetServiceTargets(addresses: sender.addresses ?? [], port: sender.port)
         resolvingServices.removeAll { $0 === sender }
         guard !targets.isEmpty, serviceNameMatchesSession(sender.name, expected: snap.serviceName) else { return }
-        guard let active = state.tryBeginAttempt(for: snap.sessionID) else { return }
+        let targetKey = "\(sender.name.lowercased())|\(targets.joined(separator: ","))"
+        guard let active = state.tryBeginAttempt(for: snap.sessionID, targetKey: targetKey) else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.handlePairing(sessionID: snap.sessionID, targets: targets, password: active.password, pairedVia: "qr")
         }
@@ -380,7 +384,8 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
 
     private func startPolling() {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            _ = runCommand(adbPath, ["start-server"])
+            // 100% Native Rust ADB pairing: NEVER spawn external `adb start-server` or `adb mdns services`,
+            // and NEVER open a raw TCP probe to `_adb-tls-pairing._tcp` (kills Android 12+ single-shot SPAKE2 server).
             var iter = 0
             while let self, self.isPollingActive() {
                 let snap = self.state.snapshot()
@@ -388,8 +393,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
                     iter += 1
                     let hints = self.pairingHintIPs()
                     var candidateTargets: [String] = []
-                    // Primary: RFC 6762 §6.7 unicast-reply DNS-SD (sub-20ms on Mesh Wi-Fi even when
-                    // multicast replies are dropped and `adb mdns services` is empty).
+                    // Primary: RFC 6762 §6.7 unicast-reply DNS-SD (sub-20ms on Mesh Wi-Fi; pure UDP, zero TCP probe).
                     for entry in discoverMdnsUnicastAdbService(
                         "_adb-tls-pairing._tcp",
                         expectedInstance: snap.serviceName,
@@ -401,24 +405,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
                             candidateTargets.append(entry.target)
                         }
                     }
-                    if candidateTargets.isEmpty {
-                        let res = runCommand(adbPath, ["mdns", "services"])
-                        if res.status == 0 {
-                            for line in res.output.split(whereSeparator: \.isNewline) {
-                                let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
-                                guard fields.count >= 3 else { continue }
-                                let svcName = fields[0]
-                                let svcType = fields[1]
-                                let addr = fields[2]
-
-                                let nameMatches = self.serviceNameMatchesSession(svcName, expected: snap.serviceName)
-                                let typeMatches = svcType.hasPrefix("_adb-tls-pairing._tcp")
-                                if nameMatches && typeMatches && !candidateTargets.contains(addr) {
-                                    candidateTargets.append(addr)
-                                }
-                            }
-                        }
-                    }
+                    // Secondary: Bonjour dns-sd resolver (pure mDNS lookup; never TCP-probes pairing port).
                     if candidateTargets.isEmpty && (iter % 2 == 0) {
                         for entry in discoverBonjourAdbPairing(expectedInstance: snap.serviceName, hintIPs: hints) {
                             if self.serviceNameMatchesSession(entry.serial, expected: snap.serviceName)
@@ -428,7 +415,8 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
                         }
                     }
                     if !candidateTargets.isEmpty {
-                        if let active = self.state.tryBeginAttempt(for: snap.sessionID) {
+                        let targetKey = "\(snap.serviceName.lowercased())|\(candidateTargets.joined(separator: ","))"
+                        if let active = self.state.tryBeginAttempt(for: snap.sessionID, targetKey: targetKey) {
                             self.handlePairing(sessionID: snap.sessionID, targets: candidateTargets, password: active.password, pairedVia: "qr")
                         }
                     }
@@ -440,26 +428,28 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
 
     private func handlePairing(sessionID: Int, targets: [String], password: String, pairedVia: String) {
         var pairedAddr = ""
+        var pairedGuid = ""
         var lastErr = ""
         for addr in targets {
             guard state.isCurrent(sessionID) else { return }
-            setStatus("Đã tìm thấy thiết bị tại \(addr), đang ghép nối...", color: .labelColor, spinning: true)
-            let pairRes = runCommandWithTimeout(adbPath, ["pair", addr, password], timeoutMs: 15_000)
-            let ok = (pairRes.status == 0) || pairRes.output.localizedCaseInsensitiveContains("Successfully paired")
-            if ok {
-                pairedAddr = addr
+            setStatus("Đã tìm thấy thiết bị tại \(addr), đang ghép nối Native Rust TLS...", color: .labelColor, spinning: true)
+            // SECURITY: Pairing code is passed strictly via OMNI_CUTE_PAIR_CODE env var inside NativeAdbHelper.
+            let pairRes = NativeAdbHelper.pair(addr: addr, code: password, timeoutMs: 15_000)
+            if pairRes.ok {
+                pairedAddr = pairRes.addr.isEmpty ? addr : pairRes.addr
+                pairedGuid = pairRes.deviceGuid ?? ""
                 break
             }
-            lastErr = pairRes.output.isEmpty ? "adb pair trả về mã \(pairRes.status)" : pairRes.output
+            lastErr = pairRes.error ?? "Native Rust ADB pair thất bại"
         }
 
         guard state.isCurrent(sessionID) else { return }
         if !pairedAddr.isEmpty {
             state.finishAttempt(for: sessionID)
             let pairedIP = splitHostPort(pairedAddr)?.host ?? ""
-            setStatus("Ghép nối thành công! Đang kết nối và mở cổng Wi-Fi ADB :5555...", color: .systemGreen, spinning: true)
+            setStatus("Ghép nối thành công! Đang kết nối TLS 1.3 và mở cổng Wi-Fi ADB :5555...", color: .systemGreen, spinning: true)
 
-            let conn = connectAndRecord(pairedIP: pairedIP, pairedVia: pairedVia)
+            let conn = connectAndRecord(pairedIP: pairedIP, pairedVia: pairedVia, pairGuid: pairedGuid)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.completed = true
@@ -476,101 +466,104 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
         }
     }
 
-    private func connectAndRecord(pairedIP: String, pairedVia: String) -> (serial: String, target: String) {
+    private func connectAndRecord(pairedIP: String, pairedVia: String, pairGuid: String) -> (serial: String, target: String) {
         let deadline = Date().addingTimeInterval(4.5)
         var foundAddr = ""
-        var foundSerialFromMDNS = ""
+        var foundSerialFromMDNS = extractSerialFromMDNSName(pairGuid) ?? ""
 
         let connectHints = pairedIP.isEmpty ? pairingHintIPs() : [pairedIP]
         while Date() < deadline {
             var fallbackEntry: BonjourAdbTlsEntry?
             for entry in discoverBonjourAdbTls(hintIPs: connectHints) {
-                if pairedIP.isEmpty || entry.host == pairedIP {
+                if (!pairedIP.isEmpty && entry.host == pairedIP)
+                    || (!foundSerialFromMDNS.isEmpty && entry.serial == foundSerialFromMDNS)
+                    || pairedIP.isEmpty {
                     foundAddr = entry.target
-                    foundSerialFromMDNS = entry.serial
+                    if !entry.serial.isEmpty {
+                        foundSerialFromMDNS = entry.serial
+                    }
                     break
                 } else if fallbackEntry == nil {
                     fallbackEntry = entry
                 }
             }
-            if foundAddr.isEmpty {
-                let mdnsRes = runCommand(adbPath, ["mdns", "services"])
-                if mdnsRes.status == 0 {
-                    for line in mdnsRes.output.split(whereSeparator: \.isNewline) {
-                        let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
-                        guard fields.count >= 3 else { continue }
-                        let svcName = fields[0]
-                        let svcType = fields[1]
-                        let connectAddr = fields[2]
-                        guard svcType.hasPrefix("_adb-tls-connect._tcp") else { continue }
-                        if pairedIP.isEmpty || splitHostPort(connectAddr)?.host == pairedIP {
-                            foundAddr = connectAddr
-                            foundSerialFromMDNS = extractSerialFromMDNSName(svcName) ?? ""
-                            break
-                        }
-                    }
-                }
-            }
             if foundAddr.isEmpty, Date().addingTimeInterval(0.6) >= deadline, let fb = fallbackEntry {
                 foundAddr = fb.target
-                foundSerialFromMDNS = fb.serial
+                if !fb.serial.isEmpty {
+                    foundSerialFromMDNS = fb.serial
+                }
             }
             if !foundAddr.isEmpty { break }
             Thread.sleep(forTimeInterval: 0.35)
         }
 
         var activeTarget = foundAddr
-        if !foundAddr.isEmpty {
-            _ = runCommandWithTimeout(adbPath, ["connect", foundAddr], timeoutMs: 8_000)
-        }
-
         var resolvedSerial = foundSerialFromMDNS
         var resolvedModel = ""
         var resolvedAndroid = ""
         var resolvedHardware = ""
         var resolvedWlanIP = ""
+        var tcpipEnabled = false
 
-        if !activeTarget.isEmpty, let props = queryDeviceProps(target: activeTarget) {
-            resolvedSerial = props.serial
-            resolvedModel = props.model
-            resolvedAndroid = props.androidVersion
-            resolvedHardware = props.hardware
-            resolvedWlanIP = props.wlanIP
-        } else if !foundSerialFromMDNS.isEmpty {
-            let devRes = runCommand(adbPath, ["devices"])
-            for line in devRes.output.split(whereSeparator: \.isNewline) {
-                let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
-                if fields.count >= 2 && fields[1] == "device" && fields[0].contains(foundSerialFromMDNS) {
-                    activeTarget = fields[0]
-                    if let props = queryDeviceProps(target: activeTarget) {
-                        resolvedSerial = props.serial
-                        resolvedModel = props.model
-                        resolvedAndroid = props.androidVersion
-                        resolvedHardware = props.hardware
-                        resolvedWlanIP = props.wlanIP
-                    }
-                    break
-                }
+        if !foundAddr.isEmpty {
+            // 100% Native Rust TLS 1.3 (A_STLS) connect + enable tcpip:5555 in one call.
+            let connRes = NativeAdbHelper.connect(
+                addr: foundAddr,
+                transport: .tls,
+                enableTcpip5555: true,
+                timeoutMs: 12_000
+            )
+            if let s = connRes.serial, !s.isEmpty { resolvedSerial = s }
+            if let m = connRes.model, !m.isEmpty { resolvedModel = m }
+            tcpipEnabled = connRes.tcpip5555
+
+            if connRes.ok, let props = NativeAdbHelper.queryDeviceProps(serial: foundAddr, timeoutMs: 4_000) {
+                if !props.serial.isEmpty { resolvedSerial = props.serial }
+                if !props.model.isEmpty { resolvedModel = props.model }
+                resolvedAndroid = props.androidVersion
+                resolvedHardware = props.hardware
+                resolvedWlanIP = props.wlanIP
             }
         }
 
         let hp = splitHostPort(foundAddr)
-        let targetIP = !resolvedWlanIP.isEmpty ? resolvedWlanIP : ((hp?.host.isEmpty == false) ? (hp?.host ?? pairedIP) : pairedIP)
+        let targetIP = !resolvedWlanIP.isEmpty
+            ? resolvedWlanIP
+            : ((hp?.host.isEmpty == false) ? (hp?.host ?? pairedIP) : pairedIP)
         var finalPort = hp?.port ?? 0
         var finalTransport = "Wi-Fi TLS"
 
-        // Bridge newly paired TLS transport to TCP :5555 immediately so Mac (Swift/Rust) and Fold all connect.
-        if !activeTarget.isEmpty && finalPort != 5555 && !targetIP.isEmpty {
-            let tcpRes = runCommandWithTimeout(adbPath, ["-s", activeTarget, "tcpip", "5555"], timeoutMs: 8_000)
-            if tcpRes.status == 0 {
-                Thread.sleep(forTimeInterval: 1.4)
-                if checkTCPOpen(host: targetIP, port: 5555, timeoutMs: 600) {
-                    let tcpTarget = formatAdbTarget(host: targetIP, port: 5555)
-                    _ = runCommandWithTimeout(adbPath, ["connect", tcpTarget], timeoutMs: 8_000)
-                    activeTarget = tcpTarget
-                    finalPort = 5555
-                    finalTransport = "Wi-Fi TCP"
+        // Bridge newly paired TLS transport to TCP :5555 immediately via Native Rust ADB.
+        if tcpipEnabled && finalPort != 5555 && !targetIP.isEmpty {
+            var opened5555 = false
+            let waitDeadline = Date().addingTimeInterval(2.2)
+            while Date() < waitDeadline {
+                if checkTCPOpen(host: targetIP, port: 5555, timeoutMs: 300) {
+                    opened5555 = true
+                    break
                 }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            if opened5555 {
+                let tcpTarget = formatAdbTarget(host: targetIP, port: 5555)
+                let tcpConn = NativeAdbHelper.connect(
+                    addr: tcpTarget,
+                    transport: .tcp,
+                    enableTcpip5555: false,
+                    timeoutMs: 8_000
+                )
+                if let s = tcpConn.serial, !s.isEmpty { resolvedSerial = s }
+                if let m = tcpConn.model, !m.isEmpty { resolvedModel = m }
+                if resolvedAndroid.isEmpty || resolvedHardware.isEmpty,
+                   let props = NativeAdbHelper.queryDeviceProps(serial: tcpTarget, timeoutMs: 4_000) {
+                    if !props.serial.isEmpty { resolvedSerial = props.serial }
+                    if !props.model.isEmpty { resolvedModel = props.model }
+                    if resolvedAndroid.isEmpty { resolvedAndroid = props.androidVersion }
+                    if resolvedHardware.isEmpty { resolvedHardware = props.hardware }
+                }
+                activeTarget = tcpTarget
+                finalPort = 5555
+                finalTransport = "Wi-Fi TCP"
             }
         }
 
@@ -626,17 +619,8 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
                 if second.contains(":") {
                     pairAddr = second
                 } else {
+                    // Pure UDP mDNS / Bonjour discovery — NEVER TCP-probe `_adb-tls-pairing._tcp`.
                     var discoveredIP = discoverBonjourAdbPairing(hintIPs: hints).first?.host ?? ""
-                    if discoveredIP.isEmpty {
-                        let mdns = runCommand(adbPath, ["mdns", "services"])
-                        for line in mdns.output.split(whereSeparator: \.isNewline) {
-                            let f = line.split(whereSeparator: \.isWhitespace).map(String.init)
-                            if f.count >= 3, f[1].hasPrefix("_adb-tls-pairing._tcp"), let hp = splitHostPort(f[2]) {
-                                discoveredIP = hp.host
-                                break
-                            }
-                        }
-                    }
                     if discoveredIP.isEmpty {
                         discoveredIP = self.store.load().devices.first?.lastIP ?? ""
                     }
@@ -648,16 +632,6 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
                 }
             } else {
                 pairAddr = discoverBonjourAdbPairing(hintIPs: hints).first?.target ?? ""
-                if pairAddr.isEmpty {
-                    let mdns = runCommand(adbPath, ["mdns", "services"])
-                    for line in mdns.output.split(whereSeparator: \.isNewline) {
-                        let f = line.split(whereSeparator: \.isWhitespace).map(String.init)
-                        if f.count >= 3, f[1].hasPrefix("_adb-tls-pairing._tcp") {
-                            pairAddr = f[2]
-                            break
-                        }
-                    }
-                }
             }
 
             guard !pairAddr.isEmpty else {
@@ -669,11 +643,11 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
                 return
             }
 
-            let pairRes = runCommandWithTimeout(adbPath, ["pair", pairAddr, code], timeoutMs: 15_000)
-            let pairedOK = (pairRes.status == 0) || pairRes.output.localizedCaseInsensitiveContains("Successfully paired")
-            if pairedOK {
+            // SECURITY: Pairing code is passed strictly via OMNI_CUTE_PAIR_CODE env var — never argv.
+            let pairRes = NativeAdbHelper.pair(addr: pairAddr, code: code, timeoutMs: 15_000)
+            if pairRes.ok {
                 let pairedIP = splitHostPort(pairAddr)?.host ?? ""
-                let conn = self.connectAndRecord(pairedIP: pairedIP, pairedVia: "code")
+                let conn = self.connectAndRecord(pairedIP: pairedIP, pairedVia: "code", pairGuid: pairRes.deviceGuid ?? "")
                 DispatchQueue.main.async {
                     self.manualButton.isEnabled = true
                     self.refreshButton.isEnabled = true
@@ -687,7 +661,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate, NetServiceBro
                 DispatchQueue.main.async {
                     self.manualButton.isEnabled = true
                     self.refreshButton.isEnabled = true
-                    let msg = pairRes.output.isEmpty ? "Mã lỗi \(pairRes.status)" : pairRes.output
+                    let msg = pairRes.error ?? "Native Rust ADB pair thất bại"
                     self.setStatus("Ghép nối thất bại: \(msg)", color: .systemRed, spinning: false)
                     if !self.completed && self.window.isVisible {
                         self.setPollingActive(true)

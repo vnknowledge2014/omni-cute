@@ -26,6 +26,154 @@ private final class FlippedStackView: NSStackView {
     override var isFlipped: Bool { true }
 }
 
+private final class OmniAdbStatusPill: NSControl {
+    private(set) var currentTitle: String = "Rust UDS"
+    private var dotColor: NSColor = OmniTheme.accentBlue
+    private var pillTextColor: NSColor = OmniTheme.accentBlue
+    private var pillFillColor: NSColor = OmniTheme.accentBlue.withAlphaComponent(0.15)
+    private var pillBorderColor: NSColor = OmniTheme.accentBlue.withAlphaComponent(0.40)
+    private var isHovered = false
+    private var isPressed = false
+    private var trackingArea: NSTrackingArea?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    init(target: AnyObject? = nil, action: Selector? = nil) {
+        super.init(frame: .zero)
+        self.target = target
+        self.action = action
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        setAccessibilityRole(.button)
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+        update(snapshot: .initialPlaceholder)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func update(snapshot: AdbControlPlaneSnapshot) {
+        let mode = snapshot.effectiveMode
+        currentTitle = snapshot.headerPillTitle
+        switch mode {
+        case .rustNative:
+            dotColor = OmniTheme.accentGreen
+            pillTextColor = OmniTheme.accentGreen
+            pillFillColor = OmniTheme.accentGreen.withAlphaComponent(0.14)
+            pillBorderColor = OmniTheme.accentGreen.withAlphaComponent(0.38)
+        case .hybridAndroidStudio:
+            dotColor = OmniTheme.accentOrange
+            pillTextColor = OmniTheme.accentOrange
+            pillFillColor = OmniTheme.accentOrange.withAlphaComponent(0.15)
+            pillBorderColor = OmniTheme.accentOrange.withAlphaComponent(0.40)
+        case .rustUdsOnly, .unknown:
+            dotColor = OmniTheme.accentBlue
+            pillTextColor = OmniTheme.accentBlue
+            pillFillColor = OmniTheme.accentBlue.withAlphaComponent(0.15)
+            pillBorderColor = OmniTheme.accentBlue.withAlphaComponent(0.40)
+        }
+        toolTip = "\(currentTitle) • UDS: \(snapshot.udsPath) • Cedar: \(snapshot.cedarProfile) — Bấm để mở Native Rust ADB Control-Plane"
+        setAccessibilityLabel(currentTitle)
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
+
+    private var textFont: NSFont {
+        NSFont.systemFont(ofSize: 10, weight: .semibold)
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let textW = ceil((currentTitle as NSString).size(withAttributes: [.font: textFont]).width)
+        return NSSize(width: ceil(8.0 + 6.5 + 5.0 + textW + 8.0), height: 20.0)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        isPressed = false
+        needsDisplay = true
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        isPressed = true
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isEnabled else { return }
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        if inside != isPressed {
+            isPressed = inside
+            needsDisplay = true
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let shouldFire = isEnabled && isPressed && bounds.contains(convert(event.locationInWindow, from: nil))
+        isPressed = false
+        needsDisplay = true
+        if shouldFire, let action {
+            sendAction(action, to: target)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 10.0, yRadius: 10.0)
+        let fill = isPressed
+            ? pillFillColor.withAlphaComponent(min(0.32, pillFillColor.alphaComponent + 0.12))
+            : (isHovered ? pillFillColor.withAlphaComponent(min(0.26, pillFillColor.alphaComponent + 0.08)) : pillFillColor)
+        fill.setFill()
+        path.fill()
+        path.lineWidth = 1.0
+        pillBorderColor.setStroke()
+        path.stroke()
+
+        let dotSize: CGFloat = 6.5
+        let dotRect = NSRect(
+            x: bounds.minX + 8.0,
+            y: round(bounds.midY - dotSize * 0.5),
+            width: dotSize,
+            height: dotSize
+        )
+        dotColor.setFill()
+        NSBezierPath(ovalIn: dotRect).fill()
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: textFont,
+            .foregroundColor: pillTextColor,
+        ]
+        let tSize = (currentTitle as NSString).size(withAttributes: attrs)
+        let tx = dotRect.maxX + 5.0
+        let ty = round(bounds.midY - tSize.height * 0.5)
+        (currentTitle as NSString).draw(at: NSPoint(x: tx, y: ty), withAttributes: attrs)
+    }
+}
+
 private final class DeviceCardView: NSView {
     private let device: DisplayDevice
     private let selectedMode: ConnectionMode
@@ -1272,6 +1420,8 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     var onRestartSidecar: (() -> Void)?
     var onTestLlmRequested: (() -> Void)?
     var onTestS1Requested: (() -> Void)?
+    var onRefreshAdbStatusRequested: (() -> Void)?
+    var onAdbTakeoverRequested: (() -> Void)?
     var onStatusFooter: ((String, Bool) -> Void)?
 
     private var gatewayField: NSTextField!
@@ -1279,6 +1429,16 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     private var startStopBtn: OmniButton!
     private var applyRestartBtn: OmniButton!
     private var autoStartCheck: OmniCheckbox!
+
+    // Card 1b: Native Rust ADB Control-Plane
+    private var adbOwnerBadge: NSTextField!
+    private var adbCedarBadge: NSTextField!
+    private var adbDualLaneLabel: NSTextField!
+    private var adbBloomLabel: NSTextField!
+    private var adbPreferNativeCheck: OmniCheckbox!
+    private var adbTakeoverBtn: OmniButton!
+    private var adbSnapshot: AdbControlPlaneSnapshot = .initialPlaceholder
+    private var adbTakeoverBusy = false
 
     private var llmPopup: NSPopUpButton!
     private var llmEndpointField: NSTextField!
@@ -1539,6 +1699,94 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         headerStack.spacing = 7
         headerStack.translatesAutoresizingMaskIntoConstraints = false
         headerCard.addSubview(headerStack)
+
+        // 1b. Native Rust ADB Control-Plane Card (Dual-Lane, Bloom Filter, Cedar, Opt-in Takeover)
+        let adbControlCard = makeGraphiteCard()
+        let adbHdr = NSTextField(labelWithAttributedString: SvgIcons.attributed(
+            icon: "usb",
+            text: "Native Rust ADB Control-Plane",
+            size: 12,
+            font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            tint: accentCyan,
+            textColor: .white
+        ))
+        configureTruncatingSingleLine(adbHdr, toolTip: "Native Rust ADB Multiplexer (TLS 1.3 + SPAKE2 + UDS + Dual-Lane + Cedar)")
+
+        adbOwnerBadge = NSTextField(labelWithAttributedString: SvgIcons.attributedDot(
+            color: accentCyan,
+            text: "Rust UDS",
+            dotSize: 6.5,
+            font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
+            textColor: accentCyan
+        ))
+        adbOwnerBadge.usesSingleLineMode = true
+        adbOwnerBadge.setContentHuggingPriority(.required, for: .horizontal)
+        adbOwnerBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        adbCedarBadge = NSTextField(labelWithString: "Cedar: \(initialPrefs.resolvedGapSafetyProfile.rawValue)")
+        adbCedarBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        adbCedarBadge.textColor = accentCyan
+        adbCedarBadge.usesSingleLineMode = true
+        adbCedarBadge.setContentHuggingPriority(.required, for: .horizontal)
+        adbCedarBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let adbRefreshBtn = OmniButton.iconOnly(
+            "refresh-cw",
+            iconTint: OmniTheme.textSecondary,
+            size: 20,
+            toolTip: "Làm mới trạng thái Native Rust ADB Control-Plane",
+            target: self,
+            action: #selector(onRefreshAdbStatusClicked)
+        )
+
+        let adbTopRow = NSStackView(views: [adbHdr, makeFlexibleSpacer(), adbOwnerBadge, adbCedarBadge, adbRefreshBtn])
+        adbTopRow.orientation = .horizontal
+        adbTopRow.alignment = .centerY
+        adbTopRow.spacing = 6
+
+        adbDualLaneLabel = NSTextField(labelWithString: "Dual-Lane • OmniSigned Realtime: 0 (0) • ExternalAdb Bulk: 0 (0) • Preemptions: 0")
+        adbDualLaneLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        adbDualLaneLabel.textColor = NSColor(srgbRed: 0.78, green: 0.84, blue: 0.90, alpha: 1.0)
+        configureTruncatingSingleLine(adbDualLaneLabel, toolTip: adbDualLaneLabel.stringValue)
+
+        adbBloomLabel = NSTextField(labelWithString: "Bloom • Checks: 0 • Hits: 0 • Rotations: 0 | UDS: ~/.omni-cute/adb.sock")
+        adbBloomLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        adbBloomLabel.textColor = NSColor(srgbRed: 0.62, green: 0.68, blue: 0.76, alpha: 1.0)
+        configureTruncatingSingleLine(adbBloomLabel, toolTip: adbBloomLabel.stringValue)
+
+        adbPreferNativeCheck = OmniCheckbox(
+            title: "Ưu tiên Native Rust ADB",
+            checked: initialPrefs.adbEnginePreferNative,
+            toolTip: "Dùng Native Rust ADB (TLS 1.3 + SPAKE2 + UDS) thay cho binary adb ngoài; không tự tắt Android Studio.",
+            target: self,
+            action: #selector(onAdbPreferNativeToggled)
+        )
+
+        adbTakeoverBtn = OmniButton.iconText(
+            "zap",
+            title: "Chuyển sang Rust ADB (Takeover)",
+            iconTint: .white,
+            height: 20,
+            fontSize: 10,
+            fillOverride: accentAmber,
+            textColorOverride: .white,
+            toolTip: "Dừng adb :5037 ngoài của Android Studio và chuyển sang Native Rust ADB multiplexer (có hỏi xác nhận)",
+            target: self,
+            action: #selector(onAdbTakeoverClicked)
+        )
+        adbTakeoverBtn.isHidden = true
+
+        let adbActionRow = NSStackView(views: [adbPreferNativeCheck, makeFlexibleSpacer(), adbTakeoverBtn])
+        adbActionRow.orientation = .horizontal
+        adbActionRow.alignment = .centerY
+        adbActionRow.spacing = 6
+
+        let adbControlStack = NSStackView(views: [adbTopRow, adbDualLaneLabel, adbBloomLabel, adbActionRow])
+        adbControlStack.orientation = .vertical
+        adbControlStack.alignment = .width
+        adbControlStack.spacing = 4
+        adbControlStack.translatesAutoresizingMaskIntoConstraints = false
+        adbControlCard.addSubview(adbControlStack)
 
         // 2. Dual-Brain AI Models Card (System-2 LLM Planner + System-1 Decision Router)
         let modelCard = makeGraphiteCard()
@@ -1986,6 +2234,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         consoleContainer.addSubview(consoleCard)
 
         topDocView.addSubview(headerCard)
+        topDocView.addSubview(adbControlCard)
         topDocView.addSubview(modelCard)
         topDocView.addSubview(policyCard)
         topDocView.addSubview(cuaCard)
@@ -2016,7 +2265,15 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             headerStack.leadingAnchor.constraint(equalTo: headerCard.leadingAnchor, constant: 11),
             headerStack.trailingAnchor.constraint(equalTo: headerCard.trailingAnchor, constant: -11),
 
-            modelCard.topAnchor.constraint(equalTo: headerCard.bottomAnchor, constant: 7),
+            adbControlCard.topAnchor.constraint(equalTo: headerCard.bottomAnchor, constant: 7),
+            adbControlCard.leadingAnchor.constraint(equalTo: topDocView.leadingAnchor, constant: 12),
+            adbControlCard.trailingAnchor.constraint(equalTo: topDocView.trailingAnchor, constant: -12),
+            adbControlStack.topAnchor.constraint(equalTo: adbControlCard.topAnchor, constant: 7),
+            adbControlStack.bottomAnchor.constraint(equalTo: adbControlCard.bottomAnchor, constant: -7),
+            adbControlStack.leadingAnchor.constraint(equalTo: adbControlCard.leadingAnchor, constant: 11),
+            adbControlStack.trailingAnchor.constraint(equalTo: adbControlCard.trailingAnchor, constant: -11),
+
+            modelCard.topAnchor.constraint(equalTo: adbControlCard.bottomAnchor, constant: 7),
             modelCard.leadingAnchor.constraint(equalTo: topDocView.leadingAnchor, constant: 12),
             modelCard.trailingAnchor.constraint(equalTo: topDocView.trailingAnchor, constant: -12),
             modelStack.topAnchor.constraint(equalTo: modelCard.topAnchor, constant: 8),
@@ -2081,6 +2338,99 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         refreshPolicyUI()
         refreshModelVisibility()
         updateSidecarState(.stopped)
+        updateAdbControlPlaneSnapshot(.initialPlaceholder)
+    }
+
+    var debugAdbTakeoverVisible: Bool { !adbTakeoverBtn.isHidden }
+
+    func updateAdbControlPlaneSnapshot(_ snapshot: AdbControlPlaneSnapshot) {
+        adbSnapshot = snapshot
+        let mode = snapshot.effectiveMode
+        let ownerColor: NSColor
+        switch mode {
+        case .rustNative:
+            ownerColor = accentEmerald
+        case .hybridAndroidStudio:
+            ownerColor = accentAmber
+        case .rustUdsOnly, .unknown:
+            ownerColor = accentCyan
+        }
+        adbOwnerBadge.attributedStringValue = SvgIcons.attributedDot(
+            color: ownerColor,
+            text: snapshot.headerPillTitle,
+            dotSize: 6.5,
+            font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
+            textColor: ownerColor
+        )
+        adbOwnerBadge.toolTip = "Transport Owner: \(snapshot.owner.rawValue) • TCP :5037=\(snapshot.tcp5037Bound ? "bound" : "passive") • UDS=\(snapshot.udsActive ? "active" : "standby")"
+
+        let prof = snapshot.resolvedCedarProfile
+        let profColor: NSColor
+        switch prof {
+        case .strict: profColor = accentAmber
+        case .standard: profColor = accentCyan
+        case .allowSecure: profColor = accentEmerald
+        }
+        adbCedarBadge.stringValue = "Cedar: \(prof.rawValue)"
+        adbCedarBadge.textColor = profColor
+        adbCedarBadge.toolTip = prof.summaryText
+
+        let laneText = "Dual-Lane • OmniSigned Realtime: \(snapshot.omniSignedCount) (\(snapshot.realtimeDispatched)) • ExternalAdb Bulk: \(snapshot.externalAdbCount) (\(snapshot.bulkDispatched)) • Preemptions: \(snapshot.realtimePreemptions)"
+        adbDualLaneLabel.stringValue = laneText
+        adbDualLaneLabel.toolTip = "\(laneText) • Blocked: \(snapshot.blockedByPolicy) • USB Direct: \(snapshot.usbDirectCount) • TLS: \(snapshot.tlsDeviceCount)"
+
+        let udsState = snapshot.udsActive ? snapshot.udsPath : "standby (\(snapshot.udsPath))"
+        let bloomText = "Bloom • Checks: \(snapshot.bloomChecks) • Hits: \(snapshot.bloomHits) • Rotations: \(snapshot.bloomRotations) | UDS: \(udsState)"
+        adbBloomLabel.stringValue = bloomText
+        adbBloomLabel.toolTip = "\(bloomText) • Replay Rejects: \(snapshot.bloomReplayRejects) • Gen #\(snapshot.bloomGeneration)"
+
+        adbTakeoverBtn.isHidden = !snapshot.canTakeover
+        adbTakeoverBtn.isEnabled = snapshot.canTakeover && !adbTakeoverBusy
+    }
+
+    func setAdbTakeoverInFlight(_ busy: Bool) {
+        adbTakeoverBusy = busy
+        adbTakeoverBtn.isEnabled = adbSnapshot.canTakeover && !busy
+        adbTakeoverBtn.title = busy ? "Đang chuyển..." : "Chuyển sang Rust ADB (Takeover)"
+    }
+
+    @objc private func onRefreshAdbStatusClicked() {
+        onRefreshAdbStatusRequested?()
+    }
+
+    @objc private func onAdbPreferNativeToggled() {
+        let prefer = (adbPreferNativeCheck.state == .on)
+        currentPrefs.adbEnginePreferNative = prefer
+        onPrefsMutated? { p in
+            p.adbEnginePreferNative = prefer
+        }
+        onStatusFooter?(
+            prefer
+                ? "Đã bật ưu tiên Native Rust ADB (chế độ thụ động, không tự tắt Android Studio)."
+                : "Đã tắt ưu tiên Native Rust ADB (dùng fallback adb ngoài khi có).",
+            false
+        )
+    }
+
+    @objc private func onAdbTakeoverClicked() {
+        guard adbSnapshot.canTakeover, !adbTakeoverBusy else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Chuyển quyền cổng ADB :5037 sang Native Rust ADB?"
+        alert.informativeText = """
+        Cổng :5037 hiện đang thuộc về Google ADB của Android Studio.
+
+        Nếu xác nhận, Omni-Cute sẽ gửi lệnh host:kill để khởi động lại cổng :5037 dưới bộ ghép kênh tương thích Native Rust ADB (<100ms). Android Studio (adblib) sẽ tự động kết nối lại cùng bộ lọc Dual-Lane (Realtime ưu tiên 8:1) và Cedar Policy.
+
+        Bạn có chắc chắn muốn thực hiện Takeover không?
+        """
+        let confirmBtn = alert.addButton(withTitle: "Xác nhận Takeover")
+        let cancelBtn = alert.addButton(withTitle: "Hủy")
+        confirmBtn.keyEquivalent = ""
+        cancelBtn.keyEquivalent = "\u{1b}"
+        if alert.runModal() == .alertFirstButtonReturn {
+            onAdbTakeoverRequested?()
+        }
     }
 
     func updateSidecarState(_ newState: GapSidecarManager.State) {
@@ -2228,7 +2578,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             topScroll.layoutSubtreeIfNeeded()
             topDocView.layoutSubtreeIfNeeded()
             let measuredTopH = ceil(topDocView.frame.height)
-            let naturalTopH = (measuredTopH >= 120 && measuredTopH <= 620) ? measuredTopH : 390
+            let naturalTopH = (measuredTopH >= 120 && measuredTopH <= 680) ? min(measuredTopH, 480) : 390
             targetY = min(max(naturalTopH, 240), max(120, min(maxAllowedTop, totalH - 155)))
         }
         if force || abs(topScroll.frame.height - targetY) > 1.5 {
@@ -2586,6 +2936,11 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         case .allowSecure:
             profileDescLabel.textColor = accentEmerald
         }
+        if !adbSnapshot.ok {
+            var synced = adbSnapshot
+            synced.cedarProfile = currentProfile.rawValue
+            updateAdbControlPlaneSnapshot(synced)
+        }
     }
 
     private func setGatewayBadge(connected: Bool, label: String) {
@@ -2864,6 +3219,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var fleetGridBtn: OmniButton!
     private var fleetGridMode = false
     private var agentToggleBtn: OmniButton!
+    private var adbStatusPill: OmniAdbStatusPill!
     private var addQRBtn: OmniButton!
     private var refreshBtn: OmniButton!
     private var contentHost: NSView!
@@ -2879,6 +3235,9 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var lanRelay: LanRelayServer?
     private let gapSidecar = GapSidecarManager()
     private var gapSecrets = GapSecretStore.load()
+    private var adbControlPlaneSnapshot: AdbControlPlaneSnapshot = .initialPlaceholder
+    private var adbStatusPollInFlight = false
+    private var lastAdbStatusPollTime: Date = .distantPast
     private var continuityPeers: [ContinuityPeerInfo] = []
     private var recentNotifications: [MirroredNotification] = []
     private var recentTransfers: [OmniDropTransferRecord] = []
@@ -2947,9 +3306,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         startContinuity()
         startClipboardMonitor()
         refreshDevicesAsync(force: true)
+        refreshAdbControlPlaneStatusAsync(force: true)
 
         scanTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             self?.refreshDevicesAsync()
+            self?.refreshAdbControlPlaneStatusAsync(force: false)
         }
 
         if !qrOnlyMode && !pairOnlyMode && qaPanel == nil && store.load().preferences.gapAutoStart {
@@ -3279,6 +3640,9 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         macTitleLabel.textColor = OmniTheme.textPrimary
         macTitleLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        adbStatusPill = OmniAdbStatusPill(target: self, action: #selector(onAdbStatusPillClicked))
+        adbStatusPill.update(snapshot: adbControlPlaneSnapshot)
+
         // Header
         let emblem = NSImageView()
         if let appIcon = NSImage(named: NSImage.Name("AppIcon")) ?? NSApp.applicationIconImage {
@@ -3421,6 +3785,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             _ = self?.store.updatePreferences { p in
                 p.gapSafetyProfile = profile.rawValue
             }
+            self?.refreshAdbControlPlaneStatusAsync(force: true)
         }
         gapAgentPanel.onGatewayUrlChanged = { [weak self] url in
             _ = self?.store.updatePreferences { p in
@@ -3448,6 +3813,13 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         gapAgentPanel.onTestS1Requested = { [weak self] in
             self?.testGapS1FromDashboard()
+        }
+        gapAgentPanel.onRefreshAdbStatusRequested = { [weak self] in
+            self?.refreshAdbControlPlaneStatusAsync(force: true)
+            self?.setFooterStatus("Đang làm mới trạng thái Native Rust ADB Control-Plane...", isError: false)
+        }
+        gapAgentPanel.onAdbTakeoverRequested = { [weak self] in
+            self?.performAdbTakeoverFromDashboard()
         }
         gapAgentPanel.onStatusFooter = { [weak self] text, isErr in
             self?.setFooterStatus(text, isError: isErr)
@@ -3654,6 +4026,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         root.addSubview(macTitleLabel)
+        root.addSubview(adbStatusPill)
         root.addSubview(headerRow)
         root.addSubview(contentHost)
         root.addSubview(footerDivider)
@@ -3686,6 +4059,10 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         NSLayoutConstraint.activate([
             macTitleLabel.topAnchor.constraint(equalTo: root.topAnchor, constant: 6),
             macTitleLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 76),
+
+            adbStatusPill.centerYAnchor.constraint(equalTo: macTitleLabel.centerYAnchor),
+            adbStatusPill.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18),
+            adbStatusPill.leadingAnchor.constraint(greaterThanOrEqualTo: macTitleLabel.trailingAnchor, constant: 12),
 
             headerRow.topAnchor.constraint(equalTo: root.topAnchor, constant: 34),
             headerRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
@@ -4693,10 +5070,20 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 continuity?.announceNow()
                 let target = formatAdbTarget(host: host, port: adbPort)
                 setFooterStatus("Đang dò OmniDrop & ADB tại \(target)...", isError: false)
+                let preferNative = shouldUseNativeAdb
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     if checkTCPOpen(host: host, port: adbPort, timeoutMs: 350) {
-                        _ = runCommand(adbPath, ["connect", target])
-                        if let props = queryDeviceProps(target: target) {
+                        if preferNative {
+                            _ = NativeAdbHelper.connect(
+                                addr: target,
+                                transport: (adbPort == 5555) ? .tcp : .auto,
+                                enableTcpip5555: false,
+                                timeoutMs: 8_000
+                            )
+                        } else {
+                            _ = runCommand(adbPath, ["connect", target])
+                        }
+                        if let props = queryDeviceProps(target: target, preferNative: preferNative) {
                             self?.store.upsertDevice(
                                 serial: props.serial,
                                 model: props.model,
@@ -4854,15 +5241,94 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         refreshDevicesAsync(force: true)
     }
 
+    private var shouldUseNativeAdb: Bool {
+        store.load().preferences.adbEnginePreferNative && NativeAdbHelper.isAvailable
+    }
+
+    @objc private func onAdbStatusPillClicked() {
+        setAgentPanelVisible(true, probeGateway: true)
+        refreshAdbControlPlaneStatusAsync(force: true)
+    }
+
+    private func refreshAdbControlPlaneStatusAsync(force: Bool = false) {
+        guard !adbStatusPollInFlight else { return }
+        if !force && Date().timeIntervalSince(lastAdbStatusPollTime) < 5.0 {
+            return
+        }
+        adbStatusPollInFlight = true
+        lastAdbStatusPollTime = Date()
+        let p = store.load().preferences
+        let gapRunning = (gapSidecar.state == .runningManaged || gapSidecar.state == .runningExternal)
+        NativeAdbHelper.fetchControlPlaneStatus(
+            gatewayURL: p.gapGatewayUrl,
+            safetyProfile: p.resolvedGapSafetyProfile,
+            preferGraphQL: gapRunning
+        ) { [weak self] snap in
+            guard let self else { return }
+            self.adbStatusPollInFlight = false
+            self.adbControlPlaneSnapshot = snap
+            self.adbStatusPill?.update(snapshot: snap)
+            self.gapAgentPanel?.updateAdbControlPlaneSnapshot(snap)
+        }
+    }
+
+    private func performAdbTakeoverFromDashboard() {
+        let p = store.load().preferences
+        let gapRunning = (gapSidecar.state == .runningManaged || gapSidecar.state == .runningExternal)
+        gapAgentPanel?.setAdbTakeoverInFlight(true)
+        setFooterStatus("Đang chuyển quyền cổng ADB :5037 sang Native Rust ADB...", isError: false)
+        gapAgentPanel?.appendExternalLog(
+            title: "ADB Takeover Requested (Approved)",
+            body: "{\"approved\":true,\"via\":\"\(gapRunning ? "graphql" : "cli")\"}"
+        )
+        NativeAdbHelper.performTakeover(
+            gatewayURL: p.gapGatewayUrl,
+            safetyProfile: p.resolvedGapSafetyProfile,
+            approved: true,
+            preferGraphQL: gapRunning
+        ) { [weak self] receipt in
+            guard let self else { return }
+            self.gapAgentPanel?.setAdbTakeoverInFlight(false)
+            let payload: [String: Any] = [
+                "ok": receipt.ok,
+                "previousOwner": receipt.previousOwner,
+                "owner": receipt.owner,
+                "tcp5037Bound": receipt.tcp5037Bound,
+                "auditHash": receipt.auditHash ?? NSNull(),
+                "error": receipt.error ?? NSNull(),
+            ]
+            let prettyBody: String
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+               let str = String(data: data, encoding: .utf8) {
+                prettyBody = str
+            } else {
+                prettyBody = "{\"ok\":\(receipt.ok)}"
+            }
+            self.gapAgentPanel?.appendExternalLog(
+                title: receipt.ok ? "ADB Takeover OK (:5037 -> Rust)" : "ADB Takeover Failed",
+                body: prettyBody
+            )
+            if receipt.ok {
+                self.setFooterStatus("Đã chuyển cổng :5037 sang Native Rust ADB thành công.", isError: false)
+            } else {
+                self.setFooterStatus("Chuyển quyền ADB thất bại: \(receipt.error ?? "không rõ nguyên nhân")", isError: true)
+            }
+            self.refreshAdbControlPlaneStatusAsync(force: true)
+            self.refreshDevicesAsync(force: true)
+        }
+    }
+
     @objc private func onRefreshClicked() {
         if isAgentPanelShown {
             gapAgentPanel?.probeGateway()
-            setFooterStatus("Đang kiểm tra GAP Gateway...", isError: false)
+            refreshAdbControlPlaneStatusAsync(force: true)
+            setFooterStatus("Đang kiểm tra GAP Gateway & Native Rust ADB...", isError: false)
             return
         }
         scanner.resetProbeCache()
         setFooterStatus("Đang làm mới danh sách...", isError: false)
         refreshDevicesAsync(force: true)
+        refreshAdbControlPlaneStatusAsync(force: true)
     }
 
     @objc private func onAddQRClicked() {
@@ -4900,6 +5366,9 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             devicesContainer?.isHidden = false
         }
         updateAgentToggleButtonAppearance()
+        if visible {
+            refreshAdbControlPlaneStatusAsync(force: true)
+        }
         if visible && probeGateway {
             gapAgentPanel?.probeGateway()
         }
@@ -4923,6 +5392,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                     self.gapAgentPanel?.updateSidecarState(st)
                     self.updateAgentToggleButtonAppearance()
                     self.gapAgentPanel?.probeGateway()
+                    self.refreshAdbControlPlaneStatusAsync(force: true)
                     let msg = (st == .runningExternal)
                         ? "GAP Gateway đang chạy sẵn ngoài app trên \(p.gapGatewayUrl)"
                         : "Đã khởi chạy GAP AI Agent thành công (\(p.gapGatewayUrl))"
@@ -4943,6 +5413,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         gapSidecar.stop()
         gapAgentPanel?.updateSidecarState(.stopped)
         updateAgentToggleButtonAppearance()
+        refreshAdbControlPlaneStatusAsync(force: true)
         gapAgentPanel?.appendExternalLog(title: "GAP Sidecar Stopped", body: "{\"status\":\"stopped\"}")
         setFooterStatus("Đã dừng GAP AI Agent.", isError: false)
     }
@@ -4965,6 +5436,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                     self.gapAgentPanel?.updateSidecarState(st)
                     self.updateAgentToggleButtonAppearance()
                     self.gapAgentPanel?.probeGateway()
+                    self.refreshAdbControlPlaneStatusAsync(force: true)
                     self.setFooterStatus("Đã áp dụng Model mới cho GAP AI Agent.", isError: false)
                 case .failure(let err):
                     self.gapAgentPanel?.updateSidecarState(.stopped)
@@ -5316,8 +5788,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         lastScanTime = Date()
         isScanning = true
 
+        let preferNative = shouldUseNativeAdb
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            _ = runCommand(adbPath, ["start-server"])
+            if !preferNative {
+                _ = runCommand(adbPath, ["start-server"])
+            }
             let awdl = isAWDLActive()
             guard let self else { return }
             let devices = self.scanner.scan(activeModes: activeMap)
@@ -5509,43 +5984,54 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     private func retryOfflineDevice(_ device: DisplayDevice) {
         setFooterStatus("Đang thử kết nối lại \(device.model)...", isError: false)
+        let preferNative = shouldUseNativeAdb
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+            func tryConnectCandidate(_ candidate: String, isTlsHint: Bool) -> Bool {
+                if preferNative {
+                    let res = NativeAdbHelper.connect(
+                        addr: candidate,
+                        transport: isTlsHint ? .tls : .auto,
+                        enableTcpip5555: false,
+                        timeoutMs: 8_000
+                    )
+                    return res.ok
+                }
+                let res = runCommand(adbPath, ["connect", candidate])
+                return res.status == 0 && (res.output.contains("connected") || res.output.contains("already"))
+            }
+
             var connectedTarget = ""
             if let agentMatch = self.continuity?.getPeers().first(where: {
                 $0.role.lowercased() == "agent" && !$0.ip.isEmpty && $0.name.caseInsensitiveCompare(device.model) == .orderedSame
             }) {
                 let port = agentMatch.adbPort > 0 ? agentMatch.adbPort : 5555
                 let candidate = formatAdbTarget(host: agentMatch.ip, port: port)
-                let res = runCommand(adbPath, ["connect", candidate])
-                if res.status == 0 && (res.output.contains("connected") || res.output.contains("already")) {
+                if tryConnectCandidate(candidate, isTlsHint: port != 5555) {
                     connectedTarget = candidate
                 }
             }
             if connectedTarget.isEmpty && !device.ip.isEmpty {
                 let port = device.port > 0 ? device.port : 5555
                 let candidate = formatAdbTarget(host: device.ip, port: port)
-                let res = runCommand(adbPath, ["connect", candidate])
-                if res.status == 0 && (res.output.contains("connected") || res.output.contains("already")) {
+                if tryConnectCandidate(candidate, isTlsHint: port != 5555) {
                     connectedTarget = candidate
                 }
             }
             if connectedTarget.isEmpty {
                 for entry in discoverBonjourAdbTls() where entry.serial == device.serial {
-                    let res = runCommand(adbPath, ["connect", entry.target])
-                    if res.status == 0 && (res.output.contains("connected") || res.output.contains("already")) {
+                    if tryConnectCandidate(entry.target, isTlsHint: true) {
                         connectedTarget = entry.target
                         break
                     }
                 }
             }
-            if connectedTarget.isEmpty {
+            if connectedTarget.isEmpty && !preferNative {
                 let mdns = runCommand(adbPath, ["mdns", "services"])
                 for line in mdns.output.split(whereSeparator: \.isNewline) {
                     let f = line.split(whereSeparator: \.isWhitespace).map(String.init)
                     if f.count >= 3, f[1].hasPrefix("_adb-tls-connect._tcp"), f[0].contains(device.serial) {
-                        let res = runCommand(adbPath, ["connect", f[2]])
-                        if res.status == 0 && (res.output.contains("connected") || res.output.contains("already")) {
+                        if tryConnectCandidate(f[2], isTlsHint: true) {
                             connectedTarget = f[2]
                             break
                         }
@@ -5576,17 +6062,37 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     private func switchToTCPIP(_ device: DisplayDevice, autoStartMode: ConnectionMode?) {
         setFooterStatus("Đang bật Wi-Fi ADB (cổng 5555) cho \(device.model)...", isError: false)
+        let preferNative = shouldUseNativeAdb
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let target = device.usbTarget ?? device.wifiTarget ?? device.connectTarget
             let fallbackHost = splitHostPort(target)?.host ?? device.ip
-            if device.usbTarget == nil && device.wifiNeedsConnect {
-                _ = runCommand(adbPath, ["connect", target])
+            var tcpipOk = false
+            var errorText = ""
+            var props: DeviceDetails?
+
+            if preferNative && device.usbTarget == nil {
+                let connRes = NativeAdbHelper.connect(
+                    addr: target,
+                    transport: (device.wifiTransport == .tls) ? .tls : .auto,
+                    enableTcpip5555: true,
+                    timeoutMs: 12_000
+                )
+                props = NativeAdbHelper.queryDeviceProps(serial: target, timeoutMs: 4_000)
+                tcpipOk = connRes.ok && connRes.tcpip5555
+                errorText = connRes.error ?? ""
+            } else {
+                if device.usbTarget == nil && device.wifiNeedsConnect {
+                    _ = runCommand(adbPath, ["connect", target])
+                }
+                props = queryDeviceProps(target: target, preferNative: preferNative)
+                let res = runCommand(adbPath, ["-s", target, "tcpip", "5555"])
+                tcpipOk = (res.status == 0)
+                errorText = res.output
             }
-            let props = queryDeviceProps(target: target)
-            let res = runCommand(adbPath, ["-s", target, "tcpip", "5555"])
+
             var resolvedIP = ""
-            if res.status == 0 {
+            if tcpipOk {
                 Thread.sleep(forTimeInterval: 1.5)
                 let wlanIP = props?.wlanIP ?? ""
                 if !wlanIP.isEmpty && checkTCPOpen(host: wlanIP, port: 5555, timeoutMs: 400) {
@@ -5600,7 +6106,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 }
                 if !resolvedIP.isEmpty {
                     let tcpTarget = formatAdbTarget(host: resolvedIP, port: 5555)
-                    _ = runCommand(adbPath, ["connect", tcpTarget])
+                    if preferNative {
+                        _ = NativeAdbHelper.connect(addr: tcpTarget, transport: .tcp, enableTcpip5555: false, timeoutMs: 8_000)
+                    } else {
+                        _ = runCommand(adbPath, ["connect", tcpTarget])
+                    }
                     self.store.upsertDevice(
                         serial: props?.serial ?? device.serial,
                         model: props?.model ?? device.model,
@@ -5613,7 +6123,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 }
             }
             DispatchQueue.main.async {
-                if res.status == 0 {
+                if tcpipOk {
                     self.setFooterStatus("Đã bật Wi-Fi ADB cổng 5555 cho \(device.model).", isError: false)
                     if let nextMode = autoStartMode, !resolvedIP.isEmpty {
                         var updated = device
@@ -5625,7 +6135,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                         self.launchControl(for: updated, modeOverride: nextMode)
                     }
                 } else {
-                    self.setFooterStatus("Không bật được Wi-Fi ADB: \(res.output)", isError: true)
+                    self.setFooterStatus("Không bật được Wi-Fi ADB: \(errorText)", isError: true)
                 }
                 self.refreshDevicesAsync(force: true)
             }
@@ -5710,16 +6220,32 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     ) {
         let modeName = transportMode.connectionMode.displayName
         setFooterStatus("Đang mở \(modeName) cho \(device.model)...", isError: false)
+        let preferNative = prefs.adbEnginePreferNative && NativeAdbHelper.isAvailable
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             if needsConnect {
-                let connRes = runCommand(adbPath, ["connect", adbTarget])
-                if connRes.status != 0 && !connRes.output.contains("connected") {
+                let connOk: Bool
+                let connErr: String
+                if preferNative {
+                    let nativeConn = NativeAdbHelper.connect(
+                        addr: adbTarget,
+                        transport: (device.wifiTransport == .tls) ? .tls : .auto,
+                        enableTcpip5555: false,
+                        timeoutMs: 10_000
+                    )
+                    connOk = nativeConn.ok
+                    connErr = nativeConn.error ?? ""
+                } else {
+                    let connRes = runCommand(adbPath, ["connect", adbTarget])
+                    connOk = (connRes.status == 0 || connRes.output.contains("connected"))
+                    connErr = connRes.output
+                }
+                if !connOk {
                     DispatchQueue.main.async {
                         if transportMode != .usbLocalStream && device.wifiTransport == .tls {
                             self.setFooterStatus("Chứng chỉ Wireless Debugging của \(device.model) đã hết hạn/bị từ chối — bấm 'Quét QR' để ghép nối lại.", isError: true)
                         } else {
-                            self.setFooterStatus("Không kết nối được tới \(device.model): \(connRes.output)", isError: true)
+                            self.setFooterStatus("Không kết nối được tới \(device.model): \(connErr)", isError: true)
                         }
                         self.refreshDevicesAsync(force: true)
                     }
@@ -5727,7 +6253,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 }
             }
 
-            let props = queryDeviceProps(target: adbTarget)
+            let props = queryDeviceProps(target: adbTarget, preferNative: preferNative)
             if transportMode != .usbLocalStream && device.wifiTransport == .tls && props == nil {
                 DispatchQueue.main.async {
                     self.setFooterStatus("Chứng chỉ Wireless Debugging của \(device.model) đã hết hạn/bị từ chối — bấm 'Quét QR' để ghép nối lại.", isError: true)
@@ -5922,17 +6448,33 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     ) {
         let modeTitle = isUSB ? "scrcpy Pro (USB)" : "scrcpy Pro (Wi-Fi)"
         setFooterStatus("Đang mở \(modeTitle) cho \(device.model)...", isError: false)
+        let preferNative = prefs.adbEnginePreferNative && NativeAdbHelper.isAvailable
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             if needsConnect {
-                let connRes = runCommand(adbPath, ["connect", adbTarget])
-                if connRes.status != 0 && !connRes.output.contains("connected") {
+                let connOk: Bool
+                let connErr: String
+                if preferNative {
+                    let nativeConn = NativeAdbHelper.connect(
+                        addr: adbTarget,
+                        transport: (device.wifiTransport == .tls) ? .tls : .auto,
+                        enableTcpip5555: false,
+                        timeoutMs: 10_000
+                    )
+                    connOk = nativeConn.ok
+                    connErr = nativeConn.error ?? ""
+                } else {
+                    let connRes = runCommand(adbPath, ["connect", adbTarget])
+                    connOk = (connRes.status == 0 || connRes.output.contains("connected"))
+                    connErr = connRes.output
+                }
+                if !connOk {
                     DispatchQueue.main.async {
                         if !isUSB && device.wifiTransport == .tls {
                             self.setFooterStatus("Chứng chỉ Wireless Debugging của \(device.model) đã hết hạn/bị từ chối — bấm 'Quét QR' để ghép nối lại.", isError: true)
                         } else {
-                            self.setFooterStatus("Không kết nối được tới \(device.model): \(connRes.output)", isError: true)
+                            self.setFooterStatus("Không kết nối được tới \(device.model): \(connErr)", isError: true)
                         }
                         self.refreshDevicesAsync(force: true)
                     }
@@ -5940,7 +6482,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 }
             }
 
-            let props = queryDeviceProps(target: adbTarget)
+            let props = queryDeviceProps(target: adbTarget, preferNative: preferNative)
             if !isUSB && device.wifiTransport == .tls && props == nil {
                 DispatchQueue.main.async {
                     self.setFooterStatus("Chứng chỉ Wireless Debugging của \(device.model) đã hết hạn/bị từ chối — bấm 'Quét QR' để ghép nối lại.", isError: true)
@@ -6092,10 +6634,15 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         startContinuity()
         startClipboardMonitor()
+        let preferNative = shouldUseNativeAdb
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            _ = runCommand(adbPath, ["start-server"])
-            _ = runCommand(adbPath, ["connect", target])
+            if preferNative {
+                _ = NativeAdbHelper.connect(addr: target, transport: .auto, enableTcpip5555: false, timeoutMs: 8_000)
+            } else {
+                _ = runCommand(adbPath, ["start-server"])
+                _ = runCommand(adbPath, ["connect", target])
+            }
             let devices = self.scanner.scan(activeModes: [:])
             let parsed = splitHostPort(target)
             let ip = parsed?.host ?? target
@@ -6214,9 +6761,12 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     private func runSelfTestLive(reportPath: String) {
+        let preferNative = shouldUseNativeAdb
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            _ = runCommand(adbPath, ["start-server"])
+            if !preferNative {
+                _ = runCommand(adbPath, ["start-server"])
+            }
             let devices = self.scanner.scan(activeModes: [:])
             guard let dev = devices.first(where: { $0.wifiTarget != nil }),
                   let wifiTarget = dev.wifiTarget else {
@@ -6227,7 +6777,11 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
 
             if dev.wifiNeedsConnect {
-                _ = runCommand(adbPath, ["connect", wifiTarget])
+                if preferNative {
+                    _ = NativeAdbHelper.connect(addr: wifiTarget, transport: .auto, enableTcpip5555: false, timeoutMs: 8_000)
+                } else {
+                    _ = runCommand(adbPath, ["connect", wifiTarget])
+                }
             }
             let prefs = self.store.load().preferences
 
@@ -6658,9 +7212,38 @@ struct MirrorHubEntry {
                     footerStatus.heightAnchor.constraint(lessThanOrEqualToConstant: 18),
                 ])
 
-                // Test runningManaged + OpenRouter auth shown + huge raw payload directly assigned
+                // Test runningManaged + OpenRouter auth shown + Hybrid ADB Takeover visible + huge raw payload directly assigned
                 gapPanel.updateSidecarState(.runningManaged)
                 gapPanel.debugSelectLlmPreset(id: "openrouter")
+                let hybridSnap = AdbControlPlaneSnapshot(
+                    ok: true,
+                    owner: .externalGoogleAdb,
+                    udsActive: true,
+                    udsPath: "~/.omni-cute/adb.sock",
+                    tcp5037Bound: false,
+                    mode: .hybridAndroidStudio,
+                    omniSignedCount: 2,
+                    externalAdbCount: 3,
+                    realtimeDispatched: 140,
+                    bulkDispatched: 52,
+                    realtimePreemptions: 7,
+                    blockedByPolicy: 1,
+                    bloomChecks: 512,
+                    bloomHits: 4,
+                    bloomRotations: 3,
+                    bloomReplayRejects: 1,
+                    bloomGeneration: 4,
+                    usbDirectCount: 0,
+                    tlsDeviceCount: 1,
+                    activeDevices: 1,
+                    cedarProfile: "Standard",
+                    error: nil
+                )
+                gapPanel.updateAdbControlPlaneSnapshot(hybridSnap)
+                guard gapPanel.debugAdbTakeoverVisible else {
+                    fputs("ERROR: GapAgentPanelView takeover button should be visible in hybridAndroidStudio mode\n", stderr)
+                    exit(1)
+                }
                 footerStatus.stringValue = longNotifPayload
                 testWin.layoutIfNeeded()
                 testRoot.layoutSubtreeIfNeeded()
@@ -6813,10 +7396,142 @@ struct MirrorHubEntry {
                     fputs("ERROR: GapGatewayClient.parsePolicySwitchOk check failed\n", stderr)
                     exit(1)
                 }
+
+                // 8. Native Rust ADB Helper (v8.0) contract, secret safety, JSON/GraphQL parsers & Header Pill layout
+                let legacyPrefsData = Data("{\"engine\":\"udp\"}".utf8)
+                let legacyPrefs = try? JSONDecoder().decode(MirrorPreferences.self, from: legacyPrefsData)
+                guard legacyPrefs?.adbEnginePreferNative == true else {
+                    fputs("ERROR: MirrorPreferences.adbEnginePreferNative legacy default check failed\n", stderr)
+                    exit(1)
+                }
+
+                let pairCmd = NativeAdbHelper.buildPairCommand(addr: "192.0.2.55:43129")
+                guard pairCmd.args == ["adb", "pair", "--addr", "192.0.2.55:43129", "--code-env", "OMNI_CUTE_PAIR_CODE", "--json"],
+                      pairCmd.codeEnvKey == "OMNI_CUTE_PAIR_CODE",
+                      !pairCmd.args.contains("296705"),
+                      NativeAdbHelper.redactSecret("failed code 296705 on peer", secret: "296705") == "failed code <REDACTED> on peer" else {
+                    fputs("ERROR: NativeAdbHelper pair CLI security check failed\n", stderr)
+                    exit(1)
+                }
+
+                let connArgs = NativeAdbHelper.buildConnectArgs(addr: "192.0.2.55:42027", transport: .tls, enableTcpip5555: true)
+                guard connArgs == ["adb", "connect", "--addr", "192.0.2.55:42027", "--tls", "--tcpip5555", "--json"] else {
+                    fputs("ERROR: NativeAdbHelper connect CLI args check failed\n", stderr)
+                    exit(1)
+                }
+
+                let deniedTakeover = NativeAdbHelper.serverTakeoverCLI(approved: false)
+                guard !deniedTakeover.ok else {
+                    fputs("ERROR: NativeAdbHelper fail-closed takeover guard failed\n", stderr)
+                    exit(1)
+                }
+
+                let pairJsonData = Data("{\"ok\":true,\"addr\":\"192.0.2.55:43129\",\"deviceGuid\":\"adb-8B2Y0SWD9-vJpVJf\",\"latencyMs\":128,\"error\":null}".utf8)
+                guard let pairParsed = NativeAdbHelper.parsePairJson(pairJsonData),
+                      pairParsed.ok,
+                      pairParsed.deviceGuid == "adb-8B2Y0SWD9-vJpVJf",
+                      pairParsed.latencyMs == 128 else {
+                    fputs("ERROR: NativeAdbHelper.parsePairJson check failed\n", stderr)
+                    exit(1)
+                }
+
+                let connJsonData = Data("{\"ok\":true,\"addr\":\"192.0.2.55:42027\",\"transport\":\"tls\",\"model\":\"Pixel 3 XL\",\"serial\":\"8B2Y0SWD9\",\"tcpip5555\":true,\"latencyMs\":42,\"error\":null}".utf8)
+                guard let connParsed = NativeAdbHelper.parseConnectJson(connJsonData),
+                      connParsed.ok,
+                      connParsed.transport == "tls",
+                      connParsed.model == "Pixel 3 XL",
+                      connParsed.serial == "8B2Y0SWD9",
+                      connParsed.tcpip5555 else {
+                    fputs("ERROR: NativeAdbHelper.parseConnectJson check failed\n", stderr)
+                    exit(1)
+                }
+
+                let statusCliRust = Data("{\"ok\":true,\"owner\":\"omni_rust\",\"udsActive\":true,\"udsPath\":\"~/.omni-cute/adb.sock\",\"tcp5037Bound\":true,\"mode\":\"rust_native\",\"omniSignedCount\":2,\"externalAdbCount\":1,\"realtimeDispatched\":88,\"bulkDispatched\":12,\"realtimePreemptions\":4,\"bloomChecks\":256,\"bloomHits\":3,\"bloomRotations\":2,\"cedarProfile\":\"Strict\",\"error\":null}".utf8)
+                let statusCliHybrid = Data("{\"ok\":true,\"owner\":\"external_google_adb\",\"udsActive\":true,\"udsPath\":\"~/.omni-cute/adb.sock\",\"tcp5037Bound\":false,\"mode\":\"hybrid_android_studio\",\"omniSignedCount\":1,\"externalAdbCount\":2,\"realtimeDispatched\":10,\"bulkDispatched\":30,\"realtimePreemptions\":1,\"bloomChecks\":64,\"bloomHits\":0,\"bloomRotations\":1,\"cedarProfile\":\"Standard\",\"error\":null}".utf8)
+                let statusCliUds = Data("{\"ok\":true,\"owner\":\"omni_rust\",\"udsActive\":true,\"udsPath\":\"~/.omni-cute/adb.sock\",\"tcp5037Bound\":false,\"mode\":\"rust_uds_only\",\"omniSignedCount\":1,\"externalAdbCount\":0,\"realtimeDispatched\":5,\"bulkDispatched\":0,\"realtimePreemptions\":0,\"bloomChecks\":16,\"bloomHits\":0,\"bloomRotations\":0,\"cedarProfile\":\"AllowSecure\",\"error\":null}".utf8)
+                guard let snapRust = AdbControlPlaneSnapshot.fromCliJsonData(statusCliRust),
+                      snapRust.headerPillTitle == "Rust ADB :5037",
+                      !snapRust.canTakeover,
+                      snapRust.resolvedCedarProfile == .strict,
+                      let snapHybrid = AdbControlPlaneSnapshot.fromCliJsonData(statusCliHybrid),
+                      snapHybrid.headerPillTitle == "Hybrid • Android Studio :5037",
+                      snapHybrid.canTakeover,
+                      let snapUds = AdbControlPlaneSnapshot.fromCliJsonData(statusCliUds),
+                      snapUds.headerPillTitle == "Rust UDS",
+                      !snapUds.canTakeover,
+                      snapUds.resolvedCedarProfile == .allowSecure else {
+                    fputs("ERROR: AdbControlPlaneSnapshot CLI JSON parsing check failed\n", stderr)
+                    exit(1)
+                }
+
+                let gqlStatusData = Data("""
+                {"data":{"adbControlPlaneStatus":{"owner":"omni_rust","tcpEndpoint":"127.0.0.1:5037","udsEndpoint":"~/.omni-cute/adb.sock","udsActive":true,"usbDirectCount":1,"tlsDeviceCount":1,"activeDevices":2,"realtimePkts":99,"bulkPkts":15,"blockedByPolicy":2,"safetyProfile":"Standard","bloom":{"checks":300,"prefilterHits":5,"replayRejects":1,"rotations":4,"generation":5}},"adbLanes":[{"laneId":"l1","kind":"OmniSigned","appId":"omni-swift","peerPid":1234,"viaUds":true,"priority":"realtime","packetsHandled":99},{"laneId":"l2","kind":"ExternalAdb","appId":"studio","peerPid":5678,"viaUds":false,"priority":"bulk","packetsHandled":15}]}}
+                """.utf8)
+                guard let snapGql = AdbControlPlaneSnapshot.fromGraphQLData(gqlStatusData),
+                      snapGql.owner == .omniRust,
+                      snapGql.tcp5037Bound,
+                      snapGql.omniSignedCount == 1,
+                      snapGql.externalAdbCount == 1,
+                      snapGql.realtimeDispatched == 99,
+                      snapGql.bulkDispatched == 15,
+                      snapGql.bloomChecks == 300,
+                      snapGql.bloomHits == 5,
+                      snapGql.bloomRotations == 4 else {
+                    fputs("ERROR: AdbControlPlaneSnapshot GraphQL parsing check failed\n", stderr)
+                    exit(1)
+                }
+
+                let takeoverCliData = Data("{\"ok\":true,\"previousOwner\":\"external_google_adb\",\"owner\":\"omni_rust\",\"tcp5037Bound\":true,\"error\":null}".utf8)
+                let takeoverGqlData = Data("{\"data\":{\"adbTakeoverServer\":{\"ok\":true,\"previousOwner\":\"external_google_adb\",\"currentOwner\":\"omni_rust\",\"tcpEndpoint\":\"127.0.0.1:5037\",\"udsEndpoint\":\"~/.omni-cute/adb.sock\",\"message\":\"ok\",\"auditHash\":\"deadbeef\"}}}".utf8)
+                let takeoverGqlErrData = Data("{\"errors\":[{\"message\":\"Unknown field adbTakeoverServer\"}],\"data\":null}".utf8)
+                guard let tkCli = NativeAdbHelper.parseTakeoverJson(takeoverCliData), tkCli.ok, tkCli.tcp5037Bound,
+                      let tkGql = NativeAdbHelper.parseTakeoverJson(takeoverGqlData), tkGql.ok, tkGql.auditHash == "deadbeef",
+                      NativeAdbHelper.parseTakeoverJson(takeoverGqlErrData) == nil else {
+                    fputs("ERROR: NativeAdbHelper.parseTakeoverJson check failed\n", stderr)
+                    exit(1)
+                }
+
+                let getpropSample = "[ro.serialno]: [8B2Y0SWD9]\n[ro.product.model]: [Pixel 3 XL]\n[ro.build.version.release]: [12]\n[ro.hardware]: [crosshatch]\n"
+                let ipSample = "1: lo: <LOOPBACK>\n    inet 127.0.0.1/8 scope host lo\n12: wlan0: <BROADCAST,UP>\n    inet 192.168.1.196/24 brd 192.168.1.255 scope global wlan0\n"
+                guard let parsedProps = parseGetpropAndIpOutput(getpropOut: getpropSample, ipOut: ipSample),
+                      parsedProps.serial == "8B2Y0SWD9",
+                      parsedProps.model == "Pixel 3 XL",
+                      parsedProps.androidVersion == "12",
+                      parsedProps.hardware == "crosshatch",
+                      parsedProps.wlanIP == "192.168.1.196" else {
+                    fputs("ERROR: parseGetpropAndIpOutput read-only parser check failed\n", stderr)
+                    exit(1)
+                }
+
+                let pill = OmniAdbStatusPill()
+                let titlebarHost = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 32))
+                let titleProbe = NSTextField(labelWithString: "Omni-Cute")
+                titleProbe.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+                titleProbe.translatesAutoresizingMaskIntoConstraints = false
+                titlebarHost.addSubview(titleProbe)
+                titlebarHost.addSubview(pill)
+                NSLayoutConstraint.activate([
+                    titleProbe.topAnchor.constraint(equalTo: titlebarHost.topAnchor, constant: 6),
+                    titleProbe.leadingAnchor.constraint(equalTo: titlebarHost.leadingAnchor, constant: 76),
+                    pill.centerYAnchor.constraint(equalTo: titleProbe.centerYAnchor),
+                    pill.trailingAnchor.constraint(equalTo: titlebarHost.trailingAnchor, constant: -18),
+                    pill.leadingAnchor.constraint(greaterThanOrEqualTo: titleProbe.trailingAnchor, constant: 12),
+                ])
+                for s in [snapRust, snapHybrid, snapUds] {
+                    pill.update(snapshot: s)
+                    titlebarHost.layoutSubtreeIfNeeded()
+                    let sz = pill.intrinsicContentSize
+                    guard sz.width >= 60 && sz.width <= 260 && sz.height == 20,
+                          pill.frame.minX >= titleProbe.frame.maxX + 12,
+                          pill.frame.maxX <= 640 else {
+                        fputs("ERROR: OmniAdbStatusPill layout check failed for \(s.headerPillTitle): frame=\(pill.frame) title=\(titleProbe.frame)\n", stderr)
+                        exit(1)
+                    }
+                }
             }
             let store = HistoryStore()
             let history = store.load()
-            print("OK: omni-cute v7.1 verified (QR 280x280, QRPairing Bonjour OK, Cauchy RS-FEC + LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0-v6.0 OK, Aeron v5.0/v7.0 HEVC/DSCP/Relay OK, GAP A2A/GQL OK, Continuity PXDR v2 loopback OK, ORLY v1 LAN Relay OK, OverlayBanner layout OK, NotifHubPopover layout OK, SvgIcons \(SvgIcons.allNames.count) OK, \(history.devices.count) saved device(s))")
+            print("OK: omni-cute v8.0 verified (Native Rust ADB CLI/GQL/Pill/Control-Plane OK, QR 280x280, QRPairing Bonjour OK, Cauchy RS-FEC + LMAX 16-slot XOR FEC OK, sequence-gap IDR gate OK, LMAX input conflation OK, video-rect 4-angle mapping OK, IMA-ADPCM/AudioRing OK, Wire v4.0-v6.0 OK, Aeron v5.0/v7.0 HEVC/DSCP/Relay OK, GAP A2A/GQL OK, Continuity PXDR v2 loopback OK, ORLY v1 LAN Relay OK, OverlayBanner layout OK, NotifHubPopover layout OK, SvgIcons \(SvgIcons.allNames.count) OK, \(history.devices.count) saved device(s))")
             exit(0)
         }
 

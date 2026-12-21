@@ -351,6 +351,9 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
     var gapCuaSetOfMark: Bool
     var gapCuaMaxActions: Int
 
+    // v8.0 Native Rust ADB Control-Plane preferences (passive coexistence default; never auto-takeover)
+    var adbEnginePreferNative: Bool
+
     static let `default` = MirrorPreferences(
         engine: "udp",
         turnScreenOff: true,
@@ -406,7 +409,8 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         gapComputerAllowedApps: "Notes",
         gapCuaAllowScreenshots: false,
         gapCuaSetOfMark: false,
-        gapCuaMaxActions: 100
+        gapCuaMaxActions: 100,
+        adbEnginePreferNative: true
     )
 
     init(
@@ -464,7 +468,8 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         gapComputerAllowedApps: String = "Notes",
         gapCuaAllowScreenshots: Bool = false,
         gapCuaSetOfMark: Bool = false,
-        gapCuaMaxActions: Int = 100
+        gapCuaMaxActions: Int = 100,
+        adbEnginePreferNative: Bool = true
     ) {
         self.engine = engine
         self.turnScreenOff = turnScreenOff
@@ -528,6 +533,7 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.gapCuaAllowScreenshots = gapCuaAllowScreenshots
         self.gapCuaSetOfMark = gapCuaSetOfMark
         self.gapCuaMaxActions = max(1, min(10_000, gapCuaMaxActions))
+        self.adbEnginePreferNative = adbEnginePreferNative
     }
 
     init(from decoder: Decoder) throws {
@@ -614,6 +620,7 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.gapCuaSetOfMark = try c.decodeIfPresent(Bool.self, forKey: .gapCuaSetOfMark) ?? false
         let rawMax = try c.decodeIfPresent(Int.self, forKey: .gapCuaMaxActions) ?? 100
         self.gapCuaMaxActions = max(1, min(10_000, rawMax))
+        self.adbEnginePreferNative = try c.decodeIfPresent(Bool.self, forKey: .adbEnginePreferNative) ?? true
     }
 
     var resolvedVideoCodec: VideoCodec {
@@ -2073,7 +2080,64 @@ struct DeviceDetails {
     let wlanIP: String
 }
 
-func queryDeviceProps(target: String) -> DeviceDetails? {
+func parseGetpropAndIpOutput(getpropOut: String, ipOut: String) -> DeviceDetails? {
+    var props: [String: String] = [:]
+    for rawLine in getpropOut.split(whereSeparator: \.isNewline) {
+        let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard line.hasPrefix("["),
+              let sepRange = line.range(of: "]: ["),
+              line.hasSuffix("]") else { continue }
+        let key = String(line[line.index(after: line.startIndex)..<sepRange.lowerBound])
+        let val = String(line[sepRange.upperBound..<line.index(before: line.endIndex)])
+        if !key.isEmpty {
+            props[key] = val.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    var wlanIP = ""
+    var inWlanSection = false
+    for rawLine in ipOut.split(whereSeparator: \.isNewline) {
+        let line = String(rawLine)
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !line.hasPrefix(" ") && !line.hasPrefix("\t") {
+            let lower = trimmed.lowercased()
+            inWlanSection = lower.contains("wlan0:") || lower.contains("wlan0@") || lower.hasPrefix("wlan0 ")
+        }
+        if inWlanSection && trimmed.hasPrefix("inet ") {
+            let parts = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+            if parts.count >= 2 {
+                let candidate = parts[1].split(separator: "/").first.map(String.init) ?? ""
+                if candidate.split(separator: ".").count == 4 && !candidate.hasPrefix("127.") {
+                    wlanIP = candidate
+                    break
+                }
+            }
+        }
+    }
+    if wlanIP.isEmpty {
+        for key in ["dhcp.wlan0.ipaddress", "vendor.wlan.ip", "net.wlan0.ip"] {
+            if let v = props[key], v.split(separator: ".").count == 4, !v.hasPrefix("127.") {
+                wlanIP = v
+                break
+            }
+        }
+    }
+
+    let serial = props["ro.serialno"] ?? props["ro.boot.serialno"] ?? ""
+    guard !serial.isEmpty else { return nil }
+    return DeviceDetails(
+        serial: serial,
+        model: props["ro.product.model"] ?? "",
+        androidVersion: props["ro.build.version.release"] ?? "",
+        hardware: props["ro.hardware"] ?? "",
+        wlanIP: wlanIP
+    )
+}
+
+func queryDeviceProps(target: String, preferNative: Bool = true) -> DeviceDetails? {
+    if preferNative && NativeAdbHelper.isAvailable {
+        return NativeAdbHelper.queryDeviceProps(serial: target)
+    }
     let res = runCommand(adbPath, [
         "-s", target, "shell",
         "getprop ro.serialno; getprop ro.product.model; getprop ro.build.version.release; getprop ro.hardware; ip -f inet addr show wlan0 2>/dev/null | awk '/inet / {sub(/\\/.*/, \"\", $2); print $2; exit}'"
@@ -2116,8 +2180,10 @@ final class DeviceScanner: @unchecked Sendable {
 
     func scan(activeModes: [String: ConnectionMode]) -> [DisplayDevice] {
         var history = store.load()
-        let devicesRes = runCommand(adbPath, ["devices", "-l"])
-        let mdnsRes = runCommand(adbPath, ["mdns", "services"])
+        let preferNative = history.preferences.adbEnginePreferNative && NativeAdbHelper.isAvailable
+        let nativeDevices: [NativeAdbDeviceInfo]? = preferNative ? NativeAdbHelper.listDevices() : nil
+        let devicesRes: CommandResult = preferNative ? CommandResult(status: 1, output: "") : runCommand(adbPath, ["devices", "-l"])
+        let mdnsRes: CommandResult = preferNative ? CommandResult(status: 1, output: "") : runCommand(adbPath, ["mdns", "services"])
 
         struct WifiCandidate {
             var target: String
@@ -2165,8 +2231,90 @@ final class DeviceScanner: @unchecked Sendable {
             buckets[serial] = b
         }
 
-        // 1. Parse `adb devices -l`
-        if devicesRes.status == 0 {
+        // 1. Parse native Rust ADB devices (when preferred & available) or fallback `adb devices -l`
+        if let nativeList = nativeDevices {
+            for item in nativeList where item.isOnline {
+                let id = !item.addr.isEmpty ? item.addr : item.serial
+                guard !id.isEmpty else { continue }
+                var modelHint = item.model
+                var transport: TransportKind = .usb
+                var ip = item.ip
+                var port = item.port
+                var serialFromID: String? = item.serial.isEmpty ? nil : item.serial
+
+                let tLower = item.transport.lowercased()
+                if tLower == "tls" || id.hasPrefix("adb-") {
+                    transport = .tls
+                    if serialFromID == nil { serialFromID = extractSerialFromMDNSName(id) }
+                } else if tLower == "tcp" || tLower == "tcpip" || tLower == "wifi" {
+                    if let hp = splitHostPort(id) {
+                        if ip.isEmpty { ip = hp.host }
+                        if port == 0 { port = hp.port }
+                    }
+                    transport = (port == 5555) ? .tcpip : .tls
+                } else if let hp = splitHostPort(id) {
+                    if ip.isEmpty { ip = hp.host }
+                    if port == 0 { port = hp.port }
+                    transport = (port == 5555) ? .tcpip : .tls
+                } else {
+                    transport = .usb
+                    if serialFromID == nil { serialFromID = id }
+                }
+
+                lock.lock()
+                let cachedSerial = targetSerialCache[id]
+                let alreadyProbed = probedTargets.contains(id)
+                if !alreadyProbed {
+                    probedTargets.insert(id)
+                }
+                lock.unlock()
+
+                var probedWlanIP = ""
+                if !alreadyProbed {
+                    if let props = queryDeviceProps(target: id, preferNative: true) {
+                        lock.lock()
+                        targetSerialCache[id] = props.serial
+                        lock.unlock()
+                        probedWlanIP = props.wlanIP
+                        let resolvedIP = ip.isEmpty ? props.wlanIP : ip
+                        store.upsertDevice(
+                            serial: props.serial,
+                            model: props.model,
+                            androidVersion: props.androidVersion,
+                            hardware: props.hardware,
+                            ip: resolvedIP,
+                            port: port,
+                            transport: transport.label
+                        )
+                        history = store.load()
+                        serialFromID = props.serial
+                        if !props.model.isEmpty { modelHint = props.model }
+                    }
+                } else if let cached = cachedSerial {
+                    serialFromID = cached
+                }
+
+                if serialFromID == nil && !ip.isEmpty {
+                    if let savedMatch = history.devices.first(where: { $0.lastIP == ip }) {
+                        serialFromID = savedMatch.serial
+                    }
+                }
+
+                if let resolvedSerial = serialFromID {
+                    if transport == .usb {
+                        mergeUSB(resolvedSerial, modelHint: modelHint, target: id, wlanIP: probedWlanIP)
+                    } else {
+                        mergeWifi(
+                            resolvedSerial,
+                            modelHint: modelHint,
+                            cand: WifiCandidate(target: id, ip: ip, port: port, transport: transport, needsConnect: false)
+                        )
+                    }
+                } else {
+                    unknownConnectedTargets.append((id, modelHint, ip, port, transport))
+                }
+            }
+        } else if devicesRes.status == 0 {
             for line in devicesRes.output.split(whereSeparator: \.isNewline) {
                 let raw = String(line).trimmingCharacters(in: .whitespaces)
                 if raw.isEmpty || raw.hasPrefix("List of devices") || raw.hasPrefix("*") { continue }
@@ -2208,7 +2356,7 @@ final class DeviceScanner: @unchecked Sendable {
 
                 var probedWlanIP = ""
                 if !alreadyProbed {
-                    if let props = queryDeviceProps(target: id) {
+                    if let props = queryDeviceProps(target: id, preferNative: false) {
                         lock.lock()
                         targetSerialCache[id] = props.serial
                         lock.unlock()
@@ -2326,12 +2474,52 @@ final class DeviceScanner: @unchecked Sendable {
             let tlsTarget = wifi.target
             let fallbackHost = wifi.ip
             let storeRef = store
+            let useNativeBridge = preferNative
             DispatchQueue.global(qos: .utility).async {
+                if useNativeBridge {
+                    let connRes = NativeAdbHelper.connect(
+                        addr: tlsTarget,
+                        transport: .tls,
+                        enableTcpip5555: true,
+                        timeoutMs: 12_000
+                    )
+                    guard connRes.ok else { return }
+                    let props = NativeAdbHelper.queryDeviceProps(serial: tlsTarget)
+                    let wlanIP = props?.wlanIP ?? ""
+                    guard connRes.tcpip5555 else { return }
+
+                    var chosenHost = ""
+                    let deadline = Date().addingTimeInterval(2.0)
+                    while Date() < deadline {
+                        if !wlanIP.isEmpty && checkTCPOpen(host: wlanIP, port: 5555, timeoutMs: 300) {
+                            chosenHost = wlanIP
+                            break
+                        } else if !fallbackHost.isEmpty && checkTCPOpen(host: fallbackHost, port: 5555, timeoutMs: 300) {
+                            chosenHost = fallbackHost
+                            break
+                        }
+                        Thread.sleep(forTimeInterval: 0.25)
+                    }
+                    if !chosenHost.isEmpty {
+                        let target5555 = formatAdbTarget(host: chosenHost, port: 5555)
+                        _ = NativeAdbHelper.connect(addr: target5555, transport: .tcp, enableTcpip5555: false, timeoutMs: 8_000)
+                        storeRef.upsertDevice(
+                            serial: props?.serial ?? connRes.serial ?? saved.serial,
+                            model: props?.model ?? connRes.model ?? saved.model,
+                            androidVersion: props?.androidVersion ?? saved.androidVersion,
+                            hardware: props?.hardware ?? saved.hardware,
+                            ip: chosenHost,
+                            port: 5555,
+                            transport: "Wi-Fi TCP"
+                        )
+                    }
+                    return
+                }
                 if wifi.needsConnect {
                     let conn = runCommand(adbPath, ["connect", tlsTarget])
                     guard conn.status == 0 || conn.output.contains("connected") else { return }
                 }
-                let props = queryDeviceProps(target: tlsTarget)
+                let props = queryDeviceProps(target: tlsTarget, preferNative: false)
                 let wlanIP = props?.wlanIP ?? ""
                 let tcpRes = runCommand(adbPath, ["-s", tlsTarget, "tcpip", "5555"])
                 guard tcpRes.status == 0 else { return }
@@ -2384,8 +2572,17 @@ final class DeviceScanner: @unchecked Sendable {
                     var resolvedModel = modelMatch?.model ?? agent.name
                     if let saved = modelMatch, saved.lastIP != agent.ip || saved.lastPort != candPort {
                         let candidateTarget = formatAdbTarget(host: agent.ip, port: candPort)
-                        _ = runCommand(adbPath, ["connect", candidateTarget])
-                        if let props = queryDeviceProps(target: candidateTarget) {
+                        if preferNative {
+                            _ = NativeAdbHelper.connect(
+                                addr: candidateTarget,
+                                transport: (candPort == 5555) ? .tcp : .auto,
+                                enableTcpip5555: false,
+                                timeoutMs: 6_000
+                            )
+                        } else {
+                            _ = runCommand(adbPath, ["connect", candidateTarget])
+                        }
+                        if let props = queryDeviceProps(target: candidateTarget, preferNative: preferNative) {
                             resolvedSerial = props.serial
                             resolvedModel = props.model
                             store.upsertDevice(
@@ -2536,6 +2733,341 @@ struct GapResponseSnapshot: Sendable {
     let safetyProfile: GapSafetyProfile
     let bodyPrettyJson: String
     let summary: String
+}
+
+// MARK: - Native Rust ADB Control-Plane Models (v8.0 — 1:1 Parity with Rust)
+
+enum AdbServerOwnerKind: String, Codable, Equatable, Sendable {
+    case omniRust = "omni_rust"
+    case externalGoogleAdb = "external_google_adb"
+    case none = "none"
+    case unknown = "unknown"
+
+    static func parse(_ raw: String?) -> AdbServerOwnerKind {
+        let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch s {
+        case "omni_rust", "omnirust", "omnirustdaemon", "omni_rust_daemon":
+            return .omniRust
+        case "external_google_adb", "externalgoogleadb", "google_adb", "android_studio":
+            return .externalGoogleAdb
+        case "none", "not_running", "notrunning", "stopped":
+            return .none
+        default:
+            return .unknown
+        }
+    }
+}
+
+enum AdbControlPlaneMode: String, Codable, Equatable, Sendable {
+    case rustNative = "rust_native"
+    case hybridAndroidStudio = "hybrid_android_studio"
+    case rustUdsOnly = "rust_uds_only"
+    case unknown = "unknown"
+
+    static func parse(
+        _ raw: String?,
+        owner: AdbServerOwnerKind,
+        udsActive: Bool,
+        tcp5037Bound: Bool
+    ) -> AdbControlPlaneMode {
+        let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch s {
+        case "rust_native", "rustnative":
+            return .rustNative
+        case "hybrid_android_studio", "hybridandroidstudio", "hybrid":
+            return .hybridAndroidStudio
+        case "rust_uds_only", "rustudsonly", "uds_only":
+            return .rustUdsOnly
+        default:
+            if owner == .omniRust && tcp5037Bound { return .rustNative }
+            if owner == .externalGoogleAdb { return .hybridAndroidStudio }
+            if udsActive || owner == .omniRust { return .rustUdsOnly }
+            return .unknown
+        }
+    }
+}
+
+struct AdbBloomStatsSnapshot: Equatable, Sendable {
+    var checks: UInt64 = 0
+    var hits: UInt64 = 0
+    var rotations: UInt64 = 0
+    var replayRejects: UInt64 = 0
+    var generation: UInt64 = 0
+}
+
+struct AdbLaneInfo: Equatable, Sendable {
+    var laneId: String
+    var kind: String
+    var appId: String
+    var peerPid: UInt32?
+    var viaUds: Bool
+    var priority: String
+    var packetsHandled: UInt64
+}
+
+struct NativeAdbDeviceInfo: Equatable, Sendable {
+    var serial: String
+    var addr: String
+    var state: String
+    var model: String
+    var transport: String
+    var ip: String
+    var port: Int
+
+    var isOnline: Bool {
+        let s = state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return s.isEmpty || s == "device" || s == "online" || s == "connected"
+    }
+}
+
+struct NativeAdbPairResult: Equatable, Sendable, CustomStringConvertible {
+    let ok: Bool
+    let addr: String
+    let deviceGuid: String?
+    let latencyMs: UInt64
+    let error: String?
+
+    var description: String {
+        "NativeAdbPairResult(ok=\(ok), addr=\(addr), deviceGuid=\(deviceGuid ?? "nil"), latencyMs=\(latencyMs), hasError=\(error != nil))"
+    }
+}
+
+struct NativeAdbConnectResult: Equatable, Sendable {
+    let ok: Bool
+    let addr: String
+    let transport: String
+    let model: String?
+    let serial: String?
+    let tcpip5555: Bool
+    let latencyMs: UInt64
+    let error: String?
+}
+
+struct NativeAdbTakeoverResult: Equatable, Sendable {
+    let ok: Bool
+    let previousOwner: String
+    let owner: String
+    let tcp5037Bound: Bool
+    let auditHash: String?
+    let error: String?
+}
+
+struct AdbControlPlaneSnapshot: Equatable, Sendable {
+    var ok: Bool
+    var owner: AdbServerOwnerKind
+    var udsActive: Bool
+    var udsPath: String
+    var tcp5037Bound: Bool
+    var mode: AdbControlPlaneMode
+    var omniSignedCount: UInt64
+    var externalAdbCount: UInt64
+    var realtimeDispatched: UInt64
+    var bulkDispatched: UInt64
+    var realtimePreemptions: UInt64
+    var blockedByPolicy: UInt64
+    var bloomChecks: UInt64
+    var bloomHits: UInt64
+    var bloomRotations: UInt64
+    var bloomReplayRejects: UInt64
+    var bloomGeneration: UInt64
+    var usbDirectCount: UInt64
+    var tlsDeviceCount: UInt64
+    var activeDevices: UInt64
+    var cedarProfile: String
+    var error: String?
+
+    static let initialPlaceholder = AdbControlPlaneSnapshot(
+        ok: false,
+        owner: .unknown,
+        udsActive: false,
+        udsPath: "~/.omni-cute/adb.sock",
+        tcp5037Bound: false,
+        mode: .rustUdsOnly,
+        omniSignedCount: 0,
+        externalAdbCount: 0,
+        realtimeDispatched: 0,
+        bulkDispatched: 0,
+        realtimePreemptions: 0,
+        blockedByPolicy: 0,
+        bloomChecks: 0,
+        bloomHits: 0,
+        bloomRotations: 0,
+        bloomReplayRejects: 0,
+        bloomGeneration: 0,
+        usbDirectCount: 0,
+        tlsDeviceCount: 0,
+        activeDevices: 0,
+        cedarProfile: GapSafetyProfile.standard.rawValue,
+        error: nil
+    )
+
+    var effectiveMode: AdbControlPlaneMode {
+        if mode != .unknown { return mode }
+        return AdbControlPlaneMode.parse(nil, owner: owner, udsActive: udsActive, tcp5037Bound: tcp5037Bound)
+    }
+
+    var headerPillTitle: String {
+        switch effectiveMode {
+        case .rustNative:
+            return "Rust ADB :5037"
+        case .hybridAndroidStudio:
+            return "Hybrid • Android Studio :5037"
+        case .rustUdsOnly, .unknown:
+            return "Rust UDS"
+        }
+    }
+
+    var canTakeover: Bool {
+        owner == .externalGoogleAdb || effectiveMode == .hybridAndroidStudio
+    }
+
+    var resolvedCedarProfile: GapSafetyProfile {
+        let lower = cedarProfile.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "strict": return .strict
+        case "allowsecure", "allow_secure", "allow-secure": return .allowSecure
+        default: return .standard
+        }
+    }
+
+    private static func uint64Value(_ raw: Any?) -> UInt64 {
+        if let u = raw as? UInt64 { return u }
+        if let i = raw as? Int, i >= 0 { return UInt64(i) }
+        if let n = raw as? NSNumber {
+            let v = n.int64Value
+            return v >= 0 ? UInt64(v) : 0
+        }
+        if let s = raw as? String, let u = UInt64(s) { return u }
+        return 0
+    }
+
+    private static func boolValue(_ raw: Any?) -> Bool? {
+        if let b = raw as? Bool { return b }
+        if let n = raw as? NSNumber { return n.boolValue }
+        return nil
+    }
+
+    static func fromCliJsonData(_ data: Data) -> AdbControlPlaneSnapshot? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return nil
+        }
+        return fromDictionary(obj, lanes: nil, bloomOverride: nil)
+    }
+
+    static func fromGraphQLData(_ data: Data) -> AdbControlPlaneSnapshot? {
+        guard let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let gData = root["data"] as? [String: Any],
+              let statusObj = gData["adbControlPlaneStatus"] as? [String: Any] else {
+            return nil
+        }
+        let lanesArr = gData["adbLanes"] as? [[String: Any]]
+        let bloomObj = (gData["adbBloomStats"] as? [String: Any]) ?? (statusObj["bloom"] as? [String: Any])
+        return fromDictionary(statusObj, lanes: lanesArr, bloomOverride: bloomObj)
+    }
+
+    static func parseLanes(fromGraphQLData data: Data) -> [AdbLaneInfo]? {
+        guard let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let gData = root["data"] as? [String: Any],
+              let arr = gData["adbLanes"] as? [[String: Any]] else {
+            return nil
+        }
+        return arr.map { item in
+            let pidVal = item["peerPid"] as? NSNumber
+            return AdbLaneInfo(
+                laneId: item["laneId"] as? String ?? "",
+                kind: item["kind"] as? String ?? "",
+                appId: item["appId"] as? String ?? "",
+                peerPid: pidVal.flatMap { $0.int64Value >= 0 ? UInt32($0.uint64Value) : nil },
+                viaUds: boolValue(item["viaUds"]) ?? false,
+                priority: item["priority"] as? String ?? "",
+                packetsHandled: uint64Value(item["packetsHandled"])
+            )
+        }
+    }
+
+    static func parseBloomStats(fromGraphQLData data: Data) -> AdbBloomStatsSnapshot? {
+        guard let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let gData = root["data"] as? [String: Any] else {
+            return nil
+        }
+        let bloomObj = (gData["adbBloomStats"] as? [String: Any])
+            ?? ((gData["adbControlPlaneStatus"] as? [String: Any])?["bloom"] as? [String: Any])
+        guard let bloomObj else { return nil }
+        return AdbBloomStatsSnapshot(
+            checks: uint64Value(bloomObj["checks"] ?? bloomObj["bloomChecks"]),
+            hits: uint64Value(bloomObj["prefilterHits"] ?? bloomObj["hits"] ?? bloomObj["bloomHits"]),
+            rotations: uint64Value(bloomObj["rotations"] ?? bloomObj["bloomRotations"]),
+            replayRejects: uint64Value(bloomObj["replayRejects"]),
+            generation: uint64Value(bloomObj["generation"])
+        )
+    }
+
+    private static func fromDictionary(
+        _ obj: [String: Any],
+        lanes: [[String: Any]]?,
+        bloomOverride: [String: Any]?
+    ) -> AdbControlPlaneSnapshot {
+        let ok = boolValue(obj["ok"]) ?? true
+        let owner = AdbServerOwnerKind.parse(obj["owner"] as? String)
+        let udsPath = (obj["udsPath"] as? String) ?? (obj["udsEndpoint"] as? String) ?? "~/.omni-cute/adb.sock"
+        let udsActive = boolValue(obj["udsActive"]) ?? !udsPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let tcpEndpoint = (obj["tcpEndpoint"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let tcp5037Bound = boolValue(obj["tcp5037Bound"]) ?? (!tcpEndpoint.isEmpty && owner == .omniRust)
+        let mode = AdbControlPlaneMode.parse(
+            obj["mode"] as? String,
+            owner: owner,
+            udsActive: udsActive,
+            tcp5037Bound: tcp5037Bound
+        )
+
+        var omniSigned = uint64Value(obj["omniSignedCount"])
+        var externalAdb = uint64Value(obj["externalAdbCount"])
+        if let lanes, obj["omniSignedCount"] == nil && obj["externalAdbCount"] == nil {
+            for lane in lanes {
+                let kind = (lane["kind"] as? String ?? "").lowercased()
+                if kind.contains("omni") || kind.contains("signed") || kind.contains("realtime") {
+                    omniSigned += 1
+                } else if !kind.isEmpty {
+                    externalAdb += 1
+                }
+            }
+        }
+
+        let bloomObj = bloomOverride ?? (obj["bloom"] as? [String: Any])
+        let bloomChecks = uint64Value(obj["bloomChecks"] ?? bloomObj?["checks"])
+        let bloomHits = uint64Value(obj["bloomHits"] ?? bloomObj?["prefilterHits"] ?? bloomObj?["hits"])
+        let bloomRotations = uint64Value(obj["bloomRotations"] ?? bloomObj?["rotations"])
+        let bloomReplayRejects = uint64Value(obj["replayRejects"] ?? bloomObj?["replayRejects"])
+        let bloomGeneration = uint64Value(obj["generation"] ?? bloomObj?["generation"])
+
+        let cedarRaw = (obj["cedarProfile"] as? String) ?? (obj["safetyProfile"] as? String) ?? GapSafetyProfile.standard.rawValue
+        let errStr = (obj["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return AdbControlPlaneSnapshot(
+            ok: ok,
+            owner: owner,
+            udsActive: udsActive,
+            udsPath: udsPath.isEmpty ? "~/.omni-cute/adb.sock" : udsPath,
+            tcp5037Bound: tcp5037Bound,
+            mode: mode,
+            omniSignedCount: omniSigned,
+            externalAdbCount: externalAdb,
+            realtimeDispatched: uint64Value(obj["realtimeDispatched"] ?? obj["realtimePkts"]),
+            bulkDispatched: uint64Value(obj["bulkDispatched"] ?? obj["bulkPkts"]),
+            realtimePreemptions: uint64Value(obj["realtimePreemptions"]),
+            blockedByPolicy: uint64Value(obj["blockedByPolicy"]),
+            bloomChecks: bloomChecks,
+            bloomHits: bloomHits,
+            bloomRotations: bloomRotations,
+            bloomReplayRejects: bloomReplayRejects,
+            bloomGeneration: bloomGeneration,
+            usbDirectCount: uint64Value(obj["usbDirectCount"]),
+            tlsDeviceCount: uint64Value(obj["tlsDeviceCount"]),
+            activeDevices: uint64Value(obj["activeDevices"]),
+            cedarProfile: cedarRaw.isEmpty ? GapSafetyProfile.standard.rawValue : cedarRaw,
+            error: (errStr?.isEmpty == false) ? errStr : nil
+        )
+    }
 }
 
 enum GapGatewayClient {
