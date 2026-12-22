@@ -26,7 +26,8 @@ struct ShortTempDir {
 impl ShortTempDir {
     fn new(prefix: &str) -> Self {
         let seq = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        let path = pixel_core::private_runtime_temp_dir()
+            .join(format!("{prefix}-{}-{seq}", std::process::id()));
         std::fs::create_dir_all(&path).expect("create short temp dir");
         Self { path }
     }
@@ -2015,9 +2016,9 @@ async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decid
 
     let mock = MockDeviceBridge::with_demo_device();
     let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::new(mock.clone()))
-        .expect("spawn GAP v1.5.1 runtime with browser + computer CUA");
+        .expect("spawn GAP v2.0.1 runtime with browser + computer CUA");
     let st = rt.status();
-    assert_eq!(st.gap_version, "1.5.1");
+    assert_eq!(st.gap_version, "2.0.1");
     assert!(st.browser_cua_enabled);
     assert!(st.computer_cua_enabled);
     assert!(st.fast_path_enabled);
@@ -2045,7 +2046,7 @@ async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decid
     assert!(cmp_desc.operations.iter().any(|op| op.id.name() == "computerSnapshotTree"));
     assert!(cmp_desc.operations.iter().any(|op| op.id.name() == "computerTypeSecret"));
 
-    // 2. Verify GraphQL agentConfig v1.5.1 fields.
+    // 2. Verify GraphQL agentConfig v2.0.1 fields.
     let cfg_gql = rt
         .execute_graphql(
             "{ agentConfig { gapVersion browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled responseCacheEnabled } }",
@@ -2054,7 +2055,7 @@ async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decid
         .expect("agentConfig");
     assert!(cfg_gql.errors.is_empty(), "agentConfig errors: {:?}", cfg_gql.errors);
     let cfg_data = cfg_gql.data.expect("agentConfig data");
-    assert_eq!(cfg_data["agentConfig"]["gapVersion"], "1.5.1");
+    assert_eq!(cfg_data["agentConfig"]["gapVersion"], "2.0.1");
     assert_eq!(cfg_data["agentConfig"]["browserCuaEnabled"], true);
     assert_eq!(cfg_data["agentConfig"]["computerCuaEnabled"], true);
     assert_eq!(cfg_data["agentConfig"]["fastPathEnabled"], true);
@@ -2267,7 +2268,7 @@ async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decid
     // 10. CUA Doctor diagnostics (`CUA-016`).
     let doc = rt.doctor_report();
     assert!(doc.ok, "doctor checks failed: {:?}", doc.checks);
-    assert_eq!(doc.gap_version, "1.5.1");
+    assert_eq!(doc.gap_version, "2.0.1");
     let doc_a2a = post_a2a("cuaDoctor", "doctor", json!({}), 14).await;
     assert_eq!(
         doc_a2a["result"]["task"]["artifacts"][0]["parts"][1]["data"]["ok"],
@@ -2680,7 +2681,8 @@ fn n_gap_runtime_explicit_uds_uses_persistent_session_auth_key() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() % 1_000_000_000);
-    let short_dir = std::env::temp_dir().join(format!("pg-auth-{}-{nanos}", std::process::id()));
+    let short_dir = pixel_core::private_runtime_temp_dir()
+        .join(format!("pg-auth-{}-{nanos}", std::process::id()));
     let _ = std::fs::remove_dir_all(&short_dir);
     let uds_path = short_dir.join("adb.sock");
 
@@ -2722,4 +2724,47 @@ fn n_gap_runtime_explicit_uds_uses_persistent_session_auth_key() {
 
     rt.shutdown();
     let _ = std::fs::remove_dir_all(&short_dir);
+}
+
+#[test]
+fn o_gap_v201_adaptive_engine_doctor_and_m20_fragment_bomb_rejection() {
+    let cfg = ephemeral_http_config(GapSafetyProfile::Standard);
+    let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::demo())
+        .expect("spawn GAP v2.0.1 runtime");
+
+    let doc = rt.doctor_report();
+    assert_eq!(doc.gap_version, "2.0.1");
+    assert!(doc.ok, "doctor checks failed: {:?}", doc.checks);
+    assert_eq!(doc.passed, 11, "expected 11/11 doctor checks, got {:?}", doc.checks);
+    let eng_check = doc
+        .checks
+        .iter()
+        .find(|c| c.name == "engine.adaptive")
+        .expect("missing engine.adaptive doctor check");
+    assert!(eng_check.ok, "engine.adaptive check failed: {eng_check:?}");
+    assert!(eng_check.detail.contains("bloom_semi_join=true"));
+    assert!(eng_check.detail.contains("redactor_automaton=true"));
+    assert!(eng_check.detail.contains("cedar_bitset_eval=true"));
+
+    // M20 r7-r12: undefined fragment & cyclic fragment bombs MUST be rejected.
+    let undef_res = rt
+        .execute_graphql("query { ...MissingFragment }", json!(null))
+        .expect("execute undefined fragment query");
+    assert!(
+        !undef_res.errors.is_empty(),
+        "undefined fragment must be rejected by GAP v2.0.1: {undef_res:?}"
+    );
+
+    let cyclic_res = rt
+        .execute_graphql(
+            "query { ...A } fragment A on Query { ...B } fragment B on Query { ...A }",
+            json!(null),
+        )
+        .expect("execute cyclic fragment bomb query");
+    assert!(
+        !cyclic_res.errors.is_empty(),
+        "cyclic fragment bomb must be rejected by GAP v2.0.1: {cyclic_res:?}"
+    );
+
+    rt.shutdown();
 }

@@ -541,6 +541,48 @@ pub fn default_uds_socket_path() -> Option<PathBuf> {
     default_omni_cute_dir().map(|d| d.join("adb.sock"))
 }
 
+/// Returns a safe, user-private base directory for ephemeral UDS sockets and session state
+/// that never lives under shared world-writable `/tmp` or `/private/tmp`.
+///
+/// Order on Unix:
+/// 1. `$XDG_RUNTIME_DIR` when non-empty, not under `/tmp`, real directory, owned by `euid`,
+///    and mode has no group/other bits (`0o077 == 0`).
+/// 2. `std::env::temp_dir()` when not under `/tmp` (e.g. macOS `/var/folders/.../T/`).
+/// 3. `~/.omni-cute/run` (created with `0o700` permissions via [`ensure_secure_dir`]).
+#[must_use]
+pub fn private_runtime_temp_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(xdg);
+            if reject_shared_tmp_path(&p).is_ok() {
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if !meta.file_type().is_symlink() && meta.is_dir() {
+                        let euid = unsafe { libc::geteuid() };
+                        if meta.uid() == euid && (meta.mode() & 0o077) == 0 {
+                            return p;
+                        }
+                    }
+                }
+            }
+        }
+        let tmp = std::env::temp_dir();
+        if reject_shared_tmp_path(&tmp).is_ok() {
+            return tmp;
+        }
+        let fallback = default_omni_cute_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("run");
+        let _ = ensure_secure_dir(&fallback);
+        fallback
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir()
+    }
+}
+
 /// Rejects shared world-writable temporary directories (`/tmp`, `/private/tmp`) for private
 /// ADB session keys and UDS sockets (prevents pre-creation and symlink-race attacks).
 pub fn reject_shared_tmp_path(path: &Path) -> io::Result<()> {
@@ -1962,7 +2004,7 @@ mod tests {
 
     #[test]
     fn session_key_file_perms_0600_and_symlink_rejection() {
-        let base = std::env::temp_dir().join(format!(
+        let base = private_runtime_temp_dir().join(format!(
             "omni-adb-key-test-{}-{}",
             std::process::id(),
             current_unix_ms()
@@ -2128,5 +2170,20 @@ mod tests {
         let cred = inspect_unix_peer_cred(&a);
         assert_eq!(cred.pid, Some(std::process::id()));
         assert_eq!(cred.uid, Some(unsafe { libc::geteuid() } as u32));
+    }
+
+    #[test]
+    fn private_runtime_temp_dir_avoids_shared_tmp_and_is_secure() {
+        let dir = private_runtime_temp_dir();
+        assert!(
+            reject_shared_tmp_path(&dir).is_ok(),
+            "private_runtime_temp_dir must never return shared /tmp: {}",
+            dir.display()
+        );
+        assert!(
+            ensure_secure_dir(&dir).is_ok(),
+            "private_runtime_temp_dir must satisfy ensure_secure_dir: {}",
+            dir.display()
+        );
     }
 }

@@ -2801,7 +2801,7 @@ mod tests {
 
     #[test]
     fn hybrid_5037_and_uds_server_protocol_policy_track_and_owner_probe() {
-        let tmp_dir = std::env::temp_dir().join(format!(
+        let tmp_dir = crate::adb_filter::private_runtime_temp_dir().join(format!(
             "omni-adb-srv-{}-{}",
             std::process::id(),
             current_unix_ms()
@@ -3052,7 +3052,7 @@ mod tests {
         let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
         let occupied_addr = occupied.local_addr().unwrap();
 
-        let tmp_dir = std::env::temp_dir().join(format!(
+        let tmp_dir = crate::adb_filter::private_runtime_temp_dir().join(format!(
             "omni-adb-passive-{}-{}",
             std::process::id(),
             current_unix_ms()
@@ -3523,7 +3523,7 @@ mod tests {
 
     #[test]
     fn default_native_pair_handler_invoked_and_metrics_query_roundtrip() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::adb_filter::private_runtime_temp_dir().join(format!(
             "omni-native-pair-metrics-{}-{}",
             std::process::id(),
             current_unix_ms()
@@ -3578,7 +3578,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hybrid_passive_uds_merges_external_5037_devices_and_open_stream_falls_back() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::adb_filter::private_runtime_temp_dir().join(format!(
             "omni-hybrid-fb-{}-{}",
             std::process::id(),
             current_unix_ms()

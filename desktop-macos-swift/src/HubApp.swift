@@ -1615,10 +1615,10 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         cpuIcon.widthAnchor.constraint(equalToConstant: 22).isActive = true
         cpuIcon.heightAnchor.constraint(equalToConstant: 22).isActive = true
 
-        let titleLbl = NSTextField(labelWithString: "GraphProtocol AI Agent (GAP v1.5.1)")
+        let titleLbl = NSTextField(labelWithString: "GraphProtocol AI Agent (GAP v2.0.1)")
         titleLbl.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
         titleLbl.textColor = .white
-        configureTruncatingSingleLine(titleLbl, toolTip: "GraphProtocol AI Agent (GAP v1.5.1)")
+        configureTruncatingSingleLine(titleLbl, toolTip: "GraphProtocol AI Agent (GAP v2.0.1)")
 
         let subFull = "Dual-Brain (S1 Decision + S2 LLM Planner) • CUA v1.5 Browser/Desktop • A2A • GraphQL • Cedar"
         let subLbl = NSTextField(labelWithString: "Dual-Brain S1/S2 • CUA Browser/Desktop • A2A • GraphQL • Cedar")
@@ -2028,7 +2028,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         policyStack.translatesAutoresizingMaskIntoConstraints = false
         policyCard.addSubview(policyStack)
 
-        // 3b. Computer Use (GAP v1.5.1 CUA: Browser AX/WebMCP • Desktop AX • KillSwitch • Doctor • Decide • Macro)
+        // 3b. Computer Use (GAP v2.0.1 CUA: Browser AX/WebMCP • Desktop AX • KillSwitch • Doctor • Decide • Macro)
         let cuaCard = makeGraphiteCard()
         cuaTitleLabel = NSTextField(labelWithAttributedString: SvgIcons.attributed(
             icon: "cpu",
@@ -2829,7 +2829,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         }
         commitModelFieldsToStore()
         if sidecarState == .runningManaged {
-            onStatusFooter?("Đã đổi cấu hình CUA v1.5.1. Bấm 'Áp dụng' để khởi động lại GAP.", false)
+            onStatusFooter?("Đã đổi cấu hình CUA v2.0.1. Bấm 'Áp dụng' để khởi động lại GAP.", false)
         }
     }
 
@@ -2874,9 +2874,9 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             guard let self else { return }
             switch result {
             case .success(let snap):
-                self.appendLogEntry(title: "GAP v1.5.1 Doctor (CUA)", body: snap.bodyPrettyJson)
+                self.appendLogEntry(title: "GAP v2.0.1 Doctor (CUA)", body: snap.bodyPrettyJson)
             case .failure(let err):
-                self.appendLogEntry(title: "GAP v1.5.1 Doctor error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                self.appendLogEntry(title: "GAP v2.0.1 Doctor error", body: "{\"error\":\"\(err.localizedDescription)\"}")
             }
         }
     }

@@ -2279,7 +2279,7 @@ impl A2aTextAgentHandler for OmniCuteA2aAgent {
                 return Ok(Some(build_probe_health_task(
                     task_id,
                     "omni-cute-cua-killswitch",
-                    "Omni-Cute GAP v1.5.1 CUA KillSwitch control",
+                    "Omni-Cute GAP v2.0.1 CUA KillSwitch control",
                     &req.message,
                     A2aTaskState::Completed,
                     summary_txt,
@@ -2329,7 +2329,7 @@ impl A2aTextAgentHandler for OmniCuteA2aAgent {
                 return Ok(Some(build_probe_health_task(
                     task_id,
                     "omni-cute-cua-doctor",
-                    "Omni-Cute GAP v1.5.1 CUA & runtime doctor diagnostics",
+                    "Omni-Cute GAP v2.0.1 CUA & runtime doctor diagnostics",
                     &req.message,
                     if report.ok {
                         A2aTaskState::Completed
@@ -2563,7 +2563,7 @@ impl A2aTextAgentHandler for OmniCuteA2aAgent {
                 return Ok(Some(build_probe_health_task(
                     task_id,
                     "omni-cute-cua-macro",
-                    "Omni-Cute GAP v1.5.1 deterministic macro distillation",
+                    "Omni-Cute GAP v2.0.1 deterministic macro distillation",
                     &req.message,
                     A2aTaskState::Completed,
                     summary_txt,
@@ -2642,7 +2642,7 @@ impl A2aTextAgentHandler for OmniCuteA2aAgent {
                 return Ok(Some(build_probe_health_task(
                     task_id,
                     "omni-cute-s1-decide",
-                    "Omni-Cute GAP v1.5.1 non-generative System-1 decision",
+                    "Omni-Cute GAP v2.0.1 non-generative System-1 decision",
                     &req.message,
                     A2aTaskState::Completed,
                     summary_txt,

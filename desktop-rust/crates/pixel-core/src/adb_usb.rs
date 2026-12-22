@@ -1949,7 +1949,7 @@ mod tests {
         use std::os::unix::fs::{symlink, PermissionsExt};
         use std::os::unix::net::UnixListener;
 
-        let base = std::env::temp_dir().join(format!(
+        let base = crate::adb_filter::private_runtime_temp_dir().join(format!(
             "omni-uds-sec-test-{}",
             std::process::id()
         ));

@@ -2374,7 +2374,7 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
         mk_op(
             "agentConfig",
             OpKind::Query,
-            "Inspect active GAP v1.5.1, CUA, LMAX fast_path/micro_batch, S1 Decision Router, and S2 LLM configuration (redacted, zero secrets)",
+            "Inspect active GAP v2.0.1, CUA, LMAX fast_path/micro_batch, S1 Decision Router, and S2 LLM configuration (redacted, zero secrets)",
             1,
             true,
             "inspect agent model config",
@@ -2383,7 +2383,7 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
         mk_op(
             "cuaStatus",
             OpKind::Query,
-            "Inspect GAP v1.5.1 CUA KillSwitch and bounded action counter (CUA-010)",
+            "Inspect GAP v2.0.1 CUA KillSwitch and bounded action counter (CUA-010)",
             1,
             true,
             "check cua kill switch status",

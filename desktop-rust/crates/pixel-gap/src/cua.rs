@@ -1,4 +1,4 @@
-//! GraphProtocol GAP `v1.5.1` Semantic-First Computer Use (`CUA-001`..`CUA-016`) helpers:
+//! GraphProtocol GAP `v2.0.1` Semantic-First Computer Use (`CUA-001`..`CUA-016`) helpers:
 //! - Browser (`gap-ngc-browser`) and Desktop (`gap-ngc-computer`) branch configuration
 //! - Cooperative `CuaSessionControl` (`KillSwitch` + bounded action budget, `CUA-010`)
 //! - Secret-free `env://` `SecretRef` resolution (`CUA-005`, `INV-15`)
@@ -16,7 +16,7 @@ use gap_core::config::{
 use serde::{Deserialize, Serialize};
 
 /// Supported GraphProtocol GAP specification version targeted by Omni-Cute.
-pub const GAP_PROTOCOL_VERSION: &str = "1.5.1";
+pub const GAP_PROTOCOL_VERSION: &str = "2.0.1";
 
 /// Default bounded actions allowed per CUA session (`CUA-010`).
 pub const DEFAULT_CUA_MAX_ACTIONS: u32 = 100;
@@ -965,7 +965,7 @@ pub fn run_gap_doctor(
     )
 }
 
-/// Extended GAP `v1.5.1` doctor report including Native Rust ADB Control-Plane and Cedar transport
+/// Extended GAP `v2.0.1` doctor report including Native Rust ADB Control-Plane and Cedar transport
 /// policy hook diagnostics.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
@@ -1180,7 +1180,29 @@ pub fn run_gap_doctor_with_adb(
         );
     }
 
-    // 7. Native Rust ADB Control-Plane & Cedar transport policy hook checks
+    // 7. M21 Adaptive Engine profile & probabilistic acceleration checks (GAP v2.0.1)
+    let hw = gap_core::hw_profile::HardwareProfile::detect();
+    let eng = &gap_cfg.engine;
+    let eng_valid = eng.validate().is_ok();
+    push(
+        "engine.adaptive",
+        eng_valid,
+        if eng_valid { "ok" } else { "fail" },
+        format!(
+            "simd_tier={:?}, cores={}, cache_line={}B, hot_shards={}, bloom_semi_join={}, idempotency_shield={}, redactor_automaton={}, cedar_bitset_eval={}, slot_pool_ring={}",
+            hw.simd_tier,
+            hw.logical_cores,
+            hw.cache_line_bytes,
+            hw.recommended_hot_shards,
+            eng.bloom_semi_join,
+            eng.idempotency_shield,
+            eng.redactor_automaton,
+            eng.cedar_bitset_eval,
+            eng.slot_pool_ring,
+        ),
+    );
+
+    // 8. Native Rust ADB Control-Plane & Cedar transport policy hook checks
     if let Some(adb) = adb_ctx {
         let cp_ok = !adb.enabled || adb.uds_active || adb.tcp_5037_bound;
         push(

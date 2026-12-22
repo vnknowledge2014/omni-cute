@@ -66,7 +66,7 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
-/// Optional GAP `v1.5.1` System-1 (`Laya` / `Jev` / `Gemini Decisions`) router configuration.
+/// Optional GAP `v2.0.1` System-1 (`Laya` / `Jev` / `Gemini Decisions`) router configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GapRouterConfig {
@@ -129,7 +129,7 @@ pub struct GapAgentConfig {
     pub api_key: Option<String>,
     /// Optional explicit TLS certificate/key material for `offline_lan`.
     pub lan_tls_material: Option<LanPqcServerMaterial>,
-    /// Optional GAP `v1.5.1` System-1 Decision Router v2 configuration (`[router]`).
+    /// Optional GAP `v2.0.1` System-1 Decision Router v2 configuration (`[router]`).
     pub router: Option<GapRouterConfig>,
     /// Optional System-2 LLM Planner configuration (LiteLLM, OpenRouter, 9Router, Anthropic, OpenAI, Ollama, Gemini).
     pub llm: Option<GapLlmConfig>,
@@ -302,9 +302,11 @@ impl GapAgentRuntime {
                 let uid = Uuid::now_v7();
                 let b = uid.as_bytes();
                 let short = u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
-                let dir = std::env::temp_dir().join(format!("pg-{:x}-{short:x}", std::process::id()));
-                fs::create_dir_all(&dir)
-                    .map_err(|e| RuntimeError::Config(format!("create temp state_dir failed: {e}")))?;
+                let dir = pixel_core::private_runtime_temp_dir()
+                    .join(format!("pg-{:x}-{short:x}", std::process::id()));
+                pixel_core::adb_filter::ensure_secure_dir(&dir).map_err(|e| {
+                    RuntimeError::Config(format!("create temp state_dir failed: {e}"))
+                })?;
                 (dir.clone(), Some(dir))
             }
         };
@@ -860,7 +862,7 @@ impl GapAgentRuntime {
             .map_err(RuntimeError::Transport)
     }
 
-    /// Borrows the shared CUA v1.5.1 [`CuaSessionControl`] (`KillSwitch` + action budget).
+    /// Borrows the shared CUA v2.0.1 [`CuaSessionControl`] (`KillSwitch` + action budget).
     #[must_use]
     pub const fn cua_control(&self) -> &CuaSessionControl {
         &self.cua_ctrl
@@ -942,7 +944,7 @@ impl GapAgentRuntime {
         }
     }
 
-    /// Runs GAP `v1.5.1` doctor diagnostics across CUA branches, LMAX engine, S1 router, KillSwitch,
+    /// Runs GAP `v2.0.1` doctor diagnostics across CUA branches, LMAX engine, S1 router, KillSwitch,
     /// Native Rust ADB Control-Plane/Cedar policy hook, and BLAKE3 audit (`CUA-016`).
     #[must_use]
     pub fn doctor_report(&self) -> GapDoctorReport {
@@ -1254,7 +1256,7 @@ fn ensure_receipt_signing_key(state_dir: &std::path::Path) -> Result<(), Runtime
     }
 }
 
-/// Validates that `config` yields a valid GAP `v1.5.1` `GapConfig` (including `[router]`).
+/// Validates that `config` yields a valid GAP `v2.0.1` `GapConfig` (including `[router]`).
 pub fn validate_gap_config(config: &GapAgentConfig) -> Result<(), RuntimeError> {
     let temp = std::env::temp_dir().join("pixel-gap-validate");
     let cfg = build_gap_config(config, &temp)?;
@@ -1556,8 +1558,9 @@ pqc_tls_mode = "{escaped_pqc}"
         }
     }
 
-    let cfg = GapConfig::from_toml_str(&toml)
+    let mut cfg = GapConfig::from_toml_str(&toml)
         .map_err(|e| RuntimeError::Config(format!("invalid GapConfig: {e}")))?;
+    cfg.engine = gap_core::config::AdaptiveEngineConfig::default();
     cfg.validate()
         .map_err(|e| RuntimeError::Config(format!("invalid GapConfig: {e}")))?;
     Ok(cfg)

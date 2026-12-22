@@ -24,9 +24,10 @@ pub use adb::{
 pub use adb_crypto::AdbCrypto;
 pub use adb_filter::{
     classify_adb_service_mutating, default_omni_cute_dir, default_session_key_path,
-    default_uds_socket_path, redact_adb_service_secrets, scrub_secret_text, summarize_adb_service,
-    AdbActionRequest, AdbPolicyDecision, AdbPolicyHook, AdbSessionAuth, AuthError, BloomStats,
-    ClientLane, PeerCredentials, PermissiveAuditHook, RotatingBloomFilter,
+    default_uds_socket_path, private_runtime_temp_dir, redact_adb_service_secrets,
+    scrub_secret_text, summarize_adb_service, AdbActionRequest, AdbPolicyDecision, AdbPolicyHook,
+    AdbSessionAuth, AuthError, BloomStats, ClientLane, PeerCredentials, PermissiveAuditHook,
+    RotatingBloomFilter,
 };
 pub use adb_pair::{
     adb_pair_native, adb_pair_over_stream, decode_device_guid_peer_info,

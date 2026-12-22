@@ -7,9 +7,24 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and attach artifacts to (e.g. v7.0.0)'
+        description: 'Release tag to build and attach artifacts to (e.g. v8.0.0)'
         required: true
         type: string
+      platforms:
+        description: 'Target platforms to build'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - non-macos
+          - linux-windows
+          - macos
+          - android
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -17,6 +32,7 @@ permissions:
 jobs:
   build-macos-universal2:
     name: macOS Universal2 (Swift + Rust .app/.zip)
+    if: github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'macos'
     runs-on: macos-15
     steps:
       - name: Checkout SHA-256 repository
@@ -72,6 +88,7 @@ jobs:
           SKIP_LEGACY_SYNC=1 ARCH_MODE=universal2 GAP_SIDECAR_BIN="$PWD/dist/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror" APP_DIR="$PWD/dist/Omni-Cute.app" bash desktop-macos-swift/build.sh
           lipo -info "$PWD/dist/Omni-Cute.app/Contents/MacOS/mirror-hub"
           lipo -info "$PWD/dist/Omni-Cute.app/Contents/Helpers/pixel-mirror-gap"
+          "$PWD/dist/Omni-Cute.app/Contents/Helpers/pixel-mirror-gap" agent doctor
           ditto -c -k --sequesterRsrc --keepParent "$PWD/dist/Omni-Cute.app" "dist/Omni-Cute-macOS-universal2.zip"
           cp "$PWD/dist/Omni-Cute.app/Contents/MacOS/mirror-hub" "dist/mirror-hub-macos-universal2"
           ls -lh dist/
@@ -93,6 +110,7 @@ jobs:
 
   build-windows-x86_64:
     name: Windows x86_64 (.exe + .zip)
+    if: github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'non-macos' || inputs.platforms == 'linux-windows'
     runs-on: windows-latest
     steps:
       - name: Checkout SHA-256 repository
@@ -166,6 +184,7 @@ jobs:
 
   build-windows-arm64:
     name: Windows ARM64 (.exe + .zip)
+    if: github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'non-macos' || inputs.platforms == 'linux-windows'
     runs-on: windows-latest
     steps:
       - name: Checkout SHA-256 repository
@@ -232,6 +251,7 @@ jobs:
 
   build-linux-x86_64:
     name: Linux x86_64 (.deb + .tar.gz)
+    if: github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'non-macos' || inputs.platforms == 'linux-windows'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout SHA-256 repository
@@ -273,9 +293,14 @@ jobs:
 
       - name: Build Linux x86_64 release binary, .deb & .tar.gz
         working-directory: desktop-rust
+        env:
+          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          PKG_VERSION="${TARGET_TAG#v}"
           cargo build --release --locked -p pixel-mirror
-          DEB_ARCH=amd64 bash packaging/debian/build-deb.sh target/release/pixel-mirror
+          ./target/release/pixel-mirror --check
+          ./target/release/pixel-mirror agent doctor
+          VERSION="$PKG_VERSION" DEB_ARCH=amd64 bash packaging/debian/build-deb.sh target/release/pixel-mirror
           STAGE_DIR="../dist/pixel-mirror-linux-x86_64"
           mkdir -p "$STAGE_DIR"
           cp target/release/pixel-mirror "$STAGE_DIR/pixel-mirror"
@@ -294,16 +319,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          PKG_VERSION="${TARGET_TAG#v}"
           gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
             gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes || true
           gh release upload "$TARGET_TAG" \
             --repo "${{ github.repository }}" \
-            desktop-rust/dist/pixel-mirror_0.7.0_amd64.deb \
+            "desktop-rust/dist/pixel-mirror_${PKG_VERSION}_amd64.deb" \
             dist/pixel-mirror-linux-x86_64.tar.gz \
             --clobber
 
   build-linux-arm64:
     name: Linux ARM64 (.deb + .tar.gz)
+    if: github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'non-macos' || inputs.platforms == 'linux-windows'
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout SHA-256 repository
@@ -341,9 +368,12 @@ jobs:
 
       - name: Build Linux ARM64 release binary, .deb & .tar.gz
         working-directory: desktop-rust
+        env:
+          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          PKG_VERSION="${TARGET_TAG#v}"
           cargo build --release --locked -p pixel-mirror
-          DEB_ARCH=arm64 bash packaging/debian/build-deb.sh target/release/pixel-mirror
+          VERSION="$PKG_VERSION" DEB_ARCH=arm64 bash packaging/debian/build-deb.sh target/release/pixel-mirror
           STAGE_DIR="../dist/pixel-mirror-linux-arm64"
           mkdir -p "$STAGE_DIR"
           cp target/release/pixel-mirror "$STAGE_DIR/pixel-mirror"
@@ -362,16 +392,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          PKG_VERSION="${TARGET_TAG#v}"
           gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
             gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes || true
           gh release upload "$TARGET_TAG" \
             --repo "${{ github.repository }}" \
-            desktop-rust/dist/pixel-mirror_0.7.0_arm64.deb \
+            "desktop-rust/dist/pixel-mirror_${PKG_VERSION}_arm64.deb" \
             dist/pixel-mirror-linux-arm64.tar.gz \
             --clobber
 
   build-android:
     name: Android Server & Controller APKs
+    if: github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'non-macos' || inputs.platforms == 'android'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout SHA-256 repository
