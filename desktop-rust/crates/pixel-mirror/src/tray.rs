@@ -29,7 +29,7 @@ pub struct TraySnapshot {
 impl Default for TraySnapshot {
     fn default() -> Self {
         Self {
-            status_line: "Omni-Cute v7.0 • Sẵn sàng".to_string(),
+            status_line: "Omni-Cute v8.0 • Sẵn sàng".to_string(),
             gap_running: false,
             devices: Vec::new(),
         }
@@ -603,7 +603,7 @@ mod win {
                 nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 nid.uCallbackMessage = WM_TRAY_CALLBACK;
                 nid.hIcon = icon;
-                let tip_u16: Vec<u16> = "Omni-Cute v7.0".encode_utf16().collect();
+                let tip_u16: Vec<u16> = "Omni-Cute v8.0".encode_utf16().collect();
                 let n = tip_u16.len().min(nid.szTip.len().saturating_sub(1));
                 nid.szTip[..n].copy_from_slice(&tip_u16[..n]);
                 let added: BOOL = Shell_NotifyIconW(NIM_ADD, &nid);

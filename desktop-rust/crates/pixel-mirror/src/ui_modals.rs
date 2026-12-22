@@ -2777,7 +2777,7 @@ fn render_mirror_settings_popover(
                                             ui,
                                             Icon::Cpu,
                                             ACCENT_BLUE,
-                                            egui::RichText::new("Omni-Cute v7.0 Codec, VRR & App Stream:")
+                                            egui::RichText::new("Omni-Cute v8.0 Codec, VRR & App Stream:")
                                                 .font(font_semibold(11.5))
                                                 .color(TEXT_PRIMARY),
                                         );

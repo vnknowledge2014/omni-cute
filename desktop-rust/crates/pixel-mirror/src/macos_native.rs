@@ -420,7 +420,7 @@ pub mod imp {
             msg_void_id(
                 button,
                 sel_registerName(c"setToolTip:".as_ptr()),
-                nsstring("Omni-Cute v7.0"),
+                nsstring("Omni-Cute v8.0"),
             );
         }
 

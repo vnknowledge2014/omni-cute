@@ -89,7 +89,7 @@ public final class ControllerSelfTest {
         testUnifiedDualRoleContinuityPeer();
         testMdnsUnicastProbeBuildAndParse();
         testAdbX509AndSpake2PairingAndStls();
-        System.out.println("OK: Omni-Cute v7.4 Unified All-in-One tests ALL PASSED (Controller + Agent Protocol + Dual-Role ContinuityPeer + Unicast-mDNS + Native SPAKE2/TLS1.3 Pairing & STLS + RS-FEC + ORLY v1/v2 + QR V1-V12 + DismissedDeviceSet)");
+        System.out.println("OK: Omni-Cute v8.0 Unified All-in-One tests ALL PASSED (Controller + Agent Protocol + Dual-Role ContinuityPeer + Unicast-mDNS + Native SPAKE2/TLS1.3 Pairing & STLS + RS-FEC + ORLY v1/v2 + QR V1-V12 + DismissedDeviceSet)");
     }
 
     private static void assertTrue(boolean cond, String msg) {

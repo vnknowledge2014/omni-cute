@@ -91,7 +91,7 @@ pub fn try_run_cli(args: &[String]) -> Option<i32> {
 
 fn print_help() {
     println!(
-        "Omni-Cute v7.4 (pixel-mirror v0.4.0 • Zero-Copy Metal/HEVC/AV1 + RS-FEC + GraphProtocol GAP v1.5.1 + Tray)\n\
+        "Omni-Cute v8.0 (pixel-mirror v0.5.0 • Native Rust ADB + Zero-Copy Metal/HEVC/AV1 + RS-FEC + GraphProtocol GAP v1.5.1 + Tray)\n\
          Usage:\n\
          \tpixel-mirror                             Launch GUI dashboard & mirror (wgpu)\n\
          \tpixel-mirror --check                     Verify decoder, RS-FEC, Zero-Copy Metal, Tray, Gamepad, GAP v1.5.1 & continuity\n\

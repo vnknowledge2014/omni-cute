@@ -310,7 +310,7 @@ impl ConnectionMode {
     pub(crate) fn desc_vi(self) -> &'static str {
         match self {
             Self::Usb => "Cắm cáp USB-C (Native LMAX 28 Mbps 2K) — độ trễ ≈ 0, âm thanh PCM 3 chế độ & xoay độc lập.",
-            Self::WifiSmooth => "Không dây Omni-Cute v7.0 (HEVC + Cauchy RS-FEC + VRR + Thermal ABR + Gamepad + Multicast 1→N) — tự ẩn thanh trên, kéo thả 2 chiều.",
+            Self::WifiSmooth => "Không dây Omni-Cute v8.0 (Native Rust ADB + HEVC + Cauchy RS-FEC + VRR + Thermal ABR + Gamepad + Multicast 1→N) — tự ẩn thanh trên, kéo thả 2 chiều.",
             Self::WifiFull => "Không dây sắc nét (Native TCP 16 Mbps) — video không mất gói, âm thanh 3 chế độ & xoay độc lập.",
         }
     }
@@ -4605,7 +4605,7 @@ impl PixelMirrorApp {
         } else if gap_running {
             format!("GAP AI Agent chạy • {online_count} thiết bị online")
         } else {
-            format!("Omni-Cute v7.0 • {online_count} thiết bị online")
+            format!("Omni-Cute v8.0 • {online_count} thiết bị online")
         };
         let tray_devices: Vec<TrayDeviceEntry> = self
             .build_unified_devices()

@@ -2046,7 +2046,7 @@ mod tests {
             tile_rects
         );
         assert!(ConnectionMode::WifiSmooth.desc_vi().contains(
-            "Omni-Cute v7.0 (HEVC + Cauchy RS-FEC + VRR + Thermal ABR + Gamepad + Multicast 1→N)"
+            "Omni-Cute v8.0 (Native Rust ADB + HEVC + Cauchy RS-FEC + VRR + Thermal ABR + Gamepad + Multicast 1→N)"
         ));
     }
 

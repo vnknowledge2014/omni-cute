@@ -4179,7 +4179,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             scrcpyFallbackCheck.state = curPrefs.usbUseScrcpyFallback ? .on : .off
             awdlRow.isHidden = true
         case .udp:
-            modeDescLabel.stringValue = "Không dây Omni-Cute v7.0 (HEVC + Cauchy RS-FEC + VRR + Thermal ABR + Gamepad + Multicast 1→N) — tự ẩn thanh trên, kéo thả 2 chiều."
+            modeDescLabel.stringValue = "Không dây Omni-Cute v8.0 (Native Rust ADB + HEVC + Cauchy RS-FEC + VRR + Thermal ABR + Gamepad + Multicast 1→N) — tự ẩn thanh trên, kéo thả 2 chiều."
             prefsRow2.isHidden = false
             audioCheck.isHidden = false
             smoothCheck.isHidden = false

@@ -526,9 +526,9 @@ public final class MainActivity extends Activity {
         root.addView(agentTabContainer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Omni-Cute v7.4 feature strip
+        // Omni-Cute v8.0 feature strip
         TextView modeStrip = new TextView(this);
-        modeStrip.setText("Omni-Cute v7.4 • All-in-One (Điều khiển + Máy nguồn Agent) • QR 1-Chạm + ORLY v2 + RS-FEC");
+        modeStrip.setText("Omni-Cute v8.0 • All-in-One (Điều khiển + Máy nguồn Agent) • Native SPAKE2/TLS 1.3 + ORLY v2 + RS-FEC");
         modeStrip.setTextColor(0xFFBFDBFE);
         modeStrip.setTextSize(12);
         modeStrip.setGravity(Gravity.CENTER_VERTICAL);
