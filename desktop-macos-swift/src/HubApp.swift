@@ -1625,7 +1625,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         titleLbl.textColor = .white
         configureTruncatingSingleLine(titleLbl, toolTip: "GraphProtocol AI Agent (GAP v2.0.1)")
 
-        let subFull = "Dual-Brain (S1 Decision + S2 LLM Planner) • CUA v1.5 Browser/Desktop • A2A • GraphQL • Cedar"
+        let subFull = "Dual-Brain (S1 Decision + S2 LLM Planner) • CUA v1.5 Browser/Desktop • Peer UDS (~/.gap/run/omni-cute.sock) • Stdio • A2A • GraphQL • Cedar"
         let subLbl = NSTextField(labelWithString: "Dual-Brain S1/S2 • CUA Browser/Desktop • A2A • GraphQL • Cedar")
         subLbl.font = NSFont.systemFont(ofSize: 10.5)
         subLbl.textColor = NSColor(srgbRed: 0.62, green: 0.67, blue: 0.74, alpha: 1.0)
@@ -2359,6 +2359,8 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             {
               "gateway": "\(GapGatewayClient.normalizedBaseURL(initialPrefs.gapGatewayUrl))",
               "endpoints": ["/graphql", "/graphql/stream", "/mcp", "/a2a", "/.well-known/agent-card.json", "/ag-ui", "/gap/ngc/v1/Describe"],
+              "peerUds": "unix://\(NSHomeDirectory())/.gap/run/omni-cute.sock",
+              "stdioSubcommand": "agent serve-stdio",
               "cedarSafetyProfile": "\(initialPrefs.resolvedGapSafetyProfile.rawValue)",
               "llmProvider": "\(llmPreset.id)",
               "s1Provider": "\(s1Preset.id)"

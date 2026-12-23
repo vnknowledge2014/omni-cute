@@ -1,6 +1,8 @@
 #[cfg(feature = "gap-agent")]
 mod imp {
-    use crate::v7_prefs::{resolve_effective_gap_ipc_path, GapSecrets, V7Prefs};
+    use crate::v7_prefs::{
+        resolve_effective_gap_ipc_path, resolve_effective_gap_peer_uds_path, GapSecrets, V7Prefs,
+    };
     use pixel_core::{
         AdbServerOwner, AdbSessionAuth, ControlClient, DeviceHealth, NotificationPayload,
         SavedDevice, SecureUiSnapshot, default_uds_socket_path, probe_adb_server_owner,
@@ -303,6 +305,7 @@ mod imp {
                         "running": st.running,
                         "httpEndpoint": st.http_endpoint,
                         "ipcEndpoint": st.ipc_endpoint,
+                        "peerUdsEndpoint": st.peer_uds_endpoint,
                         "lanPqcEndpoint": st.lan_pqc_endpoint,
                         "safetyProfile": prefs.gap_safety_profile,
                         "s1Router": st.router_id,
@@ -1321,9 +1324,21 @@ mod imp {
         } else {
             None
         };
+        let effective_peer_uds = resolve_effective_gap_peer_uds_path(&prefs.gap_peer_uds_path);
+        #[cfg(unix)]
+        let peer_uds_path = if effective_peer_uds.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(effective_peer_uds.trim()))
+        };
+        #[cfg(not(unix))]
+        let peer_uds_path: Option<PathBuf> = None;
         Ok(GapAgentConfig {
+            enable_http: prefs.gap_http_enabled,
             http_addr,
             ipc_path,
+            peer_uds_path,
+            peer_uds_required: !prefs.gap_http_enabled,
             enable_lan_pqc: prefs.gap_lan_pqc,
             safety_profile,
             router,

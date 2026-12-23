@@ -45,7 +45,7 @@ pub use policy::{
 };
 pub use runtime::{
     GapAgentConfig, GapAgentRuntime, GapAgentStatus, GapRouterConfig, RuntimeError,
-    validate_gap_config,
+    default_gap_peer_uds_path, serve_connector_io, serve_connector_stdio, validate_gap_config,
 };
 pub use s1_bridge::{
     OllamaS1Bridge, S1_PROVIDER_PRESETS, S1HealthCheck, S1ProviderPreset,

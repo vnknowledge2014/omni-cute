@@ -3192,7 +3192,8 @@ pub(crate) fn render_gap_agent_body(
                                             &st_txt,
                                             st_col,
                                             11.5,
-                                        );
+                                        )
+                                        .on_hover_text("HTTP /graphql /mcp /a2a /ag-ui • Peer UDS (~/.gap/run/omni-cute.sock) • Stdio (agent serve-stdio)");
                                     },
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;

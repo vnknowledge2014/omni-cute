@@ -2753,7 +2753,12 @@ fn o_gap_v201_adaptive_engine_doctor_and_m20_fragment_bomb_rejection() {
     let doc = rt.doctor_report();
     assert_eq!(doc.gap_version, "2.0.1");
     assert!(doc.ok, "doctor checks failed: {:?}", doc.checks);
-    assert_eq!(doc.passed, 11, "expected 11/11 doctor checks, got {:?}", doc.checks);
+    assert_eq!(doc.passed, 12, "expected 12/12 doctor checks, got {:?}", doc.checks);
+    assert!(
+        doc.checks.iter().any(|c| c.name == "peer.local_transports" && c.ok),
+        "missing healthy peer.local_transports doctor check: {:?}",
+        doc.checks
+    );
     let eng_check = doc
         .checks
         .iter()
@@ -3112,4 +3117,257 @@ endpoint = "unix:///tmp/omni-cute-peer.sock"
     }
 
     rt.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q_local_peer_uds_stdio_and_no_http_zero_tcp_ports() {
+    use futures_util::StreamExt as _;
+    use gap_ngc_sdk::connector::CallScope;
+    use gap_ngc_sdk::error::json_map_to_prost_struct;
+    use gap_ngc_sdk::stdio::{StdioClientConfig, StdioRpcClient};
+    use gap_ngc_sdk::uds::UdsConnectorClient;
+    use gap_proto::ngc::v1::{
+        DescribeRequest, HealthRequest, MutateRequest, MutationOutcome, QueryRequest,
+        ServingStatus, query_response,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let short_dir = std::path::PathBuf::from(format!("/tmp/gapq-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&short_dir);
+    std::fs::create_dir_all(&short_dir).expect("create short tmp dir");
+    std::fs::set_permissions(&short_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 short tmp dir");
+    let ipc_sock = short_dir.join("ipc.sock");
+    let peer_sock = short_dir.join("omni-cute.sock");
+
+    let cfg = GapAgentConfig {
+        enable_http: false,
+        http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        ipc_path: Some(ipc_sock.clone()),
+        peer_uds_path: Some(peer_sock.clone()),
+        peer_uds_required: true,
+        safety_profile: GapSafetyProfile::Standard,
+        enable_adb_mux: false,
+        ..GapAgentConfig::default()
+    };
+    let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::demo())
+        .expect("spawn zero-TCP local UDS GAP runtime");
+
+    let st = rt.status();
+    assert!(
+        st.http_endpoint.is_none(),
+        "enable_http=false must bind 0 TCP ports, got {:?}",
+        st.http_endpoint
+    );
+    assert!(st.ipc_endpoint.is_some(), "expected GraphQL local IPC socket");
+    let expected_uri = format!("unix://{}", peer_sock.display());
+    assert_eq!(st.peer_uds_endpoint.as_deref(), Some(expected_uri.as_str()));
+    let mode = std::fs::symlink_metadata(&peer_sock)
+        .expect("peer sock metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "peer UDS socket must be chmod 0600");
+
+    let doc = rt.doctor_report();
+    assert!(doc.ok, "doctor failed: {:?}", doc.checks);
+    assert_eq!(doc.passed, 12, "expected 12/12 doctor checks: {:?}", doc.checks);
+    let lt = doc
+        .checks
+        .iter()
+        .find(|c| c.name == "peer.local_transports")
+        .expect("missing peer.local_transports check");
+    assert!(lt.ok && lt.detail.contains("http=disabled"), "unexpected check: {lt:?}");
+
+    // Model C: Connect via UdsConnectorClient (NGC-over-UDS NDJSON-RPC 2.0)
+    let uds_client = UdsConnectorClient::connect(&peer_sock)
+        .await
+        .expect("connect UdsConnectorClient to omni-cute.sock");
+    let scope = CallScope::for_test(tokio::time::Instant::now() + std::time::Duration::from_secs(10));
+    let desc = uds_client
+        .describe(DescribeRequest::default(), &scope)
+        .await
+        .expect("UDS describe")
+        .description
+        .expect("ConnectorDescription present");
+    assert_eq!(desc.connector_id, "omni_cute");
+    assert_eq!(
+        desc.operations.len(),
+        29,
+        "expected full 29 operations (13 Query + 16 Mutation)"
+    );
+    let takeover = desc
+        .operations
+        .iter()
+        .find(|o| o.name == "adbTakeoverServer")
+        .expect("adbTakeoverServer descriptor");
+    assert_eq!(
+        takeover.annotations.get("gap.approvalGate").map(String::as_str),
+        Some("IRREVERSIBLE")
+    );
+    assert!(takeover.input_schema.is_some());
+    let workflow = desc
+        .operations
+        .iter()
+        .find(|o| o.name == "runWorkflow")
+        .expect("runWorkflow descriptor");
+    assert!(!workflow.examples.is_empty());
+    assert!(workflow.input_schema.is_some());
+
+    let health = uds_client
+        .health(HealthRequest::default(), &scope)
+        .await
+        .expect("UDS health");
+    assert_eq!(health.status, ServingStatus::Serving as i32);
+
+    let mut q_stream = uds_client
+        .query(
+            QueryRequest {
+                operation: "devices".to_owned(),
+                ..QueryRequest::default()
+            },
+            &scope,
+        )
+        .await
+        .expect("UDS query devices");
+    let mut saw_demo = false;
+    while let Some(item) = q_stream.next().await {
+        let resp = item.expect("UDS query chunk");
+        if let Some(query_response::Chunk::Rows(chunk)) = resp.chunk {
+            let s = format!("{:?}", chunk.rows);
+            if s.contains("pixel-demo-01") {
+                saw_demo = true;
+            }
+        }
+    }
+    assert!(saw_demo, "UDS query devices must return pixel-demo-01");
+
+    let audit_before = rt.guard().audit_log().len();
+    let tap_args = json!({ "deviceId": "pixel-demo-01", "x": 100, "y": 200 })
+        .as_object()
+        .unwrap()
+        .clone();
+    let m_ok = uds_client
+        .mutate(
+            MutateRequest {
+                operation: "tap".to_owned(),
+                arguments: Some(json_map_to_prost_struct(&tap_args)),
+                ..MutateRequest::default()
+            },
+            &scope,
+        )
+        .await
+        .expect("UDS tap under Standard");
+    assert_eq!(m_ok.outcome, MutationOutcome::OutcomeApplied as i32);
+    assert!(
+        rt.guard().audit_log().len() > audit_before,
+        "UDS mutation must append to shared BLAKE3 audit chain"
+    );
+
+    // Hot-reload shared Cedar guard to Strict -> UDS mutate immediately denied!
+    rt.set_safety_profile(GapSafetyProfile::Strict)
+        .expect("switch to Strict");
+    let m_denied = uds_client
+        .mutate(
+            MutateRequest {
+                operation: "tap".to_owned(),
+                arguments: Some(json_map_to_prost_struct(&tap_args)),
+                ..MutateRequest::default()
+            },
+            &scope,
+        )
+        .await;
+    assert!(m_denied.is_err(), "Strict hot-reload must deny UDS tap mutation");
+    drop(uds_client);
+
+    // Verify GraphQL-over-UDS local_ipc works simultaneously with 0 TCP ports.
+    let mut ipc_client = LocalIpcClient::connect_unix(&ipc_sock)
+        .await
+        .expect("connect LocalIpcClient with http disabled");
+    let ipc_val = ipc_client
+        .execute(&GraphqlRequest {
+            query: Some("{ devices { serial } }".to_owned()),
+            ..GraphqlRequest::default()
+        })
+        .await
+        .expect("LocalIpcClient query with http disabled");
+    let ipc_json = serde_json::to_value(&ipc_val).expect("serialize local ipc response");
+    assert!(
+        ipc_json.to_string().contains("pixel-demo-01"),
+        "LocalIpcClient missing pixel-demo-01: {ipc_json}"
+    );
+
+    // Model B: Serverless NDJSON-RPC 2.0 over duplex stdio streams
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (srv_read, srv_write) = tokio::io::split(server_io);
+    let (cli_read, cli_write) = tokio::io::split(client_io);
+    let stdio_connector = pixel_gap::OmniCuteDeviceConnector::with_cua_runtime(
+        SharedDeviceBridge::demo(),
+        pixel_gap::SensitiveActionGuard::new(GapSafetyProfile::Standard),
+        std::sync::Arc::new(std::sync::RwLock::new(pixel_gap::AgentConfigSnapshot::default())),
+        pixel_gap::CuaSessionControl::new(50),
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+    );
+    let srv_task = tokio::spawn(pixel_gap::serve_connector_io(
+        stdio_connector,
+        tokio::io::BufReader::new(srv_read),
+        srv_write,
+    ));
+    let stdio_client = StdioRpcClient::from_io(cli_read, cli_write, StdioClientConfig::default());
+    let s_desc = stdio_client
+        .describe(DescribeRequest::default(), &scope)
+        .await
+        .expect("stdio describe")
+        .description
+        .expect("stdio description");
+    assert_eq!(s_desc.connector_id, "omni_cute");
+    assert_eq!(s_desc.operations.len(), 29);
+    let s_health = stdio_client
+        .health(HealthRequest::default(), &scope)
+        .await
+        .expect("stdio health");
+    assert_eq!(s_health.status, ServingStatus::Serving as i32);
+    let mut s_stream = stdio_client
+        .query(
+            QueryRequest {
+                operation: "devices".to_owned(),
+                ..QueryRequest::default()
+            },
+            &scope,
+        )
+        .await
+        .expect("stdio query devices");
+    let mut s_saw_demo = false;
+    while let Some(item) = s_stream.next().await {
+        let resp = item.expect("stdio chunk");
+        if let Some(query_response::Chunk::Rows(chunk)) = resp.chunk {
+            if format!("{:?}", chunk.rows).contains("pixel-demo-01") {
+                s_saw_demo = true;
+            }
+        }
+    }
+    assert!(s_saw_demo, "stdio query devices must return pixel-demo-01");
+    let unapproved_args = json!({ "approved": false }).as_object().unwrap().clone();
+    let s_denied = stdio_client
+        .mutate(
+            MutateRequest {
+                operation: "adbTakeoverServer".to_owned(),
+                arguments: Some(json_map_to_prost_struct(&unapproved_args)),
+                ..MutateRequest::default()
+            },
+            &scope,
+        )
+        .await;
+    assert!(
+        s_denied.is_err(),
+        "stdio unapproved adbTakeoverServer must be denied"
+    );
+    stdio_client.close();
+    drop(stdio_client);
+    let _ = srv_task.await;
+
+    rt.shutdown();
+    assert!(!peer_sock.exists(), "peer UDS socket must be removed on shutdown");
+    let _ = std::fs::remove_dir_all(&short_dir);
 }

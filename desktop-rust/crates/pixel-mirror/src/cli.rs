@@ -3,7 +3,10 @@ use crate::gamepad::self_check_gamepad;
 use crate::gap_host::self_check_gap_embedded;
 use crate::gpu_video::{enumerate_gpu_adapters, probe_zero_copy_metal_descriptor};
 use crate::tray::tray_self_check;
-use crate::v7_prefs::{default_gap_ipc_path, resolve_effective_gap_ipc_path, V7Prefs};
+use crate::v7_prefs::{
+    default_gap_ipc_path, default_gap_peer_uds_path_str, resolve_effective_gap_ipc_path,
+    resolve_effective_gap_peer_uds_path, V7Prefs,
+};
 use crate::EMBEDDED_SERVER_JAR;
 use pixel_core::adb::AdbTcpClient;
 use pixel_core::adb_crypto::AdbCrypto;
@@ -106,7 +109,7 @@ fn print_help() {
          \tpixel-mirror drop <peer-ip[:port]> <file> Send file via Continuity (OmniDrop)\n\
          \tpixel-mirror clip <peer-ip[:port]> <text> Send clipboard via Continuity\n\
          \tpixel-mirror relay <serve|list> [opts]   Run or inspect ORLY v2 Outbound Reverse Relay server\n\
-         \tpixel-mirror agent <serve|prompt|gql|approvals|approve|endpoints|status|doctor|decide|kill|test-llm|test-s1|audit|help> [opts] Drive GraphProtocol GAP v2.0.1 AI Agent\n\
+         \tpixel-mirror agent <serve|serve-stdio|prompt|gql|approvals|approve|endpoints|status|doctor|decide|kill|test-llm|test-s1|audit|help> [opts] Drive GraphProtocol GAP v2.0.1 AI Agent\n\
          \tpixel-mirror adb <pair|connect|devices|shell> [opts] 100% Native Rust ADB (SPAKE2+TLS1.3/USB/UDS, zero external adb)\n\
          \tpixel-mirror adb-server <serve|status|takeover> [opts] Hybrid Native Rust ADB Multiplexer (:5037 + adb.sock)\n\
          \tpixel-mirror live-probe <ip[:port]|--usb [serial]> [--gpu auto|discrete|integrated|cpu] [--audio-mode 0|1|2]"
@@ -1760,7 +1763,11 @@ fn cmd_agent(args: &[String]) -> i32 {
         let mut prefs = V7Prefs::load_default();
         let secrets = crate::v7_prefs::GapSecrets::load_default();
         let mut http_spec = prefs.gap_http_addr.clone();
+        let mut enable_http = prefs.gap_http_enabled;
         let mut sock_override: Option<String> = None;
+        let mut peer_uds_override: Option<String> = None;
+        let mut peer_uds_explicit = false;
+        let mut use_demo_bridge = false;
         let mut profile_str = prefs.gap_safety_profile.clone();
         let mut pqc_lan = prefs.gap_lan_pqc;
         let mut s1_provider = prefs.gap_s1_provider.clone();
@@ -1796,9 +1803,27 @@ fn cmd_agent(args: &[String]) -> i32 {
                     http_spec = args[i + 1].clone();
                     i += 2;
                 }
+                "--no-http" => {
+                    enable_http = false;
+                    i += 1;
+                }
                 "--socket" if i + 1 < args.len() => {
                     sock_override = Some(args[i + 1].clone());
                     i += 2;
+                }
+                "--peer-uds" if i + 1 < args.len() => {
+                    peer_uds_override = Some(args[i + 1].clone());
+                    peer_uds_explicit = true;
+                    i += 2;
+                }
+                "--no-peer-uds" => {
+                    peer_uds_override = Some(String::new());
+                    peer_uds_explicit = false;
+                    i += 1;
+                }
+                "--demo" => {
+                    use_demo_bridge = true;
+                    i += 1;
                 }
                 "--profile" if i + 1 < args.len() => {
                     profile_str = args[i + 1].clone();
@@ -2094,23 +2119,44 @@ fn cmd_agent(args: &[String]) -> i32 {
         match sub {
             "help" | "--help" | "-h" => {
                 println!(
-                    "Usage: pixel-mirror agent <serve|prompt|gql|approvals|approve|endpoints|status|doctor|decide|kill|test-llm|test-s1|audit> [options]\n\
-                     \tserve     [--http 127.0.0.1:5577] [--socket {}] [--profile strict|standard|allow-secure] [--pqc-lan] [--browser-cua] [--browser-cdp <ws://...>] [--browser-allowed-hosts <csv>] [--no-webmcp] [--computer-cua] [--computer-isolation sandboxed|local_desktop] [--computer-allowed-apps <csv>] [--cua-screenshots] [--cua-som] [--cua-max-actions <N>] [--s1-provider ...] [--llm-provider ...]\n\
-                     \tprompt    \"<text>\" [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
-                     \tgql       \"<graphql-doc>\" [--vars '<json>'] [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
-                     \tapprovals [--http 127.0.0.1:5577]\n\
-                     \tapprove   --task-id <tid> --approval-id <aid> [--approve|--deny] [--note \"...\"] [--api-key-env <VAR>] [--http 127.0.0.1:5577]\n\
-                     \tendpoints [--http 127.0.0.1:5577]\n\
-                     \tstatus    [--http 127.0.0.1:5577]\n\
-                     \tdoctor    [--http 127.0.0.1:5577] [cua flags]\n\
-                     \tdecide    \"<question>\" [--http 127.0.0.1:5577]\n\
-                     \tkill      [trigger|reset] [--http 127.0.0.1:5577]\n\
-                     \ttest-llm  [--llm-provider <id>] [--llm-endpoint <url>] [--llm-model <name>] [--llm-key-env <VAR>]\n\
-                     \ttest-s1   [--s1-provider <id>] [--s1-endpoint <url>] [--s1-model <name>] [--s1-key-env <VAR>]\n\
-                     \taudit     [--profile strict|standard|allow-secure]",
-                    default_gap_ipc_path()
+                    "Usage: pixel-mirror agent <serve|serve-stdio|prompt|gql|approvals|approve|endpoints|status|doctor|decide|kill|test-llm|test-s1|audit> [options]\n\
+                     \tserve       [--http 127.0.0.1:5577|--no-http] [--socket {}] [--peer-uds {}|--no-peer-uds] [--profile strict|standard|allow-secure] [--pqc-lan] [--browser-cua] [--browser-cdp <ws://...>] [--browser-allowed-hosts <csv>] [--no-webmcp] [--computer-cua] [--computer-isolation sandboxed|local_desktop] [--computer-allowed-apps <csv>] [--cua-screenshots] [--cua-som] [--cua-max-actions <N>] [--s1-provider ...] [--llm-provider ...]\n\
+                     \tserve-stdio [--profile strict|standard|allow-secure] [--cua-max-actions <N>] [--demo]   Serverless NDJSON-RPC 2.0 NGC subgraph on stdin/stdout (Model B, FED-021)\n\
+                     \tprompt      \"<text>\" [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
+                     \tgql         \"<graphql-doc>\" [--vars '<json>'] [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
+                     \tapprovals   [--http 127.0.0.1:5577]\n\
+                     \tapprove     --task-id <tid> --approval-id <aid> [--approve|--deny] [--note \"...\"] [--api-key-env <VAR>] [--http 127.0.0.1:5577]\n\
+                     \tendpoints   [--http 127.0.0.1:5577]\n\
+                     \tstatus      [--http 127.0.0.1:5577]\n\
+                     \tdoctor      [--http 127.0.0.1:5577] [cua flags]\n\
+                     \tdecide      \"<question>\" [--http 127.0.0.1:5577]\n\
+                     \tkill        [trigger|reset] [--http 127.0.0.1:5577]\n\
+                     \ttest-llm    [--llm-provider <id>] [--llm-endpoint <url>] [--llm-model <name>] [--llm-key-env <VAR>]\n\
+                     \ttest-s1     [--s1-provider <id>] [--s1-endpoint <url>] [--s1-model <name>] [--s1-key-env <VAR>]\n\
+                     \taudit       [--profile strict|standard|allow-secure]",
+                    default_gap_ipc_path(),
+                    default_gap_peer_uds_path_str()
                 );
                 0
+            }
+            "serve-stdio" => {
+                // CRITICAL: zero writes to stdout outside NDJSON-RPC 2.0 protocol frames.
+                let bridge = if use_demo_bridge {
+                    SharedDeviceBridge::demo()
+                } else {
+                    make_bridge()
+                };
+                match pixel_gap::serve_connector_stdio(
+                    safety_profile,
+                    cua_max_actions.clamp(1, 10_000),
+                    bridge,
+                ) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("FAIL serve-stdio: {e}");
+                        1
+                    }
+                }
             }
             "serve" => {
                 prefs.gap_http_addr = http_spec.clone();
@@ -2143,6 +2189,24 @@ fn cmd_agent(args: &[String]) -> i32 {
                     Some(s) => Some(PathBuf::from(s.trim())),
                     None => Some(PathBuf::from(resolve_effective_gap_ipc_path(&prefs.gap_ipc_path))),
                 };
+                #[cfg(unix)]
+                let peer_uds_path = match peer_uds_override.as_deref() {
+                    Some(s) if s.trim().is_empty() => None,
+                    Some(s) => Some(PathBuf::from(s.trim())),
+                    None => {
+                        let resolved = resolve_effective_gap_peer_uds_path(&prefs.gap_peer_uds_path);
+                        if resolved.trim().is_empty() {
+                            None
+                        } else {
+                            Some(PathBuf::from(resolved.trim()))
+                        }
+                    }
+                };
+                #[cfg(not(unix))]
+                let peer_uds_path: Option<PathBuf> = {
+                    let _ = &peer_uds_override;
+                    None
+                };
                 let router = make_router_cfg(&s1_provider, &s1_endpoint, &s1_model, &s1_key_env);
                 let llm = make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env);
                 let (browser_cua, computer_cua) = make_cua_configs();
@@ -2151,8 +2215,11 @@ fn cmd_agent(args: &[String]) -> i32 {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 let cfg = GapAgentConfig {
+                    enable_http,
                     http_addr,
                     ipc_path,
+                    peer_uds_path,
+                    peer_uds_required: peer_uds_explicit || !enable_http,
                     enable_lan_pqc: pqc_lan,
                     safety_profile,
                     api_key: operator_api_key,
@@ -2183,9 +2250,14 @@ fn cmd_agent(args: &[String]) -> i32 {
                     println!(
                         "  HTTP     : {ep} (/graphql, /graphql/stream, /mcp, /a2a, /.well-known/agent-card.json, /ag-ui, /gap/ngc/v1/Describe)"
                     );
+                } else {
+                    println!("  HTTP     : [disabled via --no-http]");
                 }
                 if let Some(ep) = &st.ipc_endpoint {
-                    println!("  IPC      : {ep}");
+                    println!("  LocalIPC : {ep} (GraphQL-over-UDS NDJSON)");
+                }
+                if let Some(ep) = &st.peer_uds_endpoint {
+                    println!("  Peer UDS : {ep} (NGC-over-UDS NDJSON-RPC 2.0, FED-020)");
                 }
                 if let Some(ep) = &st.lan_pqc_endpoint {
                     println!("  LAN+PQC  : {ep}");
@@ -2433,9 +2505,46 @@ fn cmd_agent(args: &[String]) -> i32 {
             }
             "endpoints" => {
                 let base = format!("http://{}", http_spec.trim());
+                let peer_uds_path = resolve_effective_gap_peer_uds_path(&prefs.gap_peer_uds_path);
+                let peer_uds_uri = if peer_uds_path.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("unix://{}", peer_uds_path.trim())
+                };
+                let local_ipc_path = resolve_effective_gap_ipc_path(&prefs.gap_ipc_path);
+                let exe_path = std::env::current_exe()
+                    .ok()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "pixel-mirror".to_string());
+                let exe_sha256 = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| std::fs::read(p).ok())
+                    .map(|bytes| {
+                        let d = pixel_core::lan_relay::sha256_bytes(&bytes);
+                        let mut hex = String::with_capacity(64);
+                        for b in d {
+                            use std::fmt::Write as _;
+                            let _ = write!(&mut hex, "{b:02x}");
+                        }
+                        hex
+                    })
+                    .unwrap_or_default();
+                let unix_snippet = format!(
+                    "[[branches]]\nid = \"omni_cute\"\nprotocol = \"peer\"\ntrust = \"T1\"\n[branches.peer]\ntransport = \"unix\"\nendpoint = \"{peer_uds_uri}\""
+                );
+                let stdio_snippet = format!(
+                    "[[branches]]\nid = \"omni_cute\"\nprotocol = \"peer\"\ntrust = \"T2\"\n[branches.peer]\ntransport = \"stdio\"\nendpoint = \"stdio://{exe_path}\"\nargs = [\"agent\", \"serve-stdio\"]\nsha256 = \"{exe_sha256}\"\nidle_ttl_ms = 60000"
+                );
+                let http_snippet = format!(
+                    "[[branches]]\nid = \"omni_cute\"\nprotocol = \"peer\"\ntrust = \"T1\"\n[branches.peer]\ntransport = \"http\"\nendpoint = \"{base}\""
+                );
                 let info = serde_json::json!({
                     "gapVersion": pixel_gap::GAP_PROTOCOL_VERSION,
                     "baseUrl": base,
+                    "peerUdsSocket": peer_uds_uri,
+                    "localIpcSocket": local_ipc_path,
+                    "binaryPath": exe_path,
+                    "binarySha256": exe_sha256,
                     "endpoints": {
                         "graphql": format!("{base}/graphql"),
                         "graphqlStream": format!("{base}/graphql/stream"),
@@ -2459,11 +2568,16 @@ fn cmd_agent(args: &[String]) -> i32 {
                         "introspectSchema": format!("pixel-mirror agent gql \"{{ __schema {{ queryType {{ name }} mutationType {{ name }} }} }}\" --http {http_spec}"),
                         "listDevices": format!("pixel-mirror agent gql \"{{ devices {{ serial name online batteryPct }} }}\" --http {http_spec}"),
                         "pendingApprovals": format!("pixel-mirror agent approvals --http {http_spec}"),
-                        "peerDescribe": format!("curl -sS -X POST {base}/gap/ngc/v1/Describe -H 'Content-Type: application/json' -d '{{}}'")
+                        "peerDescribe": format!("curl -sS -X POST {base}/gap/ngc/v1/Describe -H 'Content-Type: application/json' -d '{{}}'"),
+                        "zeroTcpUdsDaemon": format!("pixel-mirror agent serve --no-http --peer-uds {peer_uds_path}"),
+                        "serverlessStdio": "pixel-mirror agent serve-stdio"
                     },
-                    "supergraphPeerSnippet": format!(
-                        "[[branches]]\nid = \"omni_cute\"\nprotocol = \"peer\"\ntrust = \"T1\"\n[branches.peer]\ntransport = \"http\" # or \"unix\" with --uds (FED-020)\nendpoint = \"{base}\"\n# unix example: transport = \"unix\", endpoint = \"unix:///path/to/omni-cute-gap.sock\""
-                    )
+                    "supergraphPeerSnippet": unix_snippet,
+                    "supergraphPeerSnippets": {
+                        "unix": unix_snippet,
+                        "stdio": stdio_snippet,
+                        "http": http_snippet
+                    }
                 });
                 println!(
                     "{}",

@@ -32,8 +32,8 @@ use crate::bridge::SharedDeviceBridge;
 use crate::connector::{AgentConfigSnapshot, OmniCuteDeviceConnector};
 use crate::cua::{
     CompiledAndroidMacro, CuaMacroStep, CuaSessionControl, DEFAULT_CUA_MAX_ACTIONS,
-    GAP_PROTOCOL_VERSION, GapBrowserCuaConfig, GapComputerCuaConfig, GapDoctorReport,
-    GapPendingApproval, compile_android_macro, extract_all_pending_approvals,
+    GAP_PROTOCOL_VERSION, GapBrowserCuaConfig, GapComputerCuaConfig, GapDoctorCheck,
+    GapDoctorReport, GapPendingApproval, compile_android_macro, extract_all_pending_approvals,
     run_gap_doctor_with_adb,
 };
 use crate::llm::{GapLlmConfig, LlmHealthCheck};
@@ -105,14 +105,40 @@ impl Default for GapRouterConfig {
     }
 }
 
+/// Returns the default GAP NGC-over-UDS peer socket path (`~/.gap/run/omni-cute.sock` on Unix,
+/// matching `FED-020` alongside `~/.gap/run/omni-music.sock`).
+#[must_use]
+pub fn default_gap_peer_uds_path() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".gap").join("run").join("omni-cute.sock"))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Configuration for [`GapAgentRuntime`].
 #[derive(Clone)]
 pub struct GapAgentConfig {
+    /// Enables the embedded HTTP/2 server serving `/graphql`, `/a2a`, `/.well-known/agent-card.json`,
+    /// `/mcp`, `/ag-ui`, and `/gap/ngc/v1/*` (`true` default). Set `false` (`--no-http`) for pure
+    /// Unix socket / 0-TCP-port desktop subgraph operation.
+    pub enable_http: bool,
     /// HTTP server listen address serving `/graphql`, `/a2a`, `/.well-known/agent-card.json`, and `/mcp`.
     /// Defaults to `127.0.0.1:5577`.
     pub http_addr: SocketAddr,
-    /// Optional local IPC endpoint path (Unix domain socket on Unix, named pipe name on Windows).
+    /// Optional local IPC endpoint path (GraphQL-over-UDS NDJSON socket on Unix, named pipe on Windows).
     pub ipc_path: Option<PathBuf>,
+    /// Optional NGC-over-UDS peer subgraph socket path (default `None` in isolated runtimes;
+    /// CLI/GUI default to `~/.gap/run/omni-cute.sock` on Unix per `FED-020`).
+    pub peer_uds_path: Option<PathBuf>,
+    /// When `true` (or when `enable_http == false`), failure to bind `peer_uds_path` is fatal.
+    /// When `false`, `AddrInUse` degrades gracefully to a warning so secondary GUI instances stay up.
+    pub peer_uds_required: bool,
     /// Enables the `lan+pqc://` post-quantum TLS 1.3 LAN mesh listener.
     pub enable_lan_pqc: bool,
     /// Listen address used when `enable_lan_pqc` is `true` (defaults to `127.0.0.1:9444`).
@@ -165,8 +191,11 @@ pub struct GapAgentConfig {
 impl fmt::Debug for GapAgentConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GapAgentConfig")
+            .field("enable_http", &self.enable_http)
             .field("http_addr", &self.http_addr)
             .field("ipc_path", &self.ipc_path)
+            .field("peer_uds_path", &self.peer_uds_path)
+            .field("peer_uds_required", &self.peer_uds_required)
             .field("enable_lan_pqc", &self.enable_lan_pqc)
             .field("lan_listen_addr", &self.lan_listen_addr)
             .field("safety_profile", &self.safety_profile)
@@ -194,8 +223,11 @@ impl fmt::Debug for GapAgentConfig {
 impl Default for GapAgentConfig {
     fn default() -> Self {
         Self {
+            enable_http: true,
             http_addr: SocketAddr::from(([127, 0, 0, 1], 5577)),
             ipc_path: None,
+            peer_uds_path: None,
+            peer_uds_required: false,
             enable_lan_pqc: false,
             lan_listen_addr: SocketAddr::from(([127, 0, 0, 1], 9444)),
             safety_profile: GapSafetyProfile::Standard,
@@ -229,6 +261,7 @@ pub struct GapAgentStatus {
     pub safety_profile: GapSafetyProfile,
     pub http_endpoint: Option<String>,
     pub ipc_endpoint: Option<String>,
+    pub peer_uds_endpoint: Option<String>,
     pub lan_pqc_endpoint: Option<String>,
     pub active_mode_count: u8,
     pub warnings_count: usize,
@@ -268,6 +301,8 @@ pub struct GapAgentRuntime {
     config_snapshot: Arc<RwLock<AgentConfigSnapshot>>,
     browser_cua_enabled: bool,
     computer_cua_enabled: bool,
+    http_enabled: bool,
+    peer_uds_endpoint: Option<String>,
     fast_path_enabled: bool,
     micro_batch_enabled: bool,
     response_cache_enabled: bool,
@@ -290,6 +325,7 @@ struct SpawnReady {
     rt_handle: tokio::runtime::Handle,
     gateway: Arc<EmbeddedGateway>,
     gap_cfg: Arc<GapConfig>,
+    peer_uds_endpoint: Option<String>,
     warnings: Vec<String>,
 }
 
@@ -297,6 +333,16 @@ impl GapAgentRuntime {
     /// Spawns an isolated background Tokio runtime, assembles [`EmbeddedGateway`] with
     /// [`OmniCuteDeviceConnector`] and [`OmniCuteA2aAgent`], and enables configured transport modes.
     pub fn spawn(config: GapAgentConfig, bridge: SharedDeviceBridge) -> Result<Self, RuntimeError> {
+        if !config.enable_http
+            && config.ipc_path.is_none()
+            && config.peer_uds_path.is_none()
+            && !config.enable_lan_pqc
+        {
+            return Err(RuntimeError::Config(
+                "at least one transport (HTTP, local IPC, peer UDS, or LAN PQC) must be enabled"
+                    .to_owned(),
+            ));
+        }
         let (state_dir, owned_temp_dir) = match &config.state_dir {
             Some(dir) => {
                 fs::create_dir_all(dir)
@@ -523,7 +569,18 @@ impl GapAgentRuntime {
                 };
                 let rt_handle = rt.handle().clone();
 
-                let boot_res: Result<(Arc<EmbeddedGateway>, Arc<GapConfig>, Option<OllamaS1Bridge>, Vec<String>), RuntimeError> = rt
+                struct BootOk {
+                    gateway: Arc<EmbeddedGateway>,
+                    gap_cfg: Arc<GapConfig>,
+                    ollama_bridge: Option<OllamaS1Bridge>,
+                    peer_uds_endpoint: Option<String>,
+                    peer_uds_shutdown: Option<gap_ngc_sdk::uds::CancellationToken>,
+                    peer_uds_task: Option<tokio::task::JoinHandle<()>>,
+                    peer_uds_cleanup_path: Option<PathBuf>,
+                    warnings: Vec<String>,
+                }
+
+                let boot_res: Result<BootOk, RuntimeError> = rt
                     .block_on(async move {
                         let mut ollama_bridge: Option<OllamaS1Bridge> = None;
                         let mut router_override: Option<GapRouterConfig> = None;
@@ -572,6 +629,7 @@ impl GapAgentRuntime {
                         )?;
                         let gap_cfg_arc = Arc::new(gap_cfg.clone());
 
+                        let peer_connector = connector.clone();
                         let gw = EmbeddedGatewayBuilder::from_config(gap_cfg)
                             .with_base_dir(&state_dir_clone)
                             .with_sqlite_path(state_dir_clone.join("context.db"))
@@ -615,7 +673,7 @@ impl GapAgentRuntime {
                             s.using_s1 = discovery.using_s1;
                         }
 
-                        let warnings: Vec<String> = gw_arc
+                        let mut warnings: Vec<String> = gw_arc
                             .warnings()
                             .iter()
                             .map(|w| format!("[{}] {}: {}", w.branch_id, w.code, w.message))
@@ -633,8 +691,10 @@ impl GapAgentRuntime {
                             local_ipc: LocalIpcModeConfig::default(),
                             offline_lan: OfflineLanModeConfig::default(),
                             http_server: HttpServerModeConfig {
-                                enabled: true,
-                                listen_override: Some(cfg_clone.http_addr.to_string()),
+                                enabled: cfg_clone.enable_http,
+                                listen_override: cfg_clone
+                                    .enable_http
+                                    .then(|| cfg_clone.http_addr.to_string()),
                             },
                         };
 
@@ -667,22 +727,105 @@ impl GapAgentRuntime {
                             .await
                             .map_err(|e| RuntimeError::Transport(e.to_string()))?;
 
-                        Ok((gw_arc, gap_cfg_arc, ollama_bridge, warnings))
+                        let mut peer_uds_endpoint: Option<String> = None;
+                        let mut peer_uds_shutdown: Option<gap_ngc_sdk::uds::CancellationToken> = None;
+                        let mut peer_uds_task: Option<tokio::task::JoinHandle<()>> = None;
+                        let mut peer_uds_cleanup_path: Option<PathBuf> = None;
+
+                        #[cfg(unix)]
+                        if let Some(ref sock_path) = cfg_clone.peer_uds_path {
+                            let bind_res = gap_ngc_sdk::uds::bind_secure_uds(sock_path)
+                                .and_then(|listener| {
+                                    gap_ngc_sdk::uds::socket_owner_uid(sock_path)
+                                        .map(|uid| (listener, uid))
+                                });
+                            match bind_res {
+                                Ok((listener, owner_uid)) => {
+                                    let cancel = gap_ngc_sdk::uds::CancellationToken::new();
+                                    let cancel_bg = cancel.clone();
+                                    let core = Arc::new(gap_ngc_sdk::core::ServerCore::new(
+                                        peer_connector,
+                                        gap_ngc_sdk::core::ServerConfig::default(),
+                                    ));
+                                    let handle = tokio::spawn(async move {
+                                        let _ = gap_ngc_sdk::uds::serve_uds_with_listener(
+                                            listener,
+                                            owner_uid,
+                                            core,
+                                            gap_ngc_sdk::uds::UdsServeOptions::default(),
+                                            cancel_bg,
+                                        )
+                                        .await;
+                                    });
+                                    peer_uds_endpoint =
+                                        Some(format!("unix://{}", sock_path.display()));
+                                    peer_uds_shutdown = Some(cancel);
+                                    peer_uds_task = Some(handle);
+                                    peer_uds_cleanup_path = Some(sock_path.clone());
+                                }
+                                Err(err) => {
+                                    if cfg_clone.peer_uds_required
+                                        || !cfg_clone.enable_http
+                                        || err.kind() != std::io::ErrorKind::AddrInUse
+                                    {
+                                        gw_arc.transport_controller().shutdown().await;
+                                        return Err(RuntimeError::Transport(format!(
+                                            "failed to bind NGC peer UDS {}: {err}",
+                                            sock_path.display()
+                                        )));
+                                    }
+                                    warnings.push(format!(
+                                        "[peer_uds] WARN: {} already in use ({err}); continuing without owning peer UDS",
+                                        sock_path.display()
+                                    ));
+                                }
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        let _ = (&cfg_clone.peer_uds_path, &peer_connector);
+
+                        Ok(BootOk {
+                            gateway: gw_arc,
+                            gap_cfg: gap_cfg_arc,
+                            ollama_bridge,
+                            peer_uds_endpoint,
+                            peer_uds_shutdown,
+                            peer_uds_task,
+                            peer_uds_cleanup_path,
+                            warnings,
+                        })
                     });
 
                 match boot_res {
-                    Ok((gateway, gap_cfg, ollama_bridge, warnings)) => {
-                        let gw_for_shutdown = Arc::clone(&gateway);
+                    Ok(boot) => {
+                        let gw_for_shutdown = Arc::clone(&boot.gateway);
+                        let ollama_bridge = boot.ollama_bridge;
+                        let peer_uds_shutdown = boot.peer_uds_shutdown;
+                        let peer_uds_task = boot.peer_uds_task;
+                        let peer_uds_cleanup_path = boot.peer_uds_cleanup_path;
+                        let shutdown_peer_uds = move || async move {
+                            if let Some(cancel) = peer_uds_shutdown {
+                                cancel.cancel();
+                            }
+                            if let Some(task) = peer_uds_task {
+                                let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+                            }
+                            if let Some(path) = peer_uds_cleanup_path {
+                                let _ = fs::remove_file(path);
+                            }
+                        };
                         if ready_tx
                             .send(Ok(SpawnReady {
                                 rt_handle,
-                                gateway,
-                                gap_cfg,
-                                warnings,
+                                gateway: boot.gateway,
+                                gap_cfg: boot.gap_cfg,
+                                peer_uds_endpoint: boot.peer_uds_endpoint,
+                                warnings: boot.warnings,
                             }))
                             .is_err()
                         {
                             rt.block_on(async move {
+                                shutdown_peer_uds().await;
                                 drop(ollama_bridge);
                                 gw_for_shutdown.transport_controller().shutdown().await;
                             });
@@ -690,6 +833,7 @@ impl GapAgentRuntime {
                         }
                         let _ = shutdown_rx.recv();
                         rt.block_on(async move {
+                            shutdown_peer_uds().await;
                             drop(ollama_bridge);
                             gw_for_shutdown.transport_controller().shutdown().await;
                         });
@@ -739,6 +883,8 @@ impl GapAgentRuntime {
             config_snapshot: snap_for_self,
             browser_cua_enabled,
             computer_cua_enabled,
+            http_enabled: config.enable_http,
+            peer_uds_endpoint: ready.peer_uds_endpoint,
             fast_path_enabled,
             micro_batch_enabled,
             response_cache_enabled,
@@ -775,6 +921,7 @@ impl GapAgentRuntime {
             safety_profile: self.guard.profile(),
             http_endpoint: t_status.http_server.bound_endpoint,
             ipc_endpoint: t_status.local_ipc.bound_endpoint,
+            peer_uds_endpoint: self.peer_uds_endpoint.clone(),
             lan_pqc_endpoint: t_status.offline_lan.bound_endpoint,
             active_mode_count: t_status.active_mode_count,
             warnings_count: self.warnings.len(),
@@ -958,7 +1105,7 @@ impl GapAgentRuntime {
         let audit_entries = self.guard.audit_log().len();
         let st = self.status();
         let adb_ctx = self.adb_control.doctor_context();
-        run_gap_doctor_with_adb(
+        let mut report = run_gap_doctor_with_adb(
             &self.gap_cfg,
             &self.cua_ctrl,
             audit_ok,
@@ -969,7 +1116,23 @@ impl GapAgentRuntime {
             self.micro_batch_enabled,
             self.response_cache_enabled,
             Some(&adb_ctx),
-        )
+        );
+        let http_lbl = if self.http_enabled { "enabled" } else { "disabled" };
+        let peer_uds_lbl = st.peer_uds_endpoint.as_deref().unwrap_or("disabled");
+        let ipc_lbl = st.ipc_endpoint.as_deref().unwrap_or("disabled");
+        report.checks.push(GapDoctorCheck {
+            name: "peer.local_transports".to_owned(),
+            ok: true,
+            severity: "ok".to_owned(),
+            detail: format!(
+                "http={http_lbl}, peer_uds={peer_uds_lbl}, local_ipc={ipc_lbl}, stdio=supported"
+            ),
+        });
+        report.passed = report.checks.iter().filter(|c| c.severity == "ok").count();
+        report.failed = report.checks.iter().filter(|c| c.severity == "fail").count();
+        report.warnings = report.checks.iter().filter(|c| c.severity == "warn").count();
+        report.ok = report.failed == 0;
+        report
     }
 
     /// Compiles recorded non-secret mutations for `device_id` into a deterministic BLAKE3 macro (`CUA-012`).
@@ -1375,6 +1538,55 @@ fn ensure_receipt_signing_key(state_dir: &std::path::Path) -> Result<(), Runtime
             "create receipt-signing.key failed: {err}"
         ))),
     }
+}
+
+/// Serves [`OmniCuteDeviceConnector`] over arbitrary async NDJSON-RPC 2.0 streams (`stdio://` / `exec://`
+/// serverless Model B subgraph, `FED-021`).
+pub async fn serve_connector_io<R, W>(
+    connector: OmniCuteDeviceConnector,
+    reader: R,
+    writer: W,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let core = Arc::new(gap_ngc_sdk::core::ServerCore::new(
+        connector,
+        gap_ngc_sdk::core::ServerConfig::default(),
+    ));
+    gap_ngc_sdk::stdio::serve_stdio(core, reader, writer).await
+}
+
+/// Runs [`OmniCuteDeviceConnector`] as a serverless NDJSON-RPC 2.0 subprocess on `stdin`/`stdout`
+/// (`agent serve-stdio`, Model B, `FED-021`). Zero HTTP ports, zero UDS sockets, zero writes to `stdout`
+/// other than protocol frames.
+pub fn serve_connector_stdio(
+    safety_profile: GapSafetyProfile,
+    cua_max_actions: u32,
+    bridge: SharedDeviceBridge,
+) -> Result<(), RuntimeError> {
+    let guard = SensitiveActionGuard::new(safety_profile);
+    let cua_ctrl = CuaSessionControl::new(cua_max_actions.clamp(1, 10_000));
+    let snapshot = Arc::new(RwLock::new(AgentConfigSnapshot::default()));
+    let macro_traces = Arc::new(Mutex::new(HashMap::new()));
+    let connector = OmniCuteDeviceConnector::with_cua_runtime(
+        bridge,
+        guard,
+        snapshot,
+        cua_ctrl,
+        macro_traces,
+    );
+    let core = Arc::new(gap_ngc_sdk::core::ServerCore::new(
+        connector,
+        gap_ngc_sdk::core::ServerConfig::default(),
+    ));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| RuntimeError::Gateway(format!("failed to build stdio tokio runtime: {e}")))?;
+    rt.block_on(gap_ngc_sdk::stdio::serve_process_stdio(core))
+        .map_err(|e| RuntimeError::Transport(format!("stdio NGC server failed: {e}")))
 }
 
 /// Validates that `config` yields a valid GAP `v2.0.1` `GapConfig` (including `[router]`).

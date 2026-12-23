@@ -22,8 +22,10 @@ pub struct V7Prefs {
     pub cloud_relay_url: String,
     pub fleet_grid_cols: u8,
     pub gap_safety_profile: String,
+    pub gap_http_enabled: bool,
     pub gap_http_addr: String,
     pub gap_ipc_path: String,
+    pub gap_peer_uds_path: String,
     pub gap_lan_pqc: bool,
     pub gap_auto_start: bool,
     pub gap_s1_provider: String,
@@ -66,8 +68,10 @@ impl Default for V7Prefs {
             cloud_relay_url: String::new(),
             fleet_grid_cols: 2,
             gap_safety_profile: "standard".to_string(),
+            gap_http_enabled: true,
             gap_http_addr: "127.0.0.1:5577".to_string(),
             gap_ipc_path: default_gap_ipc_path(),
+            gap_peer_uds_path: default_gap_peer_uds_path_str(),
             gap_lan_pqc: false,
             gap_auto_start: false,
             gap_s1_provider: "disabled".to_string(),
@@ -276,6 +280,39 @@ pub fn default_gap_ipc_path() -> String {
         }
         ".omni-cute/gap-agent.sock".to_string()
     }
+}
+
+pub fn default_gap_peer_uds_path_str() -> String {
+    #[cfg(unix)]
+    {
+        #[cfg(feature = "gap-agent")]
+        if let Some(p) = pixel_gap::default_gap_peer_uds_path() {
+            return p.to_string_lossy().into_owned();
+        }
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| {
+                PathBuf::from(h)
+                    .join(".gap")
+                    .join("run")
+                    .join("omni-cute.sock")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(not(unix))]
+    {
+        String::new()
+    }
+}
+
+pub fn resolve_effective_gap_peer_uds_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return default_gap_peer_uds_path_str();
+    }
+    trimmed.to_string()
 }
 
 pub fn resolve_effective_gap_ipc_path(raw: &str) -> String {
