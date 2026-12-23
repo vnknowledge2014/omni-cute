@@ -3253,7 +3253,7 @@ pub(crate) fn render_gap_agent_body(
                                     ui,
                                     "gap_gateway_row",
                                     22.0,
-                                    252.0,
+                                    294.0,
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
                                         ui.label(
@@ -3282,7 +3282,7 @@ pub(crate) fn render_gap_agent_body(
                                                 20.0,
                                                 10.0,
                                                 false,
-                                                72.0,
+                                                66.0,
                                             )
                                             .clicked()
                                             {
@@ -3294,7 +3294,7 @@ pub(crate) fn render_gap_agent_body(
                                                 20.0,
                                                 10.0,
                                                 false,
-                                                78.0,
+                                                72.0,
                                             )
                                             .clicked()
                                             {
@@ -3306,11 +3306,23 @@ pub(crate) fn render_gap_agent_body(
                                                 20.0,
                                                 10.0,
                                                 false,
-                                                72.0,
+                                                66.0,
                                             )
                                             .clicked()
                                             {
                                                 gap_host.query_gql_config_async();
+                                            }
+                                            if icons::macos_text_button(
+                                                ui,
+                                                "GQL Schema",
+                                                20.0,
+                                                10.0,
+                                                false,
+                                                70.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                gap_host.query_gql_schema_async();
                                             }
                                         });
                                     },
@@ -4136,6 +4148,7 @@ pub(crate) fn render_gap_agent_body(
                                 ui.spacing_mut().item_spacing.y = 4.0;
                                 let mut submit_enter = false;
                                 let mut submit_click = false;
+                                let is_gql = pixel_gap::looks_like_graphql_document(prompt_draft);
                                 icons::split_row_id(
                                     ui,
                                     "gap_prompt_input_row",
@@ -4146,7 +4159,7 @@ pub(crate) fn render_gap_agent_body(
                                         let resp = ui.add(
                                             egui::TextEdit::singleline(prompt_draft)
                                                 .hint_text(
-                                                    "Nhập lệnh tự do (LLM) hoặc lệnh nhanh (vd: kiểm tra pin)...",
+                                                    "Nhập lệnh Vi/En hoặc GraphQL ({ devices { serial } }, mutation { ... })...",
                                                 )
                                                 .desired_width(w),
                                         );
@@ -4162,7 +4175,13 @@ pub(crate) fn render_gap_agent_body(
                                                 ui,
                                                 Icon::Send,
                                                 egui::Color32::WHITE,
-                                                if busy { "Đang chờ..." } else { "Gửi A2A" },
+                                                if busy {
+                                                    "Đang chờ..."
+                                                } else if is_gql {
+                                                    "Gửi GQL"
+                                                } else {
+                                                    "Gửi A2A"
+                                                },
                                                 23.0,
                                                 10.5,
                                                 Some(ACCENT_BLUE),
@@ -4202,7 +4221,103 @@ pub(crate) fn render_gap_agent_body(
                                             gap_host.send_prompt_async(chip_cmd);
                                         }
                                     }
+                                    if icons::macos_text_button(
+                                        ui,
+                                        "Approvals",
+                                        20.0,
+                                        10.5,
+                                        !gap_host.pending_approvals.is_empty(),
+                                        0.0,
+                                    )
+                                    .on_hover_text("Làm mới hàng đợi ApprovalGate (GAP INPUT_REQUIRED)")
+                                    .clicked()
+                                        && !busy
+                                    {
+                                        gap_host.refresh_pending_approvals_async();
+                                    }
                                 });
+                                if !gap_host.pending_approvals.is_empty() {
+                                    let mut pending_decision: Option<(String, String, bool)> = None;
+                                    egui::Frame::none()
+                                        .fill(BG_CARD_HOVER)
+                                        .stroke(egui::Stroke::new(1.0_f32, ACCENT_ORANGE))
+                                        .rounding(7.0)
+                                        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "ApprovalGate Queue ({} đang chờ duyệt)",
+                                                    gap_host.pending_approvals.len()
+                                                ))
+                                                .font(font_semibold(10.5))
+                                                .color(ACCENT_ORANGE),
+                                            );
+                                            for item in &gap_host.pending_approvals {
+                                                icons::split_row_id(
+                                                    ui,
+                                                    ("approval_row", &item.task_id, &item.approval_id),
+                                                    22.0,
+                                                    124.0,
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(format!(
+                                                                    "[{}] {} ({})",
+                                                                    item.side_effect, item.action, item.task_id
+                                                                ))
+                                                                .size(10.0)
+                                                                .color(TEXT_PRIMARY),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(&item.summary);
+                                                    },
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        ui.add_enabled_ui(!busy, |ui| {
+                                                            if icons::icon_text_button(
+                                                                ui,
+                                                                Icon::Check,
+                                                                egui::Color32::WHITE,
+                                                                "Duyệt",
+                                                                19.0,
+                                                                9.5,
+                                                                Some(ACCENT_GREEN),
+                                                                Some(egui::Color32::WHITE),
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                pending_decision = Some((
+                                                                    item.task_id.clone(),
+                                                                    item.approval_id.clone(),
+                                                                    true,
+                                                                ));
+                                                            }
+                                                            if icons::macos_text_button(
+                                                                ui,
+                                                                "Từ chối",
+                                                                19.0,
+                                                                9.5,
+                                                                false,
+                                                                48.0,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                pending_decision = Some((
+                                                                    item.task_id.clone(),
+                                                                    item.approval_id.clone(),
+                                                                    false,
+                                                                ));
+                                                            }
+                                                        });
+                                                    },
+                                                );
+                                            }
+                                        });
+                                    if let Some((tid, aid, ok)) = pending_decision {
+                                        gap_host.decide_approval_async(tid, aid, ok);
+                                    }
+                                }
                             });
                         });
 

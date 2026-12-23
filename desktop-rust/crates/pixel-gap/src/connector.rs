@@ -29,6 +29,7 @@ use crate::policy::{GuardDecision, SensitiveActionGuard};
 
 /// GraphQL SDL exposed by [`OmniCuteDeviceConnector`] under branch `"omni_cute"`.
 pub const OMNI_CUTE_SCHEMA_SDL: &str = r#"
+"""Connected or discovered Android device telemetry and stream state."""
 type DeviceInfo {
   serial: String!
   name: String!
@@ -46,6 +47,7 @@ type DeviceInfo {
   fps: Int!
 }
 
+"""Sanitized accessibility UI hierarchy node (sensitive inputs masked)."""
 type UiNode {
   id: Int!
   kind: String!
@@ -262,56 +264,100 @@ type AdbTakeoverReceipt {
   message: String!
 }
 
+"""Single step in `runWorkflow`. Valid `action` values: `tap`, `tapNode`, `tapLabel`, `swipe`, `typeText`, `pressKey`, `launchApp`, `setOrientation`, `setClipboard`, `dismissNotification`."""
 input WorkflowStepInput {
+  """One of: `tap`, `tapNode`, `tapLabel`, `swipe`, `typeText`, `pressKey`, `launchApp`, `setOrientation`, `setClipboard`, `dismissNotification`."""
   action: String!
+  """Start X coordinate in pixels (required for `tap` and `swipe`)."""
   x: Int
+  """Start Y coordinate in pixels (required for `tap` and `swipe`)."""
   y: Int
+  """End X coordinate in pixels (required for `swipe`)."""
   x2: Int
+  """End Y coordinate in pixels (required for `swipe`)."""
   y2: Int
+  """Swipe duration in ms (10..10000, default 280)."""
   durationMs: Int
+  """UI node ID from `screenTree.nodes[].id` (for `tapNode`)."""
   nodeId: Int
+  """Visible text or content description label (for `tapLabel` / `tapNode`)."""
   label: String
+  """UTF-8 text payload (for `typeText` and `setClipboard`)."""
   text: String
+  """Android keycode (for `pressKey`, e.g. 3=HOME, 4=BACK, 24=VOL_UP, 25=VOL_DOWN, 26=POWER, 66=ENTER, 187=RECENTS)."""
   keycode: Int
+  """Android application package name (for `launchApp`, e.g. `com.android.settings`)."""
   pkg: String
+  """Orientation mode for `setOrientation`: `auto` | `independent` | `portrait` | `landscape` | `reverse_portrait` | `reverse_landscape` (or `"0"`..`"5"`)."""
   mode: String
+  """Notification key from `notifications.notifKey` (for `dismissNotification`)."""
   notifKey: String
+  """Explicitly approve sensitive/FLAG_SECURE step when permitted by Cedar policy."""
   approved: Boolean
 }
 
 type Query {
+  """List known and connected Android devices."""
   devices: [DeviceInfo!]! @cost(weight: 1)
+  """Inspect Android device battery, thermal, RAM, Wi-Fi, and FLAG_SECURE state."""
   deviceHealth(deviceId: String!): DeviceInfo! @cost(weight: 1)
+  """Read sanitized accessibility UI hierarchy (sensitive fields masked; blocked on FLAG_SECURE unless approved or AllowSecure)."""
   screenTree(deviceId: String!, approved: Boolean): ScreenTree! @cost(weight: 2)
+  """Compute incremental UI tree diff keyed by node_id against last snapshot (CUA-013)."""
   screenTreeDiff(deviceId: String!, sinceSeq: Int, approved: Boolean): UiTreeDiff! @cost(weight: 2)
+  """Read recent Android notifications wrapped in `<gap:untrusted>` Rule-of-Two envelopes."""
   notifications(deviceId: String!): [DeviceNotification!]! @cost(weight: 1)
+  """List installed Android package identifiers."""
   installedApps(deviceId: String!): [String!]! @cost(weight: 1)
+  """Read Android clipboard text (guarded on FLAG_SECURE)."""
   clipboard(deviceId: String!, approved: Boolean): String! @cost(weight: 1)
+  """Capture bounded non-cacheable Android screenshot (<=2 MiB) with BLAKE3 digest and optional Set-of-Mark overlays (CUA-007)."""
   screenshot(deviceId: String!, approved: Boolean, includeSetOfMark: Boolean): ScreenshotResult! @cost(weight: 3)
+  """Inspect active GAP v2.0.1, CUA, LMAX fast_path/micro_batch, S1 Decision Router, and S2 LLM configuration (zero secrets)."""
   agentConfig: AgentConfigInfo! @cost(weight: 1)
+  """Inspect GAP v2.0.1 CUA KillSwitch and bounded session action counter (CUA-010)."""
   cuaStatus: CuaStatusInfo! @cost(weight: 1)
+  """Inspect Hybrid Native Rust ADB Control-Plane owner, UDS/TCP status, Dual-Lane counts, Bloom metrics, and active Cedar profile."""
   adbControlPlaneStatus: AdbControlPlaneStatus! @cost(weight: 1)
+  """Inspect active Native Rust ADB Dual-Lane Priority Scheduler lanes and preemption telemetry."""
   adbLanes: [AdbLaneInfo!]! @cost(weight: 1)
+  """Inspect Rotating Bloom Filter anti-replay and prefilter metrics."""
   adbBloomStats: AdbBloomStats! @cost(weight: 1)
 }
 
 type Mutation {
-  tap(deviceId: String!, x: Int!, y: Int!, approved: Boolean): ActionReceipt! @cost(weight: 1)
-  tapNode(deviceId: String!, nodeId: Int!, approved: Boolean): ActionReceipt! @cost(weight: 1)
-  swipe(deviceId: String!, x1: Int!, y1: Int!, x2: Int!, y2: Int!, durationMs: Int): ActionReceipt! @cost(weight: 1)
-  typeText(deviceId: String!, text: String!): ActionReceipt! @cost(weight: 1)
-  typeSecret(deviceId: String!, nodeId: Int, secretRef: String!, approved: Boolean): ActionReceipt! @cost(weight: 1)
-  pressKey(deviceId: String!, keycode: Int!): ActionReceipt! @cost(weight: 1)
-  launchApp(deviceId: String!, pkg: String!): ActionReceipt! @cost(weight: 1)
-  setOrientation(deviceId: String!, mode: String!): ActionReceipt! @cost(weight: 1)
-  setClipboard(deviceId: String!, text: String!): ActionReceipt! @cost(weight: 1)
-  dismissNotification(deviceId: String!, notifKey: String!): ActionReceipt! @cost(weight: 1)
-  runWorkflow(deviceId: String!, steps: [WorkflowStepInput!]!, approved: Boolean): WorkflowReceipt! @cost(weight: 3)
-  triggerKillSwitch(reason: String): CuaStatusInfo! @cost(weight: 1)
-  resetKillSwitch: CuaStatusInfo! @cost(weight: 1)
-  compileMacro(deviceId: String!, name: String!): CompiledMacroInfo! @cost(weight: 1)
-  adbPairNative(address: String!, pairingCode: String!, approved: Boolean): AdbPairReceipt! @cost(weight: 2)
-  adbTakeoverServer(approved: Boolean): AdbTakeoverReceipt! @cost(weight: 2)
+  """Tap device screen coordinates (x, y). Blocked on sensitive/FLAG_SECURE UI unless approved."""
+  tap(deviceId: String!, x: Int!, y: Int!, approved: Boolean): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  """Tap a UI node by `nodeId` from `screenTree`. Blocked on sensitive payment/destructive labels unless approved."""
+  tapNode(deviceId: String!, nodeId: Int!, approved: Boolean): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  """Swipe gesture from `(x1, y1)` to `(x2, y2)` with optional `durationMs` (10..10000, default 280)."""
+  swipe(deviceId: String!, x1: Int!, y1: Int!, x2: Int!, y2: Int!, durationMs: Int): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  """Commit UTF-8 text into the currently focused Android input field."""
+  typeText(deviceId: String!, text: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  """Inject an `env://<VAR_NAME>` SecretRef into a sensitive field without echoing secret material (CUA-005, INV-15)."""
+  typeSecret(deviceId: String!, nodeId: Int, secretRef: String!, approved: Boolean): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  """Press Android hardware/navigation keycode (3=HOME, 4=BACK, 24=VOL_UP, 25=VOL_DOWN, 26=POWER, 66=ENTER, 187=RECENTS)."""
+  pressKey(deviceId: String!, keycode: Int!): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  """Launch an Android application package (e.g. `com.android.settings`, `org.telegram.messenger`)."""
+  launchApp(deviceId: String!, pkg: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  """Set Android screen orientation. Valid `mode`: `auto` | `independent` | `portrait` | `landscape` | `reverse_portrait` | `reverse_landscape` (or `"0"`..`"5"`)."""
+  setOrientation(deviceId: String!, mode: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  """Set Android clipboard text."""
+  setClipboard(deviceId: String!, text: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  """Dismiss an Android notification by `notifKey` from `notifications`."""
+  dismissNotification(deviceId: String!, notifKey: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  """Run a multi-step device automation sequence (`WorkflowStepInput.action`: `tap`, `tapNode`, `tapLabel`, `swipe`, `typeText`, `pressKey`, `launchApp`, `setOrientation`, `setClipboard`, `dismissNotification`)."""
+  runWorkflow(deviceId: String!, steps: [WorkflowStepInput!]!, approved: Boolean): WorkflowReceipt! @cost(weight: 3) @sideEffect(level: NONE)
+  """Trigger cooperative CUA KillSwitch halting mutations (CUA-010). Compensated by `resetKillSwitch`."""
+  triggerKillSwitch(reason: String): CuaStatusInfo! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "resetKillSwitch")
+  """Reset cooperative CUA KillSwitch and session action counter (CUA-010). Compensates `triggerKillSwitch`."""
+  resetKillSwitch: CuaStatusInfo! @cost(weight: 1) @sideEffect(level: NONE)
+  """Compile recorded non-secret Android actions into a deterministic BLAKE3 macro (CUA-012)."""
+  compileMacro(deviceId: String!, name: String!): CompiledMacroInfo! @cost(weight: 1) @sideEffect(level: NONE)
+  """Pair an Android 11-16 Wireless Debugging device natively via pure-Rust TLS 1.3 + SPAKE2/Ed25519 (pairing code zeroized, never logged)."""
+  adbPairNative(address: String!, pairingCode: String!, approved: Boolean): AdbPairReceipt! @cost(weight: 2) @sideEffect(level: NONE)
+  """IRREVERSIBLE (ApprovalGate): Take over loopback `:5037` from external Google adb into the Native Rust ADB multiplexer. Requires human `decideApproval` (four-eyes) when enforced and `approved: true`."""
+  adbTakeoverServer(approved: Boolean): AdbTakeoverReceipt! @cost(weight: 2) @sideEffect(level: IRREVERSIBLE)
 }
 "#;
 
@@ -1047,7 +1093,7 @@ impl Connector for OmniCuteDeviceConnector {
                     "Notification".to_owned(),
                 ],
                 edge_predicates: vec!["HAS_UI_NODE".to_owned(), "HAS_NOTIFICATION".to_owned()],
-                synopsis_hint: "Android device mirroring, UI tree, notifications, and input control"
+                synopsis_hint: "Omni-Cute Android device mirroring, UI tree, notifications, native Rust ADB control-plane, and guarded automation. Protocols: POST /graphql, GET|POST /graphql/stream, POST /mcp, POST /a2a, GET /.well-known/agent-card.json, POST /ag-ui, POST /gap/ngc/v1/Describe. Note: `adbTakeoverServer` is IRREVERSIBLE and requires ApprovalGate (`gap { decideApproval(...) }`). Valid `setOrientation.mode`: auto|independent|portrait|landscape|reverse_portrait|reverse_landscape. Valid `WorkflowStepInput.action`: tap|tapNode|tapLabel|swipe|typeText|pressKey|launchApp|setOrientation|setClipboard|dismissNotification."
                     .to_owned(),
             }),
             auth: None,
@@ -2242,16 +2288,20 @@ fn compiled_macro_map(m: &crate::cua::CompiledAndroidMacro) -> Map<String, Value
     map
 }
 
-fn mk_op_annotated(
+#[allow(clippy::too_many_arguments)]
+fn mk_op_spec(
     name: &str,
     kind: OpKind,
     description: &str,
     cost_weight: u32,
     idempotent_hint: bool,
-    intent: &str,
-    gapql: &str,
+    side_effect_hint: SideEffectHint,
+    compensation_operation: &str,
+    input_schema: Value,
+    examples: Vec<(&str, &str)>,
     cacheable: bool,
     untrusted_content: bool,
+    approval_gate: Option<&str>,
 ) -> OperationDescriptor {
     let mut annotations = HashMap::new();
     annotations.insert(
@@ -2261,304 +2311,735 @@ fn mk_op_annotated(
     if untrusted_content {
         annotations.insert("gap.untrustedContent".to_owned(), "true".to_owned());
     }
+    if let Some(gate) = approval_gate {
+        annotations.insert("gap.requiresApproval".to_owned(), "true".to_owned());
+        annotations.insert("gap.approvalGate".to_owned(), gate.to_owned());
+    }
+    let input_schema_struct = input_schema.as_object().map(json_map_to_prost_struct);
     OperationDescriptor {
         name: name.to_owned(),
         kind: kind as i32,
         description: description.to_owned(),
-        side_effect_hint: SideEffectHint::SeNone as i32,
+        side_effect_hint: side_effect_hint as i32,
         idempotent_hint,
         supports_dry_run: kind == OpKind::Mutation,
+        compensation_operation: compensation_operation.to_owned(),
+        input_schema: input_schema_struct,
         cost_weight,
         annotations,
-        examples: vec![Example {
-            intent: intent.to_owned(),
-            gapql: gapql.to_owned(),
-            negative: false,
-        }],
+        examples: examples
+            .into_iter()
+            .map(|(intent, gapql)| Example {
+                intent: intent.to_owned(),
+                gapql: gapql.to_owned(),
+                negative: false,
+            })
+            .collect(),
         ..OperationDescriptor::default()
     }
 }
 
-fn mk_op(
-    name: &str,
-    kind: OpKind,
-    description: &str,
-    cost_weight: u32,
-    idempotent_hint: bool,
-    intent: &str,
-    gapql: &str,
-) -> OperationDescriptor {
-    mk_op_annotated(name, kind, description, cost_weight, idempotent_hint, intent, gapql, false, false)
+fn empty_obj_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+    })
+}
+
+fn device_id_prop() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "description": "Device serial or IP:port identifier from `devices`."
+    })
+}
+
+fn approved_prop() -> Value {
+    json!({
+        "type": "boolean",
+        "default": false,
+        "description": "Explicit approval flag for FLAG_SECURE or sensitive UI operations when policy allows."
+    })
 }
 
 fn build_operation_descriptors() -> Vec<OperationDescriptor> {
+    let device_only_schema = || {
+        json!({
+            "type": "object",
+            "required": ["deviceId"],
+            "properties": { "deviceId": device_id_prop() }
+        })
+    };
+    let device_approved_schema = || {
+        json!({
+            "type": "object",
+            "required": ["deviceId"],
+            "properties": {
+                "deviceId": device_id_prop(),
+                "approved": approved_prop()
+            }
+        })
+    };
+    let orientation_enum = json!([
+        "auto",
+        "independent",
+        "portrait",
+        "landscape",
+        "reverse_portrait",
+        "reverse_landscape",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5"
+    ]);
+    let workflow_action_enum = json!([
+        "tap",
+        "tapNode",
+        "tapLabel",
+        "swipe",
+        "typeText",
+        "pressKey",
+        "launchApp",
+        "setOrientation",
+        "setClipboard",
+        "dismissNotification"
+    ]);
+
     vec![
-        mk_op(
+        mk_op_spec(
             "devices",
             OpKind::Query,
             "List known and connected Android devices",
             1,
             true,
-            "list android devices",
-            "{ devices { serial name online batteryPct } }",
+            SideEffectHint::SeNone,
+            "",
+            empty_obj_schema(),
+            vec![
+                ("list android devices", "{ devices { serial name online batteryPct } }"),
+                ("discover device IP and stream codec", "{ devices { serial ip port codec fps secureScreen } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "deviceHealth",
             OpKind::Query,
             "Inspect Android device battery, thermal, RAM, Wi-Fi, and FLAG_SECURE state",
             1,
             true,
-            "check device battery and health",
-            "{ deviceHealth(deviceId: \"pixel-demo-01\") { serial batteryPct tempTenthsC freeRamMb secureScreen } }",
+            SideEffectHint::SeNone,
+            "",
+            device_only_schema(),
+            vec![
+                ("check device battery and health", "{ deviceHealth(deviceId: \"pixel-demo-01\") { serial batteryPct tempTenthsC freeRamMb secureScreen } }"),
+                ("check keyguard lock state", "{ deviceHealth(deviceId: \"pixel-demo-01\") { online keyguardLocked secureScreen wifiRssi } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op_annotated(
+        mk_op_spec(
             "screenTree",
             OpKind::Query,
             "Read latest sanitized accessibility UI hierarchy (sensitive fields masked, blocked on FLAG_SECURE unless allowed)",
             2,
             true,
-            "inspect active screen ui nodes",
-            "{ screenTree(deviceId: \"pixel-demo-01\") { packageName secureScreen nodes { id text sensitive masked normBounds } } }",
+            SideEffectHint::SeNone,
+            "",
+            device_approved_schema(),
+            vec![
+                ("inspect active screen ui nodes", "{ screenTree(deviceId: \"pixel-demo-01\") { packageName secureScreen nodes { id text sensitive masked normBounds } } }"),
+                ("read ui tree with approval on secure screen", "{ screenTree(deviceId: \"pixel-demo-01\", approved: true) { seq packageName nodes { id kind text desc clickable editable } } }"),
+            ],
             false,
             true,
+            None,
         ),
-        mk_op_annotated(
+        mk_op_spec(
             "screenTreeDiff",
             OpKind::Query,
             "Compute incremental UI tree diff keyed by node_id against last snapshot (CUA-013)",
             2,
             true,
-            "diff active android ui tree",
-            "{ screenTreeDiff(deviceId: \"pixel-demo-01\") { baseSeq nextSeq added { id text } updated { id text } removed } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["deviceId"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "sinceSeq": { "type": "integer", "description": "Optional base sequence number." },
+                    "approved": approved_prop()
+                }
+            }),
+            vec![
+                ("diff active android ui tree", "{ screenTreeDiff(deviceId: \"pixel-demo-01\") { baseSeq nextSeq added { id text } updated { id text } removed } }"),
+                ("incremental ui delta since seq", "{ screenTreeDiff(deviceId: \"pixel-demo-01\", sinceSeq: 1) { nextSeq added { id text } removed } }"),
+            ],
             false,
             true,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "notifications",
             OpKind::Query,
             "Read recent Android notifications wrapped in <gap:untrusted> Rule-of-Two envelopes",
             1,
             true,
-            "read android notifications",
-            "{ notifications(deviceId: \"pixel-demo-01\") { notifKey pkg title text taintedPayload } }",
+            SideEffectHint::SeNone,
+            "",
+            device_only_schema(),
+            vec![
+                ("read android notifications", "{ notifications(deviceId: \"pixel-demo-01\") { notifKey pkg title text taintedPayload } }"),
+                ("list dismissible notification keys", "{ notifications(deviceId: \"pixel-demo-01\") { notifKey appName canReply postTime } }"),
+            ],
+            false,
+            true,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "installedApps",
             OpKind::Query,
             "List installed Android package identifiers",
             1,
             true,
-            "list installed android apps",
-            "{ installedApps(deviceId: \"pixel-demo-01\") }",
+            SideEffectHint::SeNone,
+            "",
+            device_only_schema(),
+            vec![
+                ("list installed android apps", "{ installedApps(deviceId: \"pixel-demo-01\") }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "clipboard",
             OpKind::Query,
             "Read Android clipboard text (guarded on FLAG_SECURE)",
             1,
             true,
-            "read device clipboard",
-            "{ clipboard(deviceId: \"pixel-demo-01\") }",
+            SideEffectHint::SeNone,
+            "",
+            device_approved_schema(),
+            vec![
+                ("read device clipboard", "{ clipboard(deviceId: \"pixel-demo-01\") }"),
+                ("read clipboard with explicit approval", "{ clipboard(deviceId: \"pixel-demo-01\", approved: true) }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op_annotated(
+        mk_op_spec(
             "screenshot",
             OpKind::Query,
-            "Capture bounded non-cacheable Android screenshot with BLAKE3 digest and optional Set-of-Mark overlays (CUA-007)",
+            "Capture bounded non-cacheable Android screenshot (<=2 MiB) with BLAKE3 digest and optional Set-of-Mark overlays (CUA-007)",
             3,
             true,
-            "take android screenshot",
-            "{ screenshot(deviceId: \"pixel-demo-01\", includeSetOfMark: true) { mimeType width height byteLen blake3Digest cacheControl marks { markId nodeId normBounds } } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["deviceId"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "approved": approved_prop(),
+                    "includeSetOfMark": { "type": "boolean", "default": false, "description": "Overlay Set-of-Mark clickable element bounds." }
+                }
+            }),
+            vec![
+                ("take android screenshot with set-of-mark", "{ screenshot(deviceId: \"pixel-demo-01\", includeSetOfMark: true) { mimeType width height byteLen blake3Digest cacheControl marks { markId nodeId normBounds } } }"),
+                ("take plain screenshot", "{ screenshot(deviceId: \"pixel-demo-01\") { mimeType width height byteLen base64 } }"),
+            ],
             false,
             true,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "agentConfig",
             OpKind::Query,
             "Inspect active GAP v2.0.1, CUA, LMAX fast_path/micro_batch, S1 Decision Router, and S2 LLM configuration (redacted, zero secrets)",
             1,
             true,
-            "inspect agent model config",
-            "{ agentConfig { gapVersion safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled } }",
+            SideEffectHint::SeNone,
+            "",
+            empty_obj_schema(),
+            vec![
+                ("inspect agent model config", "{ agentConfig { gapVersion safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "cuaStatus",
             OpKind::Query,
             "Inspect GAP v2.0.1 CUA KillSwitch and bounded action counter (CUA-010)",
             1,
             true,
-            "check cua kill switch status",
-            "{ cuaStatus { gapVersion killSwitchTriggered reason actionsUsed maxActions } }",
+            SideEffectHint::SeNone,
+            "",
+            empty_obj_schema(),
+            vec![
+                ("check cua kill switch status", "{ cuaStatus { gapVersion killSwitchTriggered reason actionsUsed maxActions } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "adbControlPlaneStatus",
             OpKind::Query,
             "Inspect Hybrid Native Rust ADB Control-Plane owner, UDS/TCP status, Dual-Lane counts, Bloom metrics, and active Cedar profile",
             1,
             true,
-            "check native rust adb control plane status",
-            "{ adbControlPlaneStatus { owner mode udsActive tcp5037Bound omniSignedCount externalAdbCount realtimePreemptions bloomChecks cedarProfile policyHookMounted } }",
+            SideEffectHint::SeNone,
+            "",
+            empty_obj_schema(),
+            vec![
+                ("check native rust adb control plane status", "{ adbControlPlaneStatus { owner mode udsActive tcp5037Bound omniSignedCount externalAdbCount realtimePreemptions bloomChecks cedarProfile policyHookMounted } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "adbLanes",
             OpKind::Query,
             "Inspect active Native Rust ADB Dual-Lane Priority Scheduler lanes and preemption telemetry",
             1,
             true,
-            "inspect adb priority lanes",
-            "{ adbLanes { laneId kind appId peerPid viaUds priority packetsHandled } }",
+            SideEffectHint::SeNone,
+            "",
+            empty_obj_schema(),
+            vec![
+                ("inspect adb priority lanes", "{ adbLanes { laneId kind appId peerPid viaUds priority packetsHandled } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "adbBloomStats",
             OpKind::Query,
             "Inspect Rotating Bloom Filter anti-replay and prefilter metrics",
             1,
             true,
-            "inspect adb bloom filter metrics",
-            "{ adbBloomStats { checks hits prefilterHits replayRejects rotations generation } }",
+            SideEffectHint::SeNone,
+            "",
+            empty_obj_schema(),
+            vec![
+                ("inspect adb bloom filter metrics", "{ adbBloomStats { checks hits prefilterHits replayRejects rotations generation } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "tap",
             OpKind::Mutation,
             "Tap device screen coordinates (x, y)",
             1,
             false,
-            "tap screen coordinates",
-            "mutation { tap(deviceId: \"pixel-demo-01\", x: 200, y: 400) { ok message auditHash } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["deviceId", "x", "y"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "x": { "type": "integer", "minimum": 0, "description": "Horizontal pixel coordinate." },
+                    "y": { "type": "integer", "minimum": 0, "description": "Vertical pixel coordinate." },
+                    "approved": approved_prop()
+                }
+            }),
+            vec![
+                ("tap screen coordinates", "mutation { tap(deviceId: \"pixel-demo-01\", x: 200, y: 400) { ok message auditHash } }"),
+                ("tap with explicit approval", "mutation { tap(deviceId: \"pixel-demo-01\", x: 540, y: 1200, approved: true) { ok action auditHash } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "tapNode",
             OpKind::Mutation,
-            "Tap a UI node by nodeId (blocked on sensitive payment/destructive labels)",
+            "Tap a UI node by nodeId (blocked on sensitive payment/destructive labels unless approved)",
             1,
             false,
-            "tap ui button node",
-            "mutation { tapNode(deviceId: \"pixel-demo-01\", nodeId: 1) { ok message auditHash } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["deviceId", "nodeId"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "nodeId": { "type": "integer", "description": "Node ID from `screenTree.nodes[].id`." },
+                    "approved": approved_prop()
+                }
+            }),
+            vec![
+                ("tap ui button node", "mutation { tapNode(deviceId: \"pixel-demo-01\", nodeId: 1) { ok message auditHash } }"),
+                ("tap sensitive node with explicit approval", "mutation { tapNode(deviceId: \"pixel-demo-01\", nodeId: 12, approved: true) { ok message auditHash } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "swipe",
             OpKind::Mutation,
             "Swipe gesture from (x1, y1) to (x2, y2)",
             1,
             false,
-            "swipe on android screen",
-            "mutation { swipe(deviceId: \"pixel-demo-01\", x1: 500, y1: 1800, x2: 500, y2: 600) { ok message } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["deviceId", "x1", "y1", "x2", "y2"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "x1": { "type": "integer" },
+                    "y1": { "type": "integer" },
+                    "x2": { "type": "integer" },
+                    "y2": { "type": "integer" },
+                    "durationMs": { "type": "integer", "minimum": 10, "maximum": 10000, "default": 280 }
+                }
+            }),
+            vec![
+                ("scroll down on android screen", "mutation { swipe(deviceId: \"pixel-demo-01\", x1: 500, y1: 1800, x2: 500, y2: 600) { ok message } }"),
+                ("slow swipe gesture", "mutation { swipe(deviceId: \"pixel-demo-01\", x1: 100, y1: 1000, x2: 900, y2: 1000, durationMs: 450) { ok message auditHash } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "typeText",
             OpKind::Mutation,
             "Commit UTF-8 text into focused Android input field",
             1,
             false,
-            "type text on device",
-            "mutation { typeText(deviceId: \"pixel-demo-01\", text: \"hello\") { ok message } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["deviceId", "text"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "text": { "type": "string", "description": "UTF-8 text to input." }
+                }
+            }),
+            vec![
+                ("type text on device", "mutation { typeText(deviceId: \"pixel-demo-01\", text: \"hello\") { ok message } }"),
+                ("type Vietnamese UTF-8 text", "mutation { typeText(deviceId: \"pixel-demo-01\", text: \"Xin chào!\") { ok message auditHash } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "typeSecret",
             OpKind::Mutation,
             "Inject an env://<VAR> SecretRef into a sensitive Android field without echoing secret material (CUA-005)",
             1,
             false,
-            "type secret reference into password field",
-            "mutation { typeSecret(deviceId: \"pixel-demo-01\", nodeId: 1, secretRef: \"env://MY_SECRET\") { ok message auditHash } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["deviceId", "secretRef"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "nodeId": { "type": "integer", "description": "Optional target password field nodeId." },
+                    "secretRef": { "type": "string", "pattern": "^env://[A-Za-z_][A-Za-z0-9_]*$", "description": "Environment variable reference only (raw plaintext forbidden)." },
+                    "approved": approved_prop()
+                }
+            }),
+            vec![
+                ("type secret reference into password field", "mutation { typeSecret(deviceId: \"pixel-demo-01\", nodeId: 1, secretRef: \"env://MY_SECRET\") { ok message auditHash } }"),
+                ("inject env secret with approval", "mutation { typeSecret(deviceId: \"pixel-demo-01\", secretRef: \"env://APP_PASSWORD\", approved: true) { ok message auditHash } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "pressKey",
             OpKind::Mutation,
-            "Press Android hardware/navigation keycode",
+            "Press Android hardware/navigation keycode (3=HOME, 4=BACK, 24=VOL_UP, 25=VOL_DOWN, 26=POWER, 66=ENTER, 187=RECENTS)",
             1,
             false,
-            "press android keycode",
-            "mutation { pressKey(deviceId: \"pixel-demo-01\", keycode: 4) { ok message } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["deviceId", "keycode"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "keycode": { "type": "integer", "description": "Android KeyEvent code (3=HOME, 4=BACK, 24=VOL_UP, 25=VOL_DOWN, 26=POWER, 66=ENTER, 187=RECENTS)." }
+                }
+            }),
+            vec![
+                ("press android back button", "mutation { pressKey(deviceId: \"pixel-demo-01\", keycode: 4) { ok message } }"),
+                ("press android home button", "mutation { pressKey(deviceId: \"pixel-demo-01\", keycode: 3) { ok message auditHash } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "launchApp",
             OpKind::Mutation,
             "Launch an Android application package",
             1,
             true,
-            "launch android app package",
-            "mutation { launchApp(deviceId: \"pixel-demo-01\", pkg: \"com.android.settings\") { ok message } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["deviceId", "pkg"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "pkg": { "type": "string", "minLength": 1, "description": "Android package name (e.g. `com.android.settings`)." }
+                }
+            }),
+            vec![
+                ("launch android settings", "mutation { launchApp(deviceId: \"pixel-demo-01\", pkg: \"com.android.settings\") { ok message } }"),
+                ("launch telegram", "mutation { launchApp(deviceId: \"pixel-demo-01\", pkg: \"org.telegram.messenger\") { ok message auditHash } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "setOrientation",
             OpKind::Mutation,
-            "Set Android screen orientation mode",
+            "Set Android screen orientation mode (auto|independent|portrait|landscape|reverse_portrait|reverse_landscape or 0..5)",
             1,
             true,
-            "rotate android screen",
-            "mutation { setOrientation(deviceId: \"pixel-demo-01\", mode: \"landscape\") { ok message } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["deviceId", "mode"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "mode": { "type": "string", "enum": orientation_enum, "description": "Orientation mode." }
+                }
+            }),
+            vec![
+                ("rotate android screen landscape", "mutation { setOrientation(deviceId: \"pixel-demo-01\", mode: \"landscape\") { ok message } }"),
+                ("restore auto rotation", "mutation { setOrientation(deviceId: \"pixel-demo-01\", mode: \"auto\") { ok message auditHash } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "setClipboard",
             OpKind::Mutation,
             "Set Android clipboard text",
             1,
             true,
-            "set device clipboard",
-            "mutation { setClipboard(deviceId: \"pixel-demo-01\", text: \"copied\") { ok message } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["deviceId", "text"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "text": { "type": "string", "description": "Text to copy to Android clipboard." }
+                }
+            }),
+            vec![
+                ("set device clipboard", "mutation { setClipboard(deviceId: \"pixel-demo-01\", text: \"copied\") { ok message } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "dismissNotification",
             OpKind::Mutation,
             "Dismiss an Android notification by notifKey",
             1,
             true,
-            "dismiss notification",
-            "mutation { dismissNotification(deviceId: \"pixel-demo-01\", notifKey: \"k1\") { ok message } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["deviceId", "notifKey"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "notifKey": { "type": "string", "minLength": 1, "description": "Notification key returned by `notifications`." }
+                }
+            }),
+            vec![
+                ("dismiss notification", "mutation { dismissNotification(deviceId: \"pixel-demo-01\", notifKey: \"k1\") { ok message } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "runWorkflow",
             OpKind::Mutation,
             "Run a multi-step device automation sequence with pre-checks and step receipts",
             3,
             false,
-            "run multi-step android workflow",
-            "mutation { runWorkflow(deviceId: \"pixel-demo-01\", steps: [{ action: \"launchApp\", pkg: \"com.android.settings\" }]) { ok completedSteps } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["deviceId", "steps"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "approved": approved_prop(),
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "required": ["action"],
+                            "properties": {
+                                "action": { "type": "string", "enum": workflow_action_enum },
+                                "x": { "type": "integer" },
+                                "y": { "type": "integer" },
+                                "x2": { "type": "integer" },
+                                "y2": { "type": "integer" },
+                                "durationMs": { "type": "integer", "minimum": 10, "maximum": 10000 },
+                                "nodeId": { "type": "integer" },
+                                "label": { "type": "string" },
+                                "text": { "type": "string" },
+                                "keycode": { "type": "integer" },
+                                "pkg": { "type": "string" },
+                                "mode": { "type": "string", "enum": orientation_enum },
+                                "notifKey": { "type": "string" },
+                                "approved": approved_prop()
+                            }
+                        }
+                    }
+                }
+            }),
+            vec![
+                ("launch app and press home", "mutation { runWorkflow(deviceId: \"pixel-demo-01\", steps: [{ action: \"launchApp\", pkg: \"com.android.settings\" }, { action: \"pressKey\", keycode: 3 }]) { ok completedSteps totalSteps } }"),
+                ("tap label and type text", "mutation { runWorkflow(deviceId: \"pixel-demo-01\", steps: [{ action: \"tapLabel\", label: \"Search\" }, { action: \"typeText\", text: \"wifi\" }]) { ok completedSteps steps { stepIndex action ok message } } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "triggerKillSwitch",
             OpKind::Mutation,
-            "Trigger cooperative CUA KillSwitch halting mutations (CUA-010)",
+            "Trigger cooperative CUA KillSwitch halting mutations (CUA-010); compensated by resetKillSwitch",
             1,
             true,
-            "trigger cua kill switch",
-            "mutation { triggerKillSwitch(reason: \"manual stop\") { killSwitchTriggered reason } }",
+            SideEffectHint::SeReversible,
+            "resetKillSwitch",
+            json!({
+                "type": "object",
+                "properties": {
+                    "reason": { "type": "string", "description": "Optional reason recorded in BLAKE3 audit." }
+                }
+            }),
+            vec![
+                ("trigger cua kill switch", "mutation { triggerKillSwitch(reason: \"manual stop\") { killSwitchTriggered reason } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "resetKillSwitch",
             OpKind::Mutation,
-            "Reset cooperative CUA KillSwitch and action counter (CUA-010)",
+            "Reset cooperative CUA KillSwitch and action counter (CUA-010); compensates triggerKillSwitch",
             1,
             true,
-            "reset cua kill switch",
-            "mutation { resetKillSwitch { killSwitchTriggered actionsUsed maxActions } }",
+            SideEffectHint::SeNone,
+            "",
+            empty_obj_schema(),
+            vec![
+                ("reset cua kill switch", "mutation { resetKillSwitch { killSwitchTriggered actionsUsed maxActions } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "compileMacro",
             OpKind::Mutation,
             "Compile recorded non-secret Android actions into a deterministic BLAKE3 macro (CUA-012)",
             1,
             true,
-            "compile android macro",
-            "mutation { compileMacro(deviceId: \"pixel-demo-01\", name: \"login-flow\") { macroId blake3Digest stepCount secretFree } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["deviceId", "name"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "name": { "type": "string", "minLength": 1, "description": "Macro identifier name." }
+                }
+            }),
+            vec![
+                ("compile android macro", "mutation { compileMacro(deviceId: \"pixel-demo-01\", name: \"login-flow\") { macroId blake3Digest stepCount secretFree } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "adbPairNative",
             OpKind::Mutation,
             "Pair an Android 11-16 Wireless Debugging device natively via pure-Rust TLS 1.3 + SPAKE2/Ed25519 + AES-128-GCM (zero external adb; pairing code zeroized and never logged)",
             2,
             false,
-            "pair android wireless debugging natively",
-            "mutation { adbPairNative(address: \"192.168.1.196:37123\", pairingCode: \"123456\") { ok address deviceGuid latencyMs auditHash message } }",
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["address", "pairingCode"],
+                "properties": {
+                    "address": { "type": "string", "description": "Device Wireless Debugging pairing host:port (e.g. `192.168.1.196:37123`)." },
+                    "pairingCode": { "type": "string", "pattern": "^[0-9]{6}$", "description": "6-digit pairing code (zeroized immediately)." },
+                    "approved": approved_prop()
+                }
+            }),
+            vec![
+                ("pair android wireless debugging natively", "mutation { adbPairNative(address: \"192.168.1.196:37123\", pairingCode: \"123456\") { ok address deviceGuid latencyMs auditHash message } }"),
+            ],
+            false,
+            false,
+            None,
         ),
-        mk_op(
+        mk_op_spec(
             "adbTakeoverServer",
             OpKind::Mutation,
-            "Explicit operator opt-in graceful handoff taking over loopback :5037 from external Google adb into the Native Rust ADB multiplexer (requires approved: true)",
+            "IRREVERSIBLE (ApprovalGate): Explicit operator opt-in graceful handoff taking over loopback :5037 from external Google adb into the Native Rust ADB multiplexer (requires human decideApproval and approved: true)",
             2,
             true,
-            "take over adb server port 5037 natively",
-            "mutation { adbTakeoverServer(approved: true) { ok previousOwner owner tcp5037Bound udsActive auditHash message } }",
+            SideEffectHint::SeIrreversible,
+            "",
+            json!({
+                "type": "object",
+                "required": ["approved"],
+                "properties": {
+                    "approved": { "type": "boolean", "const": true, "description": "Must be true; also guarded by GAP ApprovalGate (IRREVERSIBLE)." }
+                }
+            }),
+            vec![
+                ("take over adb server port 5037 natively", "mutation { adbTakeoverServer(approved: true) { ok previousOwner owner tcp5037Bound udsActive auditHash message } }"),
+            ],
+            false,
+            false,
+            Some("IRREVERSIBLE"),
         ),
     ]
 }

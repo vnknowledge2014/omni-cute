@@ -33,7 +33,8 @@ use crate::connector::{AgentConfigSnapshot, OmniCuteDeviceConnector};
 use crate::cua::{
     CompiledAndroidMacro, CuaMacroStep, CuaSessionControl, DEFAULT_CUA_MAX_ACTIONS,
     GAP_PROTOCOL_VERSION, GapBrowserCuaConfig, GapComputerCuaConfig, GapDoctorReport,
-    compile_android_macro, run_gap_doctor_with_adb,
+    GapPendingApproval, compile_android_macro, extract_all_pending_approvals,
+    run_gap_doctor_with_adb,
 };
 use crate::llm::{GapLlmConfig, LlmHealthCheck};
 use crate::policy::{AuditRecord, GapAdbPolicyHook, GapSafetyProfile, SensitiveActionGuard};
@@ -156,6 +157,9 @@ pub struct GapAgentConfig {
     /// Defaults to `~/.omni-cute/adb.sock` when `state_dir` is persistent, or
     /// `<temp_state_dir>/adb.sock` when `state_dir` is `None`.
     pub adb_uds_path: Option<PathBuf>,
+    /// Enables inbound NGC peer federation RPCs (`/gap/ngc/v1/Describe`, `/gap/ngc/v1/*`).
+    /// Enabled by default under `profile = "dev"` so peer agents can discover schema & metadata.
+    pub enable_peer_federation: bool,
 }
 
 impl fmt::Debug for GapAgentConfig {
@@ -182,6 +186,7 @@ impl fmt::Debug for GapAgentConfig {
             .field("enable_adb_mux", &self.enable_adb_mux)
             .field("adb_tcp_addr", &self.adb_tcp_addr)
             .field("adb_uds_path", &self.adb_uds_path)
+            .field("enable_peer_federation", &self.enable_peer_federation)
             .finish()
     }
 }
@@ -210,6 +215,7 @@ impl Default for GapAgentConfig {
             enable_adb_mux: true,
             adb_tcp_addr: None,
             adb_uds_path: None,
+            enable_peer_federation: true,
         }
     }
 }
@@ -1018,6 +1024,94 @@ impl GapAgentRuntime {
         })
     }
 
+    /// Executes a GAP-QL document in process as the human operator (`omni-cute-operator`,
+    /// `PrincipalKind::Human`, scope `tasks:decide`) so four-eyes approvals remain strictly
+    /// distinct from `omni-cute-runtime` (`PrincipalKind::Agent`).
+    pub fn execute_graphql_as_operator(
+        &self,
+        query: &str,
+        variables: Value,
+    ) -> Result<GraphqlResponse, RuntimeError> {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeError::Stopped(
+                "cannot execute GraphQL after shutdown".to_owned(),
+            ));
+        }
+        let gw = Arc::clone(&self.gateway);
+        let q = query.to_owned();
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.rt_handle.spawn(async move {
+            let ctx = build_operator_context(&gw);
+            let resp = gw.execute(ctx, &q, variables, None).await;
+            let _ = tx.send(resp);
+        });
+        rx.recv().map_err(|_| {
+            RuntimeError::Execution("background runtime dropped GraphQL response".to_owned())
+        })
+    }
+
+    /// Queries all pending `INPUT_REQUIRED` ApprovalGate tasks currently waiting for operator decision.
+    pub fn list_pending_approvals(&self) -> Result<Vec<GapPendingApproval>, RuntimeError> {
+        const PENDING_QUERY: &str = r#"
+            {
+              gap {
+                tasks(filter: { state: [INPUT_REQUIRED] }) {
+                  nodes {
+                    id
+                    state
+                    pendingApproval {
+                      id
+                      action
+                      summary
+                      sideEffect
+                    }
+                  }
+                }
+              }
+            }
+        "#;
+        let resp = self.execute_graphql_as_operator(PENDING_QUERY, Value::Null)?;
+        let val = serde_json::to_value(&resp).unwrap_or(Value::Null);
+        Ok(extract_all_pending_approvals(&val))
+    }
+
+    /// Approves or denies a pending GAP ApprovalGate item as `omni-cute-operator` (`PrincipalKind::Human`).
+    pub fn decide_approval(
+        &self,
+        task_id: &str,
+        approval_id: &str,
+        approve: bool,
+        note: Option<&str>,
+    ) -> Result<GraphqlResponse, RuntimeError> {
+        const DECIDE_MUTATION: &str = r#"
+            mutation DecideApproval($taskId: ID!, $approvalId: ID!, $decision: ApprovalDecision!, $note: String) {
+              gap {
+                decideApproval(taskId: $taskId, approvalId: $approvalId, decision: $decision, note: $note) {
+                  id
+                  state
+                  pendingApproval {
+                    id
+                    action
+                    summary
+                    sideEffect
+                  }
+                  error {
+                    code
+                    message
+                  }
+                }
+              }
+            }
+        "#;
+        let vars = json!({
+            "taskId": task_id.trim(),
+            "approvalId": approval_id.trim(),
+            "decision": if approve { "APPROVE" } else { "DENY" },
+            "note": note.unwrap_or("operator decision from Omni-Cute"),
+        });
+        self.execute_graphql_as_operator(DECIDE_MUTATION, vars)
+    }
+
     /// Async variant of [`Self::execute_graphql`].
     pub async fn execute_graphql_async(
         &self,
@@ -1209,6 +1303,33 @@ fn build_in_process_context(gw: &EmbeddedGateway) -> RequestContext {
     .expect("valid default RequestContext")
 }
 
+fn build_operator_context(gw: &EmbeddedGateway) -> RequestContext {
+    let tenant = TenantId::default_tenant();
+    let mut principal = Principal::new("omni-cute-operator", PrincipalKind::Human, tenant.clone());
+    principal.scopes = [
+        "read".to_owned(),
+        "read:all".to_owned(),
+        "mutate:run".to_owned(),
+        "write".to_owned(),
+        "tasks:decide".to_owned(),
+        "admin:schema".to_owned(),
+    ]
+    .into_iter()
+    .collect();
+    RequestContext::try_new(
+        Uuid::now_v7(),
+        tenant,
+        principal,
+        Instant::now() + Duration::from_secs(120),
+        Budget::new(10_000),
+        TraceCtx::generate_root(true),
+        0,
+        None,
+        gw.assembled().snapshot_handle.pin(),
+    )
+    .expect("valid operator RequestContext")
+}
+
 /// Atomically pre-initializes `<state_dir>/receipt-signing.key` using the OS CSPRNG so
 /// `gap-server` never needs to open `/dev/urandom` on Windows, while preserving strict
 /// `0o600` permissions and refusing symlinks on Unix.
@@ -1288,6 +1409,9 @@ fn build_gap_config_with_override_router(
 ) -> Result<GapConfig, RuntimeError> {
     let escaped_sqlite = toml_escape(&state_dir.join("context.db").display().to_string());
     let escaped_node = toml_escape(&config.node_id);
+    let peer_require_client_cert = !(config.enable_peer_federation
+        && config.http_addr.ip().is_loopback()
+        && !config.enable_lan_pqc);
     let mut toml = format!(
         r#"
 profile = "dev"
@@ -1325,11 +1449,17 @@ ring_capacity = 512
 [federation]
 node_id = "{escaped_node}"
 max_hops = 4
+inbound_enabled = {}
+
+[federation.mtls]
+require_client_cert = {}
 "#,
         config.http_addr,
         config.enable_fast_path,
         config.enable_response_cache,
-        config.enable_micro_batch
+        config.enable_micro_batch,
+        config.enable_peer_federation,
+        peer_require_client_cert
     );
 
     if let Some(ref browser) = config.browser_cua

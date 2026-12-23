@@ -106,7 +106,7 @@ fn print_help() {
          \tpixel-mirror drop <peer-ip[:port]> <file> Send file via Continuity (OmniDrop)\n\
          \tpixel-mirror clip <peer-ip[:port]> <text> Send clipboard via Continuity\n\
          \tpixel-mirror relay <serve|list> [opts]   Run or inspect ORLY v2 Outbound Reverse Relay server\n\
-         \tpixel-mirror agent <serve|prompt|status|doctor|decide|kill|test-llm|test-s1|audit|help> [opts] Drive GraphProtocol GAP v2.0.1 AI Agent\n\
+         \tpixel-mirror agent <serve|prompt|gql|approvals|approve|endpoints|status|doctor|decide|kill|test-llm|test-s1|audit|help> [opts] Drive GraphProtocol GAP v2.0.1 AI Agent\n\
          \tpixel-mirror adb <pair|connect|devices|shell> [opts] 100% Native Rust ADB (SPAKE2+TLS1.3/USB/UDS, zero external adb)\n\
          \tpixel-mirror adb-server <serve|status|takeover> [opts] Hybrid Native Rust ADB Multiplexer (:5037 + adb.sock)\n\
          \tpixel-mirror live-probe <ip[:port]|--usb [serial]> [--gpu auto|discrete|integrated|cpu] [--audio-mode 0|1|2]"
@@ -1782,6 +1782,12 @@ fn cmd_agent(args: &[String]) -> i32 {
         let mut cua_som = prefs.gap_cua_set_of_mark;
         let mut cua_max_actions = prefs.gap_cua_max_actions;
         let mut prompt_text = String::new();
+        let mut vars_json_str: Option<String> = None;
+        let mut task_id_arg = String::new();
+        let mut approval_id_arg = String::new();
+        let mut approve_decision: Option<bool> = None;
+        let mut approval_note: Option<String> = None;
+        let mut api_key_env_arg: Option<String> = None;
 
         let mut i = 1usize;
         while i < args.len() {
@@ -1876,8 +1882,36 @@ fn cmd_agent(args: &[String]) -> i32 {
                     }
                     i += 2;
                 }
+                "--vars" if i + 1 < args.len() => {
+                    vars_json_str = Some(args[i + 1].clone());
+                    i += 2;
+                }
+                "--task-id" if i + 1 < args.len() => {
+                    task_id_arg = args[i + 1].clone();
+                    i += 2;
+                }
+                "--approval-id" if i + 1 < args.len() => {
+                    approval_id_arg = args[i + 1].clone();
+                    i += 2;
+                }
+                "--approve" => {
+                    approve_decision = Some(true);
+                    i += 1;
+                }
+                "--deny" => {
+                    approve_decision = Some(false);
+                    i += 1;
+                }
+                "--note" if i + 1 < args.len() => {
+                    approval_note = Some(args[i + 1].clone());
+                    i += 2;
+                }
+                "--api-key-env" if i + 1 < args.len() => {
+                    api_key_env_arg = Some(args[i + 1].trim().to_string());
+                    i += 2;
+                }
                 other => {
-                    if matches!(sub, "prompt" | "decide" | "kill")
+                    if matches!(sub, "prompt" | "gql" | "decide" | "kill")
                         && prompt_text.is_empty()
                         && !other.starts_with("--")
                     {
@@ -2020,7 +2054,7 @@ fn cmd_agent(args: &[String]) -> i32 {
 
         let make_bridge = || SharedDeviceBridge::new(LiveAdbDeviceBridge::new_default());
 
-        let http_request = |host_port: &str, method: &str, path: &str, body: Option<&str>| -> Result<(u16, String), String> {
+        let http_request_auth = |host_port: &str, method: &str, path: &str, body: Option<&str>, bearer: Option<&str>| -> Result<(u16, String), String> {
             let addr: SocketAddr = host_port
                 .trim()
                 .parse()
@@ -2028,14 +2062,18 @@ fn cmd_agent(args: &[String]) -> i32 {
             let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
                 .map_err(|e| format!("Connect failed: {e}"))?;
             let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+            let auth_hdr = match bearer.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
+                None => String::new(),
+            };
             let payload = body.unwrap_or("");
             let req = if body.is_some() {
                 format!(
-                    "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\na2a-version: 1.0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\na2a-version: 1.0\r\n{auth_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                     payload.len()
                 )
             } else {
-                format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")
+                format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\n{auth_hdr}Connection: close\r\n\r\n")
             };
             stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
             let mut raw = String::new();
@@ -2049,20 +2087,27 @@ fn cmd_agent(args: &[String]) -> i32 {
                 .unwrap_or(500);
             Ok((code, body_part.to_string()))
         };
+        let http_request = |host_port: &str, method: &str, path: &str, body: Option<&str>| -> Result<(u16, String), String> {
+            http_request_auth(host_port, method, path, body, None)
+        };
 
         match sub {
             "help" | "--help" | "-h" => {
                 println!(
-                    "Usage: pixel-mirror agent <serve|prompt|status|doctor|decide|kill|test-llm|test-s1|audit> [options]\n\
-                     \tserve    [--http 127.0.0.1:5577] [--socket {}] [--profile strict|standard|allow-secure] [--pqc-lan] [--browser-cua] [--browser-cdp <ws://...>] [--browser-allowed-hosts <csv>] [--no-webmcp] [--computer-cua] [--computer-isolation sandboxed|local_desktop] [--computer-allowed-apps <csv>] [--cua-screenshots] [--cua-som] [--cua-max-actions <N>] [--s1-provider ...] [--llm-provider ...]\n\
-                     \tprompt   \"<text>\" [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
-                     \tstatus   [--http 127.0.0.1:5577]\n\
-                     \tdoctor   [--http 127.0.0.1:5577] [cua flags]\n\
-                     \tdecide   \"<question>\" [--http 127.0.0.1:5577]\n\
-                     \tkill     [trigger|reset] [--http 127.0.0.1:5577]\n\
-                     \ttest-llm [--llm-provider <id>] [--llm-endpoint <url>] [--llm-model <name>] [--llm-key-env <VAR>]\n\
-                     \ttest-s1  [--s1-provider <id>] [--s1-endpoint <url>] [--s1-model <name>] [--s1-key-env <VAR>]\n\
-                     \taudit    [--profile strict|standard|allow-secure]",
+                    "Usage: pixel-mirror agent <serve|prompt|gql|approvals|approve|endpoints|status|doctor|decide|kill|test-llm|test-s1|audit> [options]\n\
+                     \tserve     [--http 127.0.0.1:5577] [--socket {}] [--profile strict|standard|allow-secure] [--pqc-lan] [--browser-cua] [--browser-cdp <ws://...>] [--browser-allowed-hosts <csv>] [--no-webmcp] [--computer-cua] [--computer-isolation sandboxed|local_desktop] [--computer-allowed-apps <csv>] [--cua-screenshots] [--cua-som] [--cua-max-actions <N>] [--s1-provider ...] [--llm-provider ...]\n\
+                     \tprompt    \"<text>\" [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
+                     \tgql       \"<graphql-doc>\" [--vars '<json>'] [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
+                     \tapprovals [--http 127.0.0.1:5577]\n\
+                     \tapprove   --task-id <tid> --approval-id <aid> [--approve|--deny] [--note \"...\"] [--api-key-env <VAR>] [--http 127.0.0.1:5577]\n\
+                     \tendpoints [--http 127.0.0.1:5577]\n\
+                     \tstatus    [--http 127.0.0.1:5577]\n\
+                     \tdoctor    [--http 127.0.0.1:5577] [cua flags]\n\
+                     \tdecide    \"<question>\" [--http 127.0.0.1:5577]\n\
+                     \tkill      [trigger|reset] [--http 127.0.0.1:5577]\n\
+                     \ttest-llm  [--llm-provider <id>] [--llm-endpoint <url>] [--llm-model <name>] [--llm-key-env <VAR>]\n\
+                     \ttest-s1   [--s1-provider <id>] [--s1-endpoint <url>] [--s1-model <name>] [--s1-key-env <VAR>]\n\
+                     \taudit     [--profile strict|standard|allow-secure]",
                     default_gap_ipc_path()
                 );
                 0
@@ -2101,11 +2146,16 @@ fn cmd_agent(args: &[String]) -> i32 {
                 let router = make_router_cfg(&s1_provider, &s1_endpoint, &s1_model, &s1_key_env);
                 let llm = make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env);
                 let (browser_cua, computer_cua) = make_cua_configs();
+                let operator_api_key = std::env::var("OMNI_CUTE_OPERATOR_API_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let cfg = GapAgentConfig {
                     http_addr,
                     ipc_path,
                     enable_lan_pqc: pqc_lan,
                     safety_profile,
+                    api_key: operator_api_key,
                     router,
                     llm,
                     cua_max_actions: cua_max_actions.clamp(1, 10_000),
@@ -2130,7 +2180,9 @@ fn cmd_agent(args: &[String]) -> i32 {
                 let st = rt.status();
                 println!("Omni-Cute GAP v{} AI Agent listening:", st.gap_version);
                 if let Some(ep) = &st.http_endpoint {
-                    println!("  HTTP     : {ep} (/graphql, /a2a, /mcp, /.well-known/agent-card.json)");
+                    println!(
+                        "  HTTP     : {ep} (/graphql, /graphql/stream, /mcp, /a2a, /.well-known/agent-card.json, /ag-ui, /gap/ngc/v1/Describe)"
+                    );
                 }
                 if let Some(ep) = &st.ipc_endpoint {
                     println!("  IPC      : {ep}");
@@ -2229,6 +2281,192 @@ fn cmd_agent(args: &[String]) -> i32 {
                         1
                     }
                 }
+            }
+            "gql" => {
+                if prompt_text.trim().is_empty() {
+                    eprintln!("Usage: pixel-mirror agent gql \"<query-or-mutation>\" [--vars '<json>'] [--http 127.0.0.1:5577]");
+                    return 2;
+                }
+                let vars: serde_json::Value = match vars_json_str.as_deref() {
+                    Some(raw) => match serde_json::from_str(raw) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("Invalid --vars JSON: {e}");
+                            return 2;
+                        }
+                    },
+                    None => serde_json::Value::Null,
+                };
+                let body_json = serde_json::json!({
+                    "query": prompt_text,
+                    "variables": vars,
+                })
+                .to_string();
+                if let Ok((code, body)) = http_request(&http_spec, "POST", "/graphql", Some(&body_json)) {
+                    println!("{body}");
+                    return if (200..300).contains(&code) { 0 } else { 1 };
+                }
+                let cfg = GapAgentConfig {
+                    http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    safety_profile,
+                    ..GapAgentConfig::default()
+                };
+                let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("FAIL starting standalone GAP gql: {e}");
+                        return 1;
+                    }
+                };
+                let code = match rt.execute_graphql(&prompt_text, vars) {
+                    Ok(resp) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_string())
+                        );
+                        if resp.errors.is_empty() { 0 } else { 2 }
+                    }
+                    Err(e) => {
+                        eprintln!("GraphQL error: {e}");
+                        1
+                    }
+                };
+                rt.shutdown();
+                code
+            }
+            "approvals" => {
+                let q = serde_json::json!({
+                    "query": "{ gap { tasks(filter: { state: [INPUT_REQUIRED] }) { nodes { id state pendingApproval { id action summary sideEffect } } } } }"
+                })
+                .to_string();
+                if let Ok((200, body)) = http_request(&http_spec, "POST", "/graphql", Some(&q)) {
+                    let val: serde_json::Value =
+                        serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                    let list = pixel_gap::extract_all_pending_approvals(&val);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "count": list.len(),
+                            "pendingApprovals": list,
+                            "raw": val,
+                        }))
+                        .unwrap_or(body)
+                    );
+                    return 0;
+                }
+                let cfg = GapAgentConfig {
+                    http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    safety_profile,
+                    ..GapAgentConfig::default()
+                };
+                let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("FAIL starting standalone GAP approvals: {e}");
+                        return 1;
+                    }
+                };
+                let code = match rt.list_pending_approvals() {
+                    Ok(list) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "count": list.len(),
+                                "pendingApprovals": list,
+                            }))
+                            .unwrap_or_else(|_| "[]".to_string())
+                        );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("approvals error: {e}");
+                        1
+                    }
+                };
+                rt.shutdown();
+                code
+            }
+            "approve" => {
+                let approve = approve_decision.unwrap_or(true);
+                if task_id_arg.trim().is_empty() || approval_id_arg.trim().is_empty() {
+                    eprintln!("Usage: pixel-mirror agent approve --task-id <tid> --approval-id <aid> [--approve|--deny] [--note \"...\"] [--http 127.0.0.1:5577]");
+                    return 2;
+                }
+                let body_json = serde_json::json!({
+                    "query": "mutation DecideApproval($taskId: ID!, $approvalId: ID!, $decision: ApprovalDecision!, $note: String) { gap { decideApproval(taskId: $taskId, approvalId: $approvalId, decision: $decision, note: $note) { id state pendingApproval { id action summary sideEffect } error { code message } } } }",
+                    "variables": {
+                        "taskId": task_id_arg.trim(),
+                        "approvalId": approval_id_arg.trim(),
+                        "decision": if approve { "APPROVE" } else { "DENY" },
+                        "note": approval_note.as_deref().unwrap_or("CLI operator decision")
+                    }
+                })
+                .to_string();
+                let bearer_tok = api_key_env_arg
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|var| std::env::var(var).ok())
+                    .or_else(|| std::env::var("OMNI_CUTE_OPERATOR_API_KEY").ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                match http_request_auth(
+                    &http_spec,
+                    "POST",
+                    "/graphql",
+                    Some(&body_json),
+                    bearer_tok.as_deref(),
+                ) {
+                    Ok((code, body)) => {
+                        println!("{body}");
+                        if (200..300).contains(&code) && !body.contains("GAP_FORBIDDEN") {
+                            0
+                        } else {
+                            eprintln!("Note: HTTP decideApproval requires Bearer key with `tasks:decide` scope (OMNI_CUTE_OPERATOR_API_KEY or --api-key-env); approve via Omni-Cute GUI ApprovalGate Queue if forbidden.");
+                            1
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("FAIL reaching GAP at {http_spec}: {e}");
+                        1
+                    }
+                }
+            }
+            "endpoints" => {
+                let base = format!("http://{}", http_spec.trim());
+                let info = serde_json::json!({
+                    "gapVersion": pixel_gap::GAP_PROTOCOL_VERSION,
+                    "baseUrl": base,
+                    "endpoints": {
+                        "graphql": format!("{base}/graphql"),
+                        "graphqlStream": format!("{base}/graphql/stream"),
+                        "mcp": format!("{base}/mcp"),
+                        "a2a": format!("{base}/a2a"),
+                        "agentCard": format!("{base}/.well-known/agent-card.json"),
+                        "agUi": format!("{base}/ag-ui"),
+                        "peerDescribe": format!("{base}/gap/ngc/v1/Describe"),
+                        "healthz": format!("{base}/healthz"),
+                        "readyz": format!("{base}/readyz")
+                    },
+                    "mcpClientConfig": {
+                        "mcpServers": {
+                            "omni-cute-gap": {
+                                "url": format!("{base}/mcp"),
+                                "transport": "streamable-http"
+                            }
+                        }
+                    },
+                    "quickExamples": {
+                        "introspectSchema": format!("pixel-mirror agent gql \"{{ __schema {{ queryType {{ name }} mutationType {{ name }} }} }}\" --http {http_spec}"),
+                        "listDevices": format!("pixel-mirror agent gql \"{{ devices {{ serial name online batteryPct }} }}\" --http {http_spec}"),
+                        "pendingApprovals": format!("pixel-mirror agent approvals --http {http_spec}"),
+                        "peerDescribe": format!("curl -sS -X POST {base}/gap/ngc/v1/Describe -H 'Content-Type: application/json' -d '{{}}'")
+                    }
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&info).unwrap_or_else(|_| info.to_string())
+                );
+                0
             }
             "prompt" => {
                 if prompt_text.is_empty() {
@@ -2466,7 +2704,7 @@ fn cmd_agent(args: &[String]) -> i32 {
             }
             other => {
                 eprintln!(
-                    "Unknown agent subcommand `{other}`. Expected: serve | prompt | status | doctor | decide | kill | test-llm | test-s1 | audit | help (default --socket {})",
+                    "Unknown agent subcommand `{other}`. Expected: serve | prompt | gql | approvals | approve | endpoints | status | doctor | decide | kill | test-llm | test-s1 | audit | help (default --socket {})",
                     default_gap_ipc_path()
                 );
                 1

@@ -25,8 +25,8 @@ use crate::bridge::{
     OrientationMode, SecureUiTree, SharedDeviceBridge, compute_ui_tree_diff, wrap_untrusted_text,
 };
 use crate::cua::{
-    CuaMacroStep, CuaSessionControl, compile_android_macro, resolve_secret_ref,
-    run_gap_doctor_with_adb,
+    CuaMacroStep, CuaSessionControl, compile_android_macro, extract_all_pending_approvals,
+    looks_like_graphql_document, resolve_secret_ref, run_gap_doctor_with_adb,
 };
 use crate::llm::{GapLlmConfig, LlmClient, LlmPlannedAction};
 use crate::policy::{GapSafetyProfile, GuardDecision, SensitiveActionGuard};
@@ -2155,6 +2155,228 @@ impl A2aTextAgentHandler for OmniCuteA2aAgent {
                 .get("useLlm")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false);
+
+            if action_meta == Some("graphql")
+                || (action_meta.is_none() && looks_like_graphql_document(intent))
+            {
+                let n = self.seq.fetch_add(1, Ordering::AcqRel);
+                let task_id = format!("omni-cute-gql-{n}");
+                let Some(gw) = self.gateway_slot.get() else {
+                    return Err(GapError::new(
+                        ErrorCode::BranchUnavailable,
+                        "EmbeddedGateway handle not attached for GraphQL passthrough",
+                    ));
+                };
+                let query_doc = req
+                    .message
+                    .metadata
+                    .get("gapql")
+                    .or_else(|| req.message.metadata.get("query"))
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(intent);
+                let vars: Value = req
+                    .message
+                    .metadata
+                    .get("variables")
+                    .and_then(|v| serde_json::from_str(&v.to_jcs_string()).ok())
+                    .unwrap_or(Value::Null);
+                let resp = gw.execute(_ctx.clone(), query_doc, vars, None).await;
+                let resp_val = serde_json::to_value(&resp)
+                    .unwrap_or_else(|_| json!({ "errors": [{ "message": "serialization failed" }] }));
+                let pending = extract_all_pending_approvals(&resp_val);
+                let state = if !pending.is_empty() {
+                    A2aTaskState::InputRequired
+                } else if !resp.errors.is_empty() && resp.data.is_none() {
+                    A2aTaskState::Failed
+                } else {
+                    A2aTaskState::Completed
+                };
+                let summary_txt = if !pending.is_empty() {
+                    format!(
+                        "GraphQL requires {} approval(s): {}",
+                        pending.len(),
+                        pending
+                            .iter()
+                            .map(|p| format!("{} (taskId={}, approvalId={})", p.action, p.task_id, p.approval_id))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                } else if !resp.errors.is_empty() {
+                    format!(
+                        "GraphQL returned {} error(s): {}",
+                        resp.errors.len(),
+                        resp.errors[0].message()
+                    )
+                } else {
+                    "GraphQL executed successfully via /a2a passthrough".to_owned()
+                };
+                let payload = json!({
+                    "data": resp_val.get("data").cloned().unwrap_or(Value::Null),
+                    "errors": resp_val.get("errors").cloned().unwrap_or_else(|| json!([])),
+                    "extensions": resp_val.get("extensions").cloned().unwrap_or_else(|| json!({})),
+                    "pendingApprovals": pending,
+                });
+                let data_str = serde_json::to_string(&payload)
+                    .map_err(|e| GapError::new(ErrorCode::Internal, e.to_string()))?;
+                return Ok(Some(build_probe_health_task(
+                    task_id,
+                    "omni-cute-graphql-result",
+                    "Omni-Cute GAP GraphQL passthrough result",
+                    &req.message,
+                    state,
+                    summary_txt,
+                    JsonValue::parse(&data_str)?,
+                )));
+            }
+
+            if action_meta == Some("pendingApprovals") {
+                let n = self.seq.fetch_add(1, Ordering::AcqRel);
+                let task_id = format!("omni-cute-approvals-{n}");
+                let Some(gw) = self.gateway_slot.get() else {
+                    return Err(GapError::new(
+                        ErrorCode::BranchUnavailable,
+                        "EmbeddedGateway handle not attached for pendingApprovals",
+                    ));
+                };
+                const PENDING_QUERY: &str = r#"
+                    { gap { tasks(filter: { state: [INPUT_REQUIRED] }) { nodes { id state pendingApproval { id action summary sideEffect } } } } }
+                "#;
+                let resp = gw.execute(_ctx.clone(), PENDING_QUERY, Value::Null, None).await;
+                let resp_val = serde_json::to_value(&resp).unwrap_or(Value::Null);
+                let pending = extract_all_pending_approvals(&resp_val);
+                let summary_txt = format!("{} pending ApprovalGate item(s)", pending.len());
+                let payload = json!({
+                    "ok": resp.errors.is_empty(),
+                    "count": pending.len(),
+                    "pendingApprovals": pending,
+                    "errors": resp_val.get("errors").cloned().unwrap_or_else(|| json!([])),
+                });
+                let data_str = serde_json::to_string(&payload)
+                    .map_err(|e| GapError::new(ErrorCode::Internal, e.to_string()))?;
+                return Ok(Some(build_probe_health_task(
+                    task_id,
+                    "omni-cute-pending-approvals",
+                    "Omni-Cute GAP pending ApprovalGate queue",
+                    &req.message,
+                    if resp.errors.is_empty() {
+                        A2aTaskState::Completed
+                    } else {
+                        A2aTaskState::Failed
+                    },
+                    summary_txt,
+                    JsonValue::parse(&data_str)?,
+                )));
+            }
+
+            if action_meta == Some("decideApproval") {
+                let n = self.seq.fetch_add(1, Ordering::AcqRel);
+                let task_id_out = format!("omni-cute-decide-approval-{n}");
+                let Some(gw) = self.gateway_slot.get() else {
+                    return Err(GapError::new(
+                        ErrorCode::BranchUnavailable,
+                        "EmbeddedGateway handle not attached for decideApproval",
+                    ));
+                };
+                let target_tid = req
+                    .message
+                    .metadata
+                    .get("taskId")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let approval_id = req
+                    .message
+                    .metadata
+                    .get("approvalId")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let decision_raw = req
+                    .message
+                    .metadata
+                    .get("decision")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("DENY")
+                    .trim()
+                    .to_ascii_uppercase();
+                let note = req
+                    .message
+                    .metadata
+                    .get("note")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("A2A approval decision");
+                let (state, summary_txt, payload) = if target_tid.is_empty()
+                    || approval_id.is_empty()
+                    || !matches!(decision_raw.as_str(), "APPROVE" | "DENY")
+                {
+                    (
+                        A2aTaskState::Failed,
+                        "decideApproval requires taskId, approvalId, and decision=APPROVE|DENY"
+                            .to_owned(),
+                        json!({
+                            "ok": false,
+                            "error": "missing taskId, approvalId, or invalid decision"
+                        }),
+                    )
+                } else {
+                    const DECIDE_MUTATION: &str = r#"
+                        mutation DecideApproval($taskId: ID!, $approvalId: ID!, $decision: ApprovalDecision!, $note: String) {
+                          gap {
+                            decideApproval(taskId: $taskId, approvalId: $approvalId, decision: $decision, note: $note) {
+                              id
+                              state
+                              pendingApproval { id action summary sideEffect }
+                              error { code message }
+                            }
+                          }
+                        }
+                    "#;
+                    let vars = json!({
+                        "taskId": target_tid,
+                        "approvalId": approval_id,
+                        "decision": decision_raw,
+                        "note": note,
+                    });
+                    // Run strictly with caller `_ctx` so untrusted external A2A callers cannot bypass four-eyes approval!
+                    let resp = gw.execute(_ctx.clone(), DECIDE_MUTATION, vars, None).await;
+                    let resp_val = serde_json::to_value(&resp).unwrap_or(Value::Null);
+                    let ok = resp.errors.is_empty();
+                    let st = if ok {
+                        A2aTaskState::Completed
+                    } else {
+                        A2aTaskState::Rejected
+                    };
+                    let sum = if ok {
+                        format!("decideApproval({target_tid}, {approval_id}) -> {decision_raw}")
+                    } else {
+                        format!(
+                            "decideApproval denied/failed: {}",
+                            resp.errors[0].message()
+                        )
+                    };
+                    (
+                        st,
+                        sum,
+                        json!({
+                            "ok": ok,
+                            "data": resp_val.get("data").cloned().unwrap_or(Value::Null),
+                            "errors": resp_val.get("errors").cloned().unwrap_or_else(|| json!([])),
+                        }),
+                    )
+                };
+                let data_str = serde_json::to_string(&payload)
+                    .map_err(|e| GapError::new(ErrorCode::Internal, e.to_string()))?;
+                return Ok(Some(build_probe_health_task(
+                    task_id_out,
+                    "omni-cute-decide-approval-result",
+                    "Omni-Cute GAP decideApproval result (caller-scoped)",
+                    &req.message,
+                    state,
+                    summary_txt,
+                    JsonValue::parse(&data_str)?,
+                )));
+            }
 
             if action_meta == Some("setSafetyProfile") {
                 let raw_profile = req

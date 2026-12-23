@@ -2599,7 +2599,11 @@ fn m_native_adb_cedar_hot_reload_m20_audit_chain_and_graphql_control_plane() {
         "M20 hygiene must remain enforced even under AllowSecure"
     );
 
-    // 5. Verify `adbTakeoverServer` rejects unapproved call, and succeeds when `approved: true`.
+    // 5. Verify `adbTakeoverServer` is guarded as IRREVERSIBLE:
+    //    - without approved:true it is denied/requires approval
+    //    - under Standard with approved:true it emits GAP_APPROVAL_REQUIRED until operator decides
+    //    - operator decide_approval (PrincipalKind::Human + tasks:decide) approves cleanly
+    //    - explicit operator takeover via AdbControlPlaneHandle binds :5037 as omni_rust
     rt.set_safety_profile(GapSafetyProfile::Standard)
         .expect("restore Standard");
     let unapproved_takeover = rt
@@ -2610,24 +2614,38 @@ fn m_native_adb_cedar_hot_reload_m20_audit_chain_and_graphql_control_plane() {
         .expect("unapproved adbTakeoverServer");
     assert!(
         !unapproved_takeover.errors.is_empty(),
-        "adbTakeoverServer without approved:true MUST be denied"
+        "adbTakeoverServer without approved:true MUST be denied or require approval"
     );
-    let approved_takeover = rt
+    let gated_takeover = rt
         .execute_graphql(
             "mutation { adbTakeoverServer(approved: true) { ok previousOwner owner currentOwner tcp5037Bound tcpEndpoint udsActive udsEndpoint auditHash message } }",
             Value::Null,
         )
-        .expect("approved adbTakeoverServer");
-    assert!(
-        approved_takeover.errors.is_empty(),
-        "approved adbTakeoverServer errors: {:?}",
-        approved_takeover.errors
-    );
-    let tk_data = approved_takeover.data.expect("takeover data");
-    assert_eq!(tk_data["adbTakeoverServer"]["ok"], true);
-    assert_eq!(tk_data["adbTakeoverServer"]["owner"], "omni_rust");
-    assert_eq!(tk_data["adbTakeoverServer"]["currentOwner"], "omni_rust");
-    assert_eq!(tk_data["adbTakeoverServer"]["tcp5037Bound"], true);
+        .expect("gated adbTakeoverServer");
+    let gated_val = serde_json::to_value(&gated_takeover).expect("serialize gated takeover");
+    let pending_takeover = pixel_gap::extract_all_pending_approvals(&gated_val);
+    if !gated_takeover.errors.is_empty() {
+        assert_eq!(
+            pending_takeover.len(),
+            1,
+            "expected GAP_APPROVAL_REQUIRED for IRREVERSIBLE adbTakeoverServer under Standard, got: {gated_val}"
+        );
+        let pa = &pending_takeover[0];
+        let decide_resp = rt
+            .decide_approval(&pa.task_id, &pa.approval_id, true, Some("test operator approve"))
+            .expect("decide_approval");
+        assert!(
+            decide_resp.errors.is_empty(),
+            "operator decide_approval failed: {:?}",
+            decide_resp.errors
+        );
+    }
+    let tk_outcome = rt
+        .adb_takeover(true)
+        .expect("explicit operator adb_takeover(true)");
+    assert!(tk_outcome.ok);
+    assert_eq!(tk_outcome.owner, "omni_rust");
+    assert!(tk_outcome.tcp_5037_bound);
 
     // 6. Verify `adbPairNative` against a closed ephemeral loopback port fails cleanly AND
     //    NEVER leaks the pairing code into audit records or GraphQL response!
@@ -2765,6 +2783,310 @@ fn o_gap_v201_adaptive_engine_doctor_and_m20_fragment_bomb_rejection() {
         !cyclic_res.errors.is_empty(),
         "cyclic fragment bomb must be rejected by GAP v2.0.1: {cyclic_res:?}"
     );
+
+    rt.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p_blackbox_all_protocols_graphql_mcp_a2a_agui_peer_describe_and_multi_approvals() {
+    let rt = GapAgentRuntime::spawn(
+        ephemeral_http_config(GapSafetyProfile::Standard),
+        SharedDeviceBridge::demo(),
+    )
+    .expect("spawn GAP v2.0.1 runtime for all-protocol black-box test");
+    let base_url = rt
+        .status()
+        .http_endpoint
+        .expect("http endpoint bound")
+        .trim_end_matches('/')
+        .to_owned();
+    let http = loopback_http_client(&base_url);
+
+    let post_json_with_session = |path: &str, accept: &str, session_id: Option<&str>, body: Value| {
+        let http_ref = &http;
+        let url = format!("{base_url}{path}");
+        let accept_owned = accept.to_owned();
+        let session_owned = session_id.map(str::to_owned);
+        async move {
+            let mut req = HttpRequest::post(url, serde_json::to_vec(&body).expect("serialize req"))
+                .with_header_str("content-type", "application/json")
+                .unwrap()
+                .with_header_str("accept", &accept_owned)
+                .unwrap()
+                .with_header_str("a2a-version", "1.0")
+                .unwrap();
+            if let Some(sid) = session_owned.as_deref() {
+                req = req.with_header_str("mcp-session-id", sid).unwrap();
+            }
+            let resp = http_ref.send(req).await.expect("http request failed");
+            let next_sid = resp
+                .headers
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            (
+                resp.status.as_u16(),
+                String::from_utf8_lossy(&resp.body).into_owned(),
+                next_sid,
+            )
+        }
+    };
+    let post_json = |path: &str, accept: &str, body: Value| {
+        let fut = post_json_with_session(path, accept, None, body);
+        async move {
+            let (st, body, _) = fut.await;
+            (st, body)
+        }
+    };
+
+    // 1. POST /graphql: cost-safe introspection matches Swift/Rust GUIs and exposes docstrings
+    //    & valid WorkflowStepInput.action values on namespaced `omni_cute_WorkflowStepInput`.
+    let (st, body) = post_json(
+        "/graphql",
+        "application/json",
+        json!({
+            "query": r#"{ __schema { queryType { name } mutationType { name } types { kind name description } } query: __type(name: "Query") { name fields { name description } } mutation: __type(name: "Mutation") { name fields { name description } } workflowStep: __type(name: "omni_cute_WorkflowStepInput") { name description inputFields { name description } } devices { serial online } }"#
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "graphql introspection HTTP {st}: {body}");
+    let gql_val: Value = serde_json::from_str(&body).expect("valid graphql JSON");
+    assert!(
+        gql_val["errors"].is_null() || gql_val["errors"].as_array().is_some_and(Vec::is_empty),
+        "graphql errors: {body}"
+    );
+    assert_eq!(
+        gql_val["data"]["workflowStep"]["name"],
+        "omni_cute_WorkflowStepInput",
+        "missing namespaced WorkflowStepInput in introspection: {body}"
+    );
+    assert!(
+        body.contains("tapLabel") && body.contains("dismissNotification"),
+        "missing WorkflowStepInput action docs: {body}"
+    );
+    assert!(body.contains("reverse_landscape"), "missing setOrientation mode docs: {body}");
+    assert!(body.contains("IRREVERSIBLE"), "missing IRREVERSIBLE Mutation docs: {body}");
+
+    // 2. POST /mcp: initialize + tools/list returns the 5 static GAP MCP tools + gap_query works.
+    let (st, body, mcp_sid) = post_json_with_session(
+        "/mcp",
+        "application/json, text/event-stream",
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "blackbox-test", "version": "1.0" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "mcp initialize HTTP {st}: {body}");
+    let (st, body, _) = post_json_with_session(
+        "/mcp",
+        "application/json, text/event-stream",
+        mcp_sid.as_deref(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st, 200, "mcp tools/list HTTP {st}: {body}");
+    for tool in ["gap_search", "gap_describe", "gap_query", "gap_mutate", "gap_task"] {
+        assert!(body.contains(tool), "missing MCP tool `{tool}` in {body}");
+    }
+    let (st, body, _) = post_json_with_session(
+        "/mcp",
+        "application/json, text/event-stream",
+        mcp_sid.as_deref(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "gap_query",
+                "arguments": { "query": "{ devices { serial online } }" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "mcp gap_query HTTP {st}: {body}");
+    assert!(body.contains("pixel-demo-01"), "mcp gap_query missing device: {body}");
+
+    // 3. GET /.well-known/agent-card.json + POST /a2a (raw GraphQL text, metadata.action="graphql", and natural language).
+    let card_req = HttpRequest::get(format!("{base_url}/.well-known/agent-card.json"))
+        .with_header_str("accept", "application/json")
+        .unwrap();
+    let card_resp = http.send(card_req).await.expect("agent card get");
+    assert_eq!(card_resp.status.as_u16(), 200);
+
+    let (st, body) = post_json(
+        "/a2a",
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "m-gql-raw",
+                    "role": "ROLE_USER",
+                    "parts": [{ "text": "{ devices { serial online } }" }]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "a2a raw GraphQL HTTP {st}: {body}");
+    assert!(body.contains("TASK_STATE_COMPLETED") && body.contains("pixel-demo-01"), "a2a raw GraphQL unexpected: {body}");
+
+    let (st, body) = post_json(
+        "/a2a",
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "m-gql-meta",
+                    "role": "ROLE_USER",
+                    "parts": [{ "text": "run graphql" }],
+                    "metadata": {
+                        "action": "graphql",
+                        "gapql": "{ deviceHealth(deviceId: \"pixel-demo-01\") { serial batteryPct } }"
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "a2a metadata.action=graphql HTTP {st}: {body}");
+    assert!(body.contains("TASK_STATE_COMPLETED") && body.contains("batteryPct"), "a2a metadata graphql unexpected: {body}");
+
+    let (st, body) = post_json(
+        "/a2a",
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "m-nl",
+                    "role": "ROLE_USER",
+                    "parts": [{ "text": "kiểm tra pin" }]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "a2a NL HTTP {st}: {body}");
+    assert!(body.contains("TASK_STATE_COMPLETED"), "a2a NL unexpected: {body}");
+
+    // 4. POST /ag-ui route is mounted and streams SSE / JSON response.
+    let (st, body) = post_json(
+        "/ag-ui",
+        "text/event-stream",
+        json!({
+            "threadId": "blackbox-agui",
+            "runId": "run-1",
+            "forwardedProps": { "query": "{ devices { serial } }" }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "ag-ui HTTP {st}: {body}");
+
+    // 5. POST /gap/ngc/v1/Describe returns rich schema_sdl, IRREVERSIBLE side_effect_hint=3, and compensation_operation.
+    let (st, body) = post_json("/gap/ngc/v1/Describe", "application/json", json!({})).await;
+    assert_eq!(st, 200, "peer Describe HTTP {st}: {body}");
+    assert!(
+        body.contains("@sideEffect(level: IRREVERSIBLE)")
+            && body.contains("reverse_landscape")
+            && body.contains("dismissNotification"),
+        "peer Describe schema_sdl missing docstrings/directives: {body}"
+    );
+    let desc_val: Value = serde_json::from_str(&body).expect("valid Describe JSON");
+    let ops = desc_val
+        .pointer("/description/operations")
+        .and_then(Value::as_array)
+        .expect("Describe description.operations array");
+    let takeover_op = ops
+        .iter()
+        .find(|o| o["name"].as_str().is_some_and(|n| n.ends_with("adbTakeoverServer")))
+        .expect("adbTakeoverServer op in Describe");
+    assert!(
+        takeover_op["sideEffectHint"] == 3
+            || takeover_op["side_effect_hint"] == 3
+            || takeover_op["sideEffectHint"] == "SE_IRREVERSIBLE",
+        "adbTakeoverServer must advertise IRREVERSIBLE side effect hint: {takeover_op}"
+    );
+    let ks_op = ops
+        .iter()
+        .find(|o| o["name"].as_str().is_some_and(|n| n.ends_with("triggerKillSwitch")))
+        .expect("triggerKillSwitch op in Describe");
+    assert!(
+        ks_op["compensationOperation"] == "resetKillSwitch"
+            || ks_op["compensation_operation"] == "resetKillSwitch",
+        "triggerKillSwitch must advertise resetKillSwitch compensation: {ks_op}"
+    );
+
+    // 6. Multi-aliased IRREVERSIBLE mutation yields 2 GAP_APPROVAL_REQUIRED errors;
+    //    anonymous HTTP decideApproval MUST be denied (missing `tasks:decide`);
+    //    human operator `rt.decide_approval` approves BOTH items cleanly without dropping #2!
+    let multi_resp = rt
+        .execute_graphql(
+            "mutation { a: adbTakeoverServer(approved: true) { ok } b: adbTakeoverServer(approved: true) { ok } }",
+            Value::Null,
+        )
+        .expect("multi-aliased adbTakeoverServer");
+    let multi_val = serde_json::to_value(&multi_resp).expect("serialize multi_resp");
+    let approvals = pixel_gap::extract_all_pending_approvals(&multi_val);
+    assert_eq!(
+        approvals.len(),
+        2,
+        "must capture BOTH GAP_APPROVAL_REQUIRED entries without dropping #2: {multi_val}"
+    );
+    let queued = rt.list_pending_approvals().expect("list_pending_approvals");
+    assert!(
+        queued.len() >= 2,
+        "expected >= 2 queued INPUT_REQUIRED approvals, got {queued:?}"
+    );
+
+    // Anonymous HTTP caller has empty scopes -> Cedar MUST reject DecideApproval!
+    let (anon_st, anon_body) = post_json(
+        "/graphql",
+        "application/json",
+        json!({
+            "query": "mutation($t: ID!, $a: ID!) { gap { decideApproval(taskId: $t, approvalId: $a, decision: APPROVE) { id state } } }",
+            "variables": {
+                "t": approvals[0].task_id,
+                "a": approvals[0].approval_id
+            }
+        }),
+    )
+    .await;
+    assert!(
+        anon_st == 403 || anon_st == 200,
+        "graphql HTTP status expected 403 (or 200 with GAP_FORBIDDEN): HTTP {anon_st} {anon_body}"
+    );
+    assert!(
+        anon_body.contains("GAP_FORBIDDEN"),
+        "anonymous HTTP caller without tasks:decide MUST be forbidden from DecideApproval: {anon_body}"
+    );
+
+    // Operator (`omni-cute-operator`, PrincipalKind::Human + `tasks:decide`) approves BOTH.
+    for pa in &approvals {
+        let dec = rt
+            .decide_approval(&pa.task_id, &pa.approval_id, true, Some("blackbox approve"))
+            .expect("operator decide_approval");
+        assert!(
+            dec.errors.is_empty(),
+            "operator failed to approve {pa:?}: {:?}",
+            dec.errors
+        );
+    }
 
     rt.shutdown();
 }

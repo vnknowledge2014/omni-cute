@@ -340,6 +340,23 @@ final class GapSidecarManager {
     private var errPipe: Pipe?
     private(set) var state: State = .stopped
     private var activeLogTail: [String] = []
+    private var operatorApiKey: String?
+
+    var currentOperatorApiKey: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return operatorApiKey
+    }
+
+    private static func generateOperatorApiKeyHex() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status != errSecSuccess {
+            let fallback = UUID().uuidString + UUID().uuidString
+            return fallback.replacingOccurrences(of: "-", with: "").lowercased()
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
 
     var isManagedRunning: Bool {
         lock.lock()
@@ -544,7 +561,7 @@ final class GapSidecarManager {
         return args
     }
 
-    private static func childEnvironment(secrets: GapSecretStore.Secrets) -> [String: String] {
+    private static func childEnvironment(secrets: GapSecretStore.Secrets, operatorApiKey: String?) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let cleanLlmKey = secrets.llmApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanLlmKey.isEmpty {
@@ -557,6 +574,11 @@ final class GapSidecarManager {
             env["OMNI_CUTE_S1_API_KEY"] = cleanS1Key
         } else {
             env.removeValue(forKey: "OMNI_CUTE_S1_API_KEY")
+        }
+        if let key = operatorApiKey, !key.isEmpty {
+            env["OMNI_CUTE_OPERATOR_API_KEY"] = key
+        } else {
+            env.removeValue(forKey: "OMNI_CUTE_OPERATOR_API_KEY")
         }
         return env
     }
@@ -596,11 +618,12 @@ final class GapSidecarManager {
                 return
             }
 
+            let ephemOpKey = Self.generateOperatorApiKeyHex()
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: binPath)
             proc.arguments = Self.buildServeArgs(prefs: prefs)
             // Pass secrets ONLY via child process environment — never on CLI argv.
-            proc.environment = Self.childEnvironment(secrets: secrets)
+            proc.environment = Self.childEnvironment(secrets: secrets, operatorApiKey: ephemOpKey)
 
             let outP = Pipe()
             let errP = Pipe()
@@ -610,6 +633,7 @@ final class GapSidecarManager {
 
             self.lock.lock()
             self.activeLogTail.removeAll()
+            self.operatorApiKey = ephemOpKey
             self.lock.unlock()
 
             let handleData: (Data) -> Void = { [weak self] data in
@@ -704,6 +728,7 @@ final class GapSidecarManager {
         process = nil
         outPipe = nil
         errPipe = nil
+        operatorApiKey = nil
         state = .stopped
         lock.unlock()
 
@@ -751,7 +776,7 @@ final class GapSidecarManager {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: binPath)
             proc.arguments = args
-            proc.environment = childEnvironment(secrets: secrets)
+            proc.environment = childEnvironment(secrets: secrets, operatorApiKey: nil)
             let outPipe = Pipe()
             let errPipe = Pipe()
             proc.standardOutput = outPipe
@@ -1593,10 +1618,14 @@ enum NativeAdbHelper {
                 guard (200...299).contains(snap.httpStatus),
                       let data = snap.bodyPrettyJson.data(using: .utf8),
                       let parsed = parseTakeoverJson(data) else {
+                    let bodyText = snap.bodyPrettyJson
+                    let msg = bodyText.contains("GAP_APPROVAL_REQUIRED")
+                        ? "GAP ApprovalGate (IRREVERSIBLE) yêu cầu xác nhận — chuyển sang operator CLI fallback"
+                        : "GAP GraphQL adbTakeoverServer HTTP \(snap.httpStatus)"
                     completion(.failure(NSError(
                         domain: "NativeAdbHelper",
-                        code: 14,
-                        userInfo: [NSLocalizedDescriptionKey: "GAP GraphQL adbTakeoverServer HTTP \(snap.httpStatus)"]
+                        code: bodyText.contains("GAP_APPROVAL_REQUIRED") ? 15 : 14,
+                        userInfo: [NSLocalizedDescriptionKey: msg]
                     )))
                     return
                 }

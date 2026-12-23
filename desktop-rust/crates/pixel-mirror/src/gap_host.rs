@@ -8,9 +8,10 @@ mod imp {
     };
     use pixel_gap::{
         AdbControlPlaneSnapshot, AuditRecord, DeviceSnapshot, GapAgentConfig, GapAgentRuntime,
-        GapAgentStatus, GapBrowserCuaConfig, GapComputerCuaConfig, GapLlmConfig, GapRouterConfig,
-        GapSafetyProfile, LiveAdbDeviceBridge, LlmClient, LlmHealthCheck, MockDeviceBridge,
-        S1ProviderPreset, SecureUiTree, SharedDeviceBridge, canonical_s1_provider_id,
+        GapAgentStatus, GapBrowserCuaConfig, GapComputerCuaConfig, GapLlmConfig,
+        GapPendingApproval, GapRouterConfig, GapSafetyProfile, LiveAdbDeviceBridge, LlmClient,
+        LlmHealthCheck, MockDeviceBridge, S1ProviderPreset, SecureUiTree, SharedDeviceBridge,
+        canonical_s1_provider_id, extract_all_pending_approvals, looks_like_graphql_document,
         test_s1_connection_blocking,
     };
     use std::io::{Read, Write};
@@ -25,6 +26,8 @@ mod imp {
         pub allowed: Option<bool>,
         pub error: Option<String>,
         pub health: Option<LlmHealthCheck>,
+        pub approvals_replace: Option<Vec<GapPendingApproval>>,
+        pub approvals_merge: Vec<GapPendingApproval>,
     }
 
     pub struct GapHost {
@@ -39,6 +42,7 @@ mod imp {
         pub last_prompt_allowed: Option<bool>,
         pub last_llm_health: Option<LlmHealthCheck>,
         pub console_log: String,
+        pub pending_approvals: Vec<GapPendingApproval>,
         pub cached_adb_status: AdbControlPlaneSnapshot,
         adb_poll_rx: Option<mpsc::Receiver<AdbControlPlaneSnapshot>>,
         adb_poll_in_flight: bool,
@@ -74,6 +78,7 @@ mod imp {
                 last_prompt_allowed: None,
                 last_llm_health: None,
                 console_log: String::new(),
+                pending_approvals: Vec::new(),
                 cached_adb_status: AdbControlPlaneSnapshot {
                     owner: "none".to_string(),
                     mode: "rust_uds_only".to_string(),
@@ -239,6 +244,8 @@ mod imp {
                                 allowed: Some(res.ok),
                                 error: None,
                                 health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
                             }
                         }
                         Err(e) => {
@@ -253,6 +260,8 @@ mod imp {
                                 allowed: Some(false),
                                 error: Some(msg),
                                 health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
                             }
                         }
                     };
@@ -393,6 +402,10 @@ mod imp {
             if self.prompt_in_flight {
                 return;
             }
+            if looks_like_graphql_document(prompt) {
+                self.query_graphql_owned_async("POST /graphql (auto)", prompt.to_string());
+                return;
+            }
             let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
                 let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
                 self.last_prompt_allowed = Some(false);
@@ -423,21 +436,25 @@ mod imp {
                                     })
                                 })
                                 .collect();
-                            let out = serde_json::to_string_pretty(&serde_json::json!({
+                            let out_val = serde_json::json!({
                                 "state": format!("{}", res.state),
                                 "allowed": res.allowed,
                                 "plannerMode": res.planner_mode,
                                 "llmModel": res.llm_model,
                                 "summary": res.summary,
                                 "steps": steps_json,
-                            }))
-                            .unwrap_or_else(|_| format!("[{}] {}", res.state, res.summary));
+                            });
+                            let found_approvals = extract_all_pending_approvals(&out_val);
+                            let out = serde_json::to_string_pretty(&out_val)
+                                .unwrap_or_else(|_| format!("[{}] {}", res.state, res.summary));
                             AsyncPromptOutcome {
                                 title: format!("POST /a2a \"{}\" -> {}", prompt_owned, res.state),
                                 output: out,
                                 allowed: Some(res.allowed),
                                 error: None,
                                 health: None,
+                                approvals_replace: None,
+                                approvals_merge: found_approvals,
                             }
                         }
                         Err(e) => {
@@ -453,6 +470,8 @@ mod imp {
                                 allowed: Some(false),
                                 error: Some(msg),
                                 health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
                             }
                         }
                     };
@@ -507,6 +526,8 @@ mod imp {
                                 allowed: Some(true),
                                 error: None,
                                 health: Some(chk),
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
                             }
                         }
                         Err(err) => {
@@ -521,6 +542,8 @@ mod imp {
                                 allowed: Some(false),
                                 error: Some(err),
                                 health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
                             }
                         }
                     };
@@ -575,6 +598,8 @@ mod imp {
                                 allowed: Some(true),
                                 error: None,
                                 health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
                             }
                         }
                         Err(err) => {
@@ -589,6 +614,8 @@ mod imp {
                                 allowed: Some(false),
                                 error: Some(err),
                                 health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
                             }
                         }
                     };
@@ -609,6 +636,116 @@ mod imp {
                 "POST /graphql agentConfig",
                 "{ agentConfig { gapVersion safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled responseCacheEnabled } }",
             );
+        }
+
+        pub fn query_gql_schema_async(&mut self) {
+            self.query_graphql_async(
+                "POST /graphql __schema",
+                r#"{ __schema { queryType { name } mutationType { name } types { kind name description } } query: __type(name: "Query") { name fields { name description } } mutation: __type(name: "Mutation") { name fields { name description } } workflowStep: __type(name: "omni_cute_WorkflowStepInput") { name description inputFields { name description } } }"#,
+            );
+        }
+
+        pub fn refresh_pending_approvals_async(&mut self) {
+            if self.prompt_in_flight {
+                return;
+            }
+            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
+                let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
+                self.last_error = Some(msg.clone());
+                self.append_log("ApprovalGate Refresh skipped", &format!("{{\"error\":\"{msg}\"}}"));
+                return;
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.async_rx = Some(rx);
+            self.prompt_in_flight = true;
+            self.last_error = None;
+            std::thread::Builder::new()
+                .name("gap-ui-approvals".to_string())
+                .spawn(move || {
+                    let outcome = match rt.list_pending_approvals() {
+                        Ok(list) => {
+                            let out = serde_json::to_string_pretty(&serde_json::json!({
+                                "count": list.len(),
+                                "pendingApprovals": list,
+                            }))
+                            .unwrap_or_default();
+                            AsyncPromptOutcome {
+                                title: format!("ApprovalGate Queue ({} pending)", list.len()),
+                                output: out,
+                                allowed: Some(true),
+                                error: None,
+                                health: None,
+                                approvals_replace: Some(list),
+                                approvals_merge: Vec::new(),
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            AsyncPromptOutcome {
+                                title: "ApprovalGate Refresh failed".to_string(),
+                                output: serde_json::to_string_pretty(&serde_json::json!({ "error": msg }))
+                                    .unwrap_or_else(|_| msg.clone()),
+                                allowed: Some(false),
+                                error: Some(msg),
+                                health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
+                            }
+                        }
+                    };
+                    let _ = tx.send(outcome);
+                })
+                .ok();
+        }
+
+        pub fn decide_approval_async(&mut self, task_id: String, approval_id: String, approve: bool) {
+            if self.prompt_in_flight {
+                return;
+            }
+            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
+                return;
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.async_rx = Some(rx);
+            self.prompt_in_flight = true;
+            self.last_error = None;
+            let verb = if approve { "APPROVE" } else { "DENY" };
+            std::thread::Builder::new()
+                .name("gap-ui-decide-approval".to_string())
+                .spawn(move || {
+                    let outcome = match rt.decide_approval(&task_id, &approval_id, approve, Some("Omni-Cute Rust operator")) {
+                        Ok(resp) => {
+                            let ok = resp.errors.is_empty();
+                            let refreshed = rt.list_pending_approvals().ok();
+                            let out = serde_json::to_string_pretty(&resp)
+                                .unwrap_or_else(|_| format!("{verb} ok={ok}"));
+                            AsyncPromptOutcome {
+                                title: format!("decideApproval {verb} ({task_id}/{approval_id})"),
+                                output: out,
+                                allowed: Some(ok),
+                                error: if ok { None } else { Some(resp.errors[0].message().to_string()) },
+                                health: None,
+                                approvals_replace: refreshed,
+                                approvals_merge: Vec::new(),
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            AsyncPromptOutcome {
+                                title: format!("decideApproval {verb} error"),
+                                output: serde_json::to_string_pretty(&serde_json::json!({ "error": msg }))
+                                    .unwrap_or_else(|_| msg.clone()),
+                                allowed: Some(false),
+                                error: Some(msg),
+                                health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
+                            }
+                        }
+                    };
+                    let _ = tx.send(outcome);
+                })
+                .ok();
         }
 
         pub fn query_screen_tree_diff_async(&mut self) {
@@ -688,6 +825,8 @@ mod imp {
                         allowed: Some(report.ok),
                         error: if report.ok { None } else { Some("Doctor reported failures".to_string()) },
                         health: None,
+                        approvals_replace: None,
+                        approvals_merge: Vec::new(),
                     });
                 })
                 .ok();
@@ -726,6 +865,8 @@ mod imp {
                                 allowed: Some(true),
                                 error: None,
                                 health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
                             }
                         }
                         Err(e) => {
@@ -737,6 +878,8 @@ mod imp {
                                 allowed: Some(false),
                                 error: Some(msg),
                                 health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
                             }
                         }
                     };
@@ -777,6 +920,8 @@ mod imp {
                                 allowed: Some(true),
                                 error: None,
                                 health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
                             }
                         }
                         Err(e) => {
@@ -788,6 +933,8 @@ mod imp {
                                 allowed: Some(false),
                                 error: Some(msg),
                                 health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
                             }
                         }
                     };
@@ -821,14 +968,22 @@ mod imp {
                     let outcome = match rt.execute_graphql(&query, serde_json::Value::Null) {
                         Ok(resp) => {
                             let ok = resp.errors.is_empty();
+                            let resp_val = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+                            let found_approvals = extract_all_pending_approvals(&resp_val);
                             let out = serde_json::to_string_pretty(&resp)
                                 .unwrap_or_else(|_| "ok".to_string());
                             AsyncPromptOutcome {
-                                title: title.to_string(),
+                                title: if found_approvals.is_empty() {
+                                    title.to_string()
+                                } else {
+                                    format!("{title} ({} approval required)", found_approvals.len())
+                                },
                                 output: out,
                                 allowed: Some(ok),
                                 error: if ok { None } else { Some("GraphQL returned errors".to_string()) },
                                 health: None,
+                                approvals_replace: None,
+                                approvals_merge: found_approvals,
                             }
                         }
                         Err(e) => {
@@ -840,6 +995,8 @@ mod imp {
                                 allowed: Some(false),
                                 error: Some(msg),
                                 health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
                             }
                         }
                     };
@@ -930,6 +1087,8 @@ mod imp {
                             allowed: Some(true),
                             error: None,
                             health: None,
+                            approvals_replace: None,
+                            approvals_merge: Vec::new(),
                         },
                         Err(err) => AsyncPromptOutcome {
                             title: "GET /.well-known/agent-card.json failed".to_string(),
@@ -938,6 +1097,8 @@ mod imp {
                             allowed: Some(false),
                             error: Some(err),
                             health: None,
+                            approvals_replace: None,
+                            approvals_merge: Vec::new(),
                         },
                     };
                     let _ = tx.send(outcome);
@@ -955,6 +1116,18 @@ mod imp {
                     self.async_rx = None;
                     if let Some(health) = outcome.health {
                         self.last_llm_health = Some(health);
+                    }
+                    if let Some(replaced) = outcome.approvals_replace {
+                        self.pending_approvals = replaced;
+                    }
+                    for item in outcome.approvals_merge {
+                        if !self
+                            .pending_approvals
+                            .iter()
+                            .any(|e| e.task_id == item.task_id && e.approval_id == item.approval_id)
+                        {
+                            self.pending_approvals.push(item);
+                        }
                     }
                     self.last_prompt_allowed = outcome.allowed;
                     if !outcome.output.is_empty() {

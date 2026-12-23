@@ -18,6 +18,292 @@ use serde::{Deserialize, Serialize};
 /// Supported GraphProtocol GAP specification version targeted by Omni-Cute.
 pub const GAP_PROTOCOL_VERSION: &str = "2.0.1";
 
+/// Pending GAP ApprovalGate item extracted from GraphQL `errors[]`, `pendingApproval(s)`,
+/// or `gap { tasks(filter: { state: [INPUT_REQUIRED] }) }` responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GapPendingApproval {
+    pub task_id: String,
+    pub approval_id: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub side_effect: String,
+}
+
+fn parse_approval_required_error_message(msg: &str) -> Option<(String, String, String)> {
+    // Format from GAP v2.0.1 `direct_mutation.rs`:
+    //   approval required for `<op>` (taskId=<tid>, approvalId=<aid>)
+    let tid_marker = "taskId=";
+    let aid_marker = "approvalId=";
+    let tid_start = msg.find(tid_marker)? + tid_marker.len();
+    let tid_rest = &msg[tid_start..];
+    let tid_end = tid_rest
+        .find([',', ')', ' ', '\n'])
+        .unwrap_or(tid_rest.len());
+    let task_id = tid_rest[..tid_end].trim().to_owned();
+
+    let aid_start = msg.find(aid_marker)? + aid_marker.len();
+    let aid_rest = &msg[aid_start..];
+    let aid_end = aid_rest
+        .find([',', ')', ' ', '\n'])
+        .unwrap_or(aid_rest.len());
+    let approval_id = aid_rest[..aid_end].trim().to_owned();
+
+    if task_id.is_empty() || approval_id.is_empty() {
+        return None;
+    }
+
+    let action = if let Some(first_bt) = msg.find('`') {
+        let after = &msg[first_bt + 1..];
+        after
+            .find('`')
+            .map(|end| after[..end].trim().to_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    Some((task_id, approval_id, action))
+}
+
+fn push_unique_pending_approval(
+    out: &mut Vec<GapPendingApproval>,
+    seen: &mut BTreeSet<(String, String)>,
+    item: GapPendingApproval,
+) {
+    if item.task_id.is_empty() || item.approval_id.is_empty() {
+        return;
+    }
+    let key = (item.task_id.clone(), item.approval_id.clone());
+    if seen.insert(key) {
+        out.push(item);
+    }
+}
+
+fn extract_approval_from_task_obj(
+    task: &serde_json::Map<String, serde_json::Value>,
+    out: &mut Vec<GapPendingApproval>,
+    seen: &mut BTreeSet<(String, String)>,
+) {
+    let fallback_tid = task
+        .get("id")
+        .or_else(|| task.get("taskId"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+
+    if let Some(pa) = task.get("pendingApproval").and_then(serde_json::Value::as_object) {
+        let task_id = pa
+            .get("taskId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_tid)
+            .to_owned();
+        let approval_id = pa
+            .get("approvalId")
+            .or_else(|| pa.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        push_unique_pending_approval(
+            out,
+            seen,
+            GapPendingApproval {
+                task_id,
+                approval_id,
+                action: pa
+                    .get("action")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                summary: pa
+                    .get("summary")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                side_effect: pa
+                    .get("sideEffect")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("IRREVERSIBLE")
+                    .to_owned(),
+            },
+        );
+    }
+
+    if let Some(arr) = task
+        .get("pendingApprovals")
+        .and_then(serde_json::Value::as_array)
+    {
+        for raw in arr {
+            if let Some(pa) = raw.as_object() {
+                let task_id = pa
+                    .get("taskId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(fallback_tid)
+                    .to_owned();
+                let approval_id = pa
+                    .get("approvalId")
+                    .or_else(|| pa.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                push_unique_pending_approval(
+                    out,
+                    seen,
+                    GapPendingApproval {
+                        task_id,
+                        approval_id,
+                        action: pa
+                            .get("action")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        summary: pa
+                            .get("summary")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        side_effect: pa
+                            .get("sideEffect")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("IRREVERSIBLE")
+                            .to_owned(),
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Extracts **every** pending GAP ApprovalGate item from a GraphQL or A2A JSON payload
+/// (`pendingApprovals[]`, `pendingApproval`, `data.gap.tasks.nodes[]`, `result.task`,
+/// `artifacts[].parts[].data`, and **all** `errors[]` carrying `GAP_APPROVAL_REQUIRED`).
+/// Deduplicates by `(task_id, approval_id)` and never drops items via `.first()`.
+#[must_use]
+pub fn extract_all_pending_approvals(payload: &serde_json::Value) -> Vec<GapPendingApproval> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    collect_pending_approvals_recursive(payload, &mut out, &mut seen);
+    out
+}
+
+fn collect_pending_approvals_recursive(
+    val: &serde_json::Value,
+    out: &mut Vec<GapPendingApproval>,
+    seen: &mut BTreeSet<(String, String)>,
+) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+
+    extract_approval_from_task_obj(obj, out, seen);
+
+    if let Some(errs) = obj.get("errors").and_then(serde_json::Value::as_array) {
+        for err in errs {
+            let code = err
+                .pointer("/extensions/code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let msg = err
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if (code == "GAP_APPROVAL_REQUIRED"
+                || code == "APPROVAL_REQUIRED"
+                || msg.contains("approval required for"))
+                && let Some((task_id, approval_id, action)) =
+                    parse_approval_required_error_message(msg)
+            {
+                push_unique_pending_approval(
+                    out,
+                    seen,
+                    GapPendingApproval {
+                        task_id,
+                        approval_id,
+                        action,
+                        summary: msg.to_owned(),
+                        side_effect: "IRREVERSIBLE".to_owned(),
+                    },
+                );
+            }
+        }
+    }
+
+    if let Some(nodes) = val
+        .pointer("/data/gap/tasks/nodes")
+        .and_then(serde_json::Value::as_array)
+    {
+        for node in nodes {
+            if let Some(t) = node.as_object() {
+                extract_approval_from_task_obj(t, out, seen);
+            }
+        }
+    }
+
+    for ptr in [
+        "/data/gap/task",
+        "/data/gap/submitTask",
+        "/data/gap/runPipeline",
+        "/data/gap/decideApproval",
+        "/result/task",
+    ] {
+        if let Some(sub) = val.pointer(ptr) {
+            collect_pending_approvals_recursive(sub, out, seen);
+        }
+    }
+
+    if let Some(artifacts) = obj.get("artifacts").and_then(serde_json::Value::as_array) {
+        for art in artifacts {
+            if let Some(parts) = art.get("parts").and_then(serde_json::Value::as_array) {
+                for part in parts {
+                    if let Some(data) = part.get("data") {
+                        collect_pending_approvals_recursive(data, out, seen);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Checks whether a prompt string looks like a GraphQL / GAP-QL document
+/// (stripping leading whitespace and `# ...` comments).
+#[must_use]
+pub fn looks_like_graphql_document(raw: &str) -> bool {
+    let mut rest = raw.trim_start();
+    loop {
+        if let Some(after_hash) = rest.strip_prefix('#') {
+            rest = after_hash
+                .split_once('\n')
+                .map_or("", |(_, tail)| tail)
+                .trim_start();
+            continue;
+        }
+        break;
+    }
+    if rest.starts_with('{') {
+        return true;
+    }
+    for kw in ["query", "mutation", "subscription", "fragment"] {
+        if let Some(after) = rest.strip_prefix(kw)
+            && after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '{' || c == '(')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Default bounded actions allowed per CUA session (`CUA-010`).
 pub const DEFAULT_CUA_MAX_ACTIONS: u32 = 100;
 
@@ -1299,6 +1585,53 @@ mod tests {
         assert!(!ctrl.is_triggered());
         assert_eq!(ctrl.actions_used(), 0);
         assert_eq!(ctrl.consume_action().unwrap(), 1);
+    }
+
+    #[test]
+    fn extract_all_pending_approvals_handles_multi_errors_and_arrays_without_dropping() {
+        let payload = serde_json::json!({
+            "data": { "a": null, "b": null },
+            "errors": [
+                {
+                    "message": "approval required for `omni_cute.adbTakeoverServer` (taskId=t-1, approvalId=ap-1)",
+                    "extensions": { "code": "GAP_APPROVAL_REQUIRED" }
+                },
+                {
+                    "message": "approval required for `omni_cute.adbTakeoverServer` (taskId=t-2, approvalId=ap-2)",
+                    "extensions": { "code": "GAP_APPROVAL_REQUIRED" }
+                },
+                {
+                    "message": "approval required for `omni_cute.adbTakeoverServer` (taskId=t-1, approvalId=ap-1)",
+                    "extensions": { "code": "GAP_APPROVAL_REQUIRED" }
+                }
+            ],
+            "pendingApprovals": [
+                {
+                    "taskId": "t-3",
+                    "approvalId": "ap-3",
+                    "action": "deleteBatch",
+                    "summary": "Delete 2 items",
+                    "sideEffect": "IRREVERSIBLE"
+                }
+            ]
+        });
+        let found = extract_all_pending_approvals(&payload);
+        assert_eq!(found.len(), 3, "must retain ALL unique approvals: {found:?}");
+        assert_eq!(found[0].task_id, "t-3");
+        assert_eq!(found[1].task_id, "t-1");
+        assert_eq!(found[2].task_id, "t-2");
+        assert_eq!(found[1].action, "omni_cute.adbTakeoverServer");
+    }
+
+    #[test]
+    fn looks_like_graphql_document_distinguishes_queries_from_natural_language() {
+        assert!(looks_like_graphql_document("{ devices { serial } }"));
+        assert!(looks_like_graphql_document("  # comment\nquery { devices { serial } }"));
+        assert!(looks_like_graphql_document("mutation($x: Int!) { tap(deviceId: \"d\", x: $x, y: 1) { ok } }"));
+        assert!(looks_like_graphql_document("subscription { gapTaskEvents(taskId: \"t1\") { seq } }"));
+        assert!(!looks_like_graphql_document("Mở telegram nhắn cho Anna"));
+        assert!(!looks_like_graphql_document("querying battery status now"));
+        assert!(!looks_like_graphql_document(""));
     }
 
     #[test]

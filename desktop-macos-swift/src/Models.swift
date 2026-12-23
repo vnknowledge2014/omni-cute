@@ -3097,8 +3097,163 @@ struct AdbControlPlaneSnapshot: Equatable, Sendable {
     }
 }
 
+struct GapPendingApproval: Equatable {
+    let taskId: String
+    let approvalId: String
+    let action: String
+    let summary: String
+    let sideEffect: String
+}
+
 enum GapGatewayClient {
     static let defaultBaseURL = "http://127.0.0.1:5577"
+
+    static func looksLikeGraphQL(_ raw: String) -> Bool {
+        var rest = Substring(raw)
+        while true {
+            while let first = rest.first, first.isWhitespace {
+                rest = rest.dropFirst()
+            }
+            if rest.hasPrefix("#") {
+                if let nl = rest.firstIndex(of: "\n") {
+                    rest = rest[rest.index(after: nl)...]
+                    continue
+                } else {
+                    return false
+                }
+            }
+            break
+        }
+        if rest.hasPrefix("{") {
+            return true
+        }
+        for kw in ["query", "mutation", "subscription", "fragment"] {
+            if rest.hasPrefix(kw) {
+                let after = rest.dropFirst(kw.count)
+                if let c = after.first, c.isWhitespace || c == "{" || c == "(" {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func parseApprovalRequiredMessage(_ msg: String) -> (taskId: String, approvalId: String, action: String)? {
+        guard let tidRange = msg.range(of: "taskId="),
+              let aidRange = msg.range(of: "approvalId=") else {
+            return nil
+        }
+        let terminators: Set<Character> = [",", ")", " ", "\n"]
+        let tidTail = msg[tidRange.upperBound...]
+        let tidEnd = tidTail.firstIndex(where: { terminators.contains($0) }) ?? tidTail.endIndex
+        let taskId = tidTail[..<tidEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let aidTail = msg[aidRange.upperBound...]
+        let aidEnd = aidTail.firstIndex(where: { terminators.contains($0) }) ?? aidTail.endIndex
+        let approvalId = aidTail[..<aidEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !taskId.isEmpty, !approvalId.isEmpty else { return nil }
+
+        var action = ""
+        if let openBt = msg.firstIndex(of: "`") {
+            let after = msg[msg.index(after: openBt)...]
+            if let closeBt = after.firstIndex(of: "`") {
+                action = after[..<closeBt].trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return (taskId, approvalId, action)
+    }
+
+    static func extractAllPendingApprovals(from data: Data) -> [GapPendingApproval] {
+        guard let root = try? JSONSerialization.jsonObject(with: data, options: []) else {
+            return []
+        }
+        return extractAllPendingApprovals(from: root)
+    }
+
+    static func extractAllPendingApprovals(from root: Any) -> [GapPendingApproval] {
+        var out: [GapPendingApproval] = []
+        var seen: Set<String> = []
+        func push(_ item: GapPendingApproval) {
+            guard !item.taskId.isEmpty, !item.approvalId.isEmpty else { return }
+            let key = "\(item.taskId)\u{0}\(item.approvalId)"
+            if seen.insert(key).inserted {
+                out.append(item)
+            }
+        }
+        func scanTask(_ task: [String: Any]) {
+            let fallbackTid = ((task["id"] as? String) ?? (task["taskId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let pa = task["pendingApproval"] as? [String: Any] {
+                let tid = (pa["taskId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let aid = ((pa["approvalId"] as? String) ?? (pa["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                push(GapPendingApproval(
+                    taskId: (tid?.isEmpty == false) ? tid! : fallbackTid,
+                    approvalId: aid,
+                    action: (pa["action"] as? String) ?? "",
+                    summary: (pa["summary"] as? String) ?? "",
+                    sideEffect: (pa["sideEffect"] as? String) ?? "IRREVERSIBLE"
+                ))
+            }
+            if let arr = task["pendingApprovals"] as? [[String: Any]] {
+                for pa in arr {
+                    let tid = (pa["taskId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let aid = ((pa["approvalId"] as? String) ?? (pa["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    push(GapPendingApproval(
+                        taskId: (tid?.isEmpty == false) ? tid! : fallbackTid,
+                        approvalId: aid,
+                        action: (pa["action"] as? String) ?? "",
+                        summary: (pa["summary"] as? String) ?? "",
+                        sideEffect: (pa["sideEffect"] as? String) ?? "IRREVERSIBLE"
+                    ))
+                }
+            }
+        }
+        func scanObject(_ anyVal: Any) {
+            guard let obj = anyVal as? [String: Any] else { return }
+            scanTask(obj)
+            if let errs = obj["errors"] as? [[String: Any]] {
+                for err in errs {
+                    let ext = err["extensions"] as? [String: Any]
+                    let code = (ext?["code"] as? String) ?? ""
+                    let msg = (err["message"] as? String) ?? ""
+                    if (code == "GAP_APPROVAL_REQUIRED" || code == "APPROVAL_REQUIRED" || msg.contains("approval required for")),
+                       let parsed = parseApprovalRequiredMessage(msg) {
+                        push(GapPendingApproval(
+                            taskId: parsed.taskId,
+                            approvalId: parsed.approvalId,
+                            action: parsed.action,
+                            summary: msg,
+                            sideEffect: "IRREVERSIBLE"
+                        ))
+                    }
+                }
+            }
+            if let dataObj = obj["data"] as? [String: Any],
+               let gapObj = dataObj["gap"] as? [String: Any] {
+                if let tasksObj = gapObj["tasks"] as? [String: Any],
+                   let nodes = tasksObj["nodes"] as? [[String: Any]] {
+                    for node in nodes { scanTask(node) }
+                }
+                for key in ["task", "submitTask", "runPipeline", "decideApproval"] {
+                    if let sub = gapObj[key] { scanObject(sub) }
+                }
+            }
+            if let resultObj = obj["result"] as? [String: Any],
+               let taskObj = resultObj["task"] {
+                scanObject(taskObj)
+            }
+            if let artifacts = obj["artifacts"] as? [[String: Any]] {
+                for art in artifacts {
+                    if let parts = art["parts"] as? [[String: Any]] {
+                        for part in parts {
+                            if let partData = part["data"] { scanObject(partData) }
+                        }
+                    }
+                }
+            }
+        }
+        scanObject(root)
+        return out
+    }
 
     static func normalizedBaseURL(_ raw: String) -> String {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3294,6 +3449,44 @@ enum GapGatewayClient {
         executeGraphQL(baseURL: baseURL, query: query, safetyProfile: safetyProfile, completion: completion)
     }
 
+    static func fetchSchemaIntrospection(
+        baseURL: String,
+        safetyProfile: GapSafetyProfile = .standard,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        let query = #"{ __schema { queryType { name } mutationType { name } types { kind name description } } query: __type(name: "Query") { name fields { name description } } mutation: __type(name: "Mutation") { name fields { name description } } workflowStep: __type(name: "omni_cute_WorkflowStepInput") { name description inputFields { name description } } }"#
+        executeGraphQL(baseURL: baseURL, query: query, safetyProfile: safetyProfile, completion: completion)
+    }
+
+    static func fetchPendingApprovals(
+        baseURL: String,
+        safetyProfile: GapSafetyProfile = .standard,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        let query = "{ gap { tasks(filter: { state: [INPUT_REQUIRED] }) { nodes { id state pendingApproval { id action summary sideEffect } } } } }"
+        executeGraphQL(baseURL: baseURL, query: query, safetyProfile: safetyProfile, completion: completion)
+    }
+
+    static func decideApproval(
+        baseURL: String,
+        taskId: String,
+        approvalId: String,
+        approve: Bool,
+        note: String = "Omni-Cute Swift operator",
+        bearerToken: String? = nil,
+        safetyProfile: GapSafetyProfile = .standard,
+        completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
+    ) {
+        let query = "mutation DecideApproval($taskId: ID!, $approvalId: ID!, $decision: ApprovalDecision!, $note: String) { gap { decideApproval(taskId: $taskId, approvalId: $approvalId, decision: $decision, note: $note) { id state pendingApproval { id action summary sideEffect } error { code message } } } }"
+        let vars: [String: Any] = [
+            "taskId": taskId,
+            "approvalId": approvalId,
+            "decision": approve ? "APPROVE" : "DENY",
+            "note": note,
+        ]
+        executeGraphQL(baseURL: baseURL, query: query, variables: vars, bearerToken: bearerToken, safetyProfile: safetyProfile, completion: completion)
+    }
+
     static func sendCuaKillSwitch(
         baseURL: String,
         enabled: Bool,
@@ -3418,20 +3611,29 @@ enum GapGatewayClient {
     static func executeGraphQL(
         baseURL: String,
         query: String,
+        variables: [String: Any]? = nil,
+        bearerToken: String? = nil,
         safetyProfile: GapSafetyProfile,
         completion: @escaping (Result<GapResponseSnapshot, Error>) -> Void
     ) {
         let base = normalizedBaseURL(baseURL)
+        var payload: [String: Any] = ["query": query]
+        if let variables {
+            payload["variables"] = variables
+        }
         guard let url = URL(string: "\(base)/graphql"),
-              let body = try? JSONSerialization.data(withJSONObject: ["query": query], options: []) else {
+              let body = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
             completion(.failure(NSError(domain: "GapGateway", code: 3, userInfo: [NSLocalizedDescriptionKey: "Invalid GraphQL request"])))
             return
         }
-        var req = URLRequest(url: url, timeoutInterval: 8.0)
+        var req = URLRequest(url: url, timeoutInterval: 15.0)
         req.httpMethod = "POST"
         req.httpBody = body
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/graphql-response+json, application/json", forHTTPHeaderField: "Accept")
+        if let tok = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+            req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        }
         performRequest(req, endpoint: "/graphql", safetyProfile: safetyProfile, completion: completion)
     }
 

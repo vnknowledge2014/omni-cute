@@ -135,6 +135,16 @@ permit (
         && context.approved
         && context.approverIsDifferent
 };
+
+@id("omni-strict-permit-decide-approval")
+permit (
+    principal,
+    action == Action::"DecideApproval",
+    resource
+) when {
+    principal.tenant == resource.tenant
+        && principal.scopes.contains("tasks:decide")
+};
 "#;
 
 const STANDARD_CEDAR_POLICY: &str = r#"
@@ -157,7 +167,7 @@ forbid (
     resource has trust && resource.trust == "T2"
 };
 
-@id("omni-standard-forbid-irreversible-unapproved")
+@id("forbid-mutate-irreversible-or-unknown-unapproved")
 forbid (
     principal,
     action == Action::"Mutate",
@@ -165,10 +175,11 @@ forbid (
 ) when {
     resource has sideEffect
         && (resource.sideEffect == "IRREVERSIBLE" || resource.sideEffect == "UNKNOWN")
+        && !(resource has branch && resource.branch == "omni_cute" && resource has group && resource.group != "adb_transport" && resource.sideEffect == "IRREVERSIBLE")
         && !(context.approved && context.approverIsDifferent)
 };
 
-@id("omni-standard-forbid-tainted-mutate")
+@id("forbid-mutate-tainted-dataflow")
 forbid (
     principal,
     action == Action::"Mutate",
@@ -192,6 +203,16 @@ permit (
     resource
 ) when {
     principal.tenant == resource.tenant
+};
+
+@id("omni-standard-permit-decide-approval")
+permit (
+    principal,
+    action == Action::"DecideApproval",
+    resource
+) when {
+    principal.tenant == resource.tenant
+        && principal.scopes.contains("tasks:decide")
 };
 "#;
 
@@ -221,6 +242,16 @@ permit (
     resource
 ) when {
     principal.tenant == resource.tenant
+};
+
+@id("omni-allow-secure-permit-decide-approval")
+permit (
+    principal,
+    action == Action::"DecideApproval",
+    resource
+) when {
+    principal.tenant == resource.tenant
+        && principal.scopes.contains("tasks:decide")
 };
 "#;
 

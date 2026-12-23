@@ -1422,6 +1422,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     var onTestS1Requested: (() -> Void)?
     var onRefreshAdbStatusRequested: (() -> Void)?
     var onAdbTakeoverRequested: (() -> Void)?
+    var operatorApiKeyProvider: (() -> String?)?
     var onStatusFooter: ((String, Bool) -> Void)?
 
     private var gatewayField: NSTextField!
@@ -1477,6 +1478,10 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     private var cuaKillSwitchActive = false
     private var promptField: NSTextField!
     private var sendBtn: OmniButton!
+    private var approvalQueueCard: NSView!
+    private var approvalQueueTitle: NSTextField!
+    private var approvalQueueStack: NSStackView!
+    private var pendingApprovals: [GapPendingApproval] = []
     private var outputTextView: NSTextView!
 
     private var splitView: GapSplitView!
@@ -1684,11 +1689,12 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         let urlLbl = makeSmallLabel("Gateway:")
         gatewayField = makeMonoField(initialPrefs.gapGatewayUrl, placeholder: GapGatewayClient.defaultBaseURL, action: #selector(onGatewayEdited))
 
-        let pingBtn = OmniButton.text("Agent Card", height: 20, fontSize: 10, minWidth: 72, target: self, action: #selector(onCheckAgentCard))
-        let gqlDevicesBtn = OmniButton.text("GQL Devices", height: 20, fontSize: 10, minWidth: 78, target: self, action: #selector(onQueryDevicesGql))
-        let gqlConfigBtn = OmniButton.text("GQL Config", height: 20, fontSize: 10, minWidth: 72, target: self, action: #selector(onQueryConfigGql))
+        let pingBtn = OmniButton.text("Agent Card", height: 20, fontSize: 10, minWidth: 66, target: self, action: #selector(onCheckAgentCard))
+        let gqlDevicesBtn = OmniButton.text("GQL Devices", height: 20, fontSize: 10, minWidth: 72, target: self, action: #selector(onQueryDevicesGql))
+        let gqlConfigBtn = OmniButton.text("GQL Config", height: 20, fontSize: 10, minWidth: 66, target: self, action: #selector(onQueryConfigGql))
+        let gqlSchemaBtn = OmniButton.text("GQL Schema", height: 20, fontSize: 10, minWidth: 70, target: self, action: #selector(onQuerySchemaGql))
 
-        let urlRow = NSStackView(views: [urlLbl, gatewayField, pingBtn, gqlDevicesBtn, gqlConfigBtn])
+        let urlRow = NSStackView(views: [urlLbl, gatewayField, pingBtn, gqlDevicesBtn, gqlConfigBtn, gqlSchemaBtn])
         urlRow.orientation = .horizontal
         urlRow.alignment = .centerY
         urlRow.spacing = 5
@@ -2126,7 +2132,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         // 4. Prompt & Quick Presets Card
         let promptCard = makeGraphiteCard()
         promptField = NSTextField(string: "")
-        promptField.placeholderString = "Nhập lệnh tự do (LLM) hoặc lệnh nhanh (vd: kiểm tra pin, mở cài đặt)..."
+        promptField.placeholderString = "Nhập lệnh Vi/En hoặc GraphQL ({ devices { serial } }, mutation { ... })..."
         promptField.font = NSFont.systemFont(ofSize: 12)
         promptField.usesSingleLineMode = true
         promptField.maximumNumberOfLines = 1
@@ -2156,12 +2162,36 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         let pNotif = makePresetBtn(icon: "bell", title: "Đọc thông báo", action: #selector(onPresetNotif))
         let pSettings = makePresetBtn(icon: "settings", title: "Mở Settings", action: #selector(onPresetSettings))
         let pLock = makePresetBtn(icon: "shield", title: "Kiểm tra Pay (Guard)", action: #selector(onPresetGuardTest))
-        let presetRow = NSStackView(views: [pBattery, pNotif, pSettings, pLock, makeFlexibleSpacer()])
+        let pApprovals = makePresetBtn(icon: "check", title: "Approvals", action: #selector(onRefreshApprovalsClicked))
+        let presetRow = NSStackView(views: [pBattery, pNotif, pSettings, pLock, pApprovals, makeFlexibleSpacer()])
         presetRow.orientation = .horizontal
         presetRow.alignment = .centerY
         presetRow.spacing = 5
 
-        let promptStack = NSStackView(views: [promptRow, presetRow])
+        approvalQueueCard = makeGraphiteCard()
+        approvalQueueCard.layer?.borderColor = accentAmber.cgColor
+        approvalQueueCard.isHidden = true
+        approvalQueueTitle = NSTextField(labelWithString: "ApprovalGate Queue (0 đang chờ duyệt)")
+        approvalQueueTitle.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        approvalQueueTitle.textColor = accentAmber
+        approvalQueueStack = NSStackView()
+        approvalQueueStack.orientation = .vertical
+        approvalQueueStack.alignment = .width
+        approvalQueueStack.spacing = 4
+        let aqOuter = NSStackView(views: [approvalQueueTitle, approvalQueueStack])
+        aqOuter.orientation = .vertical
+        aqOuter.alignment = .width
+        aqOuter.spacing = 4
+        aqOuter.translatesAutoresizingMaskIntoConstraints = false
+        approvalQueueCard.addSubview(aqOuter)
+        NSLayoutConstraint.activate([
+            aqOuter.topAnchor.constraint(equalTo: approvalQueueCard.topAnchor, constant: 6),
+            aqOuter.bottomAnchor.constraint(equalTo: approvalQueueCard.bottomAnchor, constant: -6),
+            aqOuter.leadingAnchor.constraint(equalTo: approvalQueueCard.leadingAnchor, constant: 8),
+            aqOuter.trailingAnchor.constraint(equalTo: approvalQueueCard.trailingAnchor, constant: -8),
+        ])
+
+        let promptStack = NSStackView(views: [promptRow, presetRow, approvalQueueCard])
         promptStack.orientation = .vertical
         promptStack.alignment = .width
         promptStack.spacing = 6
@@ -2328,7 +2358,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             body: """
             {
               "gateway": "\(GapGatewayClient.normalizedBaseURL(initialPrefs.gapGatewayUrl))",
-              "endpoints": ["/a2a", "/graphql", "/mcp", "/.well-known/agent-card.json"],
+              "endpoints": ["/graphql", "/graphql/stream", "/mcp", "/a2a", "/.well-known/agent-card.json", "/ag-ui", "/gap/ngc/v1/Describe"],
               "cedarSafetyProfile": "\(initialPrefs.resolvedGapSafetyProfile.rawValue)",
               "llmProvider": "\(llmPreset.id)",
               "s1Provider": "\(s1Preset.id)"
@@ -2809,6 +2839,118 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         }
     }
 
+    @objc private func onQuerySchemaGql() {
+        let base = currentBaseUrl
+        GapGatewayClient.fetchSchemaIntrospection(baseURL: base, safetyProfile: currentProfile) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                let ok = (200...299).contains(snap.httpStatus)
+                if !self.isManagedOrExternal(ok: ok) {
+                    self.setGatewayBadge(connected: ok, label: ok ? "Connected" : "HTTP \(snap.httpStatus)")
+                }
+                self.appendLogEntry(title: "POST /graphql __schema", body: snap.bodyPrettyJson)
+            case .failure(let err):
+                self.setGatewayBadge(connected: false, label: "Offline")
+                self.appendLogEntry(title: "POST /graphql __schema error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+            }
+        }
+    }
+
+    @objc private func onRefreshApprovalsClicked() {
+        let base = currentBaseUrl
+        GapGatewayClient.fetchPendingApprovals(baseURL: base, safetyProfile: currentProfile) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                let list = snap.bodyPrettyJson.data(using: .utf8).map { GapGatewayClient.extractAllPendingApprovals(from: $0) } ?? []
+                self.pendingApprovals = list
+                self.rebuildApprovalQueueUI()
+                self.appendLogEntry(title: "ApprovalGate Queue (\(list.count) pending)", body: snap.bodyPrettyJson)
+            case .failure(let err):
+                self.appendLogEntry(title: "ApprovalGate Refresh failed", body: "{\"error\":\"\(err.localizedDescription)\"}")
+            }
+        }
+    }
+
+    private func mergePendingApprovals(from bodyPrettyJson: String) {
+        guard let data = bodyPrettyJson.data(using: .utf8) else { return }
+        let items = GapGatewayClient.extractAllPendingApprovals(from: data)
+        guard !items.isEmpty else { return }
+        for item in items {
+            if !pendingApprovals.contains(where: { $0.taskId == item.taskId && $0.approvalId == item.approvalId }) {
+                pendingApprovals.append(item)
+            }
+        }
+        rebuildApprovalQueueUI()
+    }
+
+    private func rebuildApprovalQueueUI() {
+        for v in approvalQueueStack.arrangedSubviews {
+            approvalQueueStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        approvalQueueCard.isHidden = pendingApprovals.isEmpty
+        approvalQueueTitle.stringValue = "ApprovalGate Queue (\(pendingApprovals.count) đang chờ duyệt)"
+        for (idx, item) in pendingApprovals.enumerated() {
+            let lbl = NSTextField(labelWithString: "[\(item.sideEffect)] \(item.action) (\(item.taskId))")
+            lbl.font = NSFont.systemFont(ofSize: 10)
+            lbl.textColor = .white
+            configureTruncatingSingleLine(lbl, toolTip: item.summary)
+            let approveBtn = OmniButton.iconText(
+                "check",
+                title: "Duyệt",
+                iconTint: .white,
+                height: 19,
+                fontSize: 9.5,
+                fillOverride: accentEmerald,
+                textColorOverride: .white,
+                target: self,
+                action: #selector(onApproveQueueItem(_:))
+            )
+            approveBtn.tag = idx
+            let denyBtn = OmniButton.text("Từ chối", height: 19, fontSize: 9.5, minWidth: 48, target: self, action: #selector(onDenyQueueItem(_:)))
+            denyBtn.tag = idx
+            let row = NSStackView(views: [lbl, makeFlexibleSpacer(), approveBtn, denyBtn])
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 4
+            approvalQueueStack.addArrangedSubview(row)
+        }
+    }
+
+    @objc private func onApproveQueueItem(_ sender: NSButton) {
+        decideApprovalAtIndex(sender.tag, approve: true)
+    }
+
+    @objc private func onDenyQueueItem(_ sender: NSButton) {
+        decideApprovalAtIndex(sender.tag, approve: false)
+    }
+
+    private func decideApprovalAtIndex(_ idx: Int, approve: Bool) {
+        guard pendingApprovals.indices.contains(idx) else { return }
+        let item = pendingApprovals[idx]
+        let base = currentBaseUrl
+        let verb = approve ? "APPROVE" : "DENY"
+        GapGatewayClient.decideApproval(
+            baseURL: base,
+            taskId: item.taskId,
+            approvalId: item.approvalId,
+            approve: approve,
+            bearerToken: operatorApiKeyProvider?(),
+            safetyProfile: currentProfile
+        ) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                self.appendLogEntry(title: "decideApproval \(verb) (\(item.taskId)/\(item.approvalId))", body: snap.bodyPrettyJson)
+                self.onRefreshApprovalsClicked()
+            case .failure(let err):
+                self.appendLogEntry(title: "decideApproval \(verb) failed", body: "{\"error\":\"\(err.localizedDescription)\"}")
+            }
+        }
+    }
+
     @objc private func onCuaPrefChanged() {
         let bOn = (browserCuaCheck.state == .on)
         let wOn = (browserWebmcpCheck.state == .on)
@@ -3094,6 +3236,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             case .success(let snap):
                 let ok = (200...299).contains(snap.httpStatus)
                 self.setGatewayBadge(connected: ok, label: ok ? "Connected" : "HTTP \(snap.httpStatus)")
+                self.mergePendingApprovals(from: snap.bodyPrettyJson)
                 self.appendLogEntry(
                     title: "POST /a2a [\(profile.rawValue)] \"\(prompt)\" -> \(snap.summary)",
                     body: snap.bodyPrettyJson
@@ -3116,6 +3259,24 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         let base = currentBaseUrl
         let target = currentProfile
         onGatewayUrlChanged?(base)
+        if GapGatewayClient.looksLikeGraphQL(trimmed) {
+            GapGatewayClient.executeGraphQL(baseURL: base, query: trimmed, safetyProfile: target) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let snap):
+                    let ok = (200...299).contains(snap.httpStatus)
+                    self.setGatewayBadge(connected: ok, label: ok ? "Connected" : "HTTP \(snap.httpStatus)")
+                    self.mergePendingApprovals(from: snap.bodyPrettyJson)
+                    self.appendLogEntry(title: "POST /graphql (auto) [\(target.rawValue)]", body: snap.bodyPrettyJson)
+                    self.onStatusFooter?(snap.summary, !ok)
+                case .failure(let err):
+                    self.setGatewayBadge(connected: false, label: "Offline")
+                    self.appendLogEntry(title: "POST /graphql error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                    self.onStatusFooter?("GAP GraphQL lỗi: \(err.localizedDescription)", true)
+                }
+            }
+            return
+        }
         if lastSyncedServerProfile == target {
             dispatchA2aPrompt(base: base, prompt: trimmed, profile: target)
             return
@@ -3820,6 +3981,9 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         gapAgentPanel.onAdbTakeoverRequested = { [weak self] in
             self?.performAdbTakeoverFromDashboard()
+        }
+        gapAgentPanel.operatorApiKeyProvider = { [weak self] in
+            self?.gapSidecar.currentOperatorApiKey
         }
         gapAgentPanel.onStatusFooter = { [weak self] text, isErr in
             self?.setFooterStatus(text, isError: isErr)
@@ -7512,6 +7676,26 @@ struct MirrorHubEntry {
                       let tkGql = NativeAdbHelper.parseTakeoverJson(takeoverGqlData), tkGql.ok, tkGql.auditHash == "deadbeef",
                       NativeAdbHelper.parseTakeoverJson(takeoverGqlErrData) == nil else {
                     fputs("ERROR: NativeAdbHelper.parseTakeoverJson check failed\n", stderr)
+                    exit(1)
+                }
+
+                // 8a-ii. GraphQL auto-routing + multi-pendingApprovals extraction check (never .first!)
+                guard GapGatewayClient.looksLikeGraphQL("{ devices { serial } }"),
+                      GapGatewayClient.looksLikeGraphQL("  # doc\nmutation { tap(deviceId: \"d\", x: 1, y: 2) { ok } }"),
+                      !GapGatewayClient.looksLikeGraphQL("Mở telegram nhắn cho Anna"),
+                      !GapGatewayClient.looksLikeGraphQL("querying battery status") else {
+                    fputs("ERROR: GapGatewayClient.looksLikeGraphQL check failed\n", stderr)
+                    exit(1)
+                }
+                let multiApprovalPayload = Data("""
+                {"data":{"a":null,"b":null},"errors":[{"message":"approval required for `omni_cute.adbTakeoverServer` (taskId=t-1, approvalId=ap-1)","extensions":{"code":"GAP_APPROVAL_REQUIRED"}},{"message":"approval required for `omni_cute.adbTakeoverServer` (taskId=t-2, approvalId=ap-2)","extensions":{"code":"GAP_APPROVAL_REQUIRED"}},{"message":"approval required for `omni_cute.adbTakeoverServer` (taskId=t-1, approvalId=ap-1)","extensions":{"code":"GAP_APPROVAL_REQUIRED"}}],"pendingApprovals":[{"taskId":"t-3","approvalId":"ap-3","action":"deleteBatch","summary":"Delete 2 items","sideEffect":"IRREVERSIBLE"}]}
+                """.utf8)
+                let parsedApprovals = GapGatewayClient.extractAllPendingApprovals(from: multiApprovalPayload)
+                guard parsedApprovals.count == 3,
+                      parsedApprovals[0].taskId == "t-3",
+                      parsedApprovals[1].taskId == "t-1",
+                      parsedApprovals[2].taskId == "t-2" else {
+                    fputs("ERROR: GapGatewayClient.extractAllPendingApprovals dropped or duplicated items (count=\(parsedApprovals.count))\n", stderr)
                     exit(1)
                 }
 

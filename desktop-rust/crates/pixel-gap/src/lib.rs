@@ -28,8 +28,9 @@ pub use cua::{
     AdbDoctorContext, CompiledAndroidMacro, CuaMacroStep, CuaSessionControl, CuaStatusSnapshot,
     DEFAULT_CUA_MAX_ACTIONS, DEFAULT_CUA_SCREENSHOT_BYTES, GAP_PROTOCOL_VERSION,
     GapBrowserCuaConfig, GapComputerCuaConfig, GapDoctorCheck, GapDoctorReport,
-    compile_android_macro, detect_m20_adb_violation, resolve_secret_ref, run_gap_doctor,
-    run_gap_doctor_with_adb,
+    GapPendingApproval, compile_android_macro, detect_m20_adb_violation,
+    extract_all_pending_approvals, looks_like_graphql_document, resolve_secret_ref,
+    run_gap_doctor, run_gap_doctor_with_adb,
 };
 pub use live_adb::LiveAdbDeviceBridge;
 pub use llm::{
