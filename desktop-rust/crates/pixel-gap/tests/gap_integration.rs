@@ -3008,6 +3008,29 @@ async fn p_blackbox_all_protocols_graphql_mcp_a2a_agui_peer_describe_and_multi_a
         "peer Describe schema_sdl missing docstrings/directives: {body}"
     );
     let desc_val: Value = serde_json::from_str(&body).expect("valid Describe JSON");
+    let conn_ver = desc_val
+        .pointer("/description/connectorVersion")
+        .or_else(|| desc_val.pointer("/description/connector_version"))
+        .and_then(Value::as_str);
+    assert_eq!(
+        conn_ver,
+        Some("2.0.1"),
+        "expected upgraded GraphProtocol v2.0.1 connectorVersion on /gap/ngc/v1/Describe: {desc_val}"
+    );
+    let unix_peer_cfg = gap_core::config::GapConfig::from_toml_str(
+        r#"
+profile = "dev"
+[[branches]]
+id = "omni_cute_local"
+protocol = "peer"
+trust = "T1"
+[branches.peer]
+transport = "unix"
+endpoint = "unix:///tmp/omni-cute-peer.sock"
+"#,
+    )
+    .expect("GraphProtocol d39280a must parse declarative unix local peer branch (FED-020)");
+    assert_eq!(unix_peer_cfg.branches.len(), 1);
     let ops = desc_val
         .pointer("/description/operations")
         .and_then(Value::as_array)

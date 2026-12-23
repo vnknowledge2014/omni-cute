@@ -2460,7 +2460,10 @@ fn cmd_agent(args: &[String]) -> i32 {
                         "listDevices": format!("pixel-mirror agent gql \"{{ devices {{ serial name online batteryPct }} }}\" --http {http_spec}"),
                         "pendingApprovals": format!("pixel-mirror agent approvals --http {http_spec}"),
                         "peerDescribe": format!("curl -sS -X POST {base}/gap/ngc/v1/Describe -H 'Content-Type: application/json' -d '{{}}'")
-                    }
+                    },
+                    "supergraphPeerSnippet": format!(
+                        "[[branches]]\nid = \"omni_cute\"\nprotocol = \"peer\"\ntrust = \"T1\"\n[branches.peer]\ntransport = \"http\" # or \"unix\" with --uds (FED-020)\nendpoint = \"{base}\"\n# unix example: transport = \"unix\", endpoint = \"unix:///path/to/omni-cute-gap.sock\""
+                    )
                 });
                 println!(
                     "{}",

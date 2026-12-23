@@ -8,15 +8,15 @@ description = "Embedded Graph Agent Protocol (GAP) gateway, Android device conne
 
 [dependencies]
 pixel-core = { path = "../pixel-core" }
-gap-core = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "21f113f" }
-gap-sec = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "21f113f" }
-gap-ngc-sdk = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "21f113f" }
-gap-ngc-browser = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "21f113f" }
-gap-ngc-computer = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "21f113f" }
-gap-net = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "21f113f" }
-gap-proto = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "21f113f" }
-gap-transport = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "21f113f", default-features = false, features = ["embed-ipc"] }
-gap-server = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "21f113f", default-features = false, features = ["embed-minimal", "embed-ipc", "s1", "adapter-browser", "adapter-computer"] }
+gap-core = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "d39280a" }
+gap-sec = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "d39280a" }
+gap-ngc-sdk = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "d39280a" }
+gap-ngc-browser = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "d39280a" }
+gap-ngc-computer = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "d39280a" }
+gap-net = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "d39280a" }
+gap-proto = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "d39280a" }
+gap-transport = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "d39280a", default-features = false, features = ["embed-ipc"] }
+gap-server = { git = "https://github.com/vnknowledge2014/GraphProtocol.git", rev = "d39280a", default-features = false, features = ["embed-minimal", "embed-ipc", "s1", "adapter-browser", "adapter-computer"] }
 
 axum = "0.8.9"
 blake3 = "1.8.9"
