@@ -46,7 +46,7 @@ use pixel_core::video::{
     DEFAULT_MULTICAST_AUDIO_PORT, DEFAULT_MULTICAST_GROUP, DEFAULT_MULTICAST_VIDEO_PORT,
 };
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -165,6 +165,35 @@ fn png_to_egui_texture(
 }
 
 static BRIDGED_TLS_TARGETS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static BRIDGED_TLS_COOLDOWN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+const TLS_BRIDGE_COOLDOWN: Duration = Duration::from_secs(120);
+
+fn can_attempt_tls_bridge_cooldown(
+    map: &mut HashMap<String, Instant>,
+    key: &str,
+    now: Instant,
+    cooldown: Duration,
+) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    if let Some(last) = map.get(key) {
+        if now.saturating_duration_since(*last) < cooldown {
+            return false;
+        }
+    }
+    if map.len() > 256 {
+        map.retain(|_, ts| now.saturating_duration_since(*ts) < cooldown);
+    }
+    map.insert(key.to_string(), now);
+    true
+}
+
+fn mark_tls_bridge_device_once(key: &str) -> bool {
+    let map = BRIDGED_TLS_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap();
+    can_attempt_tls_bridge_cooldown(&mut g, key, Instant::now(), TLS_BRIDGE_COOLDOWN)
+}
 
 fn mark_tls_target_once(target: &str) -> bool {
     let set = BRIDGED_TLS_TARGETS.get_or_init(|| Mutex::new(HashSet::new()));
@@ -253,7 +282,12 @@ fn try_auto_bridge_tls(name_hint: &str, ip: &str, port: u16) -> bool {
         client.close();
         return true;
     }
-    if client.enable_tcpip_5555().is_ok() {
+    let cooldown_key = if !serial.is_empty() {
+        serial.as_str()
+    } else {
+        ip
+    };
+    if mark_tls_bridge_device_once(cooldown_key) && client.enable_tcpip_5555().is_ok() {
         std::thread::sleep(Duration::from_millis(1300));
         let chosen = if !wlan_ip.is_empty() && probe_tcp_port(&wlan_ip, 5555, 400) {
             Some(wlan_ip.as_str())
@@ -514,7 +548,10 @@ fn complete_qr_connect_and_record(
                 .trim()
                 .to_string();
             let mut final_port = port;
-            if port != 5555 && cli.enable_tcpip_5555().is_ok() {
+            if port != 5555
+                && !probe_tcp_port(&ip, 5555, 250)
+                && cli.enable_tcpip_5555().is_ok()
+            {
                 std::thread::sleep(Duration::from_millis(1400));
                 if probe_tcp_port(&ip, 5555, 600) {
                     final_port = 5555;
@@ -5101,5 +5138,31 @@ mod tests {
         let (decoded, w, h) = decode_png_to_rgba(&encoded).unwrap();
         assert_eq!((w, h), (2, 2));
         assert_eq!(decoded, rgba);
+    }
+
+    #[test]
+    fn tls_bridge_cooldown_blocks_rapid_port_churn() {
+        let mut map = HashMap::new();
+        let t0 = Instant::now();
+        let cd = Duration::from_secs(120);
+        assert!(can_attempt_tls_bridge_cooldown(&mut map, "8B2Y0SWD9", t0, cd));
+        assert!(!can_attempt_tls_bridge_cooldown(
+            &mut map,
+            "8B2Y0SWD9",
+            t0 + Duration::from_secs(10),
+            cd
+        ));
+        assert!(can_attempt_tls_bridge_cooldown(
+            &mut map,
+            "OTHER_DEV",
+            t0 + Duration::from_secs(10),
+            cd
+        ));
+        assert!(can_attempt_tls_bridge_cooldown(
+            &mut map,
+            "8B2Y0SWD9",
+            t0 + Duration::from_secs(121),
+            cd
+        ));
     }
 }

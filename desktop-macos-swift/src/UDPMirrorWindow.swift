@@ -5339,6 +5339,8 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
     private var lastTelemetry: UDPTelemetry?
 
     private var serverProcess: Process?
+    private var bridgeStdinPipe: Pipe?
+    private var usedNativeBridge: Bool = false
     private var keepaliveTimer: Timer?
     private var rttPingTimer: Timer?
     private var fileExplorer: VMFileExplorerController?
@@ -7836,9 +7838,178 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+
+            let useNativeBridge = self.prefs.adbEnginePreferNative && NativeAdbHelper.isAvailable
+            if useNativeBridge, let bridgeBin = NativeAdbHelper.binaryPath {
+                var bridgeArgs: [String] = [
+                    "adb", "mirror-bridge",
+                    "--serial", target,
+                    "--jar", udpServerJarPath,
+                    "--remote-jar", "/data/local/tmp/udp-mirror-server-swift.jar",
+                    "--sock", sockName,
+                ]
+                if mode.isLocalStream {
+                    bridgeArgs.append("--stream")
+                }
+                bridgeArgs.append("--")
+                bridgeArgs.append(serverCmd)
+
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: bridgeBin)
+                proc.arguments = bridgeArgs
+                var env = ProcessInfo.processInfo.environment
+                let curPath = env["PATH"] ?? ""
+                env["PATH"] = runtimePATHPrefix + curPath
+                proc.environment = env
+
+                let inPipe = Pipe()
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                proc.standardInput = inPipe
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
+
+                let errTailLock = NSLock()
+                var errTail = Data()
+                let errHandle = errPipe.fileHandleForReading
+                self.errReadingHandle = errHandle
+                errHandle.readabilityHandler = { handle in
+                    let chunk = handle.availableData
+                    guard !chunk.isEmpty else { return }
+                    errTailLock.lock()
+                    errTail.append(chunk)
+                    if errTail.count > 8192 {
+                        errTail.removeFirst(errTail.count - 8192)
+                    }
+                    errTailLock.unlock()
+                }
+
+                proc.terminationHandler = { [weak self] p in
+                    errHandle.readabilityHandler = nil
+                    let rem = (try? errHandle.readToEnd()) ?? Data()
+                    errTailLock.lock()
+                    if !rem.isEmpty {
+                        errTail.append(rem)
+                        if errTail.count > 8192 {
+                            errTail.removeFirst(errTail.count - 8192)
+                        }
+                    }
+                    let finalData = errTail
+                    errTailLock.unlock()
+                    let errText = String(data: finalData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.errReadingHandle = nil
+                        if !self.didNotifyClose && p.terminationStatus != 0 && p.terminationStatus != 15 && !errText.isEmpty {
+                            self.onError?("Mirror Server (Native Rust) thoát: \(errText)")
+                        }
+                        self.shutdown()
+                        self.window?.close()
+                    }
+                }
+
+                do {
+                    try proc.run()
+                    DispatchQueue.main.async {
+                        self.bridgeStdinPipe = inPipe
+                        self.serverProcess = proc
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self.onError?("Lỗi khởi chạy Native Rust mirror-bridge: \(error.localizedDescription)")
+                        self.closeMirror()
+                    }
+                    return
+                }
+
+                // Read first newline-terminated JSON status line with 15s deadline (never block forever).
+                let outFd = outPipe.fileHandleForReading.fileDescriptor
+                let deadline = Date().addingTimeInterval(15.0)
+                var lineBuf = Data()
+                var tmp = [UInt8](repeating: 0, count: 1024)
+                var gotLine = false
+                while Date() < deadline && lineBuf.count < 65_536 {
+                    let remMs = max(1, Int32(deadline.timeIntervalSinceNow * 1000.0))
+                    var pfd = pollfd(fd: outFd, events: Int16(POLLIN), revents: 0)
+                    let pr = poll(&pfd, 1, min(remMs, 250))
+                    if pr > 0 {
+                        if (pfd.revents & Int16(POLLIN | POLLHUP)) != 0 {
+                            let n = Darwin.read(outFd, &tmp, tmp.count)
+                            if n > 0 {
+                                if let nlIdx = tmp[0..<n].firstIndex(of: 0x0A) {
+                                    lineBuf.append(contentsOf: tmp[0..<nlIdx])
+                                    gotLine = true
+                                    break
+                                } else {
+                                    lineBuf.append(contentsOf: tmp[0..<n])
+                                }
+                            } else if n == 0 {
+                                break
+                            } else if errno != EINTR && errno != EAGAIN {
+                                break
+                            }
+                        } else if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 {
+                            break
+                        }
+                    } else if pr < 0 && errno != EINTR {
+                        break
+                    }
+                }
+                try? outPipe.fileHandleForReading.close()
+
+                let trimmedLine = String(data: lineBuf, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard let lineData = trimmedLine.data(using: .utf8),
+                      let json = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any] else {
+                    if proc.isRunning { proc.terminate() }
+                    let reason = gotLine ? trimmedLine : (trimmedLine.isEmpty ? "hết thời gian chờ phản hồi từ mirror-bridge" : trimmedLine)
+                    DispatchQueue.main.async {
+                        self.onError?("Lỗi Native Rust mirror-bridge: \(reason)")
+                        self.closeMirror()
+                    }
+                    return
+                }
+                let ok = (json["ok"] as? Bool) ?? false
+                guard ok else {
+                    let errMsg = (json["error"] as? String) ?? "mirror-bridge thất bại"
+                    if proc.isRunning { proc.terminate() }
+                    DispatchQueue.main.async {
+                        self.onError?("Không khởi chạy được Mirror Server (Native Rust): \(errMsg)")
+                        self.closeMirror()
+                    }
+                    return
+                }
+                let ctrlPort = UInt16((json["ctrlPort"] as? NSNumber)?.intValue ?? 0)
+                let vidPort = UInt16((json["vidPort"] as? NSNumber)?.intValue ?? 0)
+                let audPort = UInt16((json["audPort"] as? NSNumber)?.intValue ?? 0)
+                guard ctrlPort > 0, (!mode.isLocalStream || (vidPort > 0 && audPort > 0)) else {
+                    if proc.isRunning { proc.terminate() }
+                    DispatchQueue.main.async {
+                        self.onError?("mirror-bridge trả về cổng loopback không hợp lệ.")
+                        self.closeMirror()
+                    }
+                    return
+                }
+                self.portLock.lock()
+                self.forwardedCtrlPort = ctrlPort
+                self.forwardedVidPort = vidPort
+                self.forwardedAudPort = audPort
+                self.portLock.unlock()
+                DispatchQueue.main.async {
+                    self.usedNativeBridge = true
+                }
+                self.connectControlAndStreams(ctrlPort: ctrlPort, vidPort: vidPort, audPort: audPort, mode: mode)
+                return
+            }
+
             _ = runCommand(adbPath, ["-s", target, "shell", "input", "keyevent", "KEYCODE_WAKEUP"])
             _ = runCommand(adbPath, ["-s", target, "shell", "pkill -f '[u]dp-mirror-server-swift\\.jar' || true"])
-            let pushRes = runCommand(adbPath, ["-s", target, "push", udpServerJarPath, "/data/local/tmp/udp-mirror-server-swift.jar"])
+            var pushRes = runCommand(adbPath, ["-s", target, "push", udpServerJarPath, "/data/local/tmp/udp-mirror-server-swift.jar"])
+            if pushRes.status != 0,
+               splitHostPort(target) != nil,
+               (pushRes.output.lowercased().contains("not found") || pushRes.output.lowercased().contains("offline")) {
+                _ = runCommand(adbPath, ["connect", target])
+                pushRes = runCommand(adbPath, ["-s", target, "push", udpServerJarPath, "/data/local/tmp/udp-mirror-server-swift.jar"])
+            }
             guard pushRes.status == 0 else {
                 DispatchQueue.main.async {
                     self.onError?("Không đẩy được udp-mirror-server-swift.jar: \(pushRes.output)")
@@ -7941,6 +8112,12 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
                 self.portLock.unlock()
             }
 
+            self.connectControlAndStreams(ctrlPort: ctrlPort, vidPort: vidPort, audPort: audPort, mode: mode)
+        }
+    }
+
+    private func connectControlAndStreams(ctrlPort: UInt16, vidPort: UInt16, audPort: UInt16, mode: MirrorTransportMode) {
+            guard !self.didNotifyClose else { return }
             guard let client = ADBControlClient.connectWithHandshake(port: ctrlPort, timeoutSeconds: 6.0) else {
                 DispatchQueue.main.async {
                     self.onError?("Hết thời gian kết nối điều khiển qua ADB loopback.")
@@ -8032,7 +8209,6 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
                 }
                 self.onControlReady?()
             }
-        }
     }
 
     private func shutdown() {
@@ -8066,6 +8242,11 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         receiver?.stop()
         receiver = nil
 
+        if let inPipe = bridgeStdinPipe {
+            try? inPipe.fileHandleForWriting.close()
+            bridgeStdinPipe = nil
+        }
+
         portLock.lock()
         let pCtrl = forwardedCtrlPort
         let pVid = forwardedVidPort
@@ -8075,7 +8256,7 @@ final class UDPMirrorWindowController: NSObject, NSWindowDelegate, NSPopoverDele
         forwardedAudPort = 0
         portLock.unlock()
 
-        if !watchOnlyMulticast && !adbTarget.isEmpty {
+        if !watchOnlyMulticast && !usedNativeBridge && !adbTarget.isEmpty {
             let target = self.adbTarget
             let portsToRemove = [pCtrl, pVid, pAud].filter { $0 > 0 }
             if !portsToRemove.isEmpty {

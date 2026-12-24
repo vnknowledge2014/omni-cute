@@ -2857,18 +2857,22 @@ fn cmd_adb(args: &[String]) -> i32 {
         "connect" => cmd_adb_connect(&args[1..]),
         "devices" => cmd_adb_devices(&args[1..]),
         "shell" => cmd_adb_shell(&args[1..]),
+        "mirror-bridge" => cmd_adb_mirror_bridge(&args[1..]),
         "help" | "--help" | "-h" => {
             println!(
                 "Usage:\n\
                  \tpixel-mirror adb pair --addr <host:port> [--code-env <VAR> | --code-stdin | --code <CODE>] [--json]\n\
                  \tpixel-mirror adb connect --addr <host:port> [--tls|--tcp|--auto] [--tcpip5555] [--json]\n\
                  \tpixel-mirror adb devices [--json]\n\
-                 \tpixel-mirror adb shell --serial <id> -- <cmd...>"
+                 \tpixel-mirror adb shell --serial <id> -- <cmd...>\n\
+                 \tpixel-mirror adb mirror-bridge --serial <id> [--jar <path>] [--remote-jar <path>] --sock <name> [--stream] -- <cmd...>"
             );
             0
         }
         other => {
-            eprintln!("Unknown `adb` subcommand `{other}`. Expected: pair | connect | devices | shell");
+            eprintln!(
+                "Unknown `adb` subcommand `{other}`. Expected: pair | connect | devices | shell | mirror-bridge"
+            );
             1
         }
     }
@@ -3007,6 +3011,14 @@ fn cmd_adb_pair(args: &[String]) -> i32 {
     }
 }
 
+fn should_skip_tcpip5555_restart(
+    current_port: u16,
+    tcpip5555_requested: bool,
+    tcpip5555_already_open: bool,
+) -> bool {
+    !tcpip5555_requested || current_port == 5555 || tcpip5555_already_open
+}
+
 fn cmd_adb_connect(args: &[String]) -> i32 {
     let mut addr = String::new();
     let mut mode = "auto";
@@ -3108,9 +3120,13 @@ fn cmd_adb_connect(args: &[String]) -> i32 {
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
 
-            let mut switched_5555 = port == 5555;
-            let mut final_port = port;
-            if tcpip5555 && port != 5555 && client.enable_tcpip_5555().is_ok() {
+            let already_5555 =
+                port == 5555 || (!host.contains(':') && probe_tcp_port(&host, 5555, 250));
+            let mut switched_5555 = already_5555;
+            let mut final_port = if already_5555 { 5555 } else { port };
+            if !should_skip_tcpip5555_restart(port, tcpip5555, already_5555)
+                && client.enable_tcpip_5555().is_ok()
+            {
                 std::thread::sleep(Duration::from_millis(1300));
                 if probe_tcp_port(&host, 5555, 600) {
                     switched_5555 = true;
@@ -3360,6 +3376,370 @@ fn cmd_adb_shell(args: &[String]) -> i32 {
 
     eprintln!("FAIL adb shell: device `{serial}` unreachable over UDS, TLS/TCP, and guarded USB");
     1
+}
+
+fn spawn_localabstract_proxy(
+    session: AdbSession,
+    remote_sock: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<u16> {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
+    let dest = format!("localabstract:{remote_sock}");
+
+    std::thread::Builder::new()
+        .name(format!("adb-bridge-{port}"))
+        .spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((tcp, _)) => {
+                        let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_nodelay(true);
+                        let sess = session.clone();
+                        let dest_c = dest.clone();
+                        let stop_c = Arc::clone(&stop);
+                        let _ = std::thread::Builder::new()
+                            .name(format!("adb-bridge-conn-{port}"))
+                            .spawn(move || {
+                                let mut stream_opt = None;
+                                for _ in 0..5 {
+                                    if stop_c.load(Ordering::SeqCst) {
+                                        break;
+                                    }
+                                    match sess.open_stream(&dest_c, Duration::from_millis(1200)) {
+                                        Ok(s) => {
+                                            stream_opt = Some(s);
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            std::thread::sleep(Duration::from_millis(80));
+                                        }
+                                    }
+                                }
+                                let Some(adb_stream) = stream_opt else {
+                                    let _ = tcp.shutdown(Shutdown::Both);
+                                    return;
+                                };
+                                let Ok(mut tcp_r) = tcp.try_clone() else {
+                                    adb_stream.close();
+                                    let _ = tcp.shutdown(Shutdown::Both);
+                                    return;
+                                };
+                                let mut tcp_w = tcp;
+                                let adb_r = adb_stream.clone();
+                                let adb_w = adb_stream;
+                                let tcp_for_up = tcp_w.try_clone().ok();
+                                let up = std::thread::spawn(move || {
+                                    let mut buf = vec![0u8; 32 * 1024];
+                                    loop {
+                                        match tcp_r.read(&mut buf) {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => {
+                                                if adb_w.write_all(&buf[..n]).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    adb_w.close();
+                                    if let Some(s) = tcp_for_up {
+                                        let _ = s.shutdown(Shutdown::Both);
+                                    }
+                                });
+                                let mut buf = vec![0u8; 32 * 1024];
+                                loop {
+                                    match adb_r.read_bytes(&mut buf) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            if tcp_w.write_all(&buf[..n]).is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                let _ = tcp_w.shutdown(Shutdown::Both);
+                                adb_r.close();
+                                let _ = up.join();
+                            });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })?;
+
+    Ok(port)
+}
+
+fn cmd_adb_mirror_bridge(args: &[String]) -> i32 {
+    use std::io::{Read, Write};
+    use std::sync::atomic::AtomicBool;
+
+    let emit_bridge_err = |msg: &str| -> i32 {
+        let mut out = std::io::stdout();
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::json!({
+                "ok": false,
+                "error": msg,
+            })
+        );
+        let _ = out.flush();
+        eprintln!("FAIL adb mirror-bridge: {msg}");
+        1
+    };
+
+    let mut serial = String::new();
+    let mut jar_path: Option<String> = None;
+    let mut remote_jar = "/data/local/tmp/udp-mirror-server-swift.jar".to_string();
+    let mut sock_name = String::new();
+    let mut stream_mode = false;
+    let mut cmd_parts: Vec<String> = Vec::new();
+    let mut after_ddash = false;
+    let mut i = 0;
+    while i < args.len() {
+        if after_ddash {
+            cmd_parts.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--" => {
+                after_ddash = true;
+                i += 1;
+            }
+            "--serial" | "-s" if i + 1 < args.len() => {
+                serial = args[i + 1].trim().to_string();
+                i += 2;
+            }
+            "--jar" if i + 1 < args.len() => {
+                jar_path = Some(args[i + 1].trim().to_string());
+                i += 2;
+            }
+            "--remote-jar" if i + 1 < args.len() => {
+                remote_jar = args[i + 1].trim().to_string();
+                i += 2;
+            }
+            "--sock" if i + 1 < args.len() => {
+                sock_name = args[i + 1].trim().to_string();
+                i += 2;
+            }
+            "--stream" => {
+                stream_mode = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let server_cmd = cmd_parts.join(" ");
+    if serial.is_empty() || sock_name.is_empty() || server_cmd.trim().is_empty() {
+        return emit_bridge_err(
+            "missing required arguments (--serial <id> --sock <name> -- <server_cmd>)",
+        );
+    }
+
+    let tcp_addr = std::net::SocketAddr::from(([127, 0, 0, 1], ADB_HOST_DEFAULT_PORT));
+    let uds_path = if cfg!(unix) {
+        default_uds_socket_path()
+    } else {
+        None
+    };
+    let auth = AdbSessionAuth::load_default_or_create().ok();
+
+    let session: AdbSession = if serial.contains(':') {
+        let (host, port) = split_host_port(&serial, 5555);
+        match connect_wifi_preferred(&host, port, Duration::from_secs(10), None) {
+            Ok(s) => s,
+            Err(first_err) => {
+                if port != 5555 && !host.contains(':') && probe_tcp_port(&host, 5555, 450) {
+                    match connect_wifi_preferred(&host, 5555, Duration::from_secs(10), None) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return emit_bridge_err(&format!(
+                                "connect failed ({serial}: {first_err}; fallback :5555: {e})"
+                            ));
+                        }
+                    }
+                } else {
+                    return emit_bridge_err(&format!("connect failed ({serial}): {first_err}"));
+                }
+            }
+        }
+    } else {
+        let host_client = AdbHostClient::with_uds_and_addr(
+            uds_path,
+            tcp_addr,
+            serial.clone(),
+            auth.clone(),
+            false,
+        );
+        if host_client
+            .exec_shell("echo ok", Duration::from_secs(2))
+            .map(|s| s.contains("ok"))
+            .unwrap_or(false)
+        {
+            AdbSession::Usb(Arc::new(host_client))
+        } else {
+            host_client.close();
+            let owner = probe_adb_server_owner(tcp_addr, auth.as_ref());
+            if !should_claim_usb_direct(owner) {
+                return emit_bridge_err(&format!(
+                    "USB device `{serial}` unreachable over UDS/:5037 and direct USB claim blocked by owner"
+                ));
+            }
+            let (crypto, _) = match AdbCrypto::load_default_or_create() {
+                Ok(v) => v,
+                Err(e) => return emit_bridge_err(&format!("ADB key init failed: {e}")),
+            };
+            match UsbDirectClient::connect_serial(&serial, &crypto, Duration::from_secs(6), None) {
+                Ok(usb) => AdbSession::UsbDirect(Arc::new(usb)),
+                Err(e) => {
+                    return emit_bridge_err(&format!("USB direct connect `{serial}` failed: {e}"));
+                }
+            }
+        }
+    };
+
+    let _ = session.exec_shell("input keyevent KEYCODE_WAKEUP", Duration::from_secs(3));
+    let _ = session.exec_shell(
+        "pkill -f '[u]dp-mirror-server-swift\\.jar' || true",
+        Duration::from_secs(3),
+    );
+
+    let jar_bytes = match jar_path.as_deref() {
+        Some(p) if !p.is_empty() => match std::fs::read(p) {
+            Ok(b) => b,
+            Err(e) => return emit_bridge_err(&format!("failed to read jar `{p}`: {e}")),
+        },
+        _ => EMBEDDED_SERVER_JAR.to_vec(),
+    };
+    if let Err(e) = session.push_file_sync(&jar_bytes, &remote_jar, 0o644) {
+        session.close();
+        return emit_bridge_err(&format!("push `{remote_jar}` failed: {e}"));
+    }
+
+    let server_stream =
+        match session.open_stream(&format!("shell:{server_cmd}"), Duration::from_secs(6)) {
+            Ok(s) => s,
+            Err(e) => {
+                session.close();
+                return emit_bridge_err(&format!("failed to start mirror server shell: {e}"));
+            }
+        };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let ctrl_port = match spawn_localabstract_proxy(
+        session.clone(),
+        sock_name.clone(),
+        Arc::clone(&stop),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            stop.store(true, Ordering::SeqCst);
+            server_stream.close();
+            session.close();
+            return emit_bridge_err(&format!("failed to bind ctrl proxy: {e}"));
+        }
+    };
+    let (vid_port, aud_port) = if stream_mode {
+        let vp = match spawn_localabstract_proxy(
+            session.clone(),
+            format!("{sock_name}_vid"),
+            Arc::clone(&stop),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                stop.store(true, Ordering::SeqCst);
+                server_stream.close();
+                session.close();
+                return emit_bridge_err(&format!("failed to bind vid proxy: {e}"));
+            }
+        };
+        let ap = match spawn_localabstract_proxy(
+            session.clone(),
+            format!("{sock_name}_aud"),
+            Arc::clone(&stop),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                stop.store(true, Ordering::SeqCst);
+                server_stream.close();
+                session.close();
+                return emit_bridge_err(&format!("failed to bind aud proxy: {e}"));
+            }
+        };
+        (vp, ap)
+    } else {
+        (0, 0)
+    };
+
+    let started = Instant::now();
+    {
+        let mut out = std::io::stdout();
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "ctrlPort": ctrl_port,
+                "vidPort": vid_port,
+                "audPort": aud_port,
+                "transport": "native_rust",
+            })
+        );
+        let _ = out.flush();
+    }
+
+    let wd_stop = Arc::clone(&stop);
+    let wd_stream = server_stream.clone();
+    let wd_session = session.clone();
+    let _ = std::thread::Builder::new()
+        .name("adb-bridge-stdin-wd".to_string())
+        .spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut tmp = [0u8; 64];
+            loop {
+                match stdin.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+            wd_stop.store(true, Ordering::SeqCst);
+            wd_stream.close();
+            wd_session.close();
+            std::process::exit(0);
+        });
+
+    let mut err_out = std::io::stderr();
+    let mut buf = [0u8; 4096];
+    while !stop.load(Ordering::SeqCst) {
+        match server_stream.read_bytes(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let _ = err_out.write_all(&buf[..n]);
+                let _ = err_out.flush();
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    server_stream.close();
+    session.close();
+    if started.elapsed() < Duration::from_millis(1500) {
+        1
+    } else {
+        0
+    }
 }
 
 fn cmd_adb_server(args: &[String]) -> i32 {
@@ -3901,5 +4281,27 @@ mod adb_cli_tests {
             "--json".to_string(),
         ]);
         assert_eq!(rc_pair, 1, "pair with unset --code-env must refuse");
+    }
+
+    #[test]
+    fn skip_tcpip5555_restart_when_already_open_or_not_requested() {
+        assert!(should_skip_tcpip5555_restart(5555, true, false));
+        assert!(should_skip_tcpip5555_restart(41234, false, false));
+        assert!(should_skip_tcpip5555_restart(41234, true, true));
+        assert!(!should_skip_tcpip5555_restart(41234, true, false));
+    }
+
+    #[test]
+    fn mirror_bridge_fails_closed_without_required_args() {
+        assert_eq!(cmd_adb_mirror_bridge(&[]), 1);
+        assert_eq!(
+            cmd_adb_mirror_bridge(&[
+                "--serial".to_string(),
+                "127.0.0.1:5555".to_string(),
+                "--sock".to_string(),
+                "udpmirror_test".to_string(),
+            ]),
+            1
+        );
     }
 }

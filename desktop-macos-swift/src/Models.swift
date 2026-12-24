@@ -781,7 +781,9 @@ final class HistoryStore: @unchecked Sendable {
             if !model.isEmpty { dev.model = model }
             if !androidVersion.isEmpty { dev.androidVersion = androidVersion }
             if !hardware.isEmpty { dev.hardware = hardware }
-            if !ip.isEmpty { dev.lastIP = ip }
+            if !ip.isEmpty && (!ip.contains(":") || dev.lastIP.isEmpty || dev.lastIP.contains(":")) {
+                dev.lastIP = ip
+            }
             if port > 0 { dev.lastPort = port }
             if !transport.isEmpty { dev.lastTransport = transport }
             dev.lastSeen = nowStr
@@ -1226,6 +1228,82 @@ func normalizeHardwareSerial(_ raw: String) -> String? {
         return nil
     }
     return trimmed
+}
+
+func preferIPv4(primary: String, fallback: String) -> String {
+    let p = primary.trimmingCharacters(in: .whitespacesAndNewlines)
+    let f = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !p.isEmpty && !p.contains(":") { return p }
+    if !f.isEmpty && !f.contains(":") { return f }
+    return !p.isEmpty ? p : f
+}
+
+func sanitizeModelHint(_ raw: String) -> (model: String, mdnsSerial: String?) {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return ("", nil) }
+    if trimmed.hasPrefix("adb-") {
+        return ("", extractSerialFromMDNSName(trimmed))
+    }
+    return (trimmed, nil)
+}
+
+func ensureAdbHostConnected(
+    target: String,
+    fallbackIP: String = "",
+    transport: TransportKind = .tcpip
+) -> (ok: Bool, effectiveTarget: String, error: String) {
+    guard splitHostPort(target) != nil else {
+        return (true, target, "")
+    }
+    let cleanIP = fallbackIP.trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasIPv4Fallback = !cleanIP.isEmpty && !cleanIP.contains(":")
+    let target5555 = hasIPv4Fallback ? formatAdbTarget(host: cleanIP, port: 5555) : ""
+
+    var candidates: [String] = []
+    if transport == .tls,
+       splitHostPort(target)?.port != 5555,
+       hasIPv4Fallback,
+       checkTCPOpen(host: cleanIP, port: 5555, timeoutMs: 450) {
+        candidates.append(target5555)
+    }
+    if !candidates.contains(target) {
+        candidates.append(target)
+    }
+    if hasIPv4Fallback,
+       !candidates.contains(target5555),
+       checkTCPOpen(host: cleanIP, port: 5555, timeoutMs: 450) {
+        candidates.append(target5555)
+    }
+
+    var lastErr = "Không kết nối được tới ADB host (:5037)."
+    for cand in candidates {
+        let stateRes = runCommand(adbPath, ["-s", cand, "get-state"])
+        if stateRes.status == 0 && stateRes.output.trimmingCharacters(in: .whitespacesAndNewlines) == "device" {
+            return (true, cand, "")
+        }
+        let connRes = runCommand(adbPath, ["connect", cand])
+        let outLower = connRes.output.lowercased()
+        let connectedMsg = connRes.status == 0
+            && outLower.contains("connected")
+            && !outLower.contains("cannot")
+            && !outLower.contains("failed")
+            && !outLower.contains("unable")
+            && !outLower.contains("refused")
+        if connectedMsg {
+            return (true, cand, "")
+        }
+        let verifyRes = runCommand(adbPath, ["-s", cand, "get-state"])
+        if verifyRes.status == 0 && verifyRes.output.trimmingCharacters(in: .whitespacesAndNewlines) == "device" {
+            return (true, cand, "")
+        }
+        let trimmed = connRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            lastErr = trimmed
+        } else if !verifyRes.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lastErr = verifyRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+    return (false, target, lastErr)
 }
 
 func extractSerialFromMDNSName(_ name: String) -> String? {
@@ -2171,7 +2249,25 @@ final class DeviceScanner: @unchecked Sendable {
     private var probedTargets: Set<String> = []
     private var targetSerialCache: [String: String] = [:]
     private var autoBridgedTlsTargets: Set<String> = []
+    private var autoBridgeLastAttemptBySerial: [String: Date] = [:]
     private var agentPeers: [ContinuityPeerInfo] = []
+
+    static func shouldAutoBridgeTls(
+        serial: String,
+        port: Int,
+        tcp5555Open: Bool,
+        lastAttempt: Date?,
+        now: Date = Date(),
+        cooldownSeconds: TimeInterval = 120
+    ) -> Bool {
+        if serial.isEmpty || port == 5555 || tcp5555Open {
+            return false
+        }
+        if let last = lastAttempt, now.timeIntervalSince(last) < cooldownSeconds {
+            return false
+        }
+        return true
+    }
 
     init(store: HistoryStore) {
         self.store = store
@@ -2219,15 +2315,23 @@ final class DeviceScanner: @unchecked Sendable {
 
         func mergeWifi(_ serial: String, modelHint: String, cand: WifiCandidate) {
             var b = buckets[serial] ?? LiveBucket(serial: serial)
-            if b.model.isEmpty && !modelHint.isEmpty { b.model = modelHint }
+            let cleanModel = sanitizeModelHint(modelHint).model
+            if b.model.isEmpty && !cleanModel.isEmpty { b.model = cleanModel }
             if b.ip.isEmpty && !cand.ip.isEmpty { b.ip = cand.ip }
             if b.port == 0 && cand.port > 0 { b.port = cand.port }
 
             if let existing = b.wifi {
-                if cand.transport.rawValue < existing.transport.rawValue {
+                let betterTransport = cand.transport.rawValue < existing.transport.rawValue
+                let sameTransport = cand.transport == existing.transport
+                let candIsIPv4 = !cand.ip.contains(":")
+                let existingIsIPv4 = !existing.ip.contains(":")
+                let betterFamily = sameTransport && candIsIPv4 && !existingIsIPv4
+                let sameFamily = sameTransport && (candIsIPv4 == existingIsIPv4)
+                let betterConnected = sameFamily && !cand.needsConnect && existing.needsConnect
+                if betterTransport || betterFamily || betterConnected {
                     b.wifi = cand
-                } else if cand.transport == existing.transport && !cand.needsConnect && existing.needsConnect {
-                    b.wifi = cand
+                    if !cand.ip.isEmpty { b.ip = cand.ip }
+                    if cand.port > 0 { b.port = cand.port }
                 }
             } else {
                 b.wifi = cand
@@ -2248,16 +2352,18 @@ final class DeviceScanner: @unchecked Sendable {
             for item in nativeList where item.isOnline {
                 let id = !item.addr.isEmpty ? item.addr : item.serial
                 guard !id.isEmpty else { continue }
-                var modelHint = item.model
+                let (cleanModelHint, mdnsSerialFromModel) = sanitizeModelHint(item.model)
+                var modelHint = cleanModelHint
                 var transport: TransportKind = .usb
                 var ip = item.ip
                 var port = item.port
                 var serialFromID: String? = normalizeHardwareSerial(item.serial)
 
                 let tLower = item.transport.lowercased()
+                let isMdnsTlsOnly = (tLower == "tls")
                 if tLower == "tls" || id.hasPrefix("adb-") {
                     transport = .tls
-                    if serialFromID == nil { serialFromID = normalizeHardwareSerial(id) }
+                    if serialFromID == nil { serialFromID = normalizeHardwareSerial(id) ?? mdnsSerialFromModel }
                     if let hp = splitHostPort(id) {
                         if ip.isEmpty { ip = hp.host }
                         if port == 0 { port = hp.port }
@@ -2274,7 +2380,15 @@ final class DeviceScanner: @unchecked Sendable {
                     transport = (port == 5555) ? .tcpip : .tls
                 } else {
                     transport = .usb
-                    if serialFromID == nil { serialFromID = normalizeHardwareSerial(id) }
+                    if serialFromID == nil { serialFromID = normalizeHardwareSerial(id) ?? mdnsSerialFromModel }
+                }
+
+                if ip.contains(":"),
+                   let s = serialFromID,
+                   let existing = buckets[s]?.wifi,
+                   !existing.ip.isEmpty,
+                   !existing.ip.contains(":") {
+                    continue
                 }
 
                 lock.lock()
@@ -2292,15 +2406,25 @@ final class DeviceScanner: @unchecked Sendable {
                         targetSerialCache[id] = props.serial
                         lock.unlock()
                         probedWlanIP = props.wlanIP
-                        let resolvedIP = ip.isEmpty ? props.wlanIP : ip
+                        let resolvedIP = preferIPv4(primary: ip, fallback: props.wlanIP)
+                        var upsertPort = port
+                        var upsertTransport = transport.label
+                        if transport == .tls && port != 5555 {
+                            let hasSaved5555 = history.devices.first(where: { $0.serial == props.serial })?.lastPort == 5555
+                            let tcp5555Open = !resolvedIP.isEmpty && !resolvedIP.contains(":") && checkTCPOpen(host: resolvedIP, port: 5555, timeoutMs: 450)
+                            if tcp5555Open || hasSaved5555 {
+                                upsertPort = 5555
+                                upsertTransport = "Wi-Fi TCP"
+                            }
+                        }
                         store.upsertDevice(
                             serial: props.serial,
                             model: props.model,
                             androidVersion: props.androidVersion,
                             hardware: props.hardware,
                             ip: resolvedIP,
-                            port: port,
-                            transport: transport.label
+                            port: upsertPort,
+                            transport: upsertTransport
                         )
                         history = store.load()
                         serialFromID = props.serial
@@ -2323,7 +2447,7 @@ final class DeviceScanner: @unchecked Sendable {
                         mergeWifi(
                             resolvedSerial,
                             modelHint: modelHint,
-                            cand: WifiCandidate(target: id, ip: ip, port: port, transport: transport, needsConnect: false)
+                            cand: WifiCandidate(target: id, ip: ip, port: port, transport: transport, needsConnect: isMdnsTlsOnly)
                         )
                     }
                 } else {
@@ -2447,10 +2571,10 @@ final class DeviceScanner: @unchecked Sendable {
             }
         }
 
-        // 3. Fast TCP check (:5555 or saved tcpip port) for saved devices not yet matched on Wi-Fi
+        // 3. Fast TCP check (:5555 or saved tcpip port) for saved devices not yet on :5555 TCP
         for saved in history.devices {
             let existingWifi = buckets[saved.serial]?.wifi
-            if existingWifi != nil || saved.lastIP.isEmpty {
+            if existingWifi?.transport == .tcpip || saved.lastIP.isEmpty {
                 continue
             }
             var portsToCheck = [5555]
@@ -2458,7 +2582,7 @@ final class DeviceScanner: @unchecked Sendable {
                 portsToCheck.append(saved.lastPort)
             }
             for port in portsToCheck {
-                if checkTCPOpen(host: saved.lastIP, port: port, timeoutMs: 250) {
+                if checkTCPOpen(host: saved.lastIP, port: port, timeoutMs: 450) {
                     mergeWifi(
                         saved.serial,
                         modelHint: saved.model,
@@ -2475,15 +2599,42 @@ final class DeviceScanner: @unchecked Sendable {
             }
         }
 
-        // 3b. Zero-touch auto-bridge saved TLS devices (random reboot port -> :5555) once per TLS endpoint
+        // 3b. Zero-touch auto-bridge saved TLS devices (random reboot port -> :5555) with per-serial cooldown
         for saved in history.devices {
             guard activeModes[saved.serial] == nil,
                   let wifi = buckets[saved.serial]?.wifi,
                   wifi.transport == .tls,
                   wifi.port != 5555 else { continue }
 
+            let tcp5555Open = !wifi.ip.isEmpty && !wifi.ip.contains(":") && checkTCPOpen(host: wifi.ip, port: 5555, timeoutMs: 450)
+            if tcp5555Open {
+                mergeWifi(
+                    saved.serial,
+                    modelHint: saved.model,
+                    cand: WifiCandidate(
+                        target: formatAdbTarget(host: wifi.ip, port: 5555),
+                        ip: wifi.ip,
+                        port: 5555,
+                        transport: .tcpip,
+                        needsConnect: true
+                    )
+                )
+                continue
+            }
+
             lock.lock()
-            let shouldBridge = autoBridgedTlsTargets.insert(wifi.target).inserted
+            let now = Date()
+            let cooldownOk = DeviceScanner.shouldAutoBridgeTls(
+                serial: saved.serial,
+                port: wifi.port,
+                tcp5555Open: false,
+                lastAttempt: autoBridgeLastAttemptBySerial[saved.serial],
+                now: now
+            )
+            let shouldBridge = cooldownOk && autoBridgedTlsTargets.insert(wifi.target).inserted
+            if shouldBridge {
+                autoBridgeLastAttemptBySerial[saved.serial] = now
+            }
             lock.unlock()
             if !shouldBridge { continue }
 

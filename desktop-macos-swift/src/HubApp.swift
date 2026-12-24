@@ -6409,38 +6409,103 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         let preferNative = prefs.adbEnginePreferNative && NativeAdbHelper.isAvailable
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            if needsConnect {
-                let connOk: Bool
-                let connErr: String
-                if preferNative {
-                    let nativeConn = NativeAdbHelper.connect(
-                        addr: adbTarget,
-                        transport: (device.wifiTransport == .tls) ? .tls : .auto,
+            var effectiveAdbTarget = adbTarget
+            var effectiveTransport = device.wifiTransport
+            var effectivePort = device.port
+
+            if transportMode != .usbLocalStream,
+               effectiveTransport == .tls,
+               !device.ip.isEmpty,
+               !device.ip.contains(":"),
+               checkTCPOpen(host: device.ip, port: 5555, timeoutMs: 450) {
+                effectiveAdbTarget = formatAdbTarget(host: device.ip, port: 5555)
+                effectiveTransport = .tcpip
+                effectivePort = 5555
+            }
+
+            if preferNative && transportMode != .usbLocalStream {
+                if needsConnect || effectiveTransport == .tls {
+                    var nativeConn = NativeAdbHelper.connect(
+                        addr: effectiveAdbTarget,
+                        transport: (effectiveTransport == .tls) ? .tls : .auto,
                         enableTcpip5555: false,
                         timeoutMs: 10_000
                     )
-                    connOk = nativeConn.ok
-                    connErr = nativeConn.error ?? ""
-                } else {
-                    let connRes = runCommand(adbPath, ["connect", adbTarget])
-                    connOk = (connRes.status == 0 || connRes.output.contains("connected"))
-                    connErr = connRes.output
-                }
-                if !connOk {
-                    DispatchQueue.main.async {
-                        if transportMode != .usbLocalStream && device.wifiTransport == .tls {
-                            self.setFooterStatus("Chứng chỉ Wireless Debugging của \(device.model) đã hết hạn/bị từ chối — bấm 'Quét QR' để ghép nối lại.", isError: true)
-                        } else {
-                            self.setFooterStatus("Không kết nối được tới \(device.model): \(connErr)", isError: true)
+                    if !nativeConn.ok,
+                       !device.ip.isEmpty,
+                       !device.ip.contains(":"),
+                       effectivePort != 5555,
+                       checkTCPOpen(host: device.ip, port: 5555, timeoutMs: 450) {
+                        let fallback5555 = formatAdbTarget(host: device.ip, port: 5555)
+                        nativeConn = NativeAdbHelper.connect(
+                            addr: fallback5555,
+                            transport: .tcp,
+                            enableTcpip5555: false,
+                            timeoutMs: 8_000
+                        )
+                        if nativeConn.ok {
+                            effectiveAdbTarget = fallback5555
+                            effectiveTransport = .tcpip
+                            effectivePort = 5555
                         }
-                        self.refreshDevicesAsync(force: true)
                     }
-                    return
+                    if !nativeConn.ok {
+                        let connErr = nativeConn.error ?? ""
+                        DispatchQueue.main.async {
+                            if effectiveTransport == .tls {
+                                self.setFooterStatus("Chứng chỉ Wireless Debugging của \(device.model) đã hết hạn/bị từ chối — bấm 'Quét QR' để ghép nối lại.", isError: true)
+                            } else {
+                                self.setFooterStatus("Không kết nối được tới \(device.model): \(connErr)", isError: true)
+                            }
+                            self.refreshDevicesAsync(force: true)
+                        }
+                        return
+                    }
+                }
+            } else {
+                if needsConnect {
+                    let connRes = runCommand(adbPath, ["connect", effectiveAdbTarget])
+                    let connOk = (connRes.status == 0 || connRes.output.contains("connected"))
+                    if !connOk {
+                        DispatchQueue.main.async {
+                            if transportMode != .usbLocalStream && effectiveTransport == .tls {
+                                self.setFooterStatus("Chứng chỉ Wireless Debugging của \(device.model) đã hết hạn/bị từ chối — bấm 'Quét QR' để ghép nối lại.", isError: true)
+                            } else {
+                                self.setFooterStatus("Không kết nối được tới \(device.model): \(connRes.output)", isError: true)
+                            }
+                            self.refreshDevicesAsync(force: true)
+                        }
+                        return
+                    }
+                }
+                if transportMode != .usbLocalStream {
+                    let hostConn = ensureAdbHostConnected(
+                        target: effectiveAdbTarget,
+                        fallbackIP: device.ip,
+                        transport: effectiveTransport
+                    )
+                    guard hostConn.ok else {
+                        let hint = hostConn.error.lowercased().contains("no route to host")
+                            ? " (macOS đang chặn Local Network với Google adb :5037 — hãy bật Native Rust ADB hoặc khởi động lại adb)"
+                            : ""
+                        DispatchQueue.main.async {
+                            self.setFooterStatus("Không kết nối được ADB (:5037) tới \(device.model): \(hostConn.error)\(hint)", isError: true)
+                            self.refreshDevicesAsync(force: true)
+                        }
+                        return
+                    }
+                    effectiveAdbTarget = hostConn.effectiveTarget
+                    if let hp = splitHostPort(effectiveAdbTarget) {
+                        effectivePort = hp.port
+                        if hp.port == 5555 {
+                            effectiveTransport = .tcpip
+                        }
+                    }
                 }
             }
 
-            let props = queryDeviceProps(target: adbTarget, preferNative: preferNative)
-            if transportMode != .usbLocalStream && device.wifiTransport == .tls && props == nil {
+            let props = queryDeviceProps(target: effectiveAdbTarget, preferNative: preferNative)
+            if transportMode != .usbLocalStream && effectiveTransport == .tls && props == nil {
                 DispatchQueue.main.async {
                     self.setFooterStatus("Chứng chỉ Wireless Debugging của \(device.model) đã hết hạn/bị từ chối — bấm 'Quét QR' để ghép nối lại.", isError: true)
                     self.refreshDevicesAsync(force: true)
@@ -6455,6 +6520,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             if let realModel = props?.model, !realModel.isEmpty {
                 effectiveDevice.model = realModel
             }
+            effectiveDevice.port = effectivePort
+            effectiveDevice.wifiTransport = effectiveTransport
             if transportMode == .udpWifi && device.ip.contains(":") {
                 if let wlanIP = props?.wlanIP, !wlanIP.isEmpty {
                     effectiveDevice.ip = wlanIP
@@ -6469,28 +6536,34 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 androidVersion: props?.androidVersion ?? device.androidVersion,
                 hardware: props?.hardware ?? device.hardware,
                 ip: effectiveDevice.ip,
-                port: device.port,
-                transport: effectiveMode == .usbLocalStream ? "USB" : device.wifiTransport.label
+                port: effectivePort,
+                transport: effectiveMode == .usbLocalStream ? "USB" : effectiveTransport.label
             )
 
             DispatchQueue.main.async {
                 let ctrl = UDPMirrorWindowController(
                     device: effectiveDevice,
-                    adbTarget: adbTarget,
+                    adbTarget: effectiveAdbTarget,
                     prefs: prefs,
                     transportMode: effectiveMode,
                     store: self.store,
                     pendingLaunchPackage: pendingLaunchPackage,
                     pendingLaunchNotifKey: pendingLaunchNotifKey
                 )
+                var lastMirrorError: String? = nil
                 ctrl.onClosed = { [weak self] serial in
                     self?.procLock.lock()
                     self?.activeUDP.removeValue(forKey: serial)
                     self?.procLock.unlock()
-                    self?.setFooterStatus("Đã đóng \(effectiveDevice.model).", isError: false)
+                    if let err = lastMirrorError, !err.isEmpty {
+                        self?.setFooterStatus(err, isError: true)
+                    } else {
+                        self?.setFooterStatus("Đã đóng \(effectiveDevice.model).", isError: false)
+                    }
                     self?.refreshDevicesAsync(force: true)
                 }
                 ctrl.onError = { [weak self] msg in
+                    lastMirrorError = msg
                     self?.setFooterStatus(msg, isError: true)
                 }
                 ctrl.onRemoteClipboardForContinuity = { [weak self] text in
@@ -6638,26 +6711,40 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+            var effectiveAdbTarget = adbTarget
+            var effectiveTransport = device.wifiTransport
+            var effectivePort = device.port
+
+            if !isUSB,
+               effectiveTransport == .tls,
+               !device.ip.isEmpty,
+               !device.ip.contains(":"),
+               checkTCPOpen(host: device.ip, port: 5555, timeoutMs: 250) {
+                effectiveAdbTarget = formatAdbTarget(host: device.ip, port: 5555)
+                effectiveTransport = .tcpip
+                effectivePort = 5555
+            }
+
             if needsConnect {
                 let connOk: Bool
                 let connErr: String
                 if preferNative {
                     let nativeConn = NativeAdbHelper.connect(
-                        addr: adbTarget,
-                        transport: (device.wifiTransport == .tls) ? .tls : .auto,
+                        addr: effectiveAdbTarget,
+                        transport: (effectiveTransport == .tls) ? .tls : .auto,
                         enableTcpip5555: false,
                         timeoutMs: 10_000
                     )
                     connOk = nativeConn.ok
                     connErr = nativeConn.error ?? ""
                 } else {
-                    let connRes = runCommand(adbPath, ["connect", adbTarget])
+                    let connRes = runCommand(adbPath, ["connect", effectiveAdbTarget])
                     connOk = (connRes.status == 0 || connRes.output.contains("connected"))
                     connErr = connRes.output
                 }
                 if !connOk {
                     DispatchQueue.main.async {
-                        if !isUSB && device.wifiTransport == .tls {
+                        if !isUSB && effectiveTransport == .tls {
                             self.setFooterStatus("Chứng chỉ Wireless Debugging của \(device.model) đã hết hạn/bị từ chối — bấm 'Quét QR' để ghép nối lại.", isError: true)
                         } else {
                             self.setFooterStatus("Không kết nối được tới \(device.model): \(connErr)", isError: true)
@@ -6668,8 +6755,33 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 }
             }
 
-            let props = queryDeviceProps(target: adbTarget, preferNative: preferNative)
-            if !isUSB && device.wifiTransport == .tls && props == nil {
+            if !isUSB {
+                let hostConn = ensureAdbHostConnected(
+                    target: effectiveAdbTarget,
+                    fallbackIP: device.ip,
+                    transport: effectiveTransport
+                )
+                guard hostConn.ok else {
+                    let hint = hostConn.error.lowercased().contains("no route to host")
+                        ? " — macOS Local Network đang chặn Google adb :5037 (hãy dùng 'Wi-Fi Mượt' / 'Wi-Fi Đầy đủ (Native)' hoặc khởi động lại adb)"
+                        : ""
+                    DispatchQueue.main.async {
+                        self.setFooterStatus("Không kết nối được ADB (:5037) tới \(device.model): \(hostConn.error)\(hint)", isError: true)
+                        self.refreshDevicesAsync(force: true)
+                    }
+                    return
+                }
+                effectiveAdbTarget = hostConn.effectiveTarget
+                if let hp = splitHostPort(effectiveAdbTarget) {
+                    effectivePort = hp.port
+                    if hp.port == 5555 {
+                        effectiveTransport = .tcpip
+                    }
+                }
+            }
+
+            let props = queryDeviceProps(target: effectiveAdbTarget, preferNative: preferNative)
+            if !isUSB && effectiveTransport == .tls && props == nil {
                 DispatchQueue.main.async {
                     self.setFooterStatus("Chứng chỉ Wireless Debugging của \(device.model) đã hết hạn/bị từ chối — bấm 'Quét QR' để ghép nối lại.", isError: true)
                     self.refreshDevicesAsync(force: true)
@@ -6685,18 +6797,18 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 androidVersion: props?.androidVersion ?? device.androidVersion,
                 hardware: hw,
                 ip: device.ip,
-                port: device.port,
-                transport: isUSB ? "USB" : device.wifiTransport.label
+                port: effectivePort,
+                transport: isUSB ? "USB" : effectiveTransport.label
             )
 
             if preferNative {
-                _ = NativeAdbHelper.execShell(serial: adbTarget, command: "input keyevent KEYCODE_WAKEUP", timeoutMs: 3_000)
+                _ = NativeAdbHelper.execShell(serial: effectiveAdbTarget, command: "input keyevent KEYCODE_WAKEUP", timeoutMs: 3_000)
             } else {
-                _ = runCommand(adbPath, ["-s", adbTarget, "shell", "input", "keyevent", "KEYCODE_WAKEUP"])
+                _ = runCommand(adbPath, ["-s", effectiveAdbTarget, "shell", "input", "keyevent", "KEYCODE_WAKEUP"])
             }
 
             var args: [String] = [
-                "-s", adbTarget,
+                "-s", effectiveAdbTarget,
                 "--window-title=\(device.model) (\(isUSB ? "USB" : "Wi-Fi"))",
                 "--hwdec=videotoolbox",
                 "--render-driver=metal",
@@ -7719,6 +7831,24 @@ struct MirrorHubEntry {
                       normalizeHardwareSerial("adb-8B2Y0SWD9-vJpVJf") == "8B2Y0SWD9",
                       normalizeHardwareSerial("8B2Y0SWD9") == "8B2Y0SWD9" else {
                     fputs("ERROR: normalizeHardwareSerial check failed\n", stderr)
+                    exit(1)
+                }
+
+                // 8b-ii. Model hint sanitization + TLS auto-bridge anti-loop cooldown checks
+                let mdnsHint = sanitizeModelHint("adb-8B2Y0SWD9-vJpVJf")
+                let plainHint = sanitizeModelHint("Pixel 3 XL")
+                let nowCheck = Date()
+                guard mdnsHint.model == "",
+                      mdnsHint.mdnsSerial == "8B2Y0SWD9",
+                      plainHint.model == "Pixel 3 XL",
+                      plainHint.mdnsSerial == nil,
+                      !DeviceScanner.shouldAutoBridgeTls(serial: "8B2Y0SWD9", port: 38619, tcp5555Open: true, lastAttempt: nil, now: nowCheck),
+                      !DeviceScanner.shouldAutoBridgeTls(serial: "8B2Y0SWD9", port: 5555, tcp5555Open: false, lastAttempt: nil, now: nowCheck),
+                      !DeviceScanner.shouldAutoBridgeTls(serial: "8B2Y0SWD9", port: 38619, tcp5555Open: false, lastAttempt: nowCheck.addingTimeInterval(-10), now: nowCheck),
+                      DeviceScanner.shouldAutoBridgeTls(serial: "8B2Y0SWD9", port: 38619, tcp5555Open: false, lastAttempt: nowCheck.addingTimeInterval(-121), now: nowCheck),
+                      preferIPv4(primary: "2405:4802::1", fallback: "192.168.1.196") == "192.168.1.196",
+                      preferIPv4(primary: "192.168.1.196", fallback: "2405:4802::1") == "192.168.1.196" else {
+                    fputs("ERROR: sanitizeModelHint / shouldAutoBridgeTls / preferIPv4 check failed\n", stderr)
                     exit(1)
                 }
 
