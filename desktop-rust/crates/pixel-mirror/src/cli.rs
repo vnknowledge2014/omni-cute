@@ -2141,15 +2141,28 @@ fn cmd_agent(args: &[String]) -> i32 {
             }
             "serve-stdio" => {
                 // CRITICAL: zero writes to stdout outside NDJSON-RPC 2.0 protocol frames.
+                if !secrets.s1_api_key.trim().is_empty()
+                    && std::env::var("OMNI_CUTE_S1_API_KEY")
+                        .ok()
+                        .is_none_or(|v| v.trim().is_empty())
+                {
+                    std::env::set_var("OMNI_CUTE_S1_API_KEY", secrets.s1_api_key.trim());
+                }
                 let bridge = if use_demo_bridge {
                     SharedDeviceBridge::demo()
                 } else {
                     make_bridge()
                 };
-                match pixel_gap::serve_connector_stdio(
+                let router = make_router_cfg(&s1_provider, &s1_endpoint, &s1_model, &s1_key_env);
+                let llm = make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env);
+                match pixel_gap::serve_connector_stdio_with_brains(
                     safety_profile,
                     cua_max_actions.clamp(1, 10_000),
                     bridge,
+                    llm,
+                    router,
+                    browser_cua_on,
+                    computer_cua_on,
                 ) {
                     Ok(()) => 0,
                     Err(e) => {

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -325,43 +326,111 @@ type Query {
   adbBloomStats: AdbBloomStats! @cost(weight: 1)
 }
 
+type CuaGoalStep {
+  stepIndex: Int!
+  action: String!
+  target: String!
+  ok: Boolean!
+  blocked: Boolean!
+  message: String!
+  auditHash: String!
+}
+
+type CuaGoalCheckpoint {
+  action: String!
+  nodeId: Int
+  target: String!
+  packageName: String!
+  draftText: String!
+  reason: String!
+  resumeHint: String!
+}
+
+type CuaGoalResult {
+  taskId: String!
+  state: String!
+  ok: Boolean!
+  allowed: Boolean!
+  pausedForConfirmation: Boolean!
+  deviceId: String!
+  safetyProfile: String!
+  plannerMode: String!
+  llmProvider: String!
+  llmModel: String!
+  s1Router: String!
+  summary: String!
+  stepsExecuted: Int!
+  steps: [CuaGoalStep!]!
+  checkpoint: CuaGoalCheckpoint
+}
+
 type Mutation {
   """Tap device screen coordinates (x, y). Blocked on sensitive/FLAG_SECURE UI unless approved."""
-  tap(deviceId: String!, x: Int!, y: Int!, approved: Boolean): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  tap(deviceId: String!, x: Int!, y: Int!, approved: Boolean): ActionReceipt! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
   """Tap a UI node by `nodeId` from `screenTree`. Blocked on sensitive payment/destructive labels unless approved."""
-  tapNode(deviceId: String!, nodeId: Int!, approved: Boolean): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  tapNode(deviceId: String!, nodeId: Int!, approved: Boolean): ActionReceipt! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
+  """Tap a UI node matching visible text or content-desc `label`. Blocked on sensitive payment/destructive labels unless approved."""
+  tapLabel(deviceId: String!, label: String!, approved: Boolean): ActionReceipt! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
   """Swipe gesture from `(x1, y1)` to `(x2, y2)` with optional `durationMs` (10..10000, default 280)."""
-  swipe(deviceId: String!, x1: Int!, y1: Int!, x2: Int!, y2: Int!, durationMs: Int): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  swipe(deviceId: String!, x1: Int!, y1: Int!, x2: Int!, y2: Int!, durationMs: Int): ActionReceipt! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
   """Commit UTF-8 text into the currently focused Android input field."""
-  typeText(deviceId: String!, text: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  typeText(deviceId: String!, text: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
   """Inject an `env://<VAR_NAME>` SecretRef into a sensitive field without echoing secret material (CUA-005, INV-15)."""
-  typeSecret(deviceId: String!, nodeId: Int, secretRef: String!, approved: Boolean): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  typeSecret(deviceId: String!, nodeId: Int, secretRef: String!, approved: Boolean): ActionReceipt! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
   """Press Android hardware/navigation keycode (3=HOME, 4=BACK, 24=VOL_UP, 25=VOL_DOWN, 26=POWER, 66=ENTER, 187=RECENTS)."""
-  pressKey(deviceId: String!, keycode: Int!): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  pressKey(deviceId: String!, keycode: Int!): ActionReceipt! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
   """Launch an Android application package (e.g. `com.android.settings`, `org.telegram.messenger`)."""
-  launchApp(deviceId: String!, pkg: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  launchApp(deviceId: String!, pkg: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
   """Set Android screen orientation. Valid `mode`: `auto` | `independent` | `portrait` | `landscape` | `reverse_portrait` | `reverse_landscape` (or `"0"`..`"5"`)."""
-  setOrientation(deviceId: String!, mode: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  setOrientation(deviceId: String!, mode: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
   """Set Android clipboard text."""
-  setClipboard(deviceId: String!, text: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  setClipboard(deviceId: String!, text: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
   """Dismiss an Android notification by `notifKey` from `notifications`."""
-  dismissNotification(deviceId: String!, notifKey: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: NONE)
+  dismissNotification(deviceId: String!, notifKey: String!): ActionReceipt! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
   """Run a multi-step device automation sequence (`WorkflowStepInput.action`: `tap`, `tapNode`, `tapLabel`, `swipe`, `typeText`, `pressKey`, `launchApp`, `setOrientation`, `setClipboard`, `dismissNotification`)."""
-  runWorkflow(deviceId: String!, steps: [WorkflowStepInput!]!, approved: Boolean): WorkflowReceipt! @cost(weight: 3) @sideEffect(level: NONE)
+  runWorkflow(deviceId: String!, steps: [WorkflowStepInput!]!, approved: Boolean): WorkflowReceipt! @cost(weight: 3) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
+  """Delegate a natural-language Android goal to Omni-Cute's Dual-Brain S1/S2 agent (defaults `confirmExternalSend: true`, pausing before external Send/Gửi taps with a confirmation checkpoint)."""
+  runCuaGoal(deviceId: String, prompt: String!, maxSteps: Int, approved: Boolean, confirmExternalSend: Boolean, forceLlm: Boolean): CuaGoalResult! @cost(weight: 5) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
   """Trigger cooperative CUA KillSwitch halting mutations (CUA-010). Compensated by `resetKillSwitch`."""
   triggerKillSwitch(reason: String): CuaStatusInfo! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "resetKillSwitch")
   """Reset cooperative CUA KillSwitch and session action counter (CUA-010). Compensates `triggerKillSwitch`."""
-  resetKillSwitch: CuaStatusInfo! @cost(weight: 1) @sideEffect(level: NONE)
+  resetKillSwitch: CuaStatusInfo! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "triggerKillSwitch")
   """Compile recorded non-secret Android actions into a deterministic BLAKE3 macro (CUA-012)."""
-  compileMacro(deviceId: String!, name: String!): CompiledMacroInfo! @cost(weight: 1) @sideEffect(level: NONE)
+  compileMacro(deviceId: String!, name: String!): CompiledMacroInfo! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
   """Pair an Android 11-16 Wireless Debugging device natively via pure-Rust TLS 1.3 + SPAKE2/Ed25519 (pairing code zeroized, never logged)."""
-  adbPairNative(address: String!, pairingCode: String!, approved: Boolean): AdbPairReceipt! @cost(weight: 2) @sideEffect(level: NONE)
+  adbPairNative(address: String!, pairingCode: String!, approved: Boolean): AdbPairReceipt! @cost(weight: 2) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
+  """Best-effort rollback/compensation for a previous reversible action using its `compensationToken` (or `KEYCODE_BACK` on `deviceId`). Used automatically by GraphProtocol Saga `@compensate` (`FLOW-011`)."""
+  undoAction(compensationToken: String, deviceId: String): ActionReceipt! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "triggerKillSwitch")
   """IRREVERSIBLE (ApprovalGate): Take over loopback `:5037` from external Google adb into the Native Rust ADB multiplexer. Requires human `decideApproval` (four-eyes) when enforced and `approved: true`."""
   adbTakeoverServer(approved: Boolean): AdbTakeoverReceipt! @cost(weight: 2) @sideEffect(level: IRREVERSIBLE)
 }
 "#;
 
 const MAX_REPLAY_CACHE: usize = 256;
+const MAX_COMPENSATIONS: usize = 128;
+
+#[derive(Debug, Clone)]
+enum CompensationAction {
+    RestoreOrientation {
+        device_id: String,
+        mode: String,
+    },
+    ClearClipboard {
+        device_id: String,
+    },
+    NavigateBack {
+        device_id: String,
+        original_action: String,
+    },
+    ClearMacroTrace {
+        device_id: String,
+        name: String,
+    },
+    AuditRollback {
+        device_id: String,
+        original_action: String,
+    },
+}
 
 type UiTreeCache = Arc<Mutex<HashMap<String, SecureUiTree>>>;
 type MacroTraceStore = Arc<Mutex<HashMap<String, Vec<CuaMacroStep>>>>;
@@ -416,7 +485,10 @@ pub struct OmniCuteDeviceConnector {
     cua_ctrl: CuaSessionControl,
     last_trees: UiTreeCache,
     macro_traces: MacroTraceStore,
+    compensations: Arc<Mutex<VecDeque<(String, CompensationAction)>>>,
+    comp_seq: Arc<AtomicU64>,
     adb_control: Option<AdbControlPlaneHandle>,
+    a2a_agent: Option<crate::a2a_agent::OmniCuteA2aAgent>,
 }
 
 #[derive(Debug, Default)]
@@ -492,8 +564,34 @@ impl OmniCuteDeviceConnector {
             cua_ctrl,
             last_trees: Arc::new(Mutex::new(HashMap::new())),
             macro_traces,
+            compensations: Arc::new(Mutex::new(VecDeque::new())),
+            comp_seq: Arc::new(AtomicU64::new(1)),
             adb_control: None,
+            a2a_agent: None,
         }
+    }
+
+    fn record_compensation(&self, action: CompensationAction) -> String {
+        let seq = self.comp_seq.fetch_add(1, Ordering::Relaxed);
+        let token = format!("comp-{seq}");
+        let mut reg = self
+            .compensations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reg.len() >= MAX_COMPENSATIONS {
+            reg.pop_front();
+        }
+        reg.push_back((token.clone(), action));
+        token
+    }
+
+    fn take_compensation(&self, token: &str) -> Option<CompensationAction> {
+        let mut reg = self
+            .compensations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pos = reg.iter().position(|(t, _)| t == token)?;
+        reg.remove(pos).map(|(_, a)| a)
     }
 
     /// Attaches a live [`AdbControlPlaneHandle`] so GraphQL exposes `adbControlPlaneStatus`,
@@ -501,6 +599,14 @@ impl OmniCuteDeviceConnector {
     #[must_use]
     pub fn with_adb_control(mut self, adb_control: AdbControlPlaneHandle) -> Self {
         self.adb_control = Some(adb_control);
+        self
+    }
+
+    /// Attaches the Dual-Brain [`OmniCuteA2aAgent`] so GraphQL/NGC `runCuaGoal` delegates
+    /// autonomous natural-language goals over the same runtime and Cedar guard.
+    #[must_use]
+    pub fn with_a2a_agent(mut self, agent: crate::a2a_agent::OmniCuteA2aAgent) -> Self {
+        self.a2a_agent = Some(agent);
         self
     }
 
@@ -1093,7 +1199,7 @@ impl Connector for OmniCuteDeviceConnector {
                     "Notification".to_owned(),
                 ],
                 edge_predicates: vec!["HAS_UI_NODE".to_owned(), "HAS_NOTIFICATION".to_owned()],
-                synopsis_hint: "Omni-Cute Android device mirroring, UI tree, notifications, native Rust ADB control-plane, and guarded automation. Protocols: POST /graphql, GET|POST /graphql/stream, POST /mcp, POST /a2a, GET /.well-known/agent-card.json, POST /ag-ui, POST /gap/ngc/v1/Describe. Note: `adbTakeoverServer` is IRREVERSIBLE and requires ApprovalGate (`gap { decideApproval(...) }`). Valid `setOrientation.mode`: auto|independent|portrait|landscape|reverse_portrait|reverse_landscape. Valid `WorkflowStepInput.action`: tap|tapNode|tapLabel|swipe|typeText|pressKey|launchApp|setOrientation|setClipboard|dismissNotification."
+                synopsis_hint: "Omni-Cute Android device mirroring, UI tree, notifications, native Rust ADB control-plane, and Dual-Brain S1/S2 automation. Prefer `runCuaGoal(prompt, confirmExternalSend: true)` for multi-step goals (pauses before Send/Gửi with a `checkpoint` draft); use `tapLabel` / `tapNode` / `runWorkflow` for direct UI steps. All UI/agent mutations are `@sideEffect(level: REVERSIBLE)` with `@compensate(with: \"undoAction\")` (allowed over `hub.sock`); `triggerKillSwitch` <-> `resetKillSwitch` are symmetric; `adbTakeoverServer` is `IRREVERSIBLE` (requires ApprovalGate). Valid `setOrientation.mode`: auto|independent|portrait|landscape|reverse_portrait|reverse_landscape. Valid `WorkflowStepInput.action`: tap|tapNode|tapLabel|swipe|typeText|pressKey|launchApp|setOrientation|setClipboard|dismissNotification."
                     .to_owned(),
             }),
             auth: None,
@@ -1332,6 +1438,14 @@ impl Connector for OmniCuteDeviceConnector {
                     },
                 }
             };
+            let comp_token = if outcome.ok {
+                self.record_compensation(CompensationAction::AuditRollback {
+                    device_id: address.to_owned(),
+                    original_action: "adbPairNative".to_owned(),
+                })
+            } else {
+                String::new()
+            };
             let map = outcome.to_graphql_map();
             if let Some(key) = idem_key {
                 self.replay_cache
@@ -1343,7 +1457,7 @@ impl Connector for OmniCuteDeviceConnector {
                 result: Some(json_map_to_prost_struct(&map)),
                 outcome: MutationOutcome::OutcomeApplied as i32,
                 was_replayed: false,
-                compensation_token: String::new(),
+                compensation_token: comp_token,
                 error: None,
                 dry_run_report: None,
             });
@@ -1412,6 +1526,390 @@ impl Connector for OmniCuteDeviceConnector {
             });
         }
 
+        if op == "undoAction" {
+            let token = args
+                .get("compensationToken")
+                .or_else(|| args.get("compensation_token"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let fallback_device = args
+                .get("deviceId")
+                .or_else(|| {
+                    args.get("originalArguments")
+                        .and_then(|o| o.get("deviceId"))
+                })
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if request.dry_run {
+                let mut report = Map::new();
+                report.insert("dryRun".to_owned(), json!(true));
+                report.insert("action".to_owned(), json!("undoAction"));
+                report.insert(
+                    "deviceId".to_owned(),
+                    json!(fallback_device.unwrap_or("")),
+                );
+                report.insert("hasToken".to_owned(), json!(token.is_some()));
+                return Ok(MutateResponse {
+                    result: None,
+                    outcome: MutationOutcome::OutcomeDryRun as i32,
+                    was_replayed: false,
+                    compensation_token: String::new(),
+                    error: None,
+                    dry_run_report: Some(json_map_to_prost_struct(&report)),
+                });
+            }
+
+            let action_opt = token.and_then(|t| self.take_compensation(t));
+            let (ok, dev, msg) = match action_opt {
+                Some(CompensationAction::RestoreOrientation { device_id, mode }) => {
+                    let parsed = OrientationMode::parse(&mode).unwrap_or(OrientationMode::Auto);
+                    let out = self
+                        .bridge
+                        .set_orientation(&device_id, parsed)
+                        .map_err(Self::map_bridge_err)?;
+                    (
+                        out.ok,
+                        device_id,
+                        format!("Restored orientation to `{}`", parsed.as_str()),
+                    )
+                }
+                Some(CompensationAction::ClearClipboard { device_id }) => {
+                    let out = self
+                        .bridge
+                        .set_clipboard(&device_id, "")
+                        .map_err(Self::map_bridge_err)?;
+                    (out.ok, device_id, "Cleared clipboard content".to_owned())
+                }
+                Some(CompensationAction::NavigateBack {
+                    device_id,
+                    original_action,
+                }) => {
+                    let out = self
+                        .bridge
+                        .press_key(&device_id, 4)
+                        .map_err(Self::map_bridge_err)?;
+                    (
+                        out.ok,
+                        device_id,
+                        format!("Best-effort BACK (keycode 4) rollback for `{original_action}`"),
+                    )
+                }
+                Some(CompensationAction::ClearMacroTrace { device_id, name }) => {
+                    if let Ok(mut store) = self.macro_traces.lock() {
+                        store.remove(&device_id);
+                    }
+                    (
+                        true,
+                        device_id,
+                        format!("Cleared recorded macro trace after `{name}`"),
+                    )
+                }
+                Some(CompensationAction::AuditRollback {
+                    device_id,
+                    original_action,
+                }) => (
+                    true,
+                    device_id,
+                    format!("Best-effort audit rollback recorded for `{original_action}`"),
+                ),
+                None => {
+                    if let Some(device_id) = fallback_device {
+                        self.bridge
+                            .device_health(device_id)
+                            .map_err(Self::map_bridge_err)?;
+                        let audit_hash = self
+                            .guard
+                            .check_action(
+                                "undoAction",
+                                device_id,
+                                "KEYCODE_BACK",
+                                std::iter::empty::<&str>(),
+                                false,
+                                false,
+                            )
+                            .map_err(|d| {
+                                NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason)
+                            })?;
+                        let out = self
+                            .bridge
+                            .press_key(device_id, 4)
+                            .map_err(Self::map_bridge_err)?;
+                        let map = receipt_map(
+                            out.ok,
+                            &out.device_id,
+                            "undoAction",
+                            "Best-effort BACK (keycode 4) rollback",
+                            &audit_hash,
+                        );
+                        if let Some(key) = idem_key {
+                            self.replay_cache
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(key, map.clone());
+                        }
+                        return Ok(MutateResponse {
+                            result: Some(json_map_to_prost_struct(&map)),
+                            outcome: MutationOutcome::OutcomeApplied as i32,
+                            was_replayed: false,
+                            compensation_token: String::new(),
+                            error: None,
+                            dry_run_report: None,
+                        });
+                    }
+                    (
+                        true,
+                        String::new(),
+                        match token {
+                            Some(t) => format!(
+                                "No active compensation entry for `{t}`; audit rollback recorded"
+                            ),
+                            None => "Audit rollback recorded (no token or deviceId)".to_owned(),
+                        },
+                    )
+                }
+            };
+            let target = if dev.is_empty() {
+                token.unwrap_or("none")
+            } else {
+                dev.as_str()
+            };
+            let audit_hash = self.guard.record_control_audit("undoAction", target, &msg);
+            let map = receipt_map(ok, &dev, "undoAction", &msg, &audit_hash);
+            if let Some(key) = idem_key {
+                self.replay_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(key, map.clone());
+            }
+            return Ok(MutateResponse {
+                result: Some(json_map_to_prost_struct(&map)),
+                outcome: MutationOutcome::OutcomeApplied as i32,
+                was_replayed: false,
+                compensation_token: String::new(),
+                error: None,
+                dry_run_report: None,
+            });
+        }
+
+        if op == "runCuaGoal" {
+            let prompt = required_str(&args, "prompt")?;
+            let device_id_opt = args
+                .get("deviceId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let max_steps = usize::try_from(optional_i32(&args, "maxSteps").unwrap_or(16).clamp(1, 32))
+                .unwrap_or(16);
+            let approved = optional_bool(&args, "approved").unwrap_or(false);
+            let confirm_external_send = optional_bool(&args, "confirmExternalSend").unwrap_or(true);
+            let force_llm = optional_bool(&args, "forceLlm").unwrap_or(false);
+
+            if request.dry_run {
+                let mut report = Map::new();
+                report.insert("dryRun".to_owned(), json!(true));
+                report.insert("action".to_owned(), json!("runCuaGoal"));
+                report.insert("deviceId".to_owned(), json!(device_id_opt.unwrap_or("auto")));
+                report.insert("prompt".to_owned(), json!(prompt));
+                report.insert("maxSteps".to_owned(), json!(max_steps));
+                report.insert("confirmExternalSend".to_owned(), json!(confirm_external_send));
+                report.insert("forceLlm".to_owned(), json!(force_llm));
+                return Ok(MutateResponse {
+                    result: None,
+                    outcome: MutationOutcome::OutcomeDryRun as i32,
+                    was_replayed: false,
+                    compensation_token: String::new(),
+                    error: None,
+                    dry_run_report: Some(json_map_to_prost_struct(&report)),
+                });
+            }
+
+            let agent = if let Some(ref attached) = self.a2a_agent {
+                attached.clone()
+            } else {
+                let snap = self
+                    .config_snapshot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                crate::a2a_agent::OmniCuteA2aAgent::with_cua_runtime(
+                    self.bridge.clone(),
+                    self.guard.clone(),
+                    None,
+                    snap.s1_router_id,
+                    self.cua_ctrl.clone(),
+                    Arc::clone(&self.macro_traces),
+                    snap.fast_path_enabled,
+                    snap.micro_batch_enabled,
+                    snap.response_cache_enabled,
+                )
+            };
+
+            let goal_res = agent
+                .execute_goal_async(
+                    prompt,
+                    device_id_opt,
+                    crate::a2a_agent::CuaGoalOptions {
+                        approved,
+                        force_llm,
+                        max_steps,
+                        confirm_external_send,
+                    },
+                )
+                .await
+                .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Unavailable, e.to_string()))?;
+
+            let map = match goal_res {
+                Some(res) => {
+                    let ok = res.state == "TASK_STATE_COMPLETED"
+                        || res.state == "TASK_STATE_INPUT_REQUIRED";
+                    let steps_json: Vec<Value> = res
+                        .steps
+                        .iter()
+                        .map(|s| {
+                            json!({
+                                "stepIndex": i32::try_from(s.step_index).unwrap_or(i32::MAX),
+                                "action": s.action,
+                                "target": s.target,
+                                "ok": s.ok,
+                                "blocked": s.blocked,
+                                "message": s.message,
+                                "auditHash": s.audit_hash,
+                            })
+                        })
+                        .collect();
+                    let checkpoint_val = match res.checkpoint {
+                        Some(cp) => json!({
+                            "action": cp.action,
+                            "nodeId": cp.node_id,
+                            "target": cp.target,
+                            "packageName": cp.package_name,
+                            "draftText": cp.draft_text,
+                            "reason": cp.reason,
+                            "resumeHint": cp.resume_hint,
+                        }),
+                        None => Value::Null,
+                    };
+                    let mut m = Map::new();
+                    m.insert("taskId".to_owned(), json!(res.task_id));
+                    m.insert("state".to_owned(), json!(res.state));
+                    m.insert("ok".to_owned(), json!(ok));
+                    m.insert("allowed".to_owned(), json!(res.allowed));
+                    m.insert(
+                        "pausedForConfirmation".to_owned(),
+                        json!(res.paused_for_confirmation),
+                    );
+                    m.insert("deviceId".to_owned(), json!(res.device_id));
+                    m.insert("safetyProfile".to_owned(), json!(res.safety_profile.as_str()));
+                    m.insert(
+                        "plannerMode".to_owned(),
+                        json!(res.planner_mode.unwrap_or_else(|| "deterministic".to_owned())),
+                    );
+                    m.insert(
+                        "llmProvider".to_owned(),
+                        json!(res.llm_provider.unwrap_or_else(|| "disabled".to_owned())),
+                    );
+                    m.insert("llmModel".to_owned(), json!(res.llm_model.unwrap_or_default()));
+                    m.insert(
+                        "s1Router".to_owned(),
+                        json!(res.s1_router.unwrap_or_else(|| "baseline".to_owned())),
+                    );
+                    m.insert("summary".to_owned(), json!(res.summary));
+                    m.insert(
+                        "stepsExecuted".to_owned(),
+                        json!(i32::try_from(steps_json.len()).unwrap_or(i32::MAX)),
+                    );
+                    m.insert("steps".to_owned(), Value::Array(steps_json));
+                    m.insert("checkpoint".to_owned(), checkpoint_val);
+                    m
+                }
+                None => {
+                    let snap = self
+                        .config_snapshot
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let msg = if snap.llm_enabled {
+                        "Prompt did not match deterministic rules and LLM returned no plan."
+                            .to_owned()
+                    } else {
+                        "Prompt did not match built-in rules and S2 LLM planner is disabled (enable LLM in Omni-Cute settings or pass explicit UI mutations)."
+                            .to_owned()
+                    };
+                    let mut m = Map::new();
+                    m.insert("taskId".to_owned(), json!("omni-cute-goal-none"));
+                    m.insert("state".to_owned(), json!("TASK_STATE_FAILED"));
+                    m.insert("ok".to_owned(), json!(false));
+                    m.insert("allowed".to_owned(), json!(true));
+                    m.insert("pausedForConfirmation".to_owned(), json!(false));
+                    m.insert(
+                        "deviceId".to_owned(),
+                        json!(device_id_opt.unwrap_or_default()),
+                    );
+                    m.insert(
+                        "safetyProfile".to_owned(),
+                        json!(self.guard.profile().as_str()),
+                    );
+                    m.insert("plannerMode".to_owned(), json!("deterministic"));
+                    m.insert(
+                        "llmProvider".to_owned(),
+                        json!(if snap.llm_provider.is_empty() {
+                            "disabled"
+                        } else {
+                            snap.llm_provider.as_str()
+                        }),
+                    );
+                    m.insert("llmModel".to_owned(), json!(snap.llm_model));
+                    m.insert("s1Router".to_owned(), json!(snap.s1_router_id));
+                    m.insert("summary".to_owned(), json!(msg));
+                    m.insert("stepsExecuted".to_owned(), json!(0));
+                    m.insert("steps".to_owned(), Value::Array(Vec::new()));
+                    m.insert("checkpoint".to_owned(), Value::Null);
+                    m
+                }
+            };
+            let comp_token = if map.get("ok").and_then(Value::as_bool) == Some(true)
+                && map.get("pausedForConfirmation").and_then(Value::as_bool) != Some(true)
+                && map
+                    .get("stepsExecuted")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    > 0
+            {
+                let dev = map
+                    .get("deviceId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if dev.is_empty() {
+                    String::new()
+                } else {
+                    self.record_compensation(CompensationAction::NavigateBack {
+                        device_id: dev,
+                        original_action: "runCuaGoal".to_owned(),
+                    })
+                }
+            } else {
+                String::new()
+            };
+            if let Some(key) = idem_key {
+                self.replay_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(key, map.clone());
+            }
+            return Ok(MutateResponse {
+                result: Some(json_map_to_prost_struct(&map)),
+                outcome: MutationOutcome::OutcomeApplied as i32,
+                was_replayed: false,
+                compensation_token: comp_token,
+                error: None,
+                dry_run_report: None,
+            });
+        }
+
         let device_id = required_str(&args, "deviceId")?;
 
         if op == "compileMacro" {
@@ -1424,12 +1922,16 @@ impl Connector for OmniCuteDeviceConnector {
                 .unwrap_or_default();
             let compiled = compile_android_macro(device_id, name, &trace)
                 .map_err(|e| NgcErrorInfo::new(NgcErrorCode::InvalidArgument, e))?;
+            let comp_token = self.record_compensation(CompensationAction::ClearMacroTrace {
+                device_id: device_id.to_owned(),
+                name: name.to_owned(),
+            });
             let map = compiled_macro_map(&compiled);
             return Ok(MutateResponse {
                 result: Some(json_map_to_prost_struct(&map)),
                 outcome: MutationOutcome::OutcomeApplied as i32,
                 was_replayed: false,
-                compensation_token: String::new(),
+                compensation_token: comp_token,
                 error: None,
                 dry_run_report: None,
             });
@@ -1441,7 +1943,7 @@ impl Connector for OmniCuteDeviceConnector {
             })?;
         }
 
-        let result_map = match op {
+        let (result_map, comp_action) = match op {
             "tap" => {
                 let x = required_i32(&args, "x")?;
                 let y = required_i32(&args, "y")?;
@@ -1474,7 +1976,13 @@ impl Connector for OmniCuteDeviceConnector {
                     .tap(device_id, x, y)
                     .map_err(Self::map_bridge_err)?;
                 self.record_macro_step(device_id, "tap", &format!("({x},{y})"), None);
-                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+                (
+                    receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash),
+                    CompensationAction::NavigateBack {
+                        device_id: device_id.to_owned(),
+                        original_action: "tap".to_owned(),
+                    },
+                )
             }
             "tapNode" => {
                 let node_id = required_i32(&args, "nodeId")?;
@@ -1517,7 +2025,56 @@ impl Connector for OmniCuteDeviceConnector {
                     .tap_node(device_id, node_id)
                     .map_err(Self::map_bridge_err)?;
                 self.record_macro_step(device_id, "tapNode", &target, None);
-                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+                (
+                    receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash),
+                    CompensationAction::NavigateBack {
+                        device_id: device_id.to_owned(),
+                        original_action: "tapNode".to_owned(),
+                    },
+                )
+            }
+            "tapLabel" => {
+                let label = required_str(&args, "label")?;
+                let approved = optional_bool(&args, "approved").unwrap_or(false);
+                let device_secure = self
+                    .bridge
+                    .device_health(device_id)
+                    .map_err(Self::map_bridge_err)?
+                    .secure_screen;
+                let tree = self
+                    .bridge
+                    .screen_tree(device_id)
+                    .map_err(Self::map_bridge_err)?;
+                let node = tree.find_node_by_label(label).ok_or_else(|| {
+                    NgcErrorInfo::new(NgcErrorCode::NotFound, format!("ui label `{label}`"))
+                })?;
+                let secure = device_secure || tree.secure_screen;
+                let audit_hash = self
+                    .guard
+                    .check_action(
+                        "tapLabel",
+                        device_id,
+                        label,
+                        node.labels(),
+                        secure,
+                        approved,
+                    )
+                    .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+                if request.dry_run {
+                    return Ok(dry_run_response("tapLabel", device_id, &audit_hash));
+                }
+                let out = self
+                    .bridge
+                    .tap_node(device_id, node.id)
+                    .map_err(Self::map_bridge_err)?;
+                self.record_macro_step(device_id, "tapLabel", label, None);
+                (
+                    receipt_map(out.ok, &out.device_id, "tapLabel", &out.message, &audit_hash),
+                    CompensationAction::NavigateBack {
+                        device_id: device_id.to_owned(),
+                        original_action: "tapLabel".to_owned(),
+                    },
+                )
             }
             "swipe" => {
                 let x1 = required_i32(&args, "x1")?;
@@ -1555,7 +2112,13 @@ impl Connector for OmniCuteDeviceConnector {
                     .bridge
                     .swipe(device_id, x1, y1, x2, y2, duration_ms)
                     .map_err(Self::map_bridge_err)?;
-                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+                (
+                    receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash),
+                    CompensationAction::NavigateBack {
+                        device_id: device_id.to_owned(),
+                        original_action: "swipe".to_owned(),
+                    },
+                )
             }
             "typeText" => {
                 let text = required_str(&args, "text")?;
@@ -1588,7 +2151,13 @@ impl Connector for OmniCuteDeviceConnector {
                     .type_text(device_id, text)
                     .map_err(Self::map_bridge_err)?;
                 self.record_macro_step(device_id, "typeText", "focused", Some(text));
-                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+                (
+                    receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash),
+                    CompensationAction::NavigateBack {
+                        device_id: device_id.to_owned(),
+                        original_action: "typeText".to_owned(),
+                    },
+                )
             }
             "typeSecret" => {
                 let secret_ref = required_str(&args, "secretRef")?;
@@ -1631,7 +2200,13 @@ impl Connector for OmniCuteDeviceConnector {
                     .type_text(device_id, &secret_val)
                     .map_err(Self::map_bridge_err)?;
                 let safe_msg = format!("Injected secret from {ref_label} on `{device_id}`");
-                receipt_map(out.ok, &out.device_id, "typeSecret", &safe_msg, &audit_hash)
+                (
+                    receipt_map(out.ok, &out.device_id, "typeSecret", &safe_msg, &audit_hash),
+                    CompensationAction::NavigateBack {
+                        device_id: device_id.to_owned(),
+                        original_action: "typeSecret".to_owned(),
+                    },
+                )
             }
             "pressKey" => {
                 let keycode = required_i32(&args, "keycode")?;
@@ -1656,7 +2231,13 @@ impl Connector for OmniCuteDeviceConnector {
                     .bridge
                     .press_key(device_id, keycode)
                     .map_err(Self::map_bridge_err)?;
-                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+                (
+                    receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash),
+                    CompensationAction::NavigateBack {
+                        device_id: device_id.to_owned(),
+                        original_action: "pressKey".to_owned(),
+                    },
+                )
             }
             "launchApp" => {
                 let pkg = required_str(&args, "pkg")?;
@@ -1682,7 +2263,13 @@ impl Connector for OmniCuteDeviceConnector {
                     .launch_app(device_id, pkg)
                     .map_err(Self::map_bridge_err)?;
                 self.record_macro_step(device_id, "launchApp", pkg, None);
-                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+                (
+                    receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash),
+                    CompensationAction::NavigateBack {
+                        device_id: device_id.to_owned(),
+                        original_action: "launchApp".to_owned(),
+                    },
+                )
             }
             "setOrientation" => {
                 let mode_raw = required_str(&args, "mode")?;
@@ -1709,7 +2296,13 @@ impl Connector for OmniCuteDeviceConnector {
                     .set_orientation(device_id, mode)
                     .map_err(Self::map_bridge_err)?;
                 self.record_macro_step(device_id, "setOrientation", mode.as_str(), None);
-                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+                (
+                    receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash),
+                    CompensationAction::RestoreOrientation {
+                        device_id: device_id.to_owned(),
+                        mode: "auto".to_owned(),
+                    },
+                )
             }
             "setClipboard" => {
                 let text = required_str(&args, "text")?;
@@ -1736,7 +2329,12 @@ impl Connector for OmniCuteDeviceConnector {
                     .bridge
                     .set_clipboard(device_id, text)
                     .map_err(Self::map_bridge_err)?;
-                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+                (
+                    receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash),
+                    CompensationAction::ClearClipboard {
+                        device_id: device_id.to_owned(),
+                    },
+                )
             }
             "dismissNotification" => {
                 let notif_key = required_str(&args, "notifKey")?;
@@ -1765,7 +2363,13 @@ impl Connector for OmniCuteDeviceConnector {
                     .bridge
                     .dismiss_notification(device_id, notif_key)
                     .map_err(Self::map_bridge_err)?;
-                receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash)
+                (
+                    receipt_map(out.ok, &out.device_id, &out.action, &out.message, &audit_hash),
+                    CompensationAction::AuditRollback {
+                        device_id: device_id.to_owned(),
+                        original_action: "dismissNotification".to_owned(),
+                    },
+                )
             }
             "runWorkflow" => {
                 let global_approved = optional_bool(&args, "approved").unwrap_or(false);
@@ -2025,7 +2629,13 @@ impl Connector for OmniCuteDeviceConnector {
                     json!(i32::try_from(steps.len()).unwrap_or(i32::MAX)),
                 );
                 map.insert("steps".to_owned(), Value::Array(step_receipts));
-                map
+                (
+                    map,
+                    CompensationAction::NavigateBack {
+                        device_id: device_id.to_owned(),
+                        original_action: "runWorkflow".to_owned(),
+                    },
+                )
             }
             other => {
                 return Err(NgcErrorInfo::new(
@@ -2035,6 +2645,7 @@ impl Connector for OmniCuteDeviceConnector {
             }
         };
 
+        let compensation_token = self.record_compensation(comp_action);
         if let Some(key) = idem_key {
             self.replay_cache
                 .lock()
@@ -2046,7 +2657,7 @@ impl Connector for OmniCuteDeviceConnector {
             result: Some(json_map_to_prost_struct(&result_map)),
             outcome: MutationOutcome::OutcomeApplied as i32,
             was_replayed: false,
-            compensation_token: String::new(),
+            compensation_token,
             error: None,
             dry_run_report: None,
         })
@@ -2646,8 +3257,8 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "Tap device screen coordinates (x, y)",
             1,
             false,
-            SideEffectHint::SeNone,
-            "",
+            SideEffectHint::SeReversible,
+            "undoAction",
             json!({
                 "type": "object",
                 "required": ["deviceId", "x", "y"],
@@ -2672,8 +3283,8 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "Tap a UI node by nodeId (blocked on sensitive payment/destructive labels unless approved)",
             1,
             false,
-            SideEffectHint::SeNone,
-            "",
+            SideEffectHint::SeReversible,
+            "undoAction",
             json!({
                 "type": "object",
                 "required": ["deviceId", "nodeId"],
@@ -2692,13 +3303,37 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             None,
         ),
         mk_op_spec(
+            "tapLabel",
+            OpKind::Mutation,
+            "Tap a UI node matching visible text or content-desc label (blocked on sensitive payment/destructive labels unless approved)",
+            1,
+            false,
+            SideEffectHint::SeReversible,
+            "undoAction",
+            json!({
+                "type": "object",
+                "required": ["deviceId", "label"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "label": { "type": "string", "minLength": 1, "description": "Visible text or content-desc label to tap." },
+                    "approved": approved_prop()
+                }
+            }),
+            vec![
+                ("tap button by visible label", "mutation { tapLabel(deviceId: \"pixel-demo-01\", label: \"Search\") { ok message auditHash } }"),
+            ],
+            false,
+            false,
+            None,
+        ),
+        mk_op_spec(
             "swipe",
             OpKind::Mutation,
             "Swipe gesture from (x1, y1) to (x2, y2)",
             1,
             false,
-            SideEffectHint::SeNone,
-            "",
+            SideEffectHint::SeReversible,
+            "undoAction",
             json!({
                 "type": "object",
                 "required": ["deviceId", "x1", "y1", "x2", "y2"],
@@ -2725,8 +3360,8 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "Commit UTF-8 text into focused Android input field",
             1,
             false,
-            SideEffectHint::SeNone,
-            "",
+            SideEffectHint::SeReversible,
+            "undoAction",
             json!({
                 "type": "object",
                 "required": ["deviceId", "text"],
@@ -2749,8 +3384,8 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "Inject an env://<VAR> SecretRef into a sensitive Android field without echoing secret material (CUA-005)",
             1,
             false,
-            SideEffectHint::SeNone,
-            "",
+            SideEffectHint::SeReversible,
+            "undoAction",
             json!({
                 "type": "object",
                 "required": ["deviceId", "secretRef"],
@@ -2775,8 +3410,8 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "Press Android hardware/navigation keycode (3=HOME, 4=BACK, 24=VOL_UP, 25=VOL_DOWN, 26=POWER, 66=ENTER, 187=RECENTS)",
             1,
             false,
-            SideEffectHint::SeNone,
-            "",
+            SideEffectHint::SeReversible,
+            "undoAction",
             json!({
                 "type": "object",
                 "required": ["deviceId", "keycode"],
@@ -2799,8 +3434,8 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "Launch an Android application package",
             1,
             true,
-            SideEffectHint::SeNone,
-            "",
+            SideEffectHint::SeReversible,
+            "undoAction",
             json!({
                 "type": "object",
                 "required": ["deviceId", "pkg"],
@@ -2823,8 +3458,8 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "Set Android screen orientation mode (auto|independent|portrait|landscape|reverse_portrait|reverse_landscape or 0..5)",
             1,
             true,
-            SideEffectHint::SeNone,
-            "",
+            SideEffectHint::SeReversible,
+            "undoAction",
             json!({
                 "type": "object",
                 "required": ["deviceId", "mode"],
@@ -2847,8 +3482,8 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "Set Android clipboard text",
             1,
             true,
-            SideEffectHint::SeNone,
-            "",
+            SideEffectHint::SeReversible,
+            "undoAction",
             json!({
                 "type": "object",
                 "required": ["deviceId", "text"],
@@ -2870,8 +3505,8 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "Dismiss an Android notification by notifKey",
             1,
             true,
-            SideEffectHint::SeNone,
-            "",
+            SideEffectHint::SeReversible,
+            "undoAction",
             json!({
                 "type": "object",
                 "required": ["deviceId", "notifKey"],
@@ -2893,8 +3528,8 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "Run a multi-step device automation sequence with pre-checks and step receipts",
             3,
             false,
-            SideEffectHint::SeNone,
-            "",
+            SideEffectHint::SeReversible,
+            "undoAction",
             json!({
                 "type": "object",
                 "required": ["deviceId", "steps"],
@@ -2936,6 +3571,34 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             None,
         ),
         mk_op_spec(
+            "runCuaGoal",
+            OpKind::Mutation,
+            "Delegate a natural-language Android goal to Omni-Cute's Dual-Brain S1/S2 agent (defaults confirmExternalSend: true, pausing before external Send/Gửi taps with a checkpoint containing draftText)",
+            5,
+            false,
+            SideEffectHint::SeReversible,
+            "undoAction",
+            json!({
+                "type": "object",
+                "required": ["prompt"],
+                "properties": {
+                    "deviceId": { "type": "string", "description": "Optional device serial or IP:port (auto-selects online device if omitted)." },
+                    "prompt": { "type": "string", "minLength": 1, "description": "Natural-language Vietnamese or English Android task." },
+                    "maxSteps": { "type": "integer", "minimum": 1, "maximum": 32, "default": 16, "description": "Max total steps executed in this goal." },
+                    "approved": approved_prop(),
+                    "confirmExternalSend": { "type": "boolean", "default": true, "description": "Pause before external Send/Gửi triggers and return TASK_STATE_INPUT_REQUIRED with checkpoint." },
+                    "forceLlm": { "type": "boolean", "default": false, "description": "Skip deterministic rule parser and invoke S2 LLM planner directly." }
+                }
+            }),
+            vec![
+                ("check battery via natural language goal", "mutation { runCuaGoal(prompt: \"Kiểm tra pin\") { taskId state ok summary stepsExecuted plannerMode llmModel s1Router } }"),
+                ("draft message and pause before Send", "mutation { runCuaGoal(prompt: \"Mở Telegram nhắn cho Anna nội dung Xin chào rồi gửi\", confirmExternalSend: true) { state ok pausedForConfirmation summary checkpoint { action nodeId target packageName draftText resumeHint } } }"),
+            ],
+            false,
+            false,
+            None,
+        ),
+        mk_op_spec(
             "triggerKillSwitch",
             OpKind::Mutation,
             "Trigger cooperative CUA KillSwitch halting mutations (CUA-010); compensated by resetKillSwitch",
@@ -2962,8 +3625,8 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "Reset cooperative CUA KillSwitch and action counter (CUA-010); compensates triggerKillSwitch",
             1,
             true,
-            SideEffectHint::SeNone,
-            "",
+            SideEffectHint::SeReversible,
+            "triggerKillSwitch",
             empty_obj_schema(),
             vec![
                 ("reset cua kill switch", "mutation { resetKillSwitch { killSwitchTriggered actionsUsed maxActions } }"),
@@ -2978,8 +3641,8 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "Compile recorded non-secret Android actions into a deterministic BLAKE3 macro (CUA-012)",
             1,
             true,
-            SideEffectHint::SeNone,
-            "",
+            SideEffectHint::SeReversible,
+            "undoAction",
             json!({
                 "type": "object",
                 "required": ["deviceId", "name"],
@@ -3001,8 +3664,8 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             "Pair an Android 11-16 Wireless Debugging device natively via pure-Rust TLS 1.3 + SPAKE2/Ed25519 + AES-128-GCM (zero external adb; pairing code zeroized and never logged)",
             2,
             false,
-            SideEffectHint::SeNone,
-            "",
+            SideEffectHint::SeReversible,
+            "undoAction",
             json!({
                 "type": "object",
                 "required": ["address", "pairingCode"],
@@ -3014,6 +3677,29 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             }),
             vec![
                 ("pair android wireless debugging natively", "mutation { adbPairNative(address: \"192.168.1.196:37123\", pairingCode: \"123456\") { ok address deviceGuid latencyMs auditHash message } }"),
+            ],
+            false,
+            false,
+            None,
+        ),
+        mk_op_spec(
+            "undoAction",
+            OpKind::Mutation,
+            "Best-effort rollback/compensation for a previous reversible action using its compensationToken (or KEYCODE_BACK on deviceId). Used automatically by GraphProtocol Saga @compensate (FLOW-011).",
+            1,
+            false,
+            SideEffectHint::SeReversible,
+            "triggerKillSwitch",
+            json!({
+                "type": "object",
+                "properties": {
+                    "compensationToken": { "type": "string", "description": "Optional token returned by a prior reversible mutation." },
+                    "deviceId": { "type": "string", "description": "Optional fallback deviceId when no token is provided." }
+                }
+            }),
+            vec![
+                ("rollback prior reversible action by token", "mutation { undoAction(compensationToken: \"comp-1\") { ok action message auditHash } }"),
+                ("best-effort back rollback on device", "mutation { undoAction(deviceId: \"pixel-demo-01\") { ok action message auditHash } }"),
             ],
             false,
             false,

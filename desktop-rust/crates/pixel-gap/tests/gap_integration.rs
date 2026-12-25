@@ -3194,8 +3194,8 @@ async fn q_local_peer_uds_stdio_and_no_http_zero_tcp_ports() {
     assert_eq!(desc.connector_id, "omni_cute");
     assert_eq!(
         desc.operations.len(),
-        29,
-        "expected full 29 operations (13 Query + 16 Mutation)"
+        32,
+        "expected full 32 operations (13 Query + 19 Mutation)"
     );
     let takeover = desc
         .operations
@@ -3322,7 +3322,7 @@ async fn q_local_peer_uds_stdio_and_no_http_zero_tcp_ports() {
         .description
         .expect("stdio description");
     assert_eq!(s_desc.connector_id, "omni_cute");
-    assert_eq!(s_desc.operations.len(), 29);
+    assert_eq!(s_desc.operations.len(), 32);
     let s_health = stdio_client
         .health(HealthRequest::default(), &scope)
         .await
@@ -3370,4 +3370,432 @@ async fn q_local_peer_uds_stdio_and_no_http_zero_tcp_ports() {
     rt.shutdown();
     assert!(!peer_sock.exists(), "peer UDS socket must be removed on shutdown");
     let _ = std::fs::remove_dir_all(&short_dir);
+}
+
+#[tokio::test]
+async fn side_effect_truthfulness_tap_label_and_run_cua_goal_checkpoint() {
+    use gap_ngc_sdk::connector::{CallScope, Connector};
+    use gap_ngc_sdk::error::json_map_to_prost_struct;
+    use gap_proto::ngc::v1::{
+        DescribeRequest, MutateRequest, MutationOutcome, OpKind, SideEffectHint,
+    };
+    use gap_sec::authz::{
+        AuthzAction, AuthzContext, CompiledPolicySet, DEFAULT_CEDAR_SCHEMA, DecisionKind,
+        PolicyStore, ResourceAttributes,
+    };
+    use pixel_gap::bridge::UiNodeInfo;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Audit all 31 operations for truthful @sideEffect levels + hub.sock Cedar compatibility.
+    let mock = MockDeviceBridge::with_demo_device();
+    let tree = SecureUiTree {
+        device_id: "pixel-demo-01".to_owned(),
+        package_name: "org.telegram.messenger".to_owned(),
+        title: "Anna".to_owned(),
+        secure_screen: false,
+        keyguard_locked: false,
+        width: 1080,
+        height: 2400,
+        seq: 1,
+        nodes: vec![
+            UiNodeInfo {
+                id: 5,
+                kind: "android.widget.Button".to_owned(),
+                text: "Search".to_owned(),
+                hint: String::new(),
+                desc: "Search".to_owned(),
+                res_id: String::new(),
+                focused: false,
+                clickable: true,
+                editable: false,
+                checked: false,
+                bounds: [10, 10, 200, 100],
+            },
+            UiNodeInfo {
+                id: 9,
+                kind: "android.widget.Button".to_owned(),
+                text: "Pay Now".to_owned(),
+                hint: String::new(),
+                desc: "Pay Now".to_owned(),
+                res_id: String::new(),
+                focused: false,
+                clickable: true,
+                editable: false,
+                checked: false,
+                bounds: [10, 120, 200, 210],
+            },
+            UiNodeInfo {
+                id: 11,
+                kind: "android.widget.EditText".to_owned(),
+                text: "Xin chào Anna".to_owned(),
+                hint: "Message".to_owned(),
+                desc: String::new(),
+                res_id: String::new(),
+                focused: true,
+                clickable: true,
+                editable: true,
+                checked: false,
+                bounds: [100, 1800, 880, 2000],
+            },
+            UiNodeInfo {
+                id: 12,
+                kind: "android.widget.ImageView".to_owned(),
+                text: String::new(),
+                hint: String::new(),
+                desc: "Send".to_owned(),
+                res_id: "org.telegram.messenger:id/send".to_owned(),
+                focused: false,
+                clickable: true,
+                editable: false,
+                checked: false,
+                bounds: [900, 1800, 1060, 2000],
+            },
+        ],
+    };
+    mock.set_screen_tree("pixel-demo-01", tree);
+
+    #[derive(Clone, Debug)]
+    struct CountingBridge {
+        inner: MockDeviceBridge,
+        send_taps: Arc<AtomicUsize>,
+    }
+    impl pixel_gap::DeviceBridge for CountingBridge {
+        fn list_devices(&self) -> pixel_gap::BridgeResult<Vec<pixel_gap::DeviceSnapshot>> {
+            self.inner.list_devices()
+        }
+        fn device_health(
+            &self,
+            device_id: &str,
+        ) -> pixel_gap::BridgeResult<pixel_gap::DeviceSnapshot> {
+            self.inner.device_health(device_id)
+        }
+        fn screen_tree(&self, device_id: &str) -> pixel_gap::BridgeResult<SecureUiTree> {
+            self.inner.screen_tree(device_id)
+        }
+        fn notifications(
+            &self,
+            device_id: &str,
+        ) -> pixel_gap::BridgeResult<Vec<pixel_core::continuity::NotificationPayload>> {
+            self.inner.notifications(device_id)
+        }
+        fn installed_apps(&self, device_id: &str) -> pixel_gap::BridgeResult<Vec<String>> {
+            self.inner.installed_apps(device_id)
+        }
+        fn clipboard(&self, device_id: &str) -> pixel_gap::BridgeResult<String> {
+            self.inner.clipboard(device_id)
+        }
+        fn screenshot(&self, device_id: &str) -> pixel_gap::BridgeResult<pixel_gap::ScreenshotData> {
+            self.inner.screenshot(device_id)
+        }
+        fn tap(&self, device_id: &str, x: i32, y: i32) -> pixel_gap::BridgeResult<pixel_gap::ActionOutcome> {
+            self.inner.tap(device_id, x, y)
+        }
+        fn tap_node(&self, device_id: &str, node_id: i32) -> pixel_gap::BridgeResult<pixel_gap::ActionOutcome> {
+            if node_id == 12 {
+                self.send_taps.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.tap_node(device_id, node_id)
+        }
+        fn swipe(&self, device_id: &str, x1: i32, y1: i32, x2: i32, y2: i32, d: u32) -> pixel_gap::BridgeResult<pixel_gap::ActionOutcome> {
+            self.inner.swipe(device_id, x1, y1, x2, y2, d)
+        }
+        fn type_text(&self, device_id: &str, text: &str) -> pixel_gap::BridgeResult<pixel_gap::ActionOutcome> {
+            self.inner.type_text(device_id, text)
+        }
+        fn press_key(&self, device_id: &str, kc: i32) -> pixel_gap::BridgeResult<pixel_gap::ActionOutcome> {
+            self.inner.press_key(device_id, kc)
+        }
+        fn launch_app(&self, device_id: &str, pkg: &str) -> pixel_gap::BridgeResult<pixel_gap::ActionOutcome> {
+            self.inner.launch_app(device_id, pkg)
+        }
+        fn set_orientation(&self, device_id: &str, m: pixel_gap::OrientationMode) -> pixel_gap::BridgeResult<pixel_gap::ActionOutcome> {
+            self.inner.set_orientation(device_id, m)
+        }
+        fn set_clipboard(&self, device_id: &str, t: &str) -> pixel_gap::BridgeResult<pixel_gap::ActionOutcome> {
+            self.inner.set_clipboard(device_id, t)
+        }
+        fn dismiss_notification(&self, device_id: &str, k: &str) -> pixel_gap::BridgeResult<pixel_gap::ActionOutcome> {
+            self.inner.dismiss_notification(device_id, k)
+        }
+    }
+
+    let send_taps = Arc::new(AtomicUsize::new(0));
+    let bridge = SharedDeviceBridge::new(CountingBridge {
+        inner: mock,
+        send_taps: Arc::clone(&send_taps),
+    });
+    let guard = pixel_gap::SensitiveActionGuard::new(GapSafetyProfile::Standard);
+    let cua_ctrl = pixel_gap::CuaSessionControl::new(100);
+    let macros = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let agent = pixel_gap::OmniCuteA2aAgent::with_cua_runtime(
+        bridge.clone(),
+        guard.clone(),
+        None,
+        "baseline",
+        cua_ctrl.clone(),
+        Arc::clone(&macros),
+        true,
+        true,
+        false,
+    );
+    let connector = pixel_gap::OmniCuteDeviceConnector::with_cua_runtime(
+        bridge,
+        guard,
+        Arc::new(std::sync::RwLock::new(pixel_gap::AgentConfigSnapshot::default())),
+        cua_ctrl,
+        macros,
+    )
+    .with_a2a_agent(agent);
+
+    let scope = CallScope::for_test(tokio::time::Instant::now() + std::time::Duration::from_secs(10));
+    let desc = connector
+        .describe(DescribeRequest::default(), scope.clone())
+        .await
+        .expect("describe")
+        .description
+        .expect("description");
+    assert_eq!(desc.operations.len(), 32);
+    let queries: Vec<_> = desc.operations.iter().filter(|o| o.kind == OpKind::Query as i32).collect();
+    let muts: Vec<_> = desc.operations.iter().filter(|o| o.kind == OpKind::Mutation as i32).collect();
+    let mut_names: std::collections::HashSet<&str> = muts.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(queries.len(), 13);
+    assert_eq!(muts.len(), 19);
+    for q in &queries {
+        assert_eq!(q.side_effect_hint, SideEffectHint::SeNone as i32, "query {} must be SeNone", q.name);
+    }
+    for m in &muts {
+        if m.name == "adbTakeoverServer" {
+            assert_eq!(m.side_effect_hint, SideEffectHint::SeIrreversible as i32);
+        } else {
+            assert_eq!(
+                m.side_effect_hint,
+                SideEffectHint::SeReversible as i32,
+                "mutation {} must be SeReversible (not SeNone)",
+                m.name
+            );
+            assert!(
+                !m.compensation_operation.is_empty(),
+                "reversible mutation {} must declare compensation_operation",
+                m.name
+            );
+            assert!(
+                mut_names.contains(m.compensation_operation.as_str()),
+                "mutation {} compensation target `{}` missing from Mutation descriptors",
+                m.name,
+                m.compensation_operation
+            );
+        }
+    }
+    let undo_desc = muts
+        .iter()
+        .find(|m| m.name == "undoAction")
+        .expect("undoAction descriptor present");
+    assert_eq!(undo_desc.side_effect_hint, SideEffectHint::SeReversible as i32);
+    assert_eq!(undo_desc.compensation_operation, "triggerKillSwitch");
+    assert!(desc.schema_sdl.contains("runCuaGoal("));
+    assert!(desc.schema_sdl.contains("tapLabel("));
+    assert!(desc.schema_sdl.contains("undoAction("));
+    assert!(desc.schema_sdl.contains("tap(deviceId: String!, x: Int!, y: Int!, approved: Boolean): ActionReceipt! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: \"undoAction\")"));
+
+    // 2. Supergraph hub.sock Cedar policy check: `read:all` caller allowed on REVERSIBLE, denied on IRREVERSIBLE.
+    let policy_src = r#"
+@id("permit-local-ipc-reversible-mutate")
+permit (principal, action in [Action::"Discover", Action::"Execute", Action::"Traverse", Action::"Mutate"], resource) when {
+    principal.scopes.contains("read:all")
+        && resource.sideEffect == "REVERSIBLE"
+        && resource.trust != "T2"
+        && principal.tenant == resource.tenant
+        && context.riskScore < 80
+};
+@id("forbid-mutate-irreversible-or-unknown-unapproved")
+forbid (principal, action == Action::"Mutate", resource) when {
+    (resource.sideEffect == "IRREVERSIBLE" || resource.sideEffect == "UNKNOWN")
+        && !(context.approved && context.approverIsDifferent)
+        && !context.isCompensation
+};
+"#;
+    let compiled = CompiledPolicySet::compile(DEFAULT_CEDAR_SCHEMA, &[policy_src]).expect("compile hub.sock policy");
+    let store = PolicyStore::new(compiled);
+    let tenant = gap_core::ids::TenantId::new("omni-music").expect("tenant id");
+    let mut scopes = std::collections::BTreeSet::new();
+    scopes.insert("read:all".to_owned());
+    let mut principal = gap_core::context::Principal::new(
+        "local-ipc",
+        gap_core::context::PrincipalKind::Agent,
+        tenant.clone(),
+    );
+    principal.scopes = scopes.clone();
+    let mut ctx = AuthzContext::minimal(tenant.clone());
+    ctx.scopes = scopes;
+    let res_rev = ResourceAttributes::operation(
+        "omni_cute.runCuaGoal",
+        tenant.clone(),
+        "omni_cute",
+        gap_core::snapshot::TrustTier::T1,
+        gap_core::snapshot::SideEffectLevel::Reversible,
+    );
+    let res_irr = ResourceAttributes::operation(
+        "omni_cute.adbTakeoverServer",
+        tenant,
+        "omni_cute",
+        gap_core::snapshot::TrustTier::T1,
+        gap_core::snapshot::SideEffectLevel::Irreversible,
+    );
+    let pinned = store.pin();
+    assert_eq!(
+        pinned
+            .evaluate_single(&principal, AuthzAction::Mutate, &res_rev, &ctx)
+            .decision,
+        DecisionKind::Allow
+    );
+    assert_eq!(
+        pinned
+            .evaluate_single(&principal, AuthzAction::Mutate, &res_irr, &ctx)
+            .decision,
+        DecisionKind::Deny
+    );
+
+    // 3. tapLabel mutation: normal button succeeds, sensitive "Pay Now" denied under Standard.
+    let tap_ok_args = json!({ "deviceId": "pixel-demo-01", "label": "Search" }).as_object().unwrap().clone();
+    let tap_ok = connector
+        .mutate(
+            MutateRequest {
+                operation: "tapLabel".to_owned(),
+                arguments: Some(json_map_to_prost_struct(&tap_ok_args)),
+                ..MutateRequest::default()
+            },
+            scope.clone(),
+        )
+        .await
+        .expect("tapLabel Search");
+    assert_eq!(tap_ok.outcome, MutationOutcome::OutcomeApplied as i32);
+
+    let tap_pay_args = json!({ "deviceId": "pixel-demo-01", "label": "Pay Now" }).as_object().unwrap().clone();
+    let tap_pay = connector
+        .mutate(
+            MutateRequest {
+                operation: "tapLabel".to_owned(),
+                arguments: Some(json_map_to_prost_struct(&tap_pay_args)),
+                ..MutateRequest::default()
+            },
+            scope.clone(),
+        )
+        .await;
+    assert!(tap_pay.is_err(), "Standard policy must block tapLabel Pay Now");
+
+    // 4. runCuaGoal dry-run + deterministic check + two-phase confirmExternalSend checkpoint!
+    let dry_args = json!({ "prompt": "Kiểm tra pin", "confirmExternalSend": true }).as_object().unwrap().clone();
+    let dry_res = connector
+        .mutate(
+            MutateRequest {
+                operation: "runCuaGoal".to_owned(),
+                arguments: Some(json_map_to_prost_struct(&dry_args)),
+                dry_run: true,
+                ..MutateRequest::default()
+            },
+            scope.clone(),
+        )
+        .await
+        .expect("runCuaGoal dry run");
+    assert_eq!(dry_res.outcome, MutationOutcome::OutcomeDryRun as i32);
+
+    let bat_res = connector
+        .mutate(
+            MutateRequest {
+                operation: "runCuaGoal".to_owned(),
+                arguments: Some(json_map_to_prost_struct(&dry_args)),
+                ..MutateRequest::default()
+            },
+            scope.clone(),
+        )
+        .await
+        .expect("runCuaGoal battery");
+    let bat_map = gap_ngc_sdk::error::prost_struct_to_json_map_strict(&bat_res.result.unwrap()).unwrap();
+    assert_eq!(bat_map["state"], "TASK_STATE_COMPLETED", "got: {bat_map:?}");
+
+    let pause_args = json!({ "prompt": "bấm Send", "confirmExternalSend": true }).as_object().unwrap().clone();
+    let pause_res = connector
+        .mutate(
+            MutateRequest {
+                operation: "runCuaGoal".to_owned(),
+                arguments: Some(json_map_to_prost_struct(&pause_args)),
+                ..MutateRequest::default()
+            },
+            scope.clone(),
+        )
+        .await
+        .expect("runCuaGoal pause before Send");
+    let pause_map = gap_ngc_sdk::error::prost_struct_to_json_map_strict(&pause_res.result.unwrap()).unwrap();
+    assert_eq!(pause_map["state"], "TASK_STATE_INPUT_REQUIRED");
+    assert_eq!(pause_map["pausedForConfirmation"], true);
+    assert_eq!(pause_map["ok"], true);
+    assert_eq!(pause_map["checkpoint"]["draftText"], "Xin chào Anna");
+    assert_eq!(send_taps.load(Ordering::SeqCst), 0, "Send MUST NOT be tapped while paused");
+
+    // Re-running with confirmExternalSend: false executes the Send tap.
+    let send_args = json!({ "prompt": "bấm Send", "confirmExternalSend": false }).as_object().unwrap().clone();
+    let send_res = connector
+        .mutate(
+            MutateRequest {
+                operation: "runCuaGoal".to_owned(),
+                arguments: Some(json_map_to_prost_struct(&send_args)),
+                ..MutateRequest::default()
+            },
+            scope.clone(),
+        )
+        .await
+        .expect("runCuaGoal confirm send");
+    let send_map = gap_ngc_sdk::error::prost_struct_to_json_map_strict(&send_res.result.unwrap()).unwrap();
+    assert_eq!(send_map["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(send_map["pausedForConfirmation"], false);
+    assert_eq!(send_taps.load(Ordering::SeqCst), 1, "Send must be tapped exactly once");
+
+    // Free-form prompt with LLM disabled returns structured ok=false result.
+    let llm_off_args = json!({ "prompt": "Hãy tự nghĩ một kế hoạch phức tạp bất kỳ" }).as_object().unwrap().clone();
+    let off_res = connector
+        .mutate(
+            MutateRequest {
+                operation: "runCuaGoal".to_owned(),
+                arguments: Some(json_map_to_prost_struct(&llm_off_args)),
+                ..MutateRequest::default()
+            },
+            scope.clone(),
+        )
+        .await
+        .expect("runCuaGoal llm disabled");
+    let off_map = gap_ngc_sdk::error::prost_struct_to_json_map_strict(&off_res.result.unwrap()).unwrap();
+    assert_eq!(off_map["ok"], false);
+    assert_eq!(off_map["state"], "TASK_STATE_FAILED");
+
+    // 5. setOrientation returns a compensation_token and undoAction restores auto orientation.
+    let ori_args = json!({ "deviceId": "pixel-demo-01", "mode": "landscape" }).as_object().unwrap().clone();
+    let ori_res = connector
+        .mutate(
+            MutateRequest {
+                operation: "setOrientation".to_owned(),
+                arguments: Some(json_map_to_prost_struct(&ori_args)),
+                ..MutateRequest::default()
+            },
+            scope.clone(),
+        )
+        .await
+        .expect("setOrientation landscape");
+    assert!(!ori_res.compensation_token.is_empty(), "setOrientation must return compensation_token");
+    let undo_args = json!({ "compensationToken": ori_res.compensation_token }).as_object().unwrap().clone();
+    let undo_res = connector
+        .mutate(
+            MutateRequest {
+                operation: "undoAction".to_owned(),
+                arguments: Some(json_map_to_prost_struct(&undo_args)),
+                ..MutateRequest::default()
+            },
+            scope,
+        )
+        .await
+        .expect("undoAction restores orientation");
+    let undo_map = gap_ngc_sdk::error::prost_struct_to_json_map_strict(&undo_res.result.unwrap()).unwrap();
+    assert_eq!(undo_map["ok"], true);
+    assert_eq!(undo_map["action"], "undoAction");
+    assert!(undo_map["message"].as_str().unwrap_or("").contains("auto"), "unexpected undo msg: {undo_map:?}");
 }

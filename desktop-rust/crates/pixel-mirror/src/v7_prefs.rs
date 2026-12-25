@@ -366,9 +366,151 @@ fn config_dir_path() -> Option<PathBuf> {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SwiftDevicesFileOverlay {
+    preferences: Option<SwiftDevicesPreferencesOverlay>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SwiftDevicesPreferencesOverlay {
+    gap_safety_profile: Option<String>,
+    gap_s1_provider: Option<String>,
+    gap_s1_endpoint: Option<String>,
+    gap_s1_model: Option<String>,
+    gap_s1_api_key_env: Option<String>,
+    gap_llm_provider: Option<String>,
+    gap_llm_endpoint: Option<String>,
+    gap_llm_model: Option<String>,
+    gap_llm_api_key_env: Option<String>,
+    gap_browser_cua_enabled: Option<bool>,
+    gap_browser_cdp_endpoint: Option<String>,
+    gap_browser_allowed_hosts: Option<String>,
+    gap_browser_webmcp_enabled: Option<bool>,
+    gap_computer_cua_enabled: Option<bool>,
+    gap_computer_isolation: Option<String>,
+    gap_computer_allowed_apps: Option<String>,
+    gap_cua_allow_screenshots: Option<bool>,
+    gap_cua_set_of_mark: Option<bool>,
+    gap_cua_max_actions: Option<u32>,
+}
+
+impl SwiftDevicesPreferencesOverlay {
+    fn has_enabled_ai_or_cua(&self) -> bool {
+        let non_disabled = |s: &Option<String>| {
+            s.as_deref()
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("disabled"))
+        };
+        non_disabled(&self.gap_llm_provider)
+            || non_disabled(&self.gap_s1_provider)
+            || self.gap_browser_cua_enabled == Some(true)
+            || self.gap_computer_cua_enabled == Some(true)
+            || self.gap_cua_allow_screenshots == Some(true)
+    }
+
+    fn apply_into(&self, dst: &mut V7Prefs) {
+        if let Some(ref v) = self.gap_safety_profile {
+            let t = v.trim();
+            if !t.is_empty() {
+                dst.gap_safety_profile = t.to_string();
+            }
+        }
+        if let Some(ref v) = self.gap_s1_provider {
+            let t = v.trim();
+            if !t.is_empty() {
+                dst.gap_s1_provider = t.to_string();
+            }
+        }
+        if let Some(ref v) = self.gap_s1_endpoint {
+            dst.gap_s1_endpoint = v.trim().to_string();
+        }
+        if let Some(ref v) = self.gap_s1_model {
+            dst.gap_s1_model = v.trim().to_string();
+        }
+        if let Some(ref v) = self.gap_s1_api_key_env {
+            dst.gap_s1_api_key_env = v.trim().to_string();
+        }
+        if let Some(ref v) = self.gap_llm_provider {
+            let t = v.trim();
+            if !t.is_empty() {
+                dst.gap_llm_provider = t.to_string();
+            }
+        }
+        if let Some(ref v) = self.gap_llm_endpoint {
+            dst.gap_llm_endpoint = v.trim().to_string();
+        }
+        if let Some(ref v) = self.gap_llm_model {
+            dst.gap_llm_model = v.trim().to_string();
+        }
+        if let Some(ref v) = self.gap_llm_api_key_env {
+            dst.gap_llm_api_key_env = v.trim().to_string();
+        }
+        if let Some(v) = self.gap_browser_cua_enabled {
+            dst.gap_browser_cua_enabled = v;
+        }
+        if let Some(ref v) = self.gap_browser_cdp_endpoint {
+            let t = v.trim();
+            if !t.is_empty() {
+                dst.gap_browser_cdp_endpoint = t.to_string();
+            }
+        }
+        if let Some(ref v) = self.gap_browser_allowed_hosts {
+            dst.gap_browser_allowed_hosts = v.trim().to_string();
+        }
+        if let Some(v) = self.gap_browser_webmcp_enabled {
+            dst.gap_browser_webmcp_enabled = v;
+        }
+        if let Some(v) = self.gap_computer_cua_enabled {
+            dst.gap_computer_cua_enabled = v;
+        }
+        if let Some(ref v) = self.gap_computer_isolation {
+            let t = v.trim();
+            if !t.is_empty() {
+                dst.gap_computer_isolation = t.to_string();
+            }
+        }
+        if let Some(ref v) = self.gap_computer_allowed_apps {
+            let t = v.trim();
+            if !t.is_empty() {
+                dst.gap_computer_allowed_apps = t.to_string();
+            }
+        }
+        if let Some(v) = self.gap_cua_allow_screenshots {
+            dst.gap_cua_allow_screenshots = v;
+        }
+        if let Some(v) = self.gap_cua_set_of_mark {
+            dst.gap_cua_set_of_mark = v;
+        }
+        if let Some(v) = self.gap_cua_max_actions {
+            dst.gap_cua_max_actions = v.clamp(1, 10_000);
+        }
+    }
+}
+
 impl V7Prefs {
     pub fn prefs_path() -> Option<PathBuf> {
         config_dir_path().map(|d| d.join("prefs_v7.json"))
+    }
+
+    /// Path to macOS Swift's shared history/preferences store (`~/.config/pixel3-mirror/devices.json`).
+    pub fn swift_history_prefs_path() -> Option<PathBuf> {
+        #[cfg(not(windows))]
+        {
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| {
+                    PathBuf::from(h)
+                        .join(".config")
+                        .join("pixel3-mirror")
+                        .join("devices.json")
+                })
+        }
+        #[cfg(windows)]
+        {
+            None
+        }
     }
 
     pub fn normalize_gap_ipc_path(&mut self) {
@@ -376,13 +518,52 @@ impl V7Prefs {
     }
 
     pub fn load_default() -> Self {
-        let Some(path) = Self::prefs_path() else {
-            return Self::default();
-        };
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::default();
-        };
-        let mut prefs: Self = serde_json::from_str(&raw).unwrap_or_default();
+        Self::load_from_paths(
+            Self::prefs_path().as_deref(),
+            Self::swift_history_prefs_path().as_deref(),
+        )
+    }
+
+    pub fn load_from_paths(
+        v7_path: Option<&std::path::Path>,
+        swift_devices_path: Option<&std::path::Path>,
+    ) -> Self {
+        let mut prefs = Self::default();
+        let mut v7_existed = false;
+        let mut v7_mtime = None;
+        if let Some(path) = v7_path {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                v7_existed = true;
+                v7_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                prefs = serde_json::from_str(&raw).unwrap_or_default();
+            }
+        }
+
+        if let Some(sw_path) = swift_devices_path {
+            if let Ok(sw_raw) = std::fs::read_to_string(sw_path) {
+                if let Ok(parsed) = serde_json::from_str::<SwiftDevicesFileOverlay>(&sw_raw) {
+                    if let Some(ref overlay) = parsed.preferences {
+                        if overlay.has_enabled_ai_or_cua() {
+                            let both_disabled = (prefs.gap_llm_provider.trim().is_empty()
+                                || prefs.gap_llm_provider.eq_ignore_ascii_case("disabled"))
+                                && (prefs.gap_s1_provider.trim().is_empty()
+                                    || prefs.gap_s1_provider.eq_ignore_ascii_case("disabled"));
+                            let sw_mtime =
+                                std::fs::metadata(sw_path).and_then(|m| m.modified()).ok();
+                            let swift_is_newer = match (sw_mtime, v7_mtime) {
+                                (Some(sw_t), Some(v7_t)) => sw_t > v7_t,
+                                (Some(_), None) => true,
+                                _ => false,
+                            };
+                            if !v7_existed || both_disabled || swift_is_newer {
+                                overlay.apply_into(&mut prefs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         prefs.normalize_gap_ipc_path();
         prefs
     }
@@ -552,5 +733,69 @@ mod tests {
         let loaded = GapSecrets::load_from_path(&path);
         assert_eq!(loaded, secrets);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn v7_prefs_overlays_swift_ai_settings_appropriately() {
+        let tmp = std::env::temp_dir().join(format!(
+            "omni-cute-swift-sync-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let v7_path = tmp.join("prefs_v7.json");
+        let sw_path = tmp.join("devices.json");
+        let swift_json = r#"{
+            "devices": [],
+            "preferences": {
+                "gapSafetyProfile": "AllowSecure",
+                "gapLlmProvider": "ollama_local",
+                "gapLlmEndpoint": "http://127.0.0.1:11434",
+                "gapLlmModel": "gemma4:31b-cloud",
+                "gapS1Provider": "ollama_local",
+                "gapS1Endpoint": "http://127.0.0.1:11434",
+                "gapS1Model": "laya:322m-multilingual-bf16",
+                "gapBrowserCuaEnabled": true,
+                "gapComputerCuaEnabled": true,
+                "gapCuaAllowScreenshots": true,
+                "gapCuaMaxActions": 100
+            }
+        }"#;
+        std::fs::write(&sw_path, swift_json).unwrap();
+
+        // Case 1: missing prefs_v7.json inherits Swift AI/CUA settings.
+        let p1 = V7Prefs::load_from_paths(Some(&v7_path), Some(&sw_path));
+        assert_eq!(p1.gap_llm_provider, "ollama_local");
+        assert_eq!(p1.gap_llm_model, "gemma4:31b-cloud");
+        assert_eq!(p1.gap_s1_provider, "ollama_local");
+        assert_eq!(p1.gap_s1_model, "laya:322m-multilingual-bf16");
+        assert!(p1.gap_browser_cua_enabled);
+        assert!(p1.gap_computer_cua_enabled);
+        assert_eq!(p1.gap_cua_max_actions, 100);
+
+        // Case 2: prefs_v7.json exists with both LLM/S1 disabled -> still inherits Swift AI config.
+        std::fs::write(
+            &v7_path,
+            r#"{"gap_llm_provider":"disabled","gap_s1_provider":"disabled","gap_cua_max_actions":50}"#,
+        )
+        .unwrap();
+        let p2 = V7Prefs::load_from_paths(Some(&v7_path), Some(&sw_path));
+        assert_eq!(p2.gap_llm_provider, "ollama_local");
+        assert_eq!(p2.gap_s1_model, "laya:322m-multilingual-bf16");
+
+        // Case 3: newer prefs_v7.json with explicit LLM config wins over older Swift devices.json.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(
+            &v7_path,
+            r#"{"gap_llm_provider":"openai","gap_llm_model":"gpt-5.4","gap_s1_provider":"disabled"}"#,
+        )
+        .unwrap();
+        let p3 = V7Prefs::load_from_paths(Some(&v7_path), Some(&sw_path));
+        assert_eq!(p3.gap_llm_provider, "openai");
+        assert_eq!(p3.gap_llm_model, "gpt-5.4");
+        assert_eq!(p3.gap_s1_provider, "disabled");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

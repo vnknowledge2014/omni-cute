@@ -511,14 +511,6 @@ impl GapAgentRuntime {
         };
         let config_snapshot = Arc::new(RwLock::new(init_snapshot));
 
-        let connector = OmniCuteDeviceConnector::with_cua_runtime(
-            bridge.clone(),
-            guard.clone(),
-            Arc::clone(&config_snapshot),
-            cua_ctrl.clone(),
-            Arc::clone(&macro_traces),
-        )
-        .with_adb_control(adb_control.clone());
         let a2a_agent = OmniCuteA2aAgent::with_cua_runtime(
             bridge.clone(),
             guard.clone(),
@@ -532,6 +524,15 @@ impl GapAgentRuntime {
         )
         .with_router_config(orig_router.clone());
         a2a_agent.attach_adb_control(adb_control.clone());
+        let connector = OmniCuteDeviceConnector::with_cua_runtime(
+            bridge.clone(),
+            guard.clone(),
+            Arc::clone(&config_snapshot),
+            cua_ctrl.clone(),
+            Arc::clone(&macro_traces),
+        )
+        .with_adb_control(adb_control.clone())
+        .with_a2a_agent(a2a_agent.clone());
         // Pre-validate base config cleanly before spawning background runtime thread.
         let _ = build_gap_config(&config, &state_dir)?;
         let a2a_base_url = config
@@ -1566,17 +1567,101 @@ pub fn serve_connector_stdio(
     cua_max_actions: u32,
     bridge: SharedDeviceBridge,
 ) -> Result<(), RuntimeError> {
+    serve_connector_stdio_with_brains(
+        safety_profile,
+        cua_max_actions,
+        bridge,
+        None,
+        None,
+        false,
+        false,
+    )
+}
+
+/// Runs [`OmniCuteDeviceConnector`] over `stdin`/`stdout` with optional Dual-Brain S1/S2
+/// configuration attached so `runCuaGoal` and `agentConfig` reflect live AI settings.
+pub fn serve_connector_stdio_with_brains(
+    safety_profile: GapSafetyProfile,
+    cua_max_actions: u32,
+    bridge: SharedDeviceBridge,
+    llm: Option<GapLlmConfig>,
+    router: Option<GapRouterConfig>,
+    browser_cua_enabled: bool,
+    computer_cua_enabled: bool,
+) -> Result<(), RuntimeError> {
     let guard = SensitiveActionGuard::new(safety_profile);
     let cua_ctrl = CuaSessionControl::new(cua_max_actions.clamp(1, 10_000));
-    let snapshot = Arc::new(RwLock::new(AgentConfigSnapshot::default()));
     let macro_traces = Arc::new(Mutex::new(HashMap::new()));
+    let llm_enabled = llm.as_ref().is_some_and(GapLlmConfig::is_enabled);
+    let s1_provider = router
+        .as_ref()
+        .map(|r| canonical_s1_provider_id(&r.provider).to_owned())
+        .unwrap_or_else(|| "disabled".to_owned());
+    let using_s1 = s1_provider != "disabled";
+    let s1_router_id = if using_s1 {
+        let mdl = router
+            .as_ref()
+            .and_then(|r| r.model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        format!("s1:{s1_provider}:{mdl}")
+    } else {
+        "baseline".to_owned()
+    };
+    let snapshot = Arc::new(RwLock::new(AgentConfigSnapshot {
+        gap_version: GAP_PROTOCOL_VERSION.to_owned(),
+        s1_provider,
+        s1_router_id: s1_router_id.clone(),
+        using_s1,
+        llm_provider: if llm_enabled {
+            llm.as_ref()
+                .map(|l| l.effective_provider_id().to_owned())
+                .unwrap_or_else(|| "disabled".to_owned())
+        } else {
+            "disabled".to_owned()
+        },
+        llm_model: if llm_enabled {
+            llm.as_ref()
+                .map(GapLlmConfig::effective_model)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        },
+        llm_endpoint: if llm_enabled {
+            llm.as_ref()
+                .map(GapLlmConfig::effective_endpoint)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        },
+        llm_enabled,
+        browser_cua_enabled,
+        computer_cua_enabled,
+        fast_path_enabled: true,
+        micro_batch_enabled: true,
+        response_cache_enabled: false,
+    }));
+    let a2a_agent = OmniCuteA2aAgent::with_cua_runtime(
+        bridge.clone(),
+        guard.clone(),
+        llm,
+        s1_router_id,
+        cua_ctrl.clone(),
+        Arc::clone(&macro_traces),
+        true,
+        true,
+        false,
+    )
+    .with_router_config(router);
     let connector = OmniCuteDeviceConnector::with_cua_runtime(
         bridge,
         guard,
         snapshot,
         cua_ctrl,
         macro_traces,
-    );
+    )
+    .with_a2a_agent(a2a_agent);
     let core = Arc::new(gap_ngc_sdk::core::ServerCore::new(
         connector,
         gap_ngc_sdk::core::ServerConfig::default(),

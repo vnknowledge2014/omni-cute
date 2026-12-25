@@ -12,7 +12,9 @@ pub mod policy;
 pub mod runtime;
 pub mod s1_bridge;
 
-pub use a2a_agent::{A2aPromptResult, A2aStepReport, OmniCuteA2aAgent};
+pub use a2a_agent::{
+    A2aPromptResult, A2aStepReport, CuaGoalCheckpoint, CuaGoalOptions, OmniCuteA2aAgent,
+};
 pub use adb_control::{
     AdbBloomSnapshot, AdbControlPlaneHandle, AdbControlPlaneSnapshot, AdbLaneSnapshot,
     AdbPairOutcome, AdbTakeoverOutcome, owner_contract_str,
@@ -45,7 +47,8 @@ pub use policy::{
 };
 pub use runtime::{
     GapAgentConfig, GapAgentRuntime, GapAgentStatus, GapRouterConfig, RuntimeError,
-    default_gap_peer_uds_path, serve_connector_io, serve_connector_stdio, validate_gap_config,
+    default_gap_peer_uds_path, serve_connector_io, serve_connector_stdio,
+    serve_connector_stdio_with_brains, validate_gap_config,
 };
 pub use s1_bridge::{
     OllamaS1Bridge, S1_PROVIDER_PRESETS, S1HealthCheck, S1ProviderPreset,
