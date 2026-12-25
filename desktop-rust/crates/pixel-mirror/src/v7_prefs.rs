@@ -68,7 +68,7 @@ impl Default for V7Prefs {
             cloud_relay_url: String::new(),
             fleet_grid_cols: 2,
             gap_safety_profile: "standard".to_string(),
-            gap_http_enabled: true,
+            gap_http_enabled: false,
             gap_http_addr: "127.0.0.1:5577".to_string(),
             gap_ipc_path: default_gap_ipc_path(),
             gap_peer_uds_path: default_gap_peer_uds_path_str(),
@@ -375,6 +375,7 @@ struct SwiftDevicesFileOverlay {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct SwiftDevicesPreferencesOverlay {
+    gap_http_enabled: Option<bool>,
     gap_safety_profile: Option<String>,
     gap_s1_provider: Option<String>,
     gap_s1_endpoint: Option<String>,
@@ -411,6 +412,9 @@ impl SwiftDevicesPreferencesOverlay {
     }
 
     fn apply_into(&self, dst: &mut V7Prefs) {
+        if let Some(v) = self.gap_http_enabled {
+            dst.gap_http_enabled = v;
+        }
         if let Some(ref v) = self.gap_safety_profile {
             let t = v.trim();
             if !t.is_empty() {
@@ -796,6 +800,29 @@ mod tests {
         assert_eq!(p3.gap_llm_model, "gpt-5.4");
         assert_eq!(p3.gap_s1_provider, "disabled");
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gap_http_enabled_defaults_false_and_swift_overlay_applies() {
+        let def = V7Prefs::default();
+        assert!(!def.gap_http_enabled, "HTTP :5577 must be opt-in (false) by default");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "omni-cute-v7-http-overlay-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let v7_path = tmp.join("prefs_v7.json");
+        let sw_path = tmp.join("devices.json");
+        std::fs::write(
+            &sw_path,
+            r#"{"preferences":{"gapHttpEnabled":true,"gapLlmProvider":"ollama_local","gapLlmModel":"gemma4:31b-cloud"}}"#,
+        )
+        .unwrap();
+        let loaded = V7Prefs::load_from_paths(Some(&v7_path), Some(&sw_path));
+        assert!(loaded.gap_http_enabled);
+        assert_eq!(loaded.gap_llm_provider, "ollama_local");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

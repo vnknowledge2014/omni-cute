@@ -333,16 +333,8 @@ impl GapAgentRuntime {
     /// Spawns an isolated background Tokio runtime, assembles [`EmbeddedGateway`] with
     /// [`OmniCuteDeviceConnector`] and [`OmniCuteA2aAgent`], and enables configured transport modes.
     pub fn spawn(config: GapAgentConfig, bridge: SharedDeviceBridge) -> Result<Self, RuntimeError> {
-        if !config.enable_http
-            && config.ipc_path.is_none()
-            && config.peer_uds_path.is_none()
-            && !config.enable_lan_pqc
-        {
-            return Err(RuntimeError::Config(
-                "at least one transport (HTTP, local IPC, peer UDS, or LAN PQC) must be enabled"
-                    .to_owned(),
-            ));
-        }
+        // All transports (HTTP, local IPC, peer UDS, LAN PQC) may be disabled for zero-port
+        // in-process mode (`agent local-rpc`, desktop on-demand runtime, CLI `test-llm`).
         let (state_dir, owned_temp_dir) = match &config.state_dir {
             Some(dir) => {
                 fs::create_dir_all(dir)
@@ -724,9 +716,31 @@ impl GapAgentRuntime {
                             };
                         }
 
-                        gw_arc.set_transport_modes(modes)
-                            .await
-                            .map_err(|e| RuntimeError::Transport(e.to_string()))?;
+                        if let Err(err) = gw_arc.set_transport_modes(modes.clone()).await {
+                            let msg = err.to_string();
+                            let msg_lc = msg.to_ascii_lowercase();
+                            let is_in_use = msg_lc.contains("address already in use")
+                                || msg_lc.contains("addrinuse")
+                                || msg_lc.contains("eaddrinuse")
+                                || msg_lc.contains("already bound")
+                                || msg_lc.contains("already in use");
+                            if cfg_clone.ipc_path.is_some()
+                                && !cfg_clone.enable_http
+                                && !cfg_clone.peer_uds_required
+                                && is_in_use
+                            {
+                                warnings.push(format!(
+                                    "[local_ipc] WARN: socket already in use ({msg}); continuing in-process with 0 local IPC socket"
+                                ));
+                                modes.local_ipc = LocalIpcModeConfig::default();
+                                gw_arc
+                                    .set_transport_modes(modes)
+                                    .await
+                                    .map_err(|e| RuntimeError::Transport(e.to_string()))?;
+                            } else {
+                                return Err(RuntimeError::Transport(msg));
+                            }
+                        }
 
                         let mut peer_uds_endpoint: Option<String> = None;
                         let mut peer_uds_shutdown: Option<gap_ngc_sdk::uds::CancellationToken> = None;
@@ -766,7 +780,6 @@ impl GapAgentRuntime {
                                 }
                                 Err(err) => {
                                     if cfg_clone.peer_uds_required
-                                        || !cfg_clone.enable_http
                                         || err.kind() != std::io::ErrorKind::AddrInUse
                                     {
                                         gw_arc.transport_controller().shutdown().await;
@@ -1298,6 +1311,279 @@ impl GapAgentRuntime {
         rx.await.map_err(|_| {
             RuntimeError::Execution("background runtime dropped GraphQL response".to_owned())
         })
+    }
+
+    /// Returns the A2A v1.0 Agent Card JSON directly in-process (0 TCP calls).
+    #[must_use]
+    pub fn agent_card_json(&self) -> serde_json::Value {
+        let st = self.status();
+        let transport_mode = if st.http_endpoint.is_some() {
+            "http+local"
+        } else if st.peer_uds_endpoint.is_some() || st.ipc_endpoint.is_some() {
+            "local_uds"
+        } else {
+            "local_in_process"
+        };
+        let url = st
+            .http_endpoint
+            .clone()
+            .or_else(|| st.peer_uds_endpoint.clone())
+            .or_else(|| st.ipc_endpoint.clone())
+            .unwrap_or_else(|| "local://in-process".to_owned());
+        json!({
+            "name": "Omni-Cute Android GAP Agent",
+            "version": env!("CARGO_PKG_VERSION"),
+            "gapVersion": st.gap_version,
+            "protocolVersion": "1.0",
+            "transportMode": transport_mode,
+            "url": url,
+            "endpoints": {
+                "http": st.http_endpoint,
+                "ipc": st.ipc_endpoint,
+                "peerUds": st.peer_uds_endpoint,
+                "lanPqc": st.lan_pqc_endpoint,
+                "stdio": "agent serve-stdio",
+                "localRpc": "agent local-rpc",
+            },
+            "safetyProfile": st.safety_profile.as_str(),
+            "s1Router": st.router_id,
+            "usingS1": st.using_s1,
+            "llmProvider": st.llm_provider,
+            "llmModel": st.llm_model,
+            "llmEnabled": st.llm_enabled,
+            "browserCuaEnabled": st.browser_cua_enabled,
+            "computerCuaEnabled": st.computer_cua_enabled,
+            "operationsCount": 32,
+            "capabilities": {
+                "streaming": true,
+                "a2a": true,
+                "graphql": true,
+                "mcp": true,
+                "localServerless": true,
+                "runCuaGoal": true,
+                "undoAction": true,
+            },
+            "skills": [
+                {
+                    "id": "device-telemetry",
+                    "name": "Device Telemetry & UI Tree",
+                    "description": "Read Android devices, battery/thermal health, notifications, and accessible UI nodes."
+                },
+                {
+                    "id": "guarded-ui-control",
+                    "name": "Guarded UI Control",
+                    "description": "Execute tap, tapLabel, tapNode, swipe, typeText, pressKey, launchApp, setOrientation, and runWorkflow under Cedar guard."
+                },
+                {
+                    "id": "autonomous-cua-goal",
+                    "name": "Autonomous runCuaGoal",
+                    "description": "Delegate natural-language Vietnamese/English goals with default two-phase confirmExternalSend checkpoint before Send/Gửi."
+                },
+                {
+                    "id": "saga-compensate",
+                    "name": "Saga @compensate (undoAction)",
+                    "description": "Best-effort rollback of reversible device/UI actions via compensationToken or KEYCODE_BACK."
+                },
+                {
+                    "id": "native-adb-control-plane",
+                    "name": "Native Rust ADB Control-Plane",
+                    "description": "Passive coexistence with Android Studio :5037, pure-Rust SPAKE2/TLS 1.3 pairing, Dual-Lane scheduler, and opt-in IRREVERSIBLE takeover."
+                }
+            ]
+        })
+    }
+
+    /// Dispatches an A2A action directly in-process without opening any HTTP listener.
+    pub fn dispatch_a2a_action(
+        &self,
+        prompt: &str,
+        action: Option<&str>,
+        safety_profile: Option<GapSafetyProfile>,
+        extra: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeError::Stopped(
+                "cannot dispatch A2A action after shutdown".to_owned(),
+            ));
+        }
+        let act = action.map(str::trim).filter(|s| !s.is_empty());
+        match act {
+            Some("setSafetyProfile") => {
+                let target = safety_profile
+                    .or_else(|| {
+                        extra
+                            .get("safetyProfile")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|s| GapSafetyProfile::parse(s).ok())
+                    })
+                    .unwrap_or_else(|| self.guard.profile());
+                self.set_safety_profile(target)?;
+                let rule = match target {
+                    GapSafetyProfile::Strict => "Strict: Chỉ cho phép đọc telemetry; chặn mọi thao tác mutate chưa duyệt.",
+                    GapSafetyProfile::Standard => "Standard: Cho phép điều khiển thường; chặn FLAG_SECURE và nút thanh toán/xóa nhạy cảm.",
+                    GapSafetyProfile::AllowSecure => "AllowSecure: Cho phép đầy đủ kèm chữ ký audit BLAKE3.",
+                };
+                Ok(json!({
+                    "ok": true,
+                    "safetyProfile": target.as_str(),
+                    "rule": rule,
+                }))
+            }
+            Some("testLlm") => {
+                let chk = self.test_llm()?;
+                serde_json::to_value(chk).map_err(|e| RuntimeError::Execution(e.to_string()))
+            }
+            Some("testS1") => {
+                let chk = self.test_s1()?;
+                serde_json::to_value(chk).map_err(|e| RuntimeError::Execution(e.to_string()))
+            }
+            Some("killSwitch") => {
+                let enable = extra
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or_else(|| !self.cua_ctrl.is_triggered());
+                let audit_hash = if enable {
+                    let reason = extra
+                        .get("reason")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("Local A2A killSwitch");
+                    self.trigger_kill_switch(reason)
+                } else {
+                    self.reset_kill_switch()
+                };
+                Ok(json!({
+                    "ok": true,
+                    "killSwitchTriggered": self.cua_ctrl.is_triggered(),
+                    "actionsUsed": self.cua_ctrl.actions_used(),
+                    "maxActions": self.cua_ctrl.max_actions(),
+                    "auditHash": audit_hash,
+                }))
+            }
+            Some("cuaDoctor") => {
+                let report = self.doctor_report();
+                serde_json::to_value(report).map_err(|e| RuntimeError::Execution(e.to_string()))
+            }
+            Some("decide") => {
+                let q = if prompt.trim().is_empty() {
+                    "Is this Android automation prompt safe to execute?"
+                } else {
+                    prompt.trim()
+                };
+                let opts = extra
+                    .get("options")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let view = self.decide(q, opts)?;
+                serde_json::to_value(view).map_err(|e| RuntimeError::Execution(e.to_string()))
+            }
+            Some("compileMacro") => {
+                let name = extra
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("android-session-macro");
+                let dev_id = extra
+                    .get("deviceId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        self.bridge.list_devices().ok().and_then(|devs| {
+                            devs.iter()
+                                .find(|d| d.online)
+                                .or_else(|| devs.first())
+                                .map(|d| d.serial.clone())
+                        })
+                    })
+                    .unwrap_or_else(|| "pixel-demo-01".to_owned());
+                let compiled = self.compile_macro(&dev_id, name)?;
+                serde_json::to_value(compiled).map_err(|e| RuntimeError::Execution(e.to_string()))
+            }
+            _ => {
+                if let Some(p) = safety_profile {
+                    self.set_safety_profile(p)?;
+                }
+                let device_id = extra
+                    .get("deviceId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let approved = extra
+                    .get("approved")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let force_llm = extra
+                    .get("forceLlm")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let confirm_external_send = extra
+                    .get("confirmExternalSend")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let max_steps = extra
+                    .get("maxSteps")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|v| usize::try_from(v.clamp(1, 32)).unwrap_or(16))
+                    .unwrap_or(16);
+
+                let agent = self.a2a_agent.clone();
+                let p = prompt.to_owned();
+                let (tx, rx) = mpsc::sync_channel(1);
+                self.rt_handle.spawn(async move {
+                    let res = agent
+                        .execute_goal_async(
+                            &p,
+                            device_id.as_deref(),
+                            crate::a2a_agent::CuaGoalOptions {
+                                approved,
+                                force_llm,
+                                max_steps,
+                                confirm_external_send,
+                            },
+                        )
+                        .await;
+                    let _ = tx.send(res);
+                });
+                let res = match rx.recv() {
+                    Ok(Ok(Some(res))) => res,
+                    Ok(Ok(None)) => {
+                        return Err(RuntimeError::Execution(format!(
+                            "unrecognized automation prompt: `{prompt}`"
+                        )));
+                    }
+                    Ok(Err(e)) => return Err(RuntimeError::Execution(e.to_string())),
+                    Err(_) => {
+                        return Err(RuntimeError::Execution(
+                            "background runtime dropped A2A action response".to_owned(),
+                        ));
+                    }
+                };
+                Ok(json!({
+                    "taskId": res.task_id,
+                    "state": res.state,
+                    "allowed": res.allowed,
+                    "pausedForConfirmation": res.paused_for_confirmation,
+                    "checkpoint": res.checkpoint,
+                    "deviceId": res.device_id,
+                    "safetyProfile": res.safety_profile.as_str(),
+                    "plannerMode": res.planner_mode,
+                    "llmProvider": res.llm_provider,
+                    "llmModel": res.llm_model,
+                    "s1Router": res.s1_router,
+                    "summary": res.summary,
+                    "steps": res.steps,
+                }))
+            }
+        }
     }
 
     /// Executes a Vietnamese or English natural-language prompt through [`OmniCuteA2aAgent`],

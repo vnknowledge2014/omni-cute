@@ -742,7 +742,7 @@ impl PixelMirrorApp {
                                     self.close_dashboard_modals();
                                     self.show_gap_modal = true;
                                     if !self.gap_host.prompt_in_flight {
-                                        self.gap_host.fetch_agent_card_async(&self.v7_prefs.gap_http_addr);
+                                        self.gap_host.fetch_agent_card_async(&self.v7_prefs, &self.gap_secrets);
                                     }
                                 }
                             }
@@ -819,7 +819,7 @@ impl PixelMirrorApp {
                             if gap_inline {
                                 #[cfg(feature = "gap-agent")]
                                 {
-                                    self.gap_host.fetch_agent_card_async(&self.v7_prefs.gap_http_addr);
+                                    self.gap_host.fetch_agent_card_async(&self.v7_prefs, &self.gap_secrets);
                                     self.set_toast("Đang kiểm tra GAP Gateway...");
                                 }
                             } else {

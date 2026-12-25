@@ -9,6 +9,8 @@ import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.ControlEventRing;
 import local.mike.pixel3controller.core.CoordinateMapper;
 import local.mike.pixel3controller.core.DismissedDeviceSet;
+import local.mike.pixel3controller.core.GapA2aCore;
+import local.mike.pixel3controller.core.GapHttpClient;
 import local.mike.pixel3controller.core.HappyEyeballsRacer;
 import local.mike.pixel3controller.core.LanRelayClient;
 import local.mike.pixel3controller.core.MdnsUnicastProbe;
@@ -89,7 +91,8 @@ public final class ControllerSelfTest {
         testUnifiedDualRoleContinuityPeer();
         testMdnsUnicastProbeBuildAndParse();
         testAdbX509AndSpake2PairingAndStls();
-        System.out.println("OK: Omni-Cute v8.0 Unified All-in-One tests ALL PASSED (Controller + Agent Protocol + Dual-Role ContinuityPeer + Unicast-mDNS + Native SPAKE2/TLS1.3 Pairing & STLS + RS-FEC + ORLY v1/v2 + QR V1-V12 + DismissedDeviceSet)");
+        testGapA2aCoreAndHttpClient();
+        System.out.println("OK: Omni-Cute v8.0 Unified All-in-One tests ALL PASSED (Controller + Agent Protocol + Dual-Role ContinuityPeer + Unicast-mDNS + Native SPAKE2/TLS1.3 Pairing & STLS + RS-FEC + ORLY v1/v2 + QR V1-V12 + DismissedDeviceSet + GapA2aCore/GapHttpClient)");
     }
 
     private static void assertTrue(boolean cond, String msg) {
@@ -3816,6 +3819,145 @@ public final class ControllerSelfTest {
         b[off + 1] = (byte) ((v >>> 16) & 0xFF);
         b[off + 2] = (byte) ((v >>> 8) & 0xFF);
         b[off + 3] = (byte) (v & 0xFF);
+    }
+
+    private static void testGapA2aCoreAndHttpClient() throws Exception {
+        // 1. Mode/Profile parsing & GraphQL detection
+        assertTrue(GapA2aCore.AgentMode.parse("on_device") == GapA2aCore.AgentMode.ON_DEVICE, "mode on_device");
+        assertTrue(GapA2aCore.AgentMode.parse("supergraph_lan") == GapA2aCore.AgentMode.SUPERGRAPH_LAN, "mode supergraph");
+        assertTrue(GapA2aCore.AgentMode.parse("pc_gateway") == GapA2aCore.AgentMode.PC_GATEWAY, "mode pc");
+        assertTrue(GapA2aCore.looksLikeGraphQL("{ devices { serial } }"), "gql braces");
+        assertTrue(GapA2aCore.looksLikeGraphQL(" # comment\nmutation { tapLabel(deviceId:\"d\", label:\"x\") { ok } }"), "gql mutation");
+        assertTrue(!GapA2aCore.looksLikeGraphQL("Mở Telegram nhắn cho Anna"), "plain vi not gql");
+        assertTrue(!GapA2aCore.looksLikeGraphQL("querying battery"), "querying not gql");
+
+        // 2. Deterministic planner + LLM JSON plan parser + secret redaction
+        List<GapA2aCore.PlanStep> batPlan = GapA2aCore.planDeterministic("kiểm tra pin");
+        assertTrue(batPlan.size() == 1 && "health".equals(batPlan.get(0).action), "battery deterministic plan");
+        List<GapA2aCore.PlanStep> openPlan = GapA2aCore.planDeterministic("mở Telegram");
+        assertTrue(openPlan.size() == 1 && "org.telegram.messenger".equals(openPlan.get(0).target), "open telegram plan");
+        List<GapA2aCore.PlanStep> llmPlan = GapA2aCore.parseLlmPlanJson("```json\n[{\"action\":\"tapLabel\",\"target\":\"Send\"}]\n```");
+        assertTrue(llmPlan.size() == 1 && "tapLabel".equals(llmPlan.get(0).action) && "Send".equals(llmPlan.get(0).target), "llm fence parse");
+        assertTrue(!GapA2aCore.redactPotentialSecret("sk-supersecretkey123456").contains("supersecret"), "secret redaction");
+
+        // 3. SafetyGuard (Strict / Standard / AllowSecure) + SHA-256 chain + Send checkpoint pause/resume
+        final AtomicInteger sendTaps = new AtomicInteger(0);
+        GapA2aCore.DeviceActionExecutor fakeExec = new GapA2aCore.DeviceActionExecutor() {
+            @Override public GapA2aCore.DeviceSnapshot getHealth() {
+                return new GapA2aCore.DeviceSnapshot("local", "Mock", true, 88, 320, 2048, false, false);
+            }
+            @Override public GapA2aCore.ScreenTree getScreenTree() {
+                List<GapA2aCore.UiNode> nodes = new ArrayList<>();
+                nodes.add(new GapA2aCore.UiNode(1, "Xin chào Anna", "", "", false, true, 100, 100));
+                nodes.add(new GapA2aCore.UiNode(2, "Send", "Send", "", true, false, 900, 100));
+                return new GapA2aCore.ScreenTree("org.telegram.messenger", false, false, nodes);
+            }
+            @Override public String tapLabel(String label) {
+                if ("Send".equalsIgnoreCase(label)) sendTaps.incrementAndGet();
+                return "Tapped " + label;
+            }
+            @Override public String tapCoords(int x, int y) { return "Tap(" + x + "," + y + ")"; }
+            @Override public String typeText(String text) { return "Typed"; }
+            @Override public String pressKey(int keycode) { return "Key " + keycode; }
+            @Override public String launchApp(String pkg) { return "Launched " + pkg; }
+            @Override public String setOrientation(String mode) { return "Rot " + mode; }
+            @Override public String setClipboard(String text) { return "Clip"; }
+            @Override public List<String> getNotifications() { return Arrays.asList("Telegram: hi"); }
+        };
+
+        GapA2aCore.SafetyGuard guard = new GapA2aCore.SafetyGuard(GapA2aCore.SafetyProfile.STRICT);
+        GapA2aCore.GoalResult strictRead = GapA2aCore.executePlan("t1", "det", batPlan, fakeExec, guard, true, false, "");
+        assertTrue(strictRead.ok && strictRead.allowed && strictRead.summary.contains("88%"), "strict allows read");
+        GapA2aCore.GoalResult strictDeny = GapA2aCore.executePlan("t2", "det", openPlan, fakeExec, guard, true, false, "");
+        assertTrue(!strictDeny.allowed && "TASK_STATE_REJECTED".equals(strictDeny.state), "strict denies mutate");
+
+        guard.setProfile(GapA2aCore.SafetyProfile.STANDARD);
+        GapA2aCore.GoalResult payDeny = GapA2aCore.executePlan("t3", "det", GapA2aCore.planDeterministic("bấm Thanh toán"), fakeExec, guard, true, false, "");
+        assertTrue(!payDeny.allowed && "TASK_STATE_REJECTED".equals(payDeny.state), "standard denies payment button");
+
+        GapA2aCore.GoalResult paused = GapA2aCore.executePlan("t4", "det", llmPlan, fakeExec, guard, true, false, "");
+        assertTrue(paused.pausedForConfirmation && "TASK_STATE_INPUT_REQUIRED".equals(paused.state), "send checkpoint paused");
+        assertTrue(paused.checkpoint != null && "Xin chào Anna".equals(paused.checkpoint.draftText), "checkpoint draftText captured");
+        assertTrue(sendTaps.get() == 0, "send must not fire while paused");
+
+        GapA2aCore.GoalResult resumed = GapA2aCore.executePlan("t5", "det", llmPlan, fakeExec, guard, false, false, "");
+        assertTrue(resumed.ok && "TASK_STATE_COMPLETED".equals(resumed.state) && sendTaps.get() == 1, "send executes after confirmation");
+        assertTrue(guard.verifyChain(), "SHA-256 audit chain intact");
+
+        // 4. Local mock HTTP server testing GapHttpClient (/agent-card, /graphql, /a2a -> 404 fallback to runCuaGoal, LLM extract)
+        try (ServerSocket ss = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
+            final int port = ss.getLocalPort();
+            final AtomicReference<String> lastPath = new AtomicReference<>("");
+            final AtomicBoolean sawRunCuaGoal = new AtomicBoolean(false);
+            Thread srv = new Thread(() -> {
+                try {
+                    for (int i = 0; i < 4; i++) {
+                        try (Socket s = ss.accept()) {
+                            s.setSoTimeout(3000);
+                            InputStream in = s.getInputStream();
+                            ByteArrayOutputStream reqBuf = new ByteArrayOutputStream();
+                            byte[] tmp = new byte[2048];
+                            int contentLen = -1;
+                            int headerEnd = -1;
+                            while (true) {
+                                int n = in.read(tmp);
+                                if (n < 0) break;
+                                reqBuf.write(tmp, 0, n);
+                                byte[] all = reqBuf.toByteArray();
+                                if (headerEnd < 0) {
+                                    String asStr = new String(all, StandardCharsets.ISO_8859_1);
+                                    int split = asStr.indexOf("\r\n\r\n");
+                                    if (split >= 0) {
+                                        headerEnd = split + 4;
+                                        contentLen = 0;
+                                        for (String line : asStr.substring(0, split).split("\r\n")) {
+                                            if (line.toLowerCase(java.util.Locale.US).startsWith("content-length:")) {
+                                                contentLen = Integer.parseInt(line.substring(15).trim());
+                                            }
+                                        }
+                                    }
+                                }
+                                if (headerEnd >= 0 && all.length >= headerEnd + contentLen) break;
+                            }
+                            String reqAll = reqBuf.toString(StandardCharsets.UTF_8.name());
+                            String firstLine = reqAll.split("\r\n")[0];
+                            String path = firstLine.split(" ")[1];
+                            lastPath.set(path);
+                            String bodyOut;
+                            int code = 200;
+                            if (path.contains("agent-card")) {
+                                bodyOut = "{\"name\":\"MockGAP\",\"protocolVersion\":\"1.0\"}";
+                            } else if (path.equals("/a2a")) {
+                                code = 404;
+                                bodyOut = "{\"error\":\"not found\"}";
+                            } else if (path.equals("/graphql")) {
+                                if (reqAll.contains("runCuaGoal")) sawRunCuaGoal.set(true);
+                                bodyOut = "{\"data\":{\"runCuaGoal\":{\"state\":\"TASK_STATE_COMPLETED\",\"ok\":true,\"summary\":\"ok\"}}}";
+                            } else {
+                                bodyOut = "{\"message\":{\"content\":\"[{\\\"action\\\":\\\"health\\\"}]\"}}";
+                            }
+                            byte[] bb = bodyOut.getBytes(StandardCharsets.UTF_8);
+                            OutputStream out = s.getOutputStream();
+                            String hdr = "HTTP/1.1 " + code + " OK\r\nContent-Type: application/json\r\nContent-Length: " + bb.length + "\r\nConnection: close\r\n\r\n";
+                            out.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
+                            out.write(bb);
+                            out.flush();
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }, "mock-gap-http");
+            srv.setDaemon(true);
+            srv.start();
+
+            String base = "http://127.0.0.1:" + port;
+            GapHttpClient.HttpResponse card = GapHttpClient.fetchAgentCard(base, "", null);
+            assertTrue(card.isOk() && card.body.contains("MockGAP"), "fetchAgentCard ok");
+            GapHttpClient.HttpResponse a2a = GapHttpClient.sendA2aPrompt(base, "kiểm tra pin", GapA2aCore.SafetyProfile.STANDARD, null, "tok-test", true, true, null);
+            assertTrue(a2a.isOk() && sawRunCuaGoal.get(), "Supergraph 404 on /a2a must fall back to runCuaGoal");
+            GapHttpClient.HttpResponse llm = GapHttpClient.testLlmConnection("ollama_local", base, "gemma4:31b-cloud", "", null);
+            assertTrue(llm.isOk() && GapHttpClient.extractLlmText("ollama_local", llm.body).contains("health"), "ollama chat extract ok");
+            srv.join(2000);
+        }
     }
 
     private static byte[] hexToBytes(String hex) {

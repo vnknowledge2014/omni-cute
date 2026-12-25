@@ -338,9 +338,259 @@ final class GapSidecarManager {
     private var process: Process?
     private var outPipe: Pipe?
     private var errPipe: Pipe?
+    private var localRpcSession: LocalRpcSession?
+    private var localRpcHttpEnabled: Bool = false
     private(set) var state: State = .stopped
     private var activeLogTail: [String] = []
     private var operatorApiKey: String?
+
+    var onLocalRpcStateChange: ((State, Bool) -> Void)?
+
+    final class LocalRpcSession {
+        private let lock = NSLock()
+        private let proc: Process
+        private let inPipe: Pipe
+        private let outPipe: Pipe
+        private let errPipe: Pipe
+        private var readBuf = Data()
+        private var nextId: Int = 1
+        private var pending: [Int: (Result<[String: Any], Error>) -> Void] = [:]
+        private var readyWaiter: ((Result<[String: Any], Error>) -> Void)?
+        private var isReady = false
+        private var closed = false
+        let httpEnabled: Bool
+        var onLog: ((String) -> Void)?
+        var onExit: (() -> Void)?
+
+        init(
+            binPath: String,
+            args: [String],
+            env: [String: String],
+            httpEnabled: Bool,
+            onLog: ((String) -> Void)?,
+            onExit: (() -> Void)?
+        ) throws {
+            self.httpEnabled = httpEnabled
+            self.onLog = onLog
+            self.onExit = onExit
+            self.proc = Process()
+            self.inPipe = Pipe()
+            self.outPipe = Pipe()
+            self.errPipe = Pipe()
+            proc.executableURL = URL(fileURLWithPath: binPath)
+            proc.arguments = args
+            proc.environment = env
+            proc.standardInput = inPipe
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+            outPipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
+                let data = fh.availableData
+                if data.isEmpty {
+                    self?.failAll(NSError(domain: "LocalRpc", code: -1, userInfo: [NSLocalizedDescriptionKey: "local-rpc stdout closed"]))
+                    return
+                }
+                self?.consumeStdout(data)
+            }
+            errPipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
+                let data = fh.availableData
+                guard !data.isEmpty, let txt = String(data: data, encoding: .utf8) else { return }
+                let trimmed = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    DispatchQueue.main.async { self?.onLog?(trimmed) }
+                }
+            }
+            proc.terminationHandler = { [weak self] _ in
+                self?.outPipe.fileHandleForReading.readabilityHandler = nil
+                self?.errPipe.fileHandleForReading.readabilityHandler = nil
+                self?.failAll(NSError(domain: "LocalRpc", code: -2, userInfo: [NSLocalizedDescriptionKey: "local-rpc process exited"]))
+                DispatchQueue.main.async { self?.onExit?() }
+            }
+            try proc.run()
+        }
+
+        var isRunning: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return !closed && proc.isRunning
+        }
+
+        func waitUntilReady(timeout: TimeInterval = 15.0) throws -> [String: Any] {
+            let sem = DispatchSemaphore(value: 0)
+            var outRes: Result<[String: Any], Error>?
+            lock.lock()
+            if isReady {
+                lock.unlock()
+                return ["ready": true]
+            }
+            if closed || !proc.isRunning {
+                lock.unlock()
+                throw SidecarError.launchFailed("local-rpc exited before ready")
+            }
+            readyWaiter = { res in
+                outRes = res
+                sem.signal()
+            }
+            lock.unlock()
+
+            if sem.wait(timeout: .now() + timeout) == .timedOut {
+                lock.lock()
+                readyWaiter = nil
+                lock.unlock()
+                close()
+                throw SidecarError.startupTimeout("local-rpc ready handshake timeout")
+            }
+            switch outRes {
+            case .success(let val): return val
+            case .failure(let err): throw err
+            case .none: throw SidecarError.startupTimeout("local-rpc ready handshake missing")
+            }
+        }
+
+        func call(
+            method: String,
+            params: [String: Any],
+            timeout: TimeInterval = 120.0,
+            completion: @escaping (Result<[String: Any], Error>) -> Void
+        ) {
+            lock.lock()
+            guard !closed && proc.isRunning else {
+                lock.unlock()
+                completion(.failure(SidecarError.launchFailed("local-rpc not running")))
+                return
+            }
+            let reqId = nextId
+            nextId += 1
+            pending[reqId] = completion
+            lock.unlock()
+
+            let payload: [String: Any] = ["id": reqId, "method": method, "params": params]
+            guard var data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+                lock.lock()
+                pending.removeValue(forKey: reqId)
+                lock.unlock()
+                completion(.failure(SidecarError.probeFailed("Failed to encode local-rpc frame")))
+                return
+            }
+            data.append(0x0A)
+            do {
+                try inPipe.fileHandleForWriting.write(contentsOf: data)
+            } catch {
+                lock.lock()
+                let cb = pending.removeValue(forKey: reqId)
+                lock.unlock()
+                DispatchQueue.main.async { cb?(.failure(error)) }
+                return
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let cb = self.pending.removeValue(forKey: reqId)
+                self.lock.unlock()
+                if let cb {
+                    DispatchQueue.main.async {
+                        cb(.failure(SidecarError.startupTimeout("local-rpc timeout for \(method)")))
+                    }
+                }
+            }
+        }
+
+        private func consumeStdout(_ chunk: Data) {
+            lock.lock()
+            readBuf.append(chunk)
+            var lines: [Data] = []
+            while let nl = readBuf.firstIndex(of: 0x0A) {
+                let line = readBuf.subdata(in: readBuf.startIndex..<nl)
+                readBuf.removeSubrange(readBuf.startIndex...nl)
+                if !line.isEmpty { lines.append(line) }
+            }
+            lock.unlock()
+
+            for lineData in lines {
+                guard let obj = try? JSONSerialization.jsonObject(with: lineData, options: []) as? [String: Any] else {
+                    continue
+                }
+                if (obj["ready"] as? Bool) == true {
+                    lock.lock()
+                    isReady = true
+                    let waiter = readyWaiter
+                    readyWaiter = nil
+                    lock.unlock()
+                    waiter?(.success(obj))
+                    continue
+                }
+                let idVal: Int?
+                if let i = obj["id"] as? Int {
+                    idVal = i
+                } else if let n = obj["id"] as? NSNumber {
+                    idVal = n.intValue
+                } else {
+                    idVal = nil
+                }
+                guard let id = idVal else { continue }
+                lock.lock()
+                let cb = pending.removeValue(forKey: id)
+                lock.unlock()
+                guard let cb else { continue }
+                if (obj["ok"] as? Bool) == true {
+                    DispatchQueue.main.async { cb(.success(obj)) }
+                } else {
+                    let msg = (obj["error"] as? String) ?? "local-rpc error"
+                    DispatchQueue.main.async { cb(.failure(SidecarError.probeFailed(msg))) }
+                }
+            }
+        }
+
+        private func failAll(_ err: Error) {
+            lock.lock()
+            let wasClosed = closed
+            closed = true
+            let waiter = readyWaiter
+            readyWaiter = nil
+            let cbs = Array(pending.values)
+            pending.removeAll()
+            lock.unlock()
+            if !wasClosed {
+                waiter?(.failure(err))
+                for cb in cbs {
+                    DispatchQueue.main.async { cb(.failure(err)) }
+                }
+            }
+        }
+
+        func close() {
+            lock.lock()
+            if closed {
+                lock.unlock()
+                return
+            }
+            let pid = proc.processIdentifier
+            let wasRunning = proc.isRunning
+            lock.unlock()
+
+            if wasRunning {
+                let quitData = "{\"id\":0,\"method\":\"shutdown\",\"params\":{}}\n".data(using: .utf8)!
+                try? inPipe.fileHandleForWriting.write(contentsOf: quitData)
+                try? inPipe.fileHandleForWriting.close()
+                let deadline = Date().addingTimeInterval(0.6)
+                while proc.isRunning && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.03)
+                }
+                if proc.isRunning {
+                    proc.terminate()
+                    let d2 = Date().addingTimeInterval(0.4)
+                    while proc.isRunning && Date() < d2 {
+                        Thread.sleep(forTimeInterval: 0.03)
+                    }
+                }
+                if proc.isRunning && pid > 0 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            failAll(NSError(domain: "LocalRpc", code: 0, userInfo: [NSLocalizedDescriptionKey: "local-rpc stopped"]))
+        }
+    }
 
     var currentOperatorApiKey: String? {
         lock.lock()
@@ -361,7 +611,19 @@ final class GapSidecarManager {
     var isManagedRunning: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return process?.isRunning == true
+        return (localRpcSession?.isRunning == true) || (process?.isRunning == true)
+    }
+
+    var isLocalRpcRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return localRpcSession?.isRunning == true
+    }
+
+    var activeLocalRpcHttpEnabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return localRpcHttpEnabled
     }
 
     static func isTrustedExecutable(atPath path: String, rejectSymlink: Bool) -> Bool {
@@ -502,12 +764,19 @@ final class GapSidecarManager {
         return ok
     }
 
-    static func buildServeArgs(prefs: MirrorPreferences) -> [String] {
-        let baseUrl = GapGatewayClient.normalizedBaseURL(prefs.gapGatewayUrl)
-        let hostPort = parseHostPort(fromGatewayUrl: baseUrl)
+    static func isLocalDefaultGateway(_ rawUrl: String) -> Bool {
+        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        let hp = parseHostPort(fromGatewayUrl: trimmed).lowercased()
+        return hp == "127.0.0.1:5577" || hp == "localhost:5577" || hp == "[::1]:5577"
+    }
+
+    static func shouldUseLocalRpc(prefs: MirrorPreferences) -> Bool {
+        resolveBinaryPath() != nil && isLocalDefaultGateway(prefs.gapGatewayUrl)
+    }
+
+    private static func buildCommonAgentFlags(prefs: MirrorPreferences) -> [String] {
         var args: [String] = [
-            "agent", "serve",
-            "--http", hostPort,
             "--profile", cliProfileFlag(for: prefs.resolvedGapSafetyProfile)
         ]
 
@@ -561,6 +830,25 @@ final class GapSidecarManager {
         return args
     }
 
+    static func buildLocalRpcArgs(prefs: MirrorPreferences) -> [String] {
+        let baseUrl = GapGatewayClient.normalizedBaseURL(prefs.gapGatewayUrl)
+        let hostPort = parseHostPort(fromGatewayUrl: baseUrl)
+        var args: [String] = ["agent", "local-rpc"]
+        if prefs.gapHttpEnabled {
+            args += ["--http", hostPort]
+        } else {
+            args.append("--no-http")
+        }
+        args += buildCommonAgentFlags(prefs: prefs)
+        return args
+    }
+
+    static func buildServeArgs(prefs: MirrorPreferences) -> [String] {
+        let baseUrl = GapGatewayClient.normalizedBaseURL(prefs.gapGatewayUrl)
+        let hostPort = parseHostPort(fromGatewayUrl: baseUrl)
+        return ["agent", "serve", "--http", hostPort] + buildCommonAgentFlags(prefs: prefs)
+    }
+
     private static func childEnvironment(secrets: GapSecretStore.Secrets, operatorApiKey: String?) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let cleanLlmKey = secrets.llmApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -583,12 +871,117 @@ final class GapSidecarManager {
         return env
     }
 
+    func callLocalRpc(
+        method: String,
+        params: [String: Any] = [:],
+        prefs: MirrorPreferences,
+        secrets: GapSecretStore.Secrets,
+        timeout: TimeInterval = 120.0,
+        onLog: ((String) -> Void)? = nil,
+        completion: @escaping (Result<[String: Any], Error>) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let existing = self.localRpcSession
+            let existingHttp = self.localRpcHttpEnabled
+            self.lock.unlock()
+
+            if let sess = existing, sess.isRunning, existingHttp == prefs.gapHttpEnabled {
+                sess.call(method: method, params: params, timeout: timeout, completion: completion)
+                return
+            }
+
+            if let sess = existing {
+                sess.close()
+                self.lock.lock()
+                if self.localRpcSession === sess {
+                    self.localRpcSession = nil
+                    self.state = .stopped
+                }
+                self.lock.unlock()
+            }
+
+            guard let binPath = Self.resolveBinaryPath() else {
+                DispatchQueue.main.async {
+                    completion(.failure(SidecarError.binaryNotFound))
+                }
+                return
+            }
+
+            let ephemOpKey = Self.generateOperatorApiKeyHex()
+            let args = Self.buildLocalRpcArgs(prefs: prefs)
+            let env = Self.childEnvironment(secrets: secrets, operatorApiKey: ephemOpKey)
+            DispatchQueue.main.async {
+                self.state = .starting
+                self.onLocalRpcStateChange?(.starting, prefs.gapHttpEnabled)
+            }
+            do {
+                let sess = try LocalRpcSession(
+                    binPath: binPath,
+                    args: args,
+                    env: env,
+                    httpEnabled: prefs.gapHttpEnabled,
+                    onLog: onLog,
+                    onExit: { [weak self] in
+                        guard let self else { return }
+                        self.lock.lock()
+                        let match = (self.localRpcSession != nil && self.localRpcSession?.isRunning == false)
+                        if match {
+                            self.localRpcSession = nil
+                            self.state = .stopped
+                        }
+                        self.lock.unlock()
+                        if match {
+                            self.onLocalRpcStateChange?(.stopped, false)
+                        }
+                    }
+                )
+                _ = try sess.waitUntilReady(timeout: 15.0)
+                self.lock.lock()
+                self.localRpcSession = sess
+                self.localRpcHttpEnabled = prefs.gapHttpEnabled
+                self.operatorApiKey = ephemOpKey
+                self.state = .runningManaged
+                self.lock.unlock()
+                DispatchQueue.main.async {
+                    self.onLocalRpcStateChange?(.runningManaged, prefs.gapHttpEnabled)
+                }
+                sess.call(method: method, params: params, timeout: timeout, completion: completion)
+            } catch {
+                DispatchQueue.main.async {
+                    self.state = .stopped
+                    self.onLocalRpcStateChange?(.stopped, false)
+                    completion(.failure(error))
+                }
+            }
+        }
+    }
+
     func start(
         prefs: MirrorPreferences,
         secrets: GapSecretStore.Secrets,
         onLog: @escaping (String) -> Void,
         completion: @escaping (Result<State, Error>) -> Void
     ) {
+        if Self.shouldUseLocalRpc(prefs: prefs) {
+            callLocalRpc(
+                method: "status",
+                params: [:],
+                prefs: prefs,
+                secrets: secrets,
+                timeout: 15.0,
+                onLog: onLog
+            ) { result in
+                switch result {
+                case .success:
+                    completion(.success(.runningManaged))
+                case .failure(let err):
+                    completion(.failure(err))
+                }
+            }
+            return
+        }
         let baseUrl = GapGatewayClient.normalizedBaseURL(prefs.gapGatewayUrl)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -722,9 +1115,12 @@ final class GapSidecarManager {
 
     func stop() {
         lock.lock()
+        let rpc = localRpcSession
         let proc = process
         let op = outPipe
         let ep = errPipe
+        localRpcSession = nil
+        localRpcHttpEnabled = false
         process = nil
         outPipe = nil
         errPipe = nil
@@ -732,6 +1128,7 @@ final class GapSidecarManager {
         state = .stopped
         lock.unlock()
 
+        rpc?.close()
         op?.fileHandleForReading.readabilityHandler = nil
         ep?.fileHandleForReading.readabilityHandler = nil
 

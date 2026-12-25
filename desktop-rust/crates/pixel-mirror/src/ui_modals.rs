@@ -3174,14 +3174,22 @@ pub(crate) fn render_gap_agent_body(
                                                 .filter(|s| s.llm_enabled)
                                                 .map(|s| s.llm_provider.as_str())
                                                 .unwrap_or("rule");
+                                            let mode_tag = status_snap
+                                                .as_ref()
+                                                .and_then(|s| s.http_endpoint.as_ref())
+                                                .map(|ep| {
+                                                    let p = ep.rsplit(':').next().unwrap_or("5577");
+                                                    format!("Local + HTTP :{p}")
+                                                })
+                                                .unwrap_or_else(|| "Local (0 port)".to_string());
                                             (
                                                 ACCENT_GREEN,
-                                                format!("Online • S1:{r_tag} • LLM:{llm_tag}"),
+                                                format!("{mode_tag} • S1:{r_tag} • LLM:{llm_tag}"),
                                             )
                                         } else {
                                             (
-                                                ACCENT_ORANGE,
-                                                format!("Offline :{}", v7_prefs.gap_http_addr.rsplit(':').next().unwrap_or("5577")),
+                                                ACCENT_BLUE,
+                                                "Local Ready (On-Demand)".to_string(),
                                             )
                                         };
                                         icons::icon_label_truncated(
@@ -3250,6 +3258,9 @@ pub(crate) fn render_gap_agent_body(
                                     },
                                 );
                                 let mut do_fetch_agent_card = false;
+                                let mut do_gql_devices = false;
+                                let mut do_gql_config = false;
+                                let mut do_gql_schema = false;
                                 icons::split_row_id(
                                     ui,
                                     "gap_gateway_row",
@@ -3299,7 +3310,7 @@ pub(crate) fn render_gap_agent_body(
                                             )
                                             .clicked()
                                             {
-                                                gap_host.query_gql_devices_async();
+                                                do_gql_devices = true;
                                             }
                                             if icons::macos_text_button(
                                                 ui,
@@ -3311,7 +3322,7 @@ pub(crate) fn render_gap_agent_body(
                                             )
                                             .clicked()
                                             {
-                                                gap_host.query_gql_config_async();
+                                                do_gql_config = true;
                                             }
                                             if icons::macos_text_button(
                                                 ui,
@@ -3323,13 +3334,19 @@ pub(crate) fn render_gap_agent_body(
                                             )
                                             .clicked()
                                             {
-                                                gap_host.query_gql_schema_async();
+                                                do_gql_schema = true;
                                             }
                                         });
                                     },
                                 );
                                 if do_fetch_agent_card {
-                                    gap_host.fetch_agent_card_async(&v7_prefs.gap_http_addr);
+                                    gap_host.fetch_agent_card_async(v7_prefs, gap_secrets);
+                                } else if do_gql_devices {
+                                    gap_host.query_gql_devices_async(v7_prefs, gap_secrets);
+                                } else if do_gql_config {
+                                    gap_host.query_gql_config_async(v7_prefs, gap_secrets);
+                                } else if do_gql_schema {
+                                    gap_host.query_gql_schema_async(v7_prefs, gap_secrets);
                                 }
                             });
 
@@ -3726,6 +3743,13 @@ pub(crate) fn render_gap_agent_body(
                                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 3.0);
                                     if icons::macos_checkbox(
                                         ui,
+                                        &mut v7_prefs.gap_http_enabled,
+                                        "HTTP :5577 (Tuỳ chọn)",
+                                    ) {
+                                        *v7_changed = true;
+                                    }
+                                    if icons::macos_checkbox(
+                                        ui,
                                         &mut v7_prefs.gap_lan_pqc,
                                         "Post-Quantum TLS LAN (lan+pqc://)",
                                     ) {
@@ -3852,7 +3876,7 @@ pub(crate) fn render_gap_agent_body(
                                         .on_hover_text("CUA-010 KillSwitch: dừng tức thì / mở lại mọi thao tác tự động")
                                         .clicked()
                                         {
-                                            gap_host.toggle_kill_switch();
+                                            gap_host.toggle_kill_switch(v7_prefs, gap_secrets);
                                         }
                                     },
                                 );
@@ -3936,7 +3960,7 @@ pub(crate) fn render_gap_agent_body(
                                         )
                                         .clicked()
                                         {
-                                            gap_host.run_doctor_async();
+                                            gap_host.run_doctor_async(v7_prefs, gap_secrets);
                                         }
                                         if icons::macos_text_button(
                                             ui,
@@ -3948,7 +3972,7 @@ pub(crate) fn render_gap_agent_body(
                                         )
                                         .clicked()
                                         {
-                                            gap_host.run_decide_async(prompt_draft);
+                                            gap_host.run_decide_async(prompt_draft, v7_prefs, gap_secrets);
                                         }
                                         if icons::macos_text_button(
                                             ui,
@@ -3960,7 +3984,7 @@ pub(crate) fn render_gap_agent_body(
                                         )
                                         .clicked()
                                         {
-                                            gap_host.compile_macro_async();
+                                            gap_host.compile_macro_async(v7_prefs, gap_secrets);
                                         }
                                         if icons::macos_text_button(
                                             ui,
@@ -3972,7 +3996,7 @@ pub(crate) fn render_gap_agent_body(
                                         )
                                         .clicked()
                                         {
-                                            gap_host.query_screen_tree_diff_async();
+                                            gap_host.query_screen_tree_diff_async(v7_prefs, gap_secrets);
                                         }
                                     });
                                 });
@@ -4022,7 +4046,7 @@ pub(crate) fn render_gap_agent_body(
                                             )
                                             .clicked()
                                             {
-                                                gap_host.query_gql_adb_status_async();
+                                                gap_host.query_gql_adb_status_async(v7_prefs, gap_secrets);
                                             }
                                         });
                                     },
@@ -4197,7 +4221,7 @@ pub(crate) fn render_gap_agent_body(
                                 );
                                 if (submit_enter || submit_click) && !prompt_draft.trim().is_empty() && !busy {
                                     let p = prompt_draft.clone();
-                                    gap_host.send_prompt_async(&p);
+                                    gap_host.send_prompt_async(&p, v7_prefs, gap_secrets);
                                 }
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
@@ -4219,7 +4243,7 @@ pub(crate) fn render_gap_agent_body(
                                             && !busy
                                         {
                                             *prompt_draft = chip_cmd.to_string();
-                                            gap_host.send_prompt_async(chip_cmd);
+                                            gap_host.send_prompt_async(chip_cmd, v7_prefs, gap_secrets);
                                         }
                                     }
                                     if icons::macos_text_button(
@@ -4234,7 +4258,7 @@ pub(crate) fn render_gap_agent_body(
                                     .clicked()
                                         && !busy
                                     {
-                                        gap_host.refresh_pending_approvals_async();
+                                        gap_host.refresh_pending_approvals_async(v7_prefs, gap_secrets);
                                     }
                                 });
                                 if !gap_host.pending_approvals.is_empty() {
@@ -4316,7 +4340,7 @@ pub(crate) fn render_gap_agent_body(
                                             }
                                         });
                                     if let Some((tid, aid, ok)) = pending_decision {
-                                        gap_host.decide_approval_async(tid, aid, ok);
+                                        gap_host.decide_approval_async(tid, aid, ok, v7_prefs, gap_secrets);
                                     }
                                 }
                             });

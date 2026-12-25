@@ -1763,6 +1763,7 @@ fn cmd_agent(args: &[String]) -> i32 {
         let mut prefs = V7Prefs::load_default();
         let secrets = crate::v7_prefs::GapSecrets::load_default();
         let mut http_spec = prefs.gap_http_addr.clone();
+        let mut http_explicit = false;
         let mut enable_http = prefs.gap_http_enabled;
         let mut sock_override: Option<String> = None;
         let mut peer_uds_override: Option<String> = None;
@@ -1801,10 +1802,13 @@ fn cmd_agent(args: &[String]) -> i32 {
             match args[i].as_str() {
                 "--http" if i + 1 < args.len() => {
                     http_spec = args[i + 1].clone();
+                    http_explicit = true;
+                    enable_http = true;
                     i += 2;
                 }
                 "--no-http" => {
                     enable_http = false;
+                    http_explicit = false;
                     i += 1;
                 }
                 "--socket" if i + 1 < args.len() => {
@@ -2119,9 +2123,10 @@ fn cmd_agent(args: &[String]) -> i32 {
         match sub {
             "help" | "--help" | "-h" => {
                 println!(
-                    "Usage: pixel-mirror agent <serve|serve-stdio|prompt|gql|approvals|approve|endpoints|status|doctor|decide|kill|test-llm|test-s1|audit> [options]\n\
+                    "Usage: pixel-mirror agent <serve|serve-stdio|local-rpc|prompt|gql|approvals|approve|endpoints|status|doctor|decide|kill|test-llm|test-s1|audit> [options]\n\
                      \tserve       [--http 127.0.0.1:5577|--no-http] [--socket {}] [--peer-uds {}|--no-peer-uds] [--profile strict|standard|allow-secure] [--pqc-lan] [--browser-cua] [--browser-cdp <ws://...>] [--browser-allowed-hosts <csv>] [--no-webmcp] [--computer-cua] [--computer-isolation sandboxed|local_desktop] [--computer-allowed-apps <csv>] [--cua-screenshots] [--cua-som] [--cua-max-actions <N>] [--s1-provider ...] [--llm-provider ...]\n\
                      \tserve-stdio [--profile strict|standard|allow-secure] [--cua-max-actions <N>] [--demo]   Serverless NDJSON-RPC 2.0 NGC subgraph on stdin/stdout (Model B, FED-021)\n\
+                     \tlocal-rpc   [--no-http|--http 127.0.0.1:5577] [--peer-uds <path>|--no-peer-uds] [--profile strict|standard|allow-secure] [dual-brain/cua flags]   Zero-port NDJSON local bridge for desktop UI/scripts\n\
                      \tprompt      \"<text>\" [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
                      \tgql         \"<graphql-doc>\" [--vars '<json>'] [--http 127.0.0.1:5577] [--profile strict|standard|allow-secure]\n\
                      \tapprovals   [--http 127.0.0.1:5577]\n\
@@ -2170,6 +2175,215 @@ fn cmd_agent(args: &[String]) -> i32 {
                         1
                     }
                 }
+            }
+            "local-rpc" => {
+                use std::io::BufRead;
+
+                // CRITICAL: zero logs to stdout; NDJSON frames only.
+                if !secrets.s1_api_key.trim().is_empty()
+                    && std::env::var("OMNI_CUTE_S1_API_KEY")
+                        .ok()
+                        .is_none_or(|v| v.trim().is_empty())
+                {
+                    std::env::set_var("OMNI_CUTE_S1_API_KEY", secrets.s1_api_key.trim());
+                }
+                let rpc_enable_http = http_explicit && enable_http;
+                let http_addr: SocketAddr = if rpc_enable_http {
+                    match http_spec.parse() {
+                        Ok(a) => a,
+                        Err(e) => {
+                            eprintln!("Invalid --http `{http_spec}`: {e}");
+                            return 1;
+                        }
+                    }
+                } else {
+                    SocketAddr::from(([127, 0, 0, 1], 0))
+                };
+                #[cfg(unix)]
+                let peer_uds_path = match peer_uds_override.as_deref() {
+                    Some(s) if s.trim().is_empty() => None,
+                    Some(s) => Some(PathBuf::from(s.trim())),
+                    None => None,
+                };
+                #[cfg(not(unix))]
+                let peer_uds_path: Option<PathBuf> = {
+                    let _ = &peer_uds_override;
+                    None
+                };
+                let router = make_router_cfg(&s1_provider, &s1_endpoint, &s1_model, &s1_key_env);
+                let llm = make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env);
+                let (browser_cua, computer_cua) = make_cua_configs();
+                let operator_api_key = std::env::var("OMNI_CUTE_OPERATOR_API_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let bridge = if use_demo_bridge {
+                    SharedDeviceBridge::demo()
+                } else {
+                    make_bridge()
+                };
+                let cfg = GapAgentConfig {
+                    enable_http: rpc_enable_http,
+                    http_addr,
+                    ipc_path: None,
+                    peer_uds_path,
+                    peer_uds_required: false,
+                    enable_lan_pqc: pqc_lan,
+                    safety_profile,
+                    api_key: operator_api_key,
+                    router,
+                    llm,
+                    cua_max_actions: cua_max_actions.clamp(1, 10_000),
+                    browser_cua,
+                    computer_cua,
+                    enable_adb_mux: false,
+                    ..GapAgentConfig::default()
+                };
+                let rt = match GapAgentRuntime::spawn(cfg, bridge) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("FAIL starting GAP local-rpc: {e}");
+                        return 1;
+                    }
+                };
+                let stdout = std::io::stdout();
+                let mut out = stdout.lock();
+                let ready_line = serde_json::json!({
+                    "ready": true,
+                    "status": rt.status(),
+                });
+                if writeln!(out, "{ready_line}").is_err() || out.flush().is_err() {
+                    rt.shutdown();
+                    return 0;
+                }
+                let stdin = std::io::stdin();
+                for line_res in stdin.lock().lines() {
+                    let line = match line_res {
+                        Ok(l) => l,
+                        Err(_) => break,
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let req: serde_json::Value = match serde_json::from_str(trimmed) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let resp = serde_json::json!({
+                                "id": serde_json::Value::Null,
+                                "ok": false,
+                                "error": format!("Invalid JSON frame: {e}"),
+                            });
+                            let _ = writeln!(out, "{resp}");
+                            let _ = out.flush();
+                            continue;
+                        }
+                    };
+                    let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    let method = req.get("method").and_then(serde_json::Value::as_str).unwrap_or("");
+                    let empty_map = serde_json::Map::new();
+                    let params = req
+                        .get("params")
+                        .and_then(serde_json::Value::as_object)
+                        .unwrap_or(&empty_map);
+
+                    let mut should_exit = false;
+                    let result: Result<serde_json::Value, String> = match method {
+                        "status" => serde_json::to_value(rt.status()).map_err(|e| e.to_string()),
+                        "agentCard" => Ok(rt.agent_card_json()),
+                        "a2a" => {
+                            let prompt = params
+                                .get("prompt")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            let action = params
+                                .get("action")
+                                .and_then(serde_json::Value::as_str);
+                            let prof = params
+                                .get("safetyProfile")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(|s| GapSafetyProfile::parse(s).ok());
+                            let extra = params
+                                .get("extra")
+                                .and_then(serde_json::Value::as_object)
+                                .unwrap_or(params);
+                            rt.dispatch_a2a_action(prompt, action, prof, extra)
+                                .map_err(|e| e.to_string())
+                        }
+                        "graphql" => {
+                            let query = params
+                                .get("query")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            let vars = params
+                                .get("variables")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null);
+                            let as_op = params
+                                .get("asOperator")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false);
+                            let res = if as_op {
+                                rt.execute_graphql_as_operator(query, vars)
+                            } else {
+                                rt.execute_graphql(query, vars)
+                            };
+                            res.and_then(|r| serde_json::to_value(r).map_err(|e| pixel_gap::RuntimeError::Execution(e.to_string())))
+                                .map_err(|e| e.to_string())
+                        }
+                        "setSafetyProfile" => {
+                            let p_raw = params
+                                .get("safetyProfile")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("Standard");
+                            match GapSafetyProfile::parse(p_raw) {
+                                Ok(prof) => rt
+                                    .set_safety_profile(prof)
+                                    .map(|()| serde_json::json!({ "ok": true, "safetyProfile": prof.as_str() }))
+                                    .map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        }
+                        "approvals" => rt
+                            .list_pending_approvals()
+                            .and_then(|list| serde_json::to_value(list).map_err(|e| pixel_gap::RuntimeError::Execution(e.to_string())))
+                            .map_err(|e| e.to_string()),
+                        "decideApproval" => {
+                            let tid = params.get("taskId").and_then(serde_json::Value::as_str).unwrap_or("");
+                            let aid = params.get("approvalId").and_then(serde_json::Value::as_str).unwrap_or("");
+                            let approve = params.get("approve").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                            let note = params.get("note").and_then(serde_json::Value::as_str).unwrap_or("Omni-Cute operator");
+                            rt.decide_approval(tid, aid, approve, Some(note))
+                                .and_then(|v| serde_json::to_value(v).map_err(|e| pixel_gap::RuntimeError::Execution(e.to_string())))
+                                .map_err(|e| e.to_string())
+                        }
+                        "adbStatus" => serde_json::to_value(rt.adb_status()).map_err(|e| e.to_string()),
+                        "adbTakeover" => {
+                            let approved = params.get("approved").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                            rt.adb_takeover(approved)
+                                .and_then(|v| serde_json::to_value(v).map_err(|e| pixel_gap::RuntimeError::Execution(e.to_string())))
+                                .map_err(|e| e.to_string())
+                        }
+                        "shutdown" => {
+                            should_exit = true;
+                            Ok(serde_json::json!({ "ok": true, "status": "shutting_down" }))
+                        }
+                        other => Err(format!("unknown local-rpc method `{other}`")),
+                    };
+
+                    let resp = match result {
+                        Ok(val) => serde_json::json!({ "id": id, "ok": true, "result": val }),
+                        Err(err) => serde_json::json!({ "id": id, "ok": false, "error": err }),
+                    };
+                    if writeln!(out, "{resp}").is_err() || out.flush().is_err() {
+                        break;
+                    }
+                    if should_exit {
+                        break;
+                    }
+                }
+                rt.shutdown();
+                0
             }
             "serve" => {
                 prefs.gap_http_addr = http_spec.clone();
@@ -2227,12 +2441,14 @@ fn cmd_agent(args: &[String]) -> i32 {
                     .ok()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
+                let peer_uds_required =
+                    peer_uds_explicit || (!enable_http && peer_uds_path.is_some());
                 let cfg = GapAgentConfig {
                     enable_http,
                     http_addr,
                     ipc_path,
                     peer_uds_path,
-                    peer_uds_required: peer_uds_explicit || !enable_http,
+                    peer_uds_required,
                     enable_lan_pqc: pqc_lan,
                     safety_profile,
                     api_key: operator_api_key,
@@ -2306,25 +2522,24 @@ fn cmd_agent(args: &[String]) -> i32 {
                     eprintln!("FAIL: LLM provider is disabled. Pass --llm-provider <id>.");
                     return 1;
                 };
-                let rt = match pixel_gap::GapAgentConfig::default()
-                    .http_addr
-                    .port()
-                {
-                    _ => match GapAgentRuntime::spawn(
-                        GapAgentConfig {
-                            http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-                            safety_profile,
-                            llm: Some(llm_cfg),
-                            ..GapAgentConfig::default()
-                        },
-                        make_bridge(),
-                    ) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            eprintln!("FAIL starting temp GAP runtime for test-llm: {e}");
-                            return 1;
-                        }
+                let rt = match GapAgentRuntime::spawn(
+                    GapAgentConfig {
+                        enable_http: false,
+                        ipc_path: None,
+                        peer_uds_path: None,
+                        peer_uds_required: false,
+                        enable_adb_mux: false,
+                        safety_profile,
+                        llm: Some(llm_cfg),
+                        ..GapAgentConfig::default()
                     },
+                    make_bridge(),
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("FAIL starting temp GAP runtime for test-llm: {e}");
+                        return 1;
+                    }
                 };
                 let code = match rt.test_llm() {
                     Ok(chk) => {
@@ -2391,9 +2606,29 @@ fn cmd_agent(args: &[String]) -> i32 {
                     println!("{body}");
                     return if (200..300).contains(&code) { 0 } else { 1 };
                 }
+                if !secrets.s1_api_key.trim().is_empty()
+                    && std::env::var("OMNI_CUTE_S1_API_KEY")
+                        .ok()
+                        .is_none_or(|v| v.trim().is_empty())
+                {
+                    std::env::set_var("OMNI_CUTE_S1_API_KEY", secrets.s1_api_key.trim());
+                }
+                let router = make_router_cfg(&s1_provider, &s1_endpoint, &s1_model, &s1_key_env);
+                let llm = make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env);
+                let (browser_cua, computer_cua) = make_cua_configs();
                 let cfg = GapAgentConfig {
+                    enable_http: false,
                     http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    ipc_path: None,
+                    peer_uds_path: None,
+                    peer_uds_required: false,
+                    enable_adb_mux: false,
                     safety_profile,
+                    router,
+                    llm,
+                    cua_max_actions: cua_max_actions.clamp(1, 10_000),
+                    browser_cua,
+                    computer_cua,
                     ..GapAgentConfig::default()
                 };
                 let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
@@ -2439,9 +2674,29 @@ fn cmd_agent(args: &[String]) -> i32 {
                     );
                     return 0;
                 }
+                if !secrets.s1_api_key.trim().is_empty()
+                    && std::env::var("OMNI_CUTE_S1_API_KEY")
+                        .ok()
+                        .is_none_or(|v| v.trim().is_empty())
+                {
+                    std::env::set_var("OMNI_CUTE_S1_API_KEY", secrets.s1_api_key.trim());
+                }
+                let router = make_router_cfg(&s1_provider, &s1_endpoint, &s1_model, &s1_key_env);
+                let llm = make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env);
+                let (browser_cua, computer_cua) = make_cua_configs();
                 let cfg = GapAgentConfig {
+                    enable_http: false,
                     http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    ipc_path: None,
+                    peer_uds_path: None,
+                    peer_uds_required: false,
+                    enable_adb_mux: false,
                     safety_profile,
+                    router,
+                    llm,
+                    cua_max_actions: cua_max_actions.clamp(1, 10_000),
+                    browser_cua,
+                    computer_cua,
                     ..GapAgentConfig::default()
                 };
                 let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
@@ -2621,12 +2876,30 @@ fn cmd_agent(args: &[String]) -> i32 {
                     println!("{body}");
                     return 0;
                 }
-                // Standalone fallback if daemon is not already running
+                // Standalone zero-port fallback if daemon is not already running
+                if !secrets.s1_api_key.trim().is_empty()
+                    && std::env::var("OMNI_CUTE_S1_API_KEY")
+                        .ok()
+                        .is_none_or(|v| v.trim().is_empty())
+                {
+                    std::env::set_var("OMNI_CUTE_S1_API_KEY", secrets.s1_api_key.trim());
+                }
+                let router = make_router_cfg(&s1_provider, &s1_endpoint, &s1_model, &s1_key_env);
                 let llm = make_llm_cfg(&llm_provider, &llm_endpoint, &llm_model, &llm_key_env);
+                let (browser_cua, computer_cua) = make_cua_configs();
                 let cfg = GapAgentConfig {
+                    enable_http: false,
                     http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    ipc_path: None,
+                    peer_uds_path: None,
+                    peer_uds_required: false,
+                    enable_adb_mux: false,
                     safety_profile,
+                    router,
                     llm,
+                    cua_max_actions: cua_max_actions.clamp(1, 10_000),
+                    browser_cua,
+                    computer_cua,
                     ..GapAgentConfig::default()
                 };
                 let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {

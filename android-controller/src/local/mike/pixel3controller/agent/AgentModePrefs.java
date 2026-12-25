@@ -52,7 +52,7 @@ public final class AgentModePrefs {
         if (ctx == null) return 0;
         try {
             int raw = bootPrefs(ctx).getInt(KEY_SELECTED_TAB, 0);
-            return (raw == 1) ? 1 : 0;
+            return (raw >= 0 && raw <= 2) ? raw : 0;
         } catch (Throwable ignored) {
             return 0;
         }
@@ -60,7 +60,7 @@ public final class AgentModePrefs {
 
     public static void setSelectedMainTab(Context ctx, int tab) {
         if (ctx == null) return;
-        int clamped = (tab == 1) ? 1 : 0;
+        int clamped = (tab >= 0 && tab <= 2) ? tab : 0;
         try {
             bootPrefs(ctx).edit().putInt(KEY_SELECTED_TAB, clamped).apply();
         } catch (Throwable ignored) {}

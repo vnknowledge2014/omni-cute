@@ -168,6 +168,115 @@ public final class SecureUiAccessibilityService extends AccessibilityService {
         svc.handler.post(() -> svc.executeRemoteAction(action, nodeId, nx, ny, submit, globalAction, secretText));
     }
 
+    /** Captures a compact local UI snapshot for on-device AI Agent / A2A execution. */
+    public static local.mike.pixel3controller.core.GapA2aCore.ScreenTree captureCurrentTreeSummary() {
+        SecureUiAccessibilityService svc = instance;
+        if (svc == null) {
+            return new local.mike.pixel3controller.core.GapA2aCore.ScreenTree(
+                    "accessibility-off", false, false, new ArrayList<>());
+        }
+        List<local.mike.pixel3controller.core.GapA2aCore.UiNode> out = new ArrayList<>();
+        synchronized (svc.cacheLock) {
+            for (CapturedNode n : svc.cachedNodes) {
+                out.add(new local.mike.pixel3controller.core.GapA2aCore.UiNode(
+                        n.id, n.text, n.desc, n.resId, n.clickable, n.editable,
+                        n.bounds.centerX(), n.bounds.centerY()));
+            }
+        }
+        boolean locked = false;
+        try {
+            KeyguardManager km = svc.getSystemService(KeyguardManager.class);
+            locked = (km != null) && km.isKeyguardLocked();
+        } catch (Throwable ignored) {}
+        return new local.mike.pixel3controller.core.GapA2aCore.ScreenTree("local", serverSecureFlag, locked, out);
+    }
+
+    /** Clicks the first cached node whose text, desc, or resource id matches label (case-insensitive). */
+    public static boolean clickNodeByLabel(String label) {
+        SecureUiAccessibilityService svc = instance;
+        if (svc == null || label == null || label.trim().isEmpty()) return false;
+        String needle = label.trim().toLowerCase(Locale.ROOT);
+        CapturedNode match = null;
+        AccessibilityNodeInfo obtained = null;
+        synchronized (svc.cacheLock) {
+            for (CapturedNode n : svc.cachedNodes) {
+                if ((n.text != null && n.text.toLowerCase(Locale.ROOT).contains(needle))
+                        || (n.desc != null && n.desc.toLowerCase(Locale.ROOT).contains(needle))
+                        || (n.resId != null && n.resId.toLowerCase(Locale.ROOT).contains(needle))) {
+                    match = n;
+                    if (n.liveNode != null) {
+                        obtained = AccessibilityNodeInfo.obtain(n.liveNode);
+                    }
+                    break;
+                }
+            }
+        }
+        if (match == null) return false;
+        boolean clicked = false;
+        if (obtained != null) {
+            try {
+                clicked = performClickOnNodeOrAncestor(obtained);
+            } finally {
+                safeRecycle(obtained);
+            }
+        }
+        if (!clicked) {
+            clicked = svc.dispatchTapGesture(match.bounds.centerX(), match.bounds.centerY());
+        }
+        if (clicked) {
+            svc.handler.postDelayed(() -> svc.scheduleExtract(true), 150L);
+        }
+        return clicked;
+    }
+
+    /** Sets text into the focused or first editable node without touching the clipboard. */
+    public static boolean inputTextToFocusedNode(String text) {
+        SecureUiAccessibilityService svc = instance;
+        if (svc == null || text == null) return false;
+        AccessibilityNodeInfo target = null;
+        synchronized (svc.cacheLock) {
+            for (CapturedNode n : svc.cachedNodes) {
+                if (n.editable && n.focused && n.liveNode != null) {
+                    target = AccessibilityNodeInfo.obtain(n.liveNode);
+                    break;
+                }
+            }
+            if (target == null) {
+                for (CapturedNode n : svc.cachedNodes) {
+                    if (n.editable && n.liveNode != null) {
+                        target = AccessibilityNodeInfo.obtain(n.liveNode);
+                        break;
+                    }
+                }
+            }
+        }
+        if (target == null) return false;
+        try {
+            Bundle args = new Bundle();
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+            return target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+        } finally {
+            safeRecycle(target);
+        }
+    }
+
+    /** Executes navigation keycodes locally (3=HOME, 4=BACK, 187=RECENTS). */
+    public static boolean performNavigationKeycode(int keycode) {
+        SecureUiAccessibilityService svc = instance;
+        if (svc == null) return false;
+        int ga;
+        if (keycode == 3) {
+            ga = GLOBAL_ACTION_HOME;
+        } else if (keycode == 4) {
+            ga = GLOBAL_ACTION_BACK;
+        } else if (keycode == 187) {
+            ga = GLOBAL_ACTION_RECENTS;
+        } else {
+            return false;
+        }
+        return svc.performGlobalAction(ga);
+    }
+
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();

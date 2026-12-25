@@ -330,6 +330,7 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
     var cloudRelayUrl: String
     var fleetGridCols: Int
     var gapGatewayUrl: String
+    var gapHttpEnabled: Bool
     var gapSafetyProfile: String
     var gapAutoStart: Bool
     var gapS1Provider: String
@@ -390,6 +391,7 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         cloudRelayUrl: "",
         fleetGridCols: 0,
         gapGatewayUrl: "http://127.0.0.1:5577",
+        gapHttpEnabled: false,
         gapSafetyProfile: GapSafetyProfile.standard.rawValue,
         gapAutoStart: false,
         gapS1Provider: "disabled",
@@ -449,6 +451,7 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         cloudRelayUrl: String = "",
         fleetGridCols: Int = 0,
         gapGatewayUrl: String = "http://127.0.0.1:5577",
+        gapHttpEnabled: Bool = false,
         gapSafetyProfile: String = GapSafetyProfile.standard.rawValue,
         gapAutoStart: Bool = false,
         gapS1Provider: String = "disabled",
@@ -508,6 +511,7 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.fleetGridCols = max(0, min(4, fleetGridCols))
         let trimmedGap = gapGatewayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         self.gapGatewayUrl = trimmedGap.isEmpty ? "http://127.0.0.1:5577" : trimmedGap
+        self.gapHttpEnabled = gapHttpEnabled
         self.gapSafetyProfile = (GapSafetyProfile(rawValue: gapSafetyProfile) ?? .standard).rawValue
         self.gapAutoStart = gapAutoStart
         let s1Trim = gapS1Provider.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -593,6 +597,7 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         self.fleetGridCols = max(0, min(4, rawCols))
         let rawGapUrl = (try c.decodeIfPresent(String.self, forKey: .gapGatewayUrl) ?? "http://127.0.0.1:5577").trimmingCharacters(in: .whitespacesAndNewlines)
         self.gapGatewayUrl = rawGapUrl.isEmpty ? "http://127.0.0.1:5577" : rawGapUrl
+        self.gapHttpEnabled = try c.decodeIfPresent(Bool.self, forKey: .gapHttpEnabled) ?? false
         let rawProfile = try c.decodeIfPresent(String.self, forKey: .gapSafetyProfile) ?? GapSafetyProfile.standard.rawValue
         self.gapSafetyProfile = (GapSafetyProfile(rawValue: rawProfile) ?? .standard).rawValue
         self.gapAutoStart = try c.decodeIfPresent(Bool.self, forKey: .gapAutoStart) ?? false

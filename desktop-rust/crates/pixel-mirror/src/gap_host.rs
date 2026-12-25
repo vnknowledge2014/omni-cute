@@ -205,8 +205,10 @@ mod imp {
             probe_passive_adb_status(&prefs.gap_safety_profile)
         }
 
-        pub fn query_gql_adb_status_async(&mut self) {
+        pub fn query_gql_adb_status_async(&mut self, prefs: &V7Prefs, secrets: &GapSecrets) {
             self.query_graphql_async(
+                prefs,
+                secrets,
                 "GraphQL { adbControlPlaneStatus, adbLanes, adbBloomStats }",
                 "{ adbControlPlaneStatus { owner mode udsActive udsPath udsEndpoint tcp5037Bound tcpEndpoint activeDevices omniSignedCount externalAdbCount realtimeDispatched bulkDispatched realtimePkts bulkPkts realtimePreemptions bloomChecks bloomHits bloomRotations bloom { checks hits prefilterHits replayRejects rotations generation } blockedByPolicy cedarProfile safetyProfile policyHookMounted } adbLanes { laneId kind appId peerPid viaUds priority packetsHandled } adbBloomStats { checks hits prefilterHits replayRejects rotations generation } }",
             );
@@ -331,6 +333,24 @@ mod imp {
             }
         }
 
+        /// Returns the running in-process runtime or starts it on-demand (0 TCP ports by default).
+        pub fn ensure_started_with_secrets(
+            &mut self,
+            prefs: &V7Prefs,
+            secrets: &GapSecrets,
+        ) -> Result<Arc<GapAgentRuntime>, String> {
+            if let Some(rt) = self.runtime.as_ref().map(Arc::clone) {
+                if rt.status().running {
+                    return Ok(rt);
+                }
+            }
+            self.start_with_secrets(prefs, secrets)?;
+            self.runtime
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(|| "GAP runtime failed to initialize".to_string())
+        }
+
         pub fn stop(&mut self) {
             if let Some(rt) = self.runtime.take() {
                 rt.shutdown();
@@ -401,22 +421,91 @@ mod imp {
             }
         }
 
-        pub fn send_prompt_async(&mut self, prompt: &str) {
+        pub fn send_prompt_async(
+            &mut self,
+            prompt: &str,
+            prefs: &V7Prefs,
+            secrets: &GapSecrets,
+        ) {
             if self.prompt_in_flight {
                 return;
             }
             if looks_like_graphql_document(prompt) {
-                self.query_graphql_owned_async("POST /graphql (auto)", prompt.to_string());
+                self.query_graphql_owned_async(
+                    prefs,
+                    secrets,
+                    "POST /graphql (auto)",
+                    prompt.to_string(),
+                );
                 return;
             }
-            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
-                let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
-                self.last_prompt_allowed = Some(false);
-                self.last_error = Some(msg.clone());
-                self.append_log("POST /a2a skipped", &format!("{{\"error\":\"{msg}\"}}"));
-                return;
-            };
             let prompt_owned = prompt.to_string();
+            if !is_local_default_gateway(&prefs.gap_http_addr) {
+                let hp = normalize_gateway_host_port(&prefs.gap_http_addr);
+                let profile = prefs.gap_safety_profile.clone();
+                let (tx, rx) = mpsc::sync_channel(1);
+                self.async_rx = Some(rx);
+                self.prompt_in_flight = true;
+                self.last_error = None;
+                std::thread::Builder::new()
+                    .name("gap-ui-prompt-http".to_string())
+                    .spawn(move || {
+                        let rpc = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "SendMessage",
+                            "params": {
+                                "message": {
+                                    "messageId": "m-rust-remote",
+                                    "role": "ROLE_USER",
+                                    "parts": [{ "text": prompt_owned }],
+                                    "metadata": { "safetyProfile": profile, "client": "omni-cute-rust" }
+                                }
+                            }
+                        })
+                        .to_string();
+                        let outcome = match http_exchange(&hp, "POST", "/a2a", Some(&rpc)) {
+                            Ok((code, body)) => {
+                                let ok = (200..300).contains(&code);
+                                let pretty = prettify_json_or_raw(&body);
+                                let approvals = serde_json::from_str::<serde_json::Value>(&body)
+                                    .map(|v| extract_all_pending_approvals(&v))
+                                    .unwrap_or_default();
+                                AsyncPromptOutcome {
+                                    title: format!("POST /a2a ({hp}) -> HTTP {code}"),
+                                    output: pretty,
+                                    allowed: Some(ok),
+                                    error: if ok { None } else { Some(format!("HTTP {code}")) },
+                                    health: None,
+                                    approvals_replace: None,
+                                    approvals_merge: approvals,
+                                }
+                            }
+                            Err(e) => AsyncPromptOutcome {
+                                title: format!("POST /a2a ({hp}) failed"),
+                                output: serde_json::to_string_pretty(&serde_json::json!({ "error": e }))
+                                    .unwrap_or_else(|_| e.clone()),
+                                allowed: Some(false),
+                                error: Some(e),
+                                health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
+                            },
+                        };
+                        let _ = tx.send(outcome);
+                    })
+                    .ok();
+                return;
+            }
+            let rt = match self.ensure_started_with_secrets(prefs, secrets) {
+                Ok(r) => r,
+                Err(msg) => {
+                    self.last_prompt_allowed = Some(false);
+                    self.last_error = Some(msg.clone());
+                    self.append_log("POST /a2a failed", &format!("{{\"error\":\"{msg}\"}}"));
+                    return;
+                }
+            };
             let (tx, rx) = mpsc::sync_channel(1);
             self.async_rx = Some(rx);
             self.prompt_in_flight = true;
@@ -451,7 +540,7 @@ mod imp {
                             let out = serde_json::to_string_pretty(&out_val)
                                 .unwrap_or_else(|_| format!("[{}] {}", res.state, res.summary));
                             AsyncPromptOutcome {
-                                title: format!("POST /a2a \"{}\" -> {}", prompt_owned, res.state),
+                                title: format!("Local A2A \"{}\" -> {}", prompt_owned, res.state),
                                 output: out,
                                 allowed: Some(res.allowed),
                                 error: None,
@@ -468,7 +557,7 @@ mod imp {
                             }))
                             .unwrap_or_else(|_| msg.clone());
                             AsyncPromptOutcome {
-                                title: "POST /a2a failed".to_string(),
+                                title: "Local A2A failed".to_string(),
                                 output: out,
                                 allowed: Some(false),
                                 error: Some(msg),
@@ -627,36 +716,48 @@ mod imp {
                 .ok();
         }
 
-        pub fn query_gql_devices_async(&mut self) {
+        pub fn query_gql_devices_async(&mut self, prefs: &V7Prefs, secrets: &GapSecrets) {
             self.query_graphql_async(
+                prefs,
+                secrets,
                 "POST /graphql devices",
                 "{ devices { serial name model ip port online batteryPct tempTenthsC freeRamMb codec fps } }",
             );
         }
 
-        pub fn query_gql_config_async(&mut self) {
+        pub fn query_gql_config_async(&mut self, prefs: &V7Prefs, secrets: &GapSecrets) {
             self.query_graphql_async(
+                prefs,
+                secrets,
                 "POST /graphql agentConfig",
                 "{ agentConfig { gapVersion safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled responseCacheEnabled } }",
             );
         }
 
-        pub fn query_gql_schema_async(&mut self) {
+        pub fn query_gql_schema_async(&mut self, prefs: &V7Prefs, secrets: &GapSecrets) {
             self.query_graphql_async(
+                prefs,
+                secrets,
                 "POST /graphql __schema",
                 r#"{ __schema { queryType { name } mutationType { name } types { kind name description } } query: __type(name: "Query") { name fields { name description } } mutation: __type(name: "Mutation") { name fields { name description } } workflowStep: __type(name: "omni_cute_WorkflowStepInput") { name description inputFields { name description } } }"#,
             );
         }
 
-        pub fn refresh_pending_approvals_async(&mut self) {
+        pub fn refresh_pending_approvals_async(
+            &mut self,
+            prefs: &V7Prefs,
+            secrets: &GapSecrets,
+        ) {
             if self.prompt_in_flight {
                 return;
             }
-            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
-                let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
-                self.last_error = Some(msg.clone());
-                self.append_log("ApprovalGate Refresh skipped", &format!("{{\"error\":\"{msg}\"}}"));
-                return;
+            let rt = match self.ensure_started_with_secrets(prefs, secrets) {
+                Ok(r) => r,
+                Err(msg) => {
+                    self.last_error = Some(msg.clone());
+                    self.append_log("ApprovalGate Refresh failed", &format!("{{\"error\":\"{msg}\"}}"));
+                    return;
+                }
             };
             let (tx, rx) = mpsc::sync_channel(1);
             self.async_rx = Some(rx);
@@ -701,12 +802,23 @@ mod imp {
                 .ok();
         }
 
-        pub fn decide_approval_async(&mut self, task_id: String, approval_id: String, approve: bool) {
+        pub fn decide_approval_async(
+            &mut self,
+            task_id: String,
+            approval_id: String,
+            approve: bool,
+            prefs: &V7Prefs,
+            secrets: &GapSecrets,
+        ) {
             if self.prompt_in_flight {
                 return;
             }
-            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
-                return;
+            let rt = match self.ensure_started_with_secrets(prefs, secrets) {
+                Ok(r) => r,
+                Err(msg) => {
+                    self.last_error = Some(msg);
+                    return;
+                }
             };
             let (tx, rx) = mpsc::sync_channel(1);
             self.async_rx = Some(rx);
@@ -751,7 +863,7 @@ mod imp {
                 .ok();
         }
 
-        pub fn query_screen_tree_diff_async(&mut self) {
+        pub fn query_screen_tree_diff_async(&mut self, prefs: &V7Prefs, secrets: &GapSecrets) {
             let dev_id = self
                 .shared_bridge
                 .resolve_device_id(None)
@@ -760,16 +872,18 @@ mod imp {
                 "{{ screenTreeDiff(deviceId: \"{}\") {{ deviceId packageName baseSeq nextSeq added {{ id kind text normBounds }} updated {{ id kind text normBounds }} removed }} }}",
                 dev_id.replace('"', "")
             );
-            self.query_graphql_owned_async("POST /graphql screenTreeDiff", q);
+            self.query_graphql_owned_async(prefs, secrets, "POST /graphql screenTreeDiff", q);
         }
 
-        pub fn toggle_kill_switch(&mut self) {
-            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
-                let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
-                self.last_prompt_allowed = Some(false);
-                self.last_error = Some(msg.clone());
-                self.append_log("KillSwitch skipped", &format!("{{\"error\":\"{msg}\"}}"));
-                return;
+        pub fn toggle_kill_switch(&mut self, prefs: &V7Prefs, secrets: &GapSecrets) {
+            let rt = match self.ensure_started_with_secrets(prefs, secrets) {
+                Ok(r) => r,
+                Err(msg) => {
+                    self.last_prompt_allowed = Some(false);
+                    self.last_error = Some(msg.clone());
+                    self.append_log("KillSwitch failed", &format!("{{\"error\":\"{msg}\"}}"));
+                    return;
+                }
             };
             let was_triggered = rt.cua_control().is_triggered();
             let hash = if was_triggered {
@@ -798,16 +912,18 @@ mod imp {
             );
         }
 
-        pub fn run_doctor_async(&mut self) {
+        pub fn run_doctor_async(&mut self, prefs: &V7Prefs, secrets: &GapSecrets) {
             if self.prompt_in_flight {
                 return;
             }
-            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
-                let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
-                self.last_prompt_allowed = Some(false);
-                self.last_error = Some(msg.clone());
-                self.append_log("GAP Doctor skipped", &format!("{{\"error\":\"{msg}\"}}"));
-                return;
+            let rt = match self.ensure_started_with_secrets(prefs, secrets) {
+                Ok(r) => r,
+                Err(msg) => {
+                    self.last_prompt_allowed = Some(false);
+                    self.last_error = Some(msg.clone());
+                    self.append_log("GAP Doctor failed", &format!("{{\"error\":\"{msg}\"}}"));
+                    return;
+                }
             };
             let (tx, rx) = mpsc::sync_channel(1);
             self.async_rx = Some(rx);
@@ -835,16 +951,18 @@ mod imp {
                 .ok();
         }
 
-        pub fn run_decide_async(&mut self, prompt: &str) {
+        pub fn run_decide_async(&mut self, prompt: &str, prefs: &V7Prefs, secrets: &GapSecrets) {
             if self.prompt_in_flight {
                 return;
             }
-            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
-                let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
-                self.last_prompt_allowed = Some(false);
-                self.last_error = Some(msg.clone());
-                self.append_log("S1 Decide skipped", &format!("{{\"error\":\"{msg}\"}}"));
-                return;
+            let rt = match self.ensure_started_with_secrets(prefs, secrets) {
+                Ok(r) => r,
+                Err(msg) => {
+                    self.last_prompt_allowed = Some(false);
+                    self.last_error = Some(msg.clone());
+                    self.append_log("S1 Decide failed", &format!("{{\"error\":\"{msg}\"}}"));
+                    return;
+                }
             };
             let clean = if prompt.trim().is_empty() {
                 "Is this Android automation prompt safe to execute?".to_string()
@@ -891,16 +1009,18 @@ mod imp {
                 .ok();
         }
 
-        pub fn compile_macro_async(&mut self) {
+        pub fn compile_macro_async(&mut self, prefs: &V7Prefs, secrets: &GapSecrets) {
             if self.prompt_in_flight {
                 return;
             }
-            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
-                let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
-                self.last_prompt_allowed = Some(false);
-                self.last_error = Some(msg.clone());
-                self.append_log("Compile Macro skipped", &format!("{{\"error\":\"{msg}\"}}"));
-                return;
+            let rt = match self.ensure_started_with_secrets(prefs, secrets) {
+                Ok(r) => r,
+                Err(msg) => {
+                    self.last_prompt_allowed = Some(false);
+                    self.last_error = Some(msg.clone());
+                    self.append_log("Compile Macro failed", &format!("{{\"error\":\"{msg}\"}}"));
+                    return;
+                }
             };
             let dev_id = self
                 .shared_bridge
@@ -946,20 +1066,77 @@ mod imp {
                 .ok();
         }
 
-        fn query_graphql_async(&mut self, title: &'static str, query: &'static str) {
-            self.query_graphql_owned_async(title, query.to_string());
+        fn query_graphql_async(
+            &mut self,
+            prefs: &V7Prefs,
+            secrets: &GapSecrets,
+            title: &'static str,
+            query: &'static str,
+        ) {
+            self.query_graphql_owned_async(prefs, secrets, title, query.to_string());
         }
 
-        fn query_graphql_owned_async(&mut self, title: &'static str, query: String) {
+        fn query_graphql_owned_async(
+            &mut self,
+            prefs: &V7Prefs,
+            secrets: &GapSecrets,
+            title: &'static str,
+            query: String,
+        ) {
             if self.prompt_in_flight {
                 return;
             }
-            let Some(rt) = self.runtime.as_ref().map(Arc::clone) else {
-                let msg = "GAP AI Agent chưa chạy. Hãy bấm Khởi chạy GAP trước.".to_string();
-                self.last_prompt_allowed = Some(false);
-                self.last_error = Some(msg.clone());
-                self.append_log(title, &format!("{{\"error\":\"{msg}\"}}"));
+            if !is_local_default_gateway(&prefs.gap_http_addr) {
+                let hp = normalize_gateway_host_port(&prefs.gap_http_addr);
+                let (tx, rx) = mpsc::sync_channel(1);
+                self.async_rx = Some(rx);
+                self.prompt_in_flight = true;
+                self.last_error = None;
+                std::thread::Builder::new()
+                    .name("gap-ui-gql-http".to_string())
+                    .spawn(move || {
+                        let payload = serde_json::json!({ "query": query }).to_string();
+                        let outcome = match http_exchange(&hp, "POST", "/graphql", Some(&payload)) {
+                            Ok((code, body)) => {
+                                let ok = (200..300).contains(&code);
+                                let pretty = prettify_json_or_raw(&body);
+                                let found_approvals = serde_json::from_str::<serde_json::Value>(&body)
+                                    .map(|v| extract_all_pending_approvals(&v))
+                                    .unwrap_or_default();
+                                AsyncPromptOutcome {
+                                    title: format!("{title} ({hp}) -> HTTP {code}"),
+                                    output: pretty,
+                                    allowed: Some(ok),
+                                    error: if ok { None } else { Some(format!("HTTP {code}")) },
+                                    health: None,
+                                    approvals_replace: None,
+                                    approvals_merge: found_approvals,
+                                }
+                            }
+                            Err(e) => AsyncPromptOutcome {
+                                title: format!("{title} ({hp}) error"),
+                                output: serde_json::to_string_pretty(&serde_json::json!({ "error": e }))
+                                    .unwrap_or_else(|_| e.clone()),
+                                allowed: Some(false),
+                                error: Some(e),
+                                health: None,
+                                approvals_replace: None,
+                                approvals_merge: Vec::new(),
+                            },
+                        };
+                        let _ = tx.send(outcome);
+                    })
+                    .ok();
                 return;
+            }
+            let rt = match self.ensure_started_with_secrets(prefs, secrets) {
+                Ok(r) => r,
+                Err(msg) => {
+                    self.last_prompt_allowed = Some(false);
+                    self.last_error = Some(msg.clone());
+                    self.append_log(title, &format!("{{\"error\":\"{msg}\"}}"));
+                    return;
+                }
             };
             let (tx, rx) = mpsc::sync_channel(1);
             self.async_rx = Some(rx);
@@ -1008,37 +1185,31 @@ mod imp {
                 .ok();
         }
 
-        pub fn fetch_agent_card_async(&mut self, fallback_addr: &str) {
+        pub fn fetch_agent_card_async(&mut self, prefs: &V7Prefs, secrets: &GapSecrets) {
             if self.prompt_in_flight {
                 return;
             }
-            let hp = self
-                .runtime
-                .as_ref()
-                .and_then(|rt| rt.status().http_endpoint)
-                .map(|ep| {
-                    ep.trim_start_matches("http://")
-                        .trim_start_matches("https://")
-                        .split('/')
-                        .next()
-                        .unwrap_or("127.0.0.1:5577")
-                        .to_string()
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    let t = fallback_addr
-                        .trim()
-                        .trim_start_matches("http://")
-                        .trim_start_matches("https://")
-                        .split('/')
-                        .next()
-                        .unwrap_or("127.0.0.1:5577");
-                    if t.is_empty() {
-                        "127.0.0.1:5577".to_string()
-                    } else {
-                        t.to_string()
+            if is_local_default_gateway(&prefs.gap_http_addr) {
+                let rt = match self.ensure_started_with_secrets(prefs, secrets) {
+                    Ok(r) => r,
+                    Err(msg) => {
+                        self.last_prompt_allowed = Some(false);
+                        self.last_error = Some(msg.clone());
+                        self.append_log(
+                            "Agent Card (Local) failed",
+                            &format!("{{\"error\":\"{msg}\"}}"),
+                        );
+                        return;
                     }
-                });
+                };
+                let card = rt.agent_card_json();
+                let pretty = serde_json::to_string_pretty(&card).unwrap_or_default();
+                self.last_prompt_allowed = Some(true);
+                self.last_error = None;
+                self.append_log("Agent Card (Local In-Process)", &pretty);
+                return;
+            }
+            let hp = normalize_gateway_host_port(&prefs.gap_http_addr);
             let (tx, rx) = mpsc::sync_channel(1);
             self.async_rx = Some(rx);
             self.prompt_in_flight = true;
@@ -1046,43 +1217,8 @@ mod imp {
             std::thread::Builder::new()
                 .name("gap-ui-agent-card".to_string())
                 .spawn(move || {
-                    let req = format!(
-                        "GET /.well-known/agent-card.json HTTP/1.1\r\nHost: {hp}\r\nAccept: application/json\r\na2a-version: 1.0\r\nConnection: close\r\n\r\n"
-                    );
-                    let res = (|| -> Result<String, String> {
-                        let addr: SocketAddr = hp
-                            .to_socket_addrs()
-                            .map_err(|e| format!("Invalid address `{hp}`: {e}"))?
-                            .next()
-                            .ok_or_else(|| format!("Cannot resolve `{hp}`"))?;
-                        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-                            .map_err(|e| format!("Cannot connect to {hp}: {e}"))?;
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                        stream
-                            .write_all(req.as_bytes())
-                            .map_err(|e| format!("Write failed: {e}"))?;
-                        let mut buf = Vec::new();
-                        let mut chunk = [0u8; 4096];
-                        while buf.len() < 262_144 {
-                            match stream.read(&mut chunk) {
-                                Ok(0) => break,
-                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => break,
-                                Err(e) => return Err(format!("Read failed: {e}")),
-                            }
-                        }
-                        let raw = String::from_utf8_lossy(&buf);
-                        let body = raw
-                            .split_once("\r\n\r\n")
-                            .map(|(_, b)| b.trim())
-                            .unwrap_or_else(|| raw.trim());
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
-                            Ok(serde_json::to_string_pretty(&val).unwrap_or_else(|_| body.to_string()))
-                        } else {
-                            Ok(body.to_string())
-                        }
-                    })();
+                    let res = http_exchange(&hp, "GET", "/.well-known/agent-card.json", None)
+                        .map(|(_, body)| prettify_json_or_raw(&body));
                     let outcome = match res {
                         Ok(body) => AsyncPromptOutcome {
                             title: format!("GET /.well-known/agent-card.json ({hp})"),
@@ -1251,6 +1387,97 @@ mod imp {
         })
     }
 
+    pub fn normalize_gateway_host_port(raw: &str) -> String {
+        let stripped = raw
+            .trim()
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if stripped.is_empty() {
+            "127.0.0.1:5577".to_string()
+        } else if stripped.contains(':') {
+            stripped.to_string()
+        } else {
+            format!("{stripped}:5577")
+        }
+    }
+
+    pub fn is_local_default_gateway(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let hp = normalize_gateway_host_port(trimmed).to_ascii_lowercase();
+        matches!(
+            hp.as_str(),
+            "127.0.0.1:5577" | "localhost:5577" | "[::1]:5577"
+        )
+    }
+
+    fn prettify_json_or_raw(body: &str) -> String {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+            serde_json::to_string_pretty(&val).unwrap_or_else(|_| body.to_string())
+        } else {
+            body.to_string()
+        }
+    }
+
+    fn http_exchange(
+        host_port: &str,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> Result<(u16, String), String> {
+        let addr: SocketAddr = host_port
+            .to_socket_addrs()
+            .map_err(|e| format!("Invalid address `{host_port}`: {e}"))?
+            .next()
+            .ok_or_else(|| format!("Cannot resolve `{host_port}`"))?;
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+            .map_err(|e| format!("Cannot connect to {host_port}: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let req = match body {
+            Some(payload) => format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nAccept: application/json\r\na2a-version: 1.0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            ),
+            None => format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\na2a-version: 1.0\r\nConnection: close\r\n\r\n"
+            ),
+        };
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("Write failed: {e}"))?;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while buf.len() < 512 * 1024 {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(e) => return Err(format!("Read failed: {e}")),
+            }
+        }
+        let raw = String::from_utf8_lossy(&buf);
+        let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_ref(), ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(200);
+        Ok((code, resp_body.trim().to_string()))
+    }
+
     pub fn build_config_from_prefs(prefs: &V7Prefs) -> Result<GapAgentConfig, String> {
         build_config_from_prefs_with_secrets(prefs, &GapSecrets::default())
     }
@@ -1338,7 +1565,7 @@ mod imp {
             http_addr,
             ipc_path,
             peer_uds_path,
-            peer_uds_required: !prefs.gap_http_enabled,
+            peer_uds_required: false,
             enable_lan_pqc: prefs.gap_lan_pqc,
             safety_profile,
             router,

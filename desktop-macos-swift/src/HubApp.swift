@@ -1423,6 +1423,8 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     var onRefreshAdbStatusRequested: (() -> Void)?
     var onAdbTakeoverRequested: (() -> Void)?
     var operatorApiKeyProvider: (() -> String?)?
+    var localRpcInvoker: ((String, [String: Any], TimeInterval, @escaping (Result<[String: Any], Error>) -> Void) -> Void)?
+    var isLocalRpcActiveProvider: (() -> (running: Bool, httpEnabled: Bool))?
     var onStatusFooter: ((String, Bool) -> Void)?
 
     private var gatewayField: NSTextField!
@@ -1430,6 +1432,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     private var startStopBtn: OmniButton!
     private var applyRestartBtn: OmniButton!
     private var autoStartCheck: OmniCheckbox!
+    private var httpOptInCheck: OmniCheckbox!
 
     // Card 1b: Native Rust ADB Control-Plane
     private var adbOwnerBadge: NSTextField!
@@ -1639,11 +1642,11 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         titleCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         statusBadgeLabel = NSTextField(labelWithAttributedString: SvgIcons.attributedDot(
-            color: accentAmber,
-            text: "Offline :5577",
+            color: accentCyan,
+            text: "Local Ready (On-Demand)",
             dotSize: 7.5,
             font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
-            textColor: accentAmber
+            textColor: accentCyan
         ))
         statusBadgeLabel.usesSingleLineMode = true
         statusBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -1699,7 +1702,22 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         urlRow.alignment = .centerY
         urlRow.spacing = 5
 
-        let headerStack = NSStackView(views: [topTitleRow, urlRow])
+        httpOptInCheck = OmniCheckbox(
+            title: "HTTP :5577 (Tuỳ chọn)",
+            checked: initialPrefs.gapHttpEnabled,
+            target: self,
+            action: #selector(onHttpOptInToggled)
+        )
+        let headerOptsHint = NSTextField(labelWithString: "Chế độ mặc định 0 cổng TCP (local-rpc) — không cần bấm Khởi chạy để gửi A2A/GraphQL.")
+        headerOptsHint.font = NSFont.systemFont(ofSize: 9.5)
+        headerOptsHint.textColor = NSColor(srgbRed: 0.56, green: 0.62, blue: 0.70, alpha: 1.0)
+        configureTruncatingSingleLine(headerOptsHint, toolTip: headerOptsHint.stringValue)
+        let headerOptsRow = NSStackView(views: [httpOptInCheck, headerOptsHint, makeFlexibleSpacer()])
+        headerOptsRow.orientation = .horizontal
+        headerOptsRow.alignment = .centerY
+        headerOptsRow.spacing = 8
+
+        let headerStack = NSStackView(views: [topTitleRow, urlRow, headerOptsRow])
         headerStack.orientation = .vertical
         headerStack.alignment = .width
         headerStack.spacing = 7
@@ -2465,13 +2483,31 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         }
     }
 
+    private var useLocalRpcNow: Bool {
+        localRpcInvoker != nil && GapSidecarManager.shouldUseLocalRpc(prefs: currentPrefs)
+    }
+
+    private func prettyString(from obj: Any) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return "\(obj)"
+    }
+
     func updateSidecarState(_ newState: GapSidecarManager.State) {
         sidecarState = newState
         let port = URL(string: currentBaseUrl)?.port ?? 5577
+        let localMode = GapSidecarManager.isLocalDefaultGateway(currentPrefs.gapGatewayUrl)
+        let rpcInfo = isLocalRpcActiveProvider?() ?? (running: false, httpEnabled: currentPrefs.gapHttpEnabled)
         switch newState {
         case .stopped:
             lastSyncedServerProfile = nil
-            setGatewayBadge(connected: false, label: "Offline :\(port)")
+            if localMode && GapSidecarManager.resolveBinaryPath() != nil {
+                setGatewayBadge(connected: false, colorOverride: accentCyan, label: "Local Ready (On-Demand)")
+            } else {
+                setGatewayBadge(connected: false, label: "Offline :\(port)")
+            }
             startStopBtn.isEnabled = true
             startStopBtn.iconName = "power"
             startStopBtn.title = "Khởi chạy"
@@ -2481,7 +2517,7 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             applyRestartBtn.isHidden = true
         case .starting:
             lastSyncedServerProfile = nil
-            setGatewayBadge(connected: false, label: "Starting :\(port)...")
+            setGatewayBadge(connected: false, colorOverride: accentCyan, label: localMode ? "Starting Local..." : "Starting :\(port)...")
             startStopBtn.isEnabled = false
             startStopBtn.iconName = "refresh-cw"
             startStopBtn.title = "Đang bật..."
@@ -2491,7 +2527,15 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
             applyRestartBtn.isHidden = true
         case .runningManaged:
             lastSyncedServerProfile = currentProfile
-            setGatewayBadge(connected: true, label: "Online :\(port)")
+            let lbl: String
+            if localMode && !rpcInfo.httpEnabled {
+                lbl = "Local (0 port)"
+            } else if localMode && rpcInfo.httpEnabled {
+                lbl = "Local + HTTP :\(port)"
+            } else {
+                lbl = "Online :\(port)"
+            }
+            setGatewayBadge(connected: true, label: lbl)
             startStopBtn.isEnabled = true
             startStopBtn.iconName = "square"
             startStopBtn.title = "Dừng Agent"
@@ -2743,6 +2787,17 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         }
     }
 
+    @objc private func onHttpOptInToggled() {
+        let on = (httpOptInCheck.state == .on)
+        currentPrefs.gapHttpEnabled = on
+        onPrefsMutated? { p in
+            p.gapHttpEnabled = on
+        }
+        if sidecarState == .runningManaged {
+            onStatusFooter?("Đã đổi HTTP :5577 -> \(on ? "Bật" : "Tắt"). Bấm 'Áp dụng' để khởi động lại GAP.", false)
+        }
+    }
+
     @objc private func onLlmPresetChanged() {
         let idx = max(0, min(GapLlmProviderPreset.allPresets.count - 1, llmPopup.indexOfSelectedItem))
         let preset = GapLlmProviderPreset.allPresets[idx]
@@ -2824,6 +2879,20 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     }
 
     @objc private func onQueryConfigGql() {
+        let query = "{ agentConfig { gapVersion safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel llmEndpoint llmEnabled browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled responseCacheEnabled } }"
+        if useLocalRpcNow, let inv = localRpcInvoker {
+            inv("graphql", ["query": query], 30.0) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let obj):
+                    let res = obj["result"] ?? obj
+                    self.appendLogEntry(title: "Local GraphQL agentConfig", body: self.prettyString(from: res))
+                case .failure(let err):
+                    self.appendLogEntry(title: "Local GraphQL agentConfig error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                }
+            }
+            return
+        }
         let base = currentBaseUrl
         GapGatewayClient.fetchAgentConfig(baseURL: base, safetyProfile: currentProfile) { [weak self] result in
             guard let self else { return }
@@ -2842,6 +2911,20 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     }
 
     @objc private func onQuerySchemaGql() {
+        let query = #"{ __schema { queryType { name } mutationType { name } types { kind name description } } query: __type(name: "Query") { name fields { name description } } mutation: __type(name: "Mutation") { name fields { name description } } workflowStep: __type(name: "omni_cute_WorkflowStepInput") { name description inputFields { name description } } }"#
+        if useLocalRpcNow, let inv = localRpcInvoker {
+            inv("graphql", ["query": query], 30.0) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let obj):
+                    let res = obj["result"] ?? obj
+                    self.appendLogEntry(title: "Local GraphQL __schema", body: self.prettyString(from: res))
+                case .failure(let err):
+                    self.appendLogEntry(title: "Local GraphQL __schema error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                }
+            }
+            return
+        }
         let base = currentBaseUrl
         GapGatewayClient.fetchSchemaIntrospection(baseURL: base, safetyProfile: currentProfile) { [weak self] result in
             guard let self else { return }
@@ -2860,6 +2943,33 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     }
 
     @objc private func onRefreshApprovalsClicked() {
+        if useLocalRpcNow, let inv = localRpcInvoker {
+            inv("approvals", [:], 20.0) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let obj):
+                    let rawList = obj["result"] as? [[String: Any]] ?? []
+                    let parsed = rawList.compactMap { pa -> GapPendingApproval? in
+                        let tid = (pa["taskId"] as? String) ?? ""
+                        let aid = (pa["approvalId"] as? String) ?? ""
+                        guard !tid.isEmpty, !aid.isEmpty else { return nil }
+                        return GapPendingApproval(
+                            taskId: tid,
+                            approvalId: aid,
+                            action: (pa["action"] as? String) ?? "",
+                            summary: (pa["summary"] as? String) ?? "",
+                            sideEffect: (pa["sideEffect"] as? String) ?? "IRREVERSIBLE"
+                        )
+                    }
+                    self.pendingApprovals = parsed
+                    self.rebuildApprovalQueueUI()
+                    self.appendLogEntry(title: "ApprovalGate Queue (\(parsed.count) pending)", body: self.prettyString(from: rawList))
+                case .failure(let err):
+                    self.appendLogEntry(title: "ApprovalGate Refresh failed", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                }
+            }
+            return
+        }
         let base = currentBaseUrl
         GapGatewayClient.fetchPendingApprovals(baseURL: base, safetyProfile: currentProfile) { [weak self] result in
             guard let self else { return }
@@ -2934,6 +3044,25 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         let item = pendingApprovals[idx]
         let base = currentBaseUrl
         let verb = approve ? "APPROVE" : "DENY"
+        if useLocalRpcNow, let inv = localRpcInvoker {
+            inv("decideApproval", [
+                "taskId": item.taskId,
+                "approvalId": item.approvalId,
+                "approve": approve,
+                "note": "Omni-Cute Swift operator",
+            ], 30.0) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let obj):
+                    let res = obj["result"] ?? obj
+                    self.appendLogEntry(title: "decideApproval \(verb) (\(item.taskId)/\(item.approvalId))", body: self.prettyString(from: res))
+                    self.onRefreshApprovalsClicked()
+                case .failure(let err):
+                    self.appendLogEntry(title: "decideApproval \(verb) failed", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                }
+            }
+            return
+        }
         GapGatewayClient.decideApproval(
             baseURL: base,
             taskId: item.taskId,
@@ -2989,11 +3118,34 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
 
     @objc private func onKillSwitchClicked() {
         let enable = !cuaKillSwitchActive
+        let reason = enable ? "Operator clicked KillSwitch in Swift UI" : "Operator reset KillSwitch in Swift UI"
+        if useLocalRpcNow, let inv = localRpcInvoker {
+            inv("a2a", [
+                "prompt": enable ? "trigger kill switch" : "reset",
+                "action": "killSwitch",
+                "extra": ["enabled": enable, "reason": reason],
+            ], 20.0) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let obj):
+                    let res = obj["result"] ?? obj
+                    self.cuaKillSwitchActive = enable
+                    self.refreshKillSwitchButton()
+                    self.appendLogEntry(
+                        title: enable ? "CUA KillSwitch TRIGGERED" : "CUA KillSwitch RESET",
+                        body: self.prettyString(from: res)
+                    )
+                case .failure(let err):
+                    self.appendLogEntry(title: "CUA KillSwitch error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                }
+            }
+            return
+        }
         GapGatewayClient.sendCuaKillSwitch(
             baseURL: currentBaseUrl,
             enabled: enable,
             safetyProfile: currentProfile,
-            reason: enable ? "Operator clicked KillSwitch in Swift UI" : "Operator reset KillSwitch in Swift UI"
+            reason: reason
         ) { [weak self] result in
             guard let self else { return }
             switch result {
@@ -3014,6 +3166,18 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     }
 
     @objc private func onCuaDoctorClicked() {
+        if useLocalRpcNow, let inv = localRpcInvoker {
+            inv("a2a", ["prompt": "cua doctor", "action": "cuaDoctor"], 30.0) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let obj):
+                    self.appendLogEntry(title: "GAP v2.0.1 Doctor (Local)", body: self.prettyString(from: obj["result"] ?? obj))
+                case .failure(let err):
+                    self.appendLogEntry(title: "GAP v2.0.1 Doctor error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                }
+            }
+            return
+        }
         GapGatewayClient.runCuaDoctor(baseURL: currentBaseUrl, safetyProfile: currentProfile) { [weak self] result in
             guard let self else { return }
             switch result {
@@ -3027,6 +3191,19 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
 
     @objc private func onS1DecideClicked() {
         let prompt = promptField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if useLocalRpcNow, let inv = localRpcInvoker {
+            let q = prompt.isEmpty ? "Is this Android automation prompt safe to execute?" : prompt
+            inv("a2a", ["prompt": q, "action": "decide"], 30.0) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let obj):
+                    self.appendLogEntry(title: "S1 Decide (Local)", body: self.prettyString(from: obj["result"] ?? obj))
+                case .failure(let err):
+                    self.appendLogEntry(title: "S1 Decide error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                }
+            }
+            return
+        }
         GapGatewayClient.runS1Decide(baseURL: currentBaseUrl, prompt: prompt, safetyProfile: currentProfile) { [weak self] result in
             guard let self else { return }
             switch result {
@@ -3039,6 +3216,18 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     }
 
     @objc private func onCompileMacroClicked() {
+        if useLocalRpcNow, let inv = localRpcInvoker {
+            inv("a2a", ["prompt": "compile macro", "action": "compileMacro", "extra": ["name": "android-session-macro"]], 20.0) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let obj):
+                    self.appendLogEntry(title: "CUA Compile Macro (Local)", body: self.prettyString(from: obj["result"] ?? obj))
+                case .failure(let err):
+                    self.appendLogEntry(title: "CUA Compile Macro error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                }
+            }
+            return
+        }
         GapGatewayClient.compileMacro(baseURL: currentBaseUrl, safetyProfile: currentProfile) { [weak self] result in
             guard let self else { return }
             switch result {
@@ -3051,6 +3240,34 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     }
 
     @objc private func onQueryDiffClicked() {
+        if useLocalRpcNow, let inv = localRpcInvoker {
+            inv("graphql", ["query": "{ devices { serial online } }"], 15.0) { [weak self] devRes in
+                guard let self else { return }
+                var targetId = "pixel-demo-01"
+                if case .success(let obj) = devRes,
+                   let resObj = obj["result"] as? [String: Any],
+                   let dataObj = resObj["data"] as? [String: Any],
+                   let devs = dataObj["devices"] as? [[String: Any]] {
+                    if let online = devs.first(where: { ($0["online"] as? Bool) == true }), let s = online["serial"] as? String, !s.isEmpty {
+                        targetId = s
+                    } else if let first = devs.first, let s = first["serial"] as? String, !s.isEmpty {
+                        targetId = s
+                    }
+                }
+                let esc = targetId.replacingOccurrences(of: "\"", with: "")
+                let q = "{ screenTreeDiff(deviceId: \"\(esc)\") { deviceId packageName baseSeq nextSeq added { id kind text normBounds } updated { id kind text normBounds } removed } }"
+                inv("graphql", ["query": q], 20.0) { [weak self] res2 in
+                    guard let self else { return }
+                    switch res2 {
+                    case .success(let obj2):
+                        self.appendLogEntry(title: "Local GraphQL screenTreeDiff", body: self.prettyString(from: obj2["result"] ?? obj2))
+                    case .failure(let err):
+                        self.appendLogEntry(title: "Local GraphQL screenTreeDiff error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                    }
+                }
+            }
+            return
+        }
         GapGatewayClient.queryScreenTreeDiff(baseURL: currentBaseUrl, safetyProfile: currentProfile) { [weak self] result in
             guard let self else { return }
             switch result {
@@ -3087,8 +3304,8 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         }
     }
 
-    private func setGatewayBadge(connected: Bool, label: String) {
-        let col = connected ? accentEmerald : accentAmber
+    private func setGatewayBadge(connected: Bool, colorOverride: NSColor? = nil, label: String) {
+        let col = colorOverride ?? (connected ? accentEmerald : accentAmber)
         statusBadgeLabel.attributedStringValue = SvgIcons.attributedDot(
             color: col,
             text: label,
@@ -3154,6 +3371,26 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         lastSyncedServerProfile = nil
         refreshPolicyUI()
         onProfileChanged?(target)
+        if useLocalRpcNow, let inv = localRpcInvoker {
+            inv("setSafetyProfile", ["safetyProfile": target.rawValue], 15.0) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let obj):
+                    self.lastSyncedServerProfile = target
+                    self.appendLogEntry(
+                        title: "Cedar Policy Switched (Local) -> \(target.rawValue)",
+                        body: self.prettyString(from: obj["result"] ?? obj)
+                    )
+                    self.onStatusFooter?("Đã chuyển Cedar Safety Profile -> \(target.rawValue)", false)
+                case .failure(let err):
+                    self.appendLogEntry(
+                        title: "Cedar Policy Sync Error -> \(target.rawValue)",
+                        body: "{\"error\":\"\(err.localizedDescription)\"}"
+                    )
+                }
+            }
+            return
+        }
         let base = currentBaseUrl
         GapGatewayClient.setSafetyProfileViaA2a(baseURL: base, safetyProfile: target) { [weak self] result in
             guard let self else { return }
@@ -3192,6 +3429,21 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     }
 
     @objc private func onCheckAgentCard() {
+        if useLocalRpcNow, let inv = localRpcInvoker {
+            inv("agentCard", [:], 20.0) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let obj):
+                    let res = obj["result"] ?? obj
+                    self.appendLogEntry(title: "Agent Card (Local In-Process)", body: self.prettyString(from: res))
+                    self.onStatusFooter?("Agent Card local sẵn sàng (0 port TCP).", false)
+                case .failure(let err):
+                    self.appendLogEntry(title: "Agent Card (Local) failed", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                    self.onStatusFooter?("GAP local-rpc lỗi: \(err.localizedDescription)", true)
+                }
+            }
+            return
+        }
         let base = currentBaseUrl
         onGatewayUrlChanged?(base)
         setGatewayBadge(connected: false, label: "Probing...")
@@ -3215,8 +3467,20 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
     }
 
     @objc private func onQueryDevicesGql() {
-        let base = currentBaseUrl
         let query = "{ devices { serial name model ip port online batteryPct tempTenthsC freeRamMb codec fps } }"
+        if useLocalRpcNow, let inv = localRpcInvoker {
+            inv("graphql", ["query": query], 30.0) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let obj):
+                    self.appendLogEntry(title: "Local GraphQL devices", body: self.prettyString(from: obj["result"] ?? obj))
+                case .failure(let err):
+                    self.appendLogEntry(title: "Local GraphQL devices error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                }
+            }
+            return
+        }
+        let base = currentBaseUrl
         GapGatewayClient.executeGraphQL(baseURL: base, query: query, safetyProfile: currentProfile) { [weak self] result in
             guard let self else { return }
             switch result {
@@ -3261,6 +3525,45 @@ private final class GapAgentPanelView: NSView, NSTextFieldDelegate, NSSplitViewD
         let base = currentBaseUrl
         let target = currentProfile
         onGatewayUrlChanged?(base)
+        if useLocalRpcNow, let inv = localRpcInvoker {
+            if GapGatewayClient.looksLikeGraphQL(trimmed) {
+                inv("graphql", ["query": trimmed], 60.0) { [weak self] result in
+                    guard let self else { return }
+                    switch result {
+                    case .success(let obj):
+                        let res = obj["result"] ?? obj
+                        let pretty = self.prettyString(from: res)
+                        self.mergePendingApprovals(from: pretty)
+                        self.appendLogEntry(title: "Local GraphQL (auto) [\(target.rawValue)]", body: pretty)
+                        self.onStatusFooter?("Local GraphQL hoàn tất.", false)
+                    case .failure(let err):
+                        self.appendLogEntry(title: "Local GraphQL error", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                        self.onStatusFooter?("Local GraphQL lỗi: \(err.localizedDescription)", true)
+                    }
+                }
+            } else {
+                inv("a2a", [
+                    "prompt": trimmed,
+                    "safetyProfile": target.rawValue,
+                ], 120.0) { [weak self] result in
+                    guard let self else { return }
+                    switch result {
+                    case .success(let obj):
+                        let res = obj["result"] ?? obj
+                        let pretty = self.prettyString(from: res)
+                        let summary = (res as? [String: Any])?["summary"] as? String ?? "OK"
+                        let allowed = (res as? [String: Any])?["allowed"] as? Bool ?? true
+                        self.mergePendingApprovals(from: pretty)
+                        self.appendLogEntry(title: "Local A2A [\(target.rawValue)] \"\(trimmed)\"", body: pretty)
+                        self.onStatusFooter?(GapGatewayClient.singleLineTruncated(summary, maxLength: 160), !allowed)
+                    case .failure(let err):
+                        self.appendLogEntry(title: "Local A2A failed [\(target.rawValue)]", body: "{\"error\":\"\(err.localizedDescription)\"}")
+                        self.onStatusFooter?("Local A2A lỗi: \(err.localizedDescription)", true)
+                    }
+                }
+            }
+            return
+        }
         if GapGatewayClient.looksLikeGraphQL(trimmed) {
             GapGatewayClient.executeGraphQL(baseURL: base, query: trimmed, safetyProfile: target) { [weak self] result in
                 guard let self else { return }
@@ -3986,6 +4289,30 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         gapAgentPanel.operatorApiKeyProvider = { [weak self] in
             self?.gapSidecar.currentOperatorApiKey
+        }
+        gapAgentPanel.isLocalRpcActiveProvider = { [weak self] in
+            guard let self else { return (false, false) }
+            return (self.gapSidecar.isLocalRpcRunning, self.gapSidecar.activeLocalRpcHttpEnabled)
+        }
+        gapAgentPanel.localRpcInvoker = { [weak self] method, params, timeout, completion in
+            guard let self else { return }
+            let p = self.store.load().preferences
+            self.gapSecrets = GapSecretStore.load()
+            self.gapSidecar.callLocalRpc(
+                method: method,
+                params: params,
+                prefs: p,
+                secrets: self.gapSecrets,
+                timeout: timeout,
+                onLog: { [weak self] logLine in
+                    self?.gapAgentPanel?.appendExternalLog(title: "GAP Local", body: logLine)
+                },
+                completion: completion
+            )
+        }
+        gapSidecar.onLocalRpcStateChange = { [weak self] st, _ in
+            self?.gapAgentPanel?.updateSidecarState(st)
+            self?.updateAgentToggleButtonAppearance()
         }
         gapAgentPanel.onStatusFooter = { [weak self] text, isErr in
             self?.setFooterStatus(text, isError: isErr)
@@ -7410,6 +7737,27 @@ struct MirrorHubEntry {
             }
             guard runProtocolV7Check() else {
                 fputs("ERROR: v7.0 wire protocol (HEVC/RS-FEC/Gamepad/Prefs) check failed\n", stderr)
+                exit(1)
+            }
+            guard MirrorPreferences.default.gapHttpEnabled == false,
+                  GapSidecarManager.isLocalDefaultGateway(""),
+                  GapSidecarManager.isLocalDefaultGateway("http://127.0.0.1:5577"),
+                  !GapSidecarManager.isLocalDefaultGateway("http://127.0.0.1:8080"),
+                  !GapSidecarManager.isLocalDefaultGateway("http://192.168.1.189:8080") else {
+                fputs("ERROR: Local default gateway detection check failed\n", stderr)
+                exit(1)
+            }
+            var httpOffPrefs = MirrorPreferences.default
+            var httpOnPrefs = MirrorPreferences.default
+            httpOnPrefs.gapHttpEnabled = true
+            let localArgsOff = GapSidecarManager.buildLocalRpcArgs(prefs: httpOffPrefs)
+            let localArgsOn = GapSidecarManager.buildLocalRpcArgs(prefs: httpOnPrefs)
+            guard localArgsOff.contains("local-rpc"),
+                  localArgsOff.contains("--no-http"),
+                  !localArgsOff.contains("--http"),
+                  localArgsOn.contains("--http"),
+                  localArgsOn.contains("127.0.0.1:5577") else {
+                fputs("ERROR: buildLocalRpcArgs check failed\n", stderr)
                 exit(1)
             }
             var staleCandlePrefs = MirrorPreferences.default

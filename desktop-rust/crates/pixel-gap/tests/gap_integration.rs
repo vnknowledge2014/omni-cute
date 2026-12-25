@@ -3799,3 +3799,103 @@ forbid (principal, action == Action::"Mutate", resource) when {
     assert_eq!(undo_map["action"], "undoAction");
     assert!(undo_map["message"].as_str().unwrap_or("").contains("auto"), "unexpected undo msg: {undo_map:?}");
 }
+
+#[test]
+fn r_zero_port_in_process_agent_card_and_a2a_dispatch() {
+    let cfg = GapAgentConfig {
+        enable_http: false,
+        http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        ipc_path: None,
+        peer_uds_path: None,
+        peer_uds_required: false,
+        enable_adb_mux: false,
+        safety_profile: GapSafetyProfile::Standard,
+        ..GapAgentConfig::default()
+    };
+    let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::demo())
+        .expect("zero-port in-process GapAgentRuntime must spawn cleanly");
+    let st = rt.status();
+    assert!(st.running);
+    assert!(st.http_endpoint.is_none(), "expected 0 HTTP listeners");
+    assert!(st.ipc_endpoint.is_none(), "expected 0 IPC sockets");
+    assert!(st.peer_uds_endpoint.is_none(), "expected 0 peer UDS sockets");
+
+    let card = rt.agent_card_json();
+    assert_eq!(card["transportMode"], "local_in_process");
+    assert_eq!(card["operationsCount"], 32);
+    assert_eq!(card["capabilities"]["localServerless"], true);
+    assert_eq!(card["capabilities"]["runCuaGoal"], true);
+    assert_eq!(card["capabilities"]["undoAction"], true);
+
+    let empty = serde_json::Map::new();
+    let bat = rt
+        .dispatch_a2a_action("kiểm tra pin", None, None, &empty)
+        .expect("in-process battery prompt");
+    assert_eq!(bat["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(bat["allowed"], true);
+
+    let sw = rt
+        .dispatch_a2a_action(
+            "set safety profile Strict",
+            Some("setSafetyProfile"),
+            Some(GapSafetyProfile::Strict),
+            &empty,
+        )
+        .expect("in-process setSafetyProfile Strict");
+    assert_eq!(sw["ok"], true);
+    assert_eq!(sw["safetyProfile"], "Strict");
+
+    let blocked = rt
+        .dispatch_a2a_action("nhấn nút Home", None, None, &empty)
+        .expect("in-process strict block");
+    assert_eq!(blocked["allowed"], false);
+
+    let mut ks_on = serde_json::Map::new();
+    ks_on.insert("enabled".to_owned(), json!(true));
+    let ks = rt
+        .dispatch_a2a_action("trigger", Some("killSwitch"), None, &ks_on)
+        .expect("in-process killSwitch on");
+    assert_eq!(ks["killSwitchTriggered"], true);
+    let mut ks_off = serde_json::Map::new();
+    ks_off.insert("enabled".to_owned(), json!(false));
+    let ks2 = rt
+        .dispatch_a2a_action("reset", Some("killSwitch"), None, &ks_off)
+        .expect("in-process killSwitch off");
+    assert_eq!(ks2["killSwitchTriggered"], false);
+
+    let doc = rt
+        .dispatch_a2a_action("cua doctor", Some("cuaDoctor"), None, &empty)
+        .expect("in-process cuaDoctor");
+    assert_eq!(doc["ok"], true);
+
+    rt.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn s_zero_port_tolerates_peer_uds_addr_in_use_when_optional() {
+    let dir = std::env::temp_dir().join(format!("og-uds-busy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("busy.sock");
+    let _holder = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind holder sock");
+
+    let cfg = GapAgentConfig {
+        enable_http: false,
+        http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        ipc_path: None,
+        peer_uds_path: Some(sock_path.clone()),
+        peer_uds_required: false,
+        enable_adb_mux: false,
+        ..GapAgentConfig::default()
+    };
+    let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::demo())
+        .expect("optional peer_uds AddrInUse must degrade gracefully even when enable_http=false");
+    let st = rt.status();
+    assert!(st.running);
+    assert!(st.peer_uds_endpoint.is_none());
+    assert!(st.warnings_count >= 1);
+    rt.shutdown();
+    drop(_holder);
+    let _ = std::fs::remove_dir_all(&dir);
+}

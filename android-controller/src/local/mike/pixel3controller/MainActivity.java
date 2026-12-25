@@ -172,9 +172,12 @@ public final class MainActivity extends Activity {
     private ContinuityPeer.PeerInfo pendingContinuityPeer;
 
     private Button tabControllerBtn;
+    private Button tabAiBtn;
     private Button tabAgentBtn;
     private LinearLayout controllerTabContainer;
+    private LinearLayout aiTabContainer;
     private LinearLayout agentTabContainer;
+    private AiAgentDashboardController aiAgentDashboard;
     private AgentDashboardController agentDashboard;
     private int activeTabIndex = 0;
 
@@ -187,6 +190,9 @@ public final class MainActivity extends Activity {
                     foundAgent = true;
                 }
             }
+        }
+        if (aiAgentDashboard != null) {
+            aiAgentDashboard.updateDiscoveredPeers(peers);
         }
         renderContinuityPeers(peers);
         if (foundAgent) {
@@ -393,6 +399,9 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (aiAgentDashboard != null) {
+            aiAgentDashboard.onDestroy();
+        }
         if (agentDashboard != null) {
             agentDashboard.onDestroy();
         }
@@ -508,8 +517,15 @@ public final class MainActivity extends Activity {
         lpTab0.rightMargin = dp(3);
         tabBar.addView(tabControllerBtn, lpTab0);
 
-        tabAgentBtn = makePillButton("Máy nguồn (Agent)", R.drawable.ic_ui_radio, 0x00000000, TEXT_SECONDARY);
-        tabAgentBtn.setOnClickListener(v -> selectTab(1, true));
+        tabAiBtn = makePillButton("AI Agent", R.drawable.ic_ui_zap, 0x00000000, TEXT_SECONDARY);
+        tabAiBtn.setOnClickListener(v -> selectTab(1, true));
+        LinearLayout.LayoutParams lpTabAi = new LinearLayout.LayoutParams(0, dp(38), 1.0f);
+        lpTabAi.leftMargin = dp(2);
+        lpTabAi.rightMargin = dp(2);
+        tabBar.addView(tabAiBtn, lpTabAi);
+
+        tabAgentBtn = makePillButton("Máy nguồn", R.drawable.ic_ui_radio, 0x00000000, TEXT_SECONDARY);
+        tabAgentBtn.setOnClickListener(v -> selectTab(2, true));
         LinearLayout.LayoutParams lpTab1 = new LinearLayout.LayoutParams(0, dp(38), 1.0f);
         lpTab1.leftMargin = dp(3);
         tabBar.addView(tabAgentBtn, lpTab1);
@@ -518,6 +534,12 @@ public final class MainActivity extends Activity {
         controllerTabContainer = new LinearLayout(this);
         controllerTabContainer.setOrientation(LinearLayout.VERTICAL);
         root.addView(controllerTabContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        aiTabContainer = new LinearLayout(this);
+        aiTabContainer.setOrientation(LinearLayout.VERTICAL);
+        aiTabContainer.setVisibility(View.GONE);
+        root.addView(aiTabContainer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         agentTabContainer = new LinearLayout(this);
@@ -884,6 +906,10 @@ public final class MainActivity extends Activity {
         footerStatusLabel.setPadding(dp(4), dp(10), dp(4), 0);
         controllerTabContainer.addView(footerStatusLabel);
 
+        aiAgentDashboard = new AiAgentDashboardController(this, store, wifiHelper);
+        aiTabContainer.addView(aiAgentDashboard.buildView(), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         agentDashboard = new AgentDashboardController(this, wifiHelper, continuity, this::updateTabBarVisuals);
         agentTabContainer.addView(agentDashboard.buildView(), new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -899,18 +925,21 @@ public final class MainActivity extends Activity {
     }
 
     private void selectTab(int idx, boolean persist) {
-        activeTabIndex = (idx == 1) ? 1 : 0;
+        activeTabIndex = (idx >= 0 && idx <= 2) ? idx : 0;
         if (persist) {
             AgentModePrefs.setSelectedMainTab(this, activeTabIndex);
         }
         if (controllerTabContainer != null) {
             controllerTabContainer.setVisibility(activeTabIndex == 0 ? View.VISIBLE : View.GONE);
         }
+        if (aiTabContainer != null) {
+            aiTabContainer.setVisibility(activeTabIndex == 1 ? View.VISIBLE : View.GONE);
+        }
         if (agentTabContainer != null) {
-            agentTabContainer.setVisibility(activeTabIndex == 1 ? View.VISIBLE : View.GONE);
+            agentTabContainer.setVisibility(activeTabIndex == 2 ? View.VISIBLE : View.GONE);
         }
         if (agentDashboard != null) {
-            agentDashboard.setTabVisible(activeTabIndex == 1);
+            agentDashboard.setTabVisible(activeTabIndex == 2);
         }
         updateTabBarVisuals();
     }
@@ -919,22 +948,33 @@ public final class MainActivity extends Activity {
         if (tabControllerBtn == null || tabAgentBtn == null) return;
         boolean agentOn = AgentModePrefs.isAgentModeEnabled(this);
         boolean ctrlActive = activeTabIndex == 0;
-        tabAgentBtn.setText(agentOn ? "Máy nguồn • Bật" : "Máy nguồn (Agent)");
+        boolean aiActive = activeTabIndex == 1;
+        boolean srcActive = activeTabIndex == 2;
+        tabAgentBtn.setText(agentOn ? "Máy nguồn • Bật" : "Máy nguồn");
 
         GradientDrawable ctrlBg = new GradientDrawable();
         ctrlBg.setColor(ctrlActive ? ACCENT_BLUE : 0x00000000);
         ctrlBg.setCornerRadius(dp(9));
         tabControllerBtn.setBackground(ctrlBg);
         tabControllerBtn.setTextColor(ctrlActive ? TEXT_PRIMARY : TEXT_SECONDARY);
-        UiIcons.applyStartIcon(tabControllerBtn, R.drawable.ic_ui_smartphone, 15, ctrlActive ? TEXT_PRIMARY : TEXT_SECONDARY);
+        UiIcons.applyStartIcon(tabControllerBtn, R.drawable.ic_ui_smartphone, 14, ctrlActive ? TEXT_PRIMARY : TEXT_SECONDARY);
+
+        if (tabAiBtn != null) {
+            GradientDrawable aiBg = new GradientDrawable();
+            aiBg.setColor(aiActive ? ACCENT_BLUE : 0x00000000);
+            aiBg.setCornerRadius(dp(9));
+            tabAiBtn.setBackground(aiBg);
+            tabAiBtn.setTextColor(aiActive ? TEXT_PRIMARY : TEXT_SECONDARY);
+            UiIcons.applyStartIcon(tabAiBtn, R.drawable.ic_ui_zap, 14, aiActive ? TEXT_PRIMARY : TEXT_SECONDARY);
+        }
 
         GradientDrawable agBg = new GradientDrawable();
-        agBg.setColor(!ctrlActive ? (agentOn ? 0xFF059669 : ACCENT_BLUE) : 0x00000000);
+        agBg.setColor(srcActive ? (agentOn ? 0xFF059669 : ACCENT_BLUE) : 0x00000000);
         agBg.setCornerRadius(dp(9));
         tabAgentBtn.setBackground(agBg);
-        int agTint = !ctrlActive ? TEXT_PRIMARY : (agentOn ? 0xFF86EFAC : TEXT_SECONDARY);
+        int agTint = srcActive ? TEXT_PRIMARY : (agentOn ? 0xFF86EFAC : TEXT_SECONDARY);
         tabAgentBtn.setTextColor(agTint);
-        UiIcons.applyStartIcon(tabAgentBtn, R.drawable.ic_ui_radio, 15, agTint);
+        UiIcons.applyStartIcon(tabAgentBtn, R.drawable.ic_ui_radio, 14, agTint);
     }
 
     @SuppressWarnings("deprecation")
