@@ -593,6 +593,7 @@ impl V7Prefs {
         }
     }
 
+    #[cfg(test)]
     pub fn codec_label(&self) -> &'static str {
         match self.video_codec_mode as i32 {
             VIDEO_CODEC_H264 => "H.264",

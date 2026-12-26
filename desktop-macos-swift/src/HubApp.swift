@@ -7747,7 +7747,7 @@ struct MirrorHubEntry {
                 fputs("ERROR: Local default gateway detection check failed\n", stderr)
                 exit(1)
             }
-            var httpOffPrefs = MirrorPreferences.default
+            let httpOffPrefs = MirrorPreferences.default
             var httpOnPrefs = MirrorPreferences.default
             httpOnPrefs.gapHttpEnabled = true
             let localArgsOff = GapSidecarManager.buildLocalRpcArgs(prefs: httpOffPrefs)

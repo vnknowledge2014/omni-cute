@@ -1055,7 +1055,6 @@ func runAeronV5SelfCheck() -> Bool {
 
     // 9. Verify UDPVideoReceiver RS-FEC end-to-end packet recovery (16 shards, 4 consecutive drops incl. short tail, payloadLen=1342)
     guard let rsRx = UDPVideoReceiver(bindSocket: false) else { return false }
-    var rsDelivered: [[UInt8]] = []
     rsRx.onSampleBuffer = { _, _, _ in }
     // Assemble synthetic 16-shard H.264 IDR frame with RS-FEC (fecCount=4)
     let rsSps: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x80, 0x0A, 0xDA, 0x03, 0xA0, 0x3C, 0x68, 0x06, 0xD0, 0xA1, 0x35]
@@ -1093,7 +1092,6 @@ func runAeronV5SelfCheck() -> Bool {
             nowNs: rsNow
         )
     }
-    _ = rsDelivered
     guard rsRx.fecRecoveredTotal == 1, rsRx.deliveredTotalCount == 1 else {
         fputs("AeronV5SelfCheck: UDPVideoReceiver RS-FEC recovery failed fec=\(rsRx.fecRecoveredTotal) deliv=\(rsRx.deliveredTotalCount)\n", stderr)
         return false

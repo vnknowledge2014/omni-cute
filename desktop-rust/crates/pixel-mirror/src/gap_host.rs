@@ -1478,6 +1478,7 @@ mod imp {
         Ok((code, resp_body.trim().to_string()))
     }
 
+    #[cfg(test)]
     pub fn build_config_from_prefs(prefs: &V7Prefs) -> Result<GapAgentConfig, String> {
         build_config_from_prefs_with_secrets(prefs, &GapSecrets::default())
     }

@@ -357,6 +357,7 @@ impl H264Decoder {
         *self.latest_format.lock().unwrap()
     }
 
+    #[cfg(test)]
     pub fn decode_annexb(&self, annexb: &[u8]) -> Result<bool, String> {
         self.decode_frame(annexb, VideoCodec::H264)
     }
