@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${VERSION:-8.0.0}"
+VERSION="${VERSION:-8.1.0}"
 BIN_PATH="${1:-}"
 
 normalize_arch() {
