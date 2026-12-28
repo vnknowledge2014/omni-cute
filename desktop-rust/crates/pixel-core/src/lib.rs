@@ -6,6 +6,7 @@ pub mod adb_server;
 pub mod adb_tls;
 pub mod adb_usb;
 pub mod adb_usb_direct;
+pub mod appliance;
 pub mod audio_proto;
 pub mod continuity;
 pub mod control;
@@ -60,6 +61,12 @@ pub use adb_usb_direct::{
     needs_usb_zlp, plan_usb_out_transfers, scan_usb_adb_devices, should_claim_usb_direct,
     DelayedAckAction, DelayedAckWindow, LmaxBoundedRing, UsbAdbHeader, UsbAdbPacket,
     UsbDirectClient, UsbDirectDeviceInfo, UsbDirectStream,
+};
+pub use appliance::{
+    is_safe_media_filename, known_pixel_profiles, lookup_pixel_profile, provision_device_over_adb,
+    ApplianceActionResult, ApplianceClient, ApplianceFileEntry, ApplianceHealth,
+    DevicePrivilegeTier, HeadlessProvisionReport, PixelHardwareProfile, DEFAULT_APPLIANCE_PORT,
+    DEFAULT_HEADLESS_PORT,
 };
 pub use audio_proto::{
     AudioHeader, AudioJitterRing, AudioListener, ImaAdpcm, StreamAudioReceiver, UdpAudioReceiver,

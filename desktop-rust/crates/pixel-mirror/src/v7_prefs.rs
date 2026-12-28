@@ -51,6 +51,8 @@ pub struct V7Prefs {
     pub gap_cua_max_actions: u32,
     pub tray_enabled: bool,
     pub adb_auto_start_uds: bool,
+    pub appliance_host: String,
+    pub appliance_port: u16,
 }
 
 impl Default for V7Prefs {
@@ -97,6 +99,8 @@ impl Default for V7Prefs {
             gap_cua_max_actions: 100,
             tray_enabled: true,
             adb_auto_start_uds: true,
+            appliance_host: String::new(),
+            appliance_port: pixel_core::DEFAULT_APPLIANCE_PORT,
         }
     }
 }
@@ -109,6 +113,7 @@ pub struct GapSecrets {
     pub llm_api_key: String,
     pub s1_api_key: String,
     pub cloud_relay_token: String,
+    pub appliance_token: String,
 }
 
 impl std::fmt::Debug for GapSecrets {
@@ -119,6 +124,10 @@ impl std::fmt::Debug for GapSecrets {
             .field(
                 "has_cloud_relay_token",
                 &!self.cloud_relay_token.trim().is_empty(),
+            )
+            .field(
+                "has_appliance_token",
+                &!self.appliance_token.trim().is_empty(),
             )
             .finish()
     }
@@ -395,6 +404,8 @@ struct SwiftDevicesPreferencesOverlay {
     gap_cua_allow_screenshots: Option<bool>,
     gap_cua_set_of_mark: Option<bool>,
     gap_cua_max_actions: Option<u32>,
+    appliance_host: Option<String>,
+    appliance_port: Option<u16>,
 }
 
 impl SwiftDevicesPreferencesOverlay {
@@ -414,6 +425,17 @@ impl SwiftDevicesPreferencesOverlay {
     fn apply_into(&self, dst: &mut V7Prefs) {
         if let Some(v) = self.gap_http_enabled {
             dst.gap_http_enabled = v;
+        }
+        if let Some(ref v) = self.appliance_host {
+            let t = v.trim();
+            if !t.is_empty() {
+                dst.appliance_host = t.to_string();
+            }
+        }
+        if let Some(v) = self.appliance_port {
+            if v > 0 {
+                dst.appliance_port = v;
+            }
         }
         if let Some(ref v) = self.gap_safety_profile {
             let t = v.trim();
@@ -721,12 +743,14 @@ mod tests {
             llm_api_key: "sk-secret-llm-123".to_string(),
             s1_api_key: "sk-secret-s1-456".to_string(),
             cloud_relay_token: "relay-tok-789".to_string(),
+            appliance_token: "ap-tok-000".to_string(),
         };
         let dbg = format!("{secrets:?}");
         assert!(dbg.contains("has_llm_api_key: true"));
         assert!(!dbg.contains("sk-secret-llm-123"));
         assert!(!dbg.contains("sk-secret-s1-456"));
         assert!(!dbg.contains("relay-tok-789"));
+        assert!(!dbg.contains("ap-tok-000"));
 
         secrets.save_to_path(&path).expect("save secrets");
         #[cfg(unix)]

@@ -688,6 +688,10 @@ pub(crate) enum UiEvent {
     DevicesRefreshed(Vec<SavedDevice>, Vec<UsbAdbDevice>, String),
     UsbDirectIps(Vec<String>),
     GapScreenshotReady { device_id: String, width: i32, height: i32, png_bytes: Vec<u8> },
+    ApplianceHealth(Result<pixel_core::ApplianceHealth, String>),
+    AppliancePreview(Result<Vec<u8>, String>),
+    ApplianceFiles(Result<Vec<pixel_core::ApplianceFileEntry>, String>),
+    ApplianceLog(String),
     ScrcpyExited { label: String, err: Option<String> },
 }
 
@@ -881,6 +885,16 @@ pub struct PixelMirrorApp {
     pub(crate) next_card_id: u64,
     pub(crate) show_notif_hub: bool,
     pub(crate) show_oem_guide: bool,
+    pub(crate) show_headless_modal: bool,
+    pub(crate) headless_busy: bool,
+    pub(crate) headless_health: Option<pixel_core::ApplianceHealth>,
+    pub(crate) headless_files: Vec<pixel_core::ApplianceFileEntry>,
+    pub(crate) headless_preview_tex: Option<egui::TextureHandle>,
+    pub(crate) headless_log: String,
+    pub(crate) headless_lens: String,
+    pub(crate) headless_grant_pm: bool,
+    pub(crate) headless_enable_dm: bool,
+    pub(crate) headless_torch: bool,
     pub(crate) oem_tab: usize,
     pub(crate) show_advanced_settings: bool,
     pub(crate) awdl_active: Arc<AtomicBool>,
@@ -1259,6 +1273,16 @@ impl PixelMirrorApp {
             next_card_id: 1,
             show_notif_hub: false,
             show_oem_guide,
+            show_headless_modal: false,
+            headless_busy: false,
+            headless_health: None,
+            headless_files: Vec::new(),
+            headless_preview_tex: None,
+            headless_log: "Sẵn sàng kết nối máy Pixel Zero-ADB (:5579) hoặc Provision qua ADB.".into(),
+            headless_lens: "back".into(),
+            headless_grant_pm: true,
+            headless_enable_dm: true,
+            headless_torch: false,
             oem_tab: 0,
             show_advanced_settings: false,
             awdl_active,
@@ -1321,6 +1345,7 @@ impl PixelMirrorApp {
         self.show_peer_ip_modal = false;
         self.show_add_dialog = false;
         self.show_oem_guide = false;
+        self.show_headless_modal = false;
         self.show_advanced_settings = false;
         self.show_notif_hub = false;
         self.show_gap_modal = false;
@@ -4109,6 +4134,67 @@ impl PixelMirrorApp {
                     #[cfg(not(feature = "gap-agent"))]
                     let _ = (device_id, width, height, png_bytes);
                 }
+                UiEvent::ApplianceHealth(res) => {
+                    self.headless_busy = false;
+                    match res {
+                        Ok(h) => {
+                            let name = h
+                                .profile
+                                .as_ref()
+                                .map(|p| p.marketing_name.as_str())
+                                .unwrap_or(&h.model);
+                            self.headless_log = format!(
+                                "OK: {name} • Bậc quyền: {} • Pin: {}% • Wallet an toàn: {}",
+                                h.privilege_tier, h.battery_pct, h.google_wallet_safe
+                            );
+                            self.headless_health = Some(h);
+                        }
+                        Err(e) => {
+                            self.headless_log = format!("Lỗi kiểm tra /health: {e}");
+                        }
+                    }
+                }
+                UiEvent::AppliancePreview(res) => {
+                    self.headless_busy = false;
+                    match res {
+                        Ok(jpg) => {
+                            let size = jpg.len();
+                            if let Some((w, h, rgba)) = decode_jpeg_rgba_best_effort(&jpg) {
+                                let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                                self.headless_preview_tex = Some(ctx.load_texture(
+                                    "headless_viewfinder",
+                                    ci,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                                self.headless_log = format!("Viewfinder OK ({w}x{h}, {size} B)");
+                            } else {
+                                let out = ContinuityPeer::default_download_dir().join("viewfinder_latest.jpg");
+                                let _ = std::fs::create_dir_all(ContinuityPeer::default_download_dir());
+                                let _ = std::fs::write(&out, &jpg);
+                                self.headless_log = format!("Viewfinder saved ({size} B): {}", out.display());
+                            }
+                        }
+                        Err(e) => {
+                            self.headless_log = format!("Lỗi viewfinder: {e}");
+                        }
+                    }
+                }
+                UiEvent::ApplianceFiles(res) => {
+                    self.headless_busy = false;
+                    match res {
+                        Ok(list) => {
+                            self.headless_log = format!("Đã tải {} tệp từ máy Pixel.", list.len());
+                            self.headless_files = list;
+                        }
+                        Err(e) => {
+                            self.headless_log = format!("Lỗi tải danh sách tệp: {e}");
+                        }
+                    }
+                }
+                UiEvent::ApplianceLog(msg) => {
+                    self.headless_busy = false;
+                    self.headless_log = msg;
+                }
                 UiEvent::ScrcpyExited { label, err } => {
                     if let Some(e) = err {
                         self.set_toast(format!("scrcpy ({label}) thoát: {e}"));
@@ -4982,6 +5068,42 @@ impl eframe::App for PixelMirrorApp {
         #[cfg(feature = "gap-agent")]
         self.gap_host.stop();
         self.tray = None;
+    }
+}
+
+fn decode_jpeg_rgba_best_effort(jpg: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    if jpg.len() < 4 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let tmp = pixel_core::private_runtime_temp_dir();
+        let in_path = tmp.join(format!("om_vf_{}.jpg", std::process::id()));
+        let out_path = tmp.join(format!("om_vf_{}.png", std::process::id()));
+        std::fs::write(&in_path, jpg).ok()?;
+        let status = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", "png"])
+            .arg(&in_path)
+            .args(["--out"])
+            .arg(&out_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()?;
+        let _ = std::fs::remove_file(&in_path);
+        if !status.success() {
+            let _ = std::fs::remove_file(&out_path);
+            return None;
+        }
+        let png_bytes = std::fs::read(&out_path).ok();
+        let _ = std::fs::remove_file(&out_path);
+        let bytes = png_bytes?;
+        let (rgba, w, h) = decode_png_to_rgba(&bytes).ok()?;
+        return Some((w as usize, h as usize, rgba));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 

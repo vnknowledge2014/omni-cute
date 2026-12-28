@@ -37,6 +37,7 @@ SRC_FILES=(
   "$PROJECT_DIR/src/EcosystemOverlay.swift"
   "$PROJECT_DIR/src/VMFileExplorer.swift"
   "$PROJECT_DIR/src/GapSidecar.swift"
+  "$PROJECT_DIR/src/ApplianceClient.swift"
   "$PROJECT_DIR/src/UDPMirrorWindow.swift"
   "$PROJECT_DIR/src/HubApp.swift"
 )

@@ -252,11 +252,13 @@ enum GapSecretStore {
         var llmApiKey: String
         var s1ApiKey: String
         var cloudRelayToken: String
+        var applianceToken: String
 
-        init(llmApiKey: String = "", s1ApiKey: String = "", cloudRelayToken: String = "") {
+        init(llmApiKey: String = "", s1ApiKey: String = "", cloudRelayToken: String = "", applianceToken: String = "") {
             self.llmApiKey = llmApiKey
             self.s1ApiKey = s1ApiKey
             self.cloudRelayToken = cloudRelayToken
+            self.applianceToken = applianceToken
         }
 
         init(from decoder: Decoder) throws {
@@ -264,10 +266,11 @@ enum GapSecretStore {
             self.llmApiKey = (try c.decodeIfPresent(String.self, forKey: .llmApiKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             self.s1ApiKey = (try c.decodeIfPresent(String.self, forKey: .s1ApiKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             self.cloudRelayToken = (try c.decodeIfPresent(String.self, forKey: .cloudRelayToken) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            self.applianceToken = (try c.decodeIfPresent(String.self, forKey: .applianceToken) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         var description: String {
-            "Secrets(hasLlmKey=\(!llmApiKey.isEmpty), hasS1Key=\(!s1ApiKey.isEmpty), hasRelayToken=\(!cloudRelayToken.isEmpty))"
+            "Secrets(hasLlmKey=\(!llmApiKey.isEmpty), hasS1Key=\(!s1ApiKey.isEmpty), hasRelayToken=\(!cloudRelayToken.isEmpty), hasApplianceToken=\(!applianceToken.isEmpty))"
         }
     }
 

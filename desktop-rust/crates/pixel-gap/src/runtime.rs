@@ -1353,7 +1353,7 @@ impl GapAgentRuntime {
             "llmEnabled": st.llm_enabled,
             "browserCuaEnabled": st.browser_cua_enabled,
             "computerCuaEnabled": st.computer_cua_enabled,
-            "operationsCount": 32,
+            "operationsCount": 36,
             "capabilities": {
                 "streaming": true,
                 "a2a": true,
@@ -1362,6 +1362,7 @@ impl GapAgentRuntime {
                 "localServerless": true,
                 "runCuaGoal": true,
                 "undoAction": true,
+                "headlessAppliance": true,
             },
             "skills": [
                 {

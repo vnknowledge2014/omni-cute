@@ -66,9 +66,11 @@ import local.mike.pixel3controller.agent.AdbAutoEnabler;
 import local.mike.pixel3controller.agent.AgentDaemonService;
 import local.mike.pixel3controller.agent.AgentDashboardController;
 import local.mike.pixel3controller.agent.AgentModePrefs;
+import local.mike.pixel3controller.agent.AppliancePrefs;
 import local.mike.pixel3controller.core.AdbCrypto;
 import local.mike.pixel3controller.core.AdbPairingClient;
 import local.mike.pixel3controller.core.AdbTcpClient;
+import local.mike.pixel3controller.core.ApplianceProtocol;
 import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.ControlClient;
 import local.mike.pixel3controller.core.LanRelayClient;
@@ -179,6 +181,7 @@ public final class MainActivity extends Activity {
     private LinearLayout agentTabContainer;
     private AiAgentDashboardController aiAgentDashboard;
     private AgentDashboardController agentDashboard;
+    private BluetoothHidController btHid;
     private int activeTabIndex = 0;
 
     private final VmSessionService.ContinuityUiListener continuityListener = peers -> {
@@ -404,6 +407,10 @@ public final class MainActivity extends Activity {
         }
         if (agentDashboard != null) {
             agentDashboard.onDestroy();
+        }
+        if (btHid != null) {
+            btHid.disconnect();
+            btHid = null;
         }
         super.onDestroy();
         mainHandler.removeCallbacksAndMessages(null);
@@ -779,6 +786,25 @@ public final class MainActivity extends Activity {
         continuityPeersContainer.setOrientation(LinearLayout.VERTICAL);
         continuityPeersContainer.setPadding(0, dp(6), 0, 0);
         continuityCard.addView(continuityPeersContainer);
+
+        LinearLayout applianceRow = new LinearLayout(this);
+        applianceRow.setOrientation(LinearLayout.HORIZONTAL);
+        applianceRow.setPadding(0, dp(8), 0, 0);
+        Button apStudioBtn = makePillButton("Headless / Vlog", R.drawable.ic_ui_camera, ACCENT_BLUE, TEXT_PRIMARY);
+        apStudioBtn.setOnClickListener(v -> showApplianceRemoteDialog(
+                AppliancePrefs.getRemoteHost(this),
+                AppliancePrefs.getRemotePort(this),
+                "Pixel Appliance"
+        ));
+        LinearLayout.LayoutParams lpAp1 = new LinearLayout.LayoutParams(0, dp(36), 1.0f);
+        lpAp1.rightMargin = dp(6);
+        applianceRow.addView(apStudioBtn, lpAp1);
+
+        Button btHidBtn = makePillButton("Chuột/Phím BT HID", R.drawable.ic_ui_keyboard, ACCENT_SLATE, TEXT_PRIMARY);
+        btHidBtn.setOnClickListener(v -> showBtHidDialog());
+        applianceRow.addView(btHidBtn, new LinearLayout.LayoutParams(0, dp(36), 1.0f));
+        continuityCard.addView(applianceRow);
+
         controllerTabContainer.addView(continuityCard);
 
         // Preferences card
@@ -1434,11 +1460,25 @@ public final class MainActivity extends Activity {
             if (p.isRelayCapable()) {
                 roleTag += " • Relay:" + p.relayPort;
             }
+            if (p.isApplianceCapable()) {
+                roleTag += " • Vlog:" + p.appliancePort;
+            }
+            if (p.privilegeTier != null && !p.privilegeTier.isEmpty()) {
+                roleTag += " [" + p.privilegeTier + "]";
+            }
             info.setText("● " + p.name + "\n   " + osTag + roleTag + " • " + p.ip);
             info.setTextColor(TEXT_PRIMARY);
             info.setTextSize(12.5f);
             info.setSingleLine(false);
             row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+
+            if (p.isApplianceCapable()) {
+                Button vlogBtn = makePillButton("Vlog", R.drawable.ic_ui_camera, 0xFF0F766E, TEXT_PRIMARY);
+                vlogBtn.setOnClickListener(v -> showApplianceRemoteDialog(p.ip, p.appliancePort, p.name));
+                LinearLayout.LayoutParams lpV = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
+                lpV.rightMargin = dp(6);
+                row.addView(vlogBtn, lpV);
+            }
 
             Button fileBtn = makePillButton("Tệp", R.drawable.ic_ui_folder, ACCENT_BLUE, TEXT_PRIMARY);
             fileBtn.setOnClickListener(v -> {
@@ -1458,6 +1498,299 @@ public final class MainActivity extends Activity {
 
             continuityPeersContainer.addView(row);
         }
+    }
+
+    private void showApplianceRemoteDialog(String initialHost, int initialPort, String label) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(12), dp(16), dp(8));
+
+        EditText hostIn = new EditText(this);
+        hostIn.setHint("IP máy Pixel (vd: 192.168.1.196)");
+        hostIn.setText(initialHost != null ? initialHost : "");
+        hostIn.setTextColor(TEXT_PRIMARY);
+        hostIn.setHintTextColor(TEXT_SECONDARY);
+        box.addView(hostIn);
+
+        EditText portIn = new EditText(this);
+        portIn.setHint("Cổng (mặc định 5579)");
+        portIn.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        portIn.setText(String.valueOf(initialPort > 0 ? initialPort : ApplianceProtocol.DEFAULT_APPLIANCE_PORT));
+        portIn.setTextColor(TEXT_PRIMARY);
+        portIn.setHintTextColor(TEXT_SECONDARY);
+        box.addView(portIn);
+
+        EditText tokenIn = new EditText(this);
+        tokenIn.setHint("Owner Bearer Token (copy từ tab Máy nguồn)");
+        tokenIn.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        tokenIn.setText(AppliancePrefs.getRemoteToken(this));
+        tokenIn.setTextColor(TEXT_PRIMARY);
+        tokenIn.setHintTextColor(TEXT_SECONDARY);
+        box.addView(tokenIn);
+
+        ImageView preview = new ImageView(this);
+        preview.setAdjustViewBounds(true);
+        preview.setMaxHeight(dp(180));
+        preview.setBackgroundColor(0xFF0A0C10);
+        box.addView(preview, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(160)));
+
+        TextView statusOut = new TextView(this);
+        statusOut.setTextColor(0xFFCBD5E1);
+        statusOut.setTextSize(11.5f);
+        statusOut.setPadding(0, dp(6), 0, dp(6));
+        statusOut.setText("Nhấn 'Kiểm tra' hoặc 'Viewfinder' để kết nối.");
+        box.addView(statusOut);
+
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        Button btnHealth = makePillButton("Kiểm tra", R.drawable.ic_ui_refresh_cw, ACCENT_SLATE, TEXT_PRIMARY);
+        Button btnPrev = makePillButton("Viewfinder", R.drawable.ic_ui_camera, ACCENT_BLUE, TEXT_PRIMARY);
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(36), 1.0f);
+        lp1.rightMargin = dp(6);
+        row1.addView(btnHealth, lp1);
+        row1.addView(btnPrev, new LinearLayout.LayoutParams(0, dp(36), 1.0f));
+        box.addView(row1);
+
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setPadding(0, dp(6), 0, 0);
+        Button btnPhoto = makePillButton("Chụp", R.drawable.ic_ui_camera, ACCENT_SLATE, TEXT_PRIMARY);
+        Button btnRec = makePillButton("Quay 1080p", R.drawable.ic_ui_film, 0xFF0F766E, TEXT_PRIMARY);
+        Button btnStop = makePillButton("Dừng", R.drawable.ic_ui_power, 0xFF7F1D1D, TEXT_PRIMARY);
+        LinearLayout.LayoutParams lp2a = new LinearLayout.LayoutParams(0, dp(36), 1.0f);
+        lp2a.rightMargin = dp(4);
+        LinearLayout.LayoutParams lp2b = new LinearLayout.LayoutParams(0, dp(36), 1.0f);
+        lp2b.rightMargin = dp(4);
+        row2.addView(btnPhoto, lp2a);
+        row2.addView(btnRec, lp2b);
+        row2.addView(btnStop, new LinearLayout.LayoutParams(0, dp(36), 1.0f));
+        box.addView(row2);
+
+        Runnable saveInputs = () -> {
+            AppliancePrefs.setRemoteHost(this, hostIn.getText().toString());
+            try {
+                AppliancePrefs.setRemotePort(this, Integer.parseInt(portIn.getText().toString().trim()));
+            } catch (Throwable ignored) {}
+            AppliancePrefs.setRemoteToken(this, tokenIn.getText().toString());
+        };
+
+        java.util.function.BiConsumer<String, String> execPost = (path, body) -> {
+            saveInputs.run();
+            String h = hostIn.getText().toString().trim();
+            int p = AppliancePrefs.getRemotePort(this);
+            String tok = tokenIn.getText().toString().trim();
+            statusOut.setText("Đang gọi " + path + "...");
+            bgPool.execute(() -> {
+                String out;
+                try {
+                    out = applianceHttpRequest("POST", h, p, path, tok, body);
+                } catch (Throwable t) {
+                    out = "Lỗi: " + t.getMessage();
+                }
+                final String fOut = out;
+                mainHandler.post(() -> statusOut.setText(fOut));
+            });
+        };
+
+        btnHealth.setOnClickListener(v -> {
+            saveInputs.run();
+            String h = hostIn.getText().toString().trim();
+            int p = AppliancePrefs.getRemotePort(this);
+            String tok = tokenIn.getText().toString().trim();
+            statusOut.setText("Đang kiểm tra /api/v1/health...");
+            bgPool.execute(() -> {
+                String out;
+                try {
+                    out = applianceHttpRequest("GET", h, p, "/api/v1/health", tok, null);
+                } catch (Throwable t) {
+                    out = "Lỗi: " + t.getMessage();
+                }
+                final String fOut = out;
+                mainHandler.post(() -> statusOut.setText(fOut));
+            });
+        });
+
+        btnPrev.setOnClickListener(v -> {
+            saveInputs.run();
+            String h = hostIn.getText().toString().trim();
+            int p = AppliancePrefs.getRemotePort(this);
+            String tok = tokenIn.getText().toString().trim();
+            statusOut.setText("Đang chụp viewfinder...");
+            bgPool.execute(() -> {
+                try {
+                    byte[] jpg = applianceHttpBytes(h, p, "/api/v1/camera/preview.jpg?w=640", tok);
+                    final android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
+                    mainHandler.post(() -> {
+                        if (bmp != null) preview.setImageBitmap(bmp);
+                        statusOut.setText("Viewfinder OK (" + jpg.length + " B)");
+                    });
+                } catch (Throwable t) {
+                    mainHandler.post(() -> statusOut.setText("Lỗi viewfinder: " + t.getMessage()));
+                }
+            });
+        });
+
+        btnPhoto.setOnClickListener(v -> execPost.accept("/api/v1/camera/photo", "{\"lens\":\"back\"}"));
+        btnRec.setOnClickListener(v -> execPost.accept("/api/v1/camera/record/start", "{\"lens\":\"back\",\"width\":1920,\"height\":1080,\"fps\":30,\"audio\":true}"));
+        btnStop.setOnClickListener(v -> execPost.accept("/api/v1/camera/record/stop", "{}"));
+
+        ScrollView sc = new ScrollView(this);
+        sc.addView(box);
+        new AlertDialog.Builder(this)
+                .setTitle("Headless / Vlog: " + (label == null ? "Pixel" : label))
+                .setView(sc)
+                .setNeutralButton("Rung tìm máy", (d, w) -> execPost.accept("/api/v1/system/haptic", "{\"pattern\":\"locate\"}"))
+                .setPositiveButton("Đóng", null)
+                .show();
+    }
+
+    private String applianceHttpRequest(String method, String host, int port, String path, String token, String body) throws Exception {
+        java.net.URL url = new java.net.URL("http://" + host + ":" + port + path);
+        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) url.openConnection();
+        conn.setConnectTimeout(4500);
+        conn.setReadTimeout(8000);
+        conn.setRequestMethod(method);
+        if (token != null && !token.isEmpty()) {
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+        }
+        if ("POST".equals(method) && body != null) {
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            byte[] bb = body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            try (java.io.OutputStream out = conn.getOutputStream()) {
+                out.write(bb);
+            }
+        }
+        int code = conn.getResponseCode();
+        java.io.InputStream in = (code >= 400) ? conn.getErrorStream() : conn.getInputStream();
+        if (in == null) return "HTTP " + code;
+        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) != -1) baos.write(buf, 0, n);
+        in.close();
+        String txt = baos.toString("UTF-8");
+        if (txt.length() > 600) txt = txt.substring(0, 600) + "...";
+        return "HTTP " + code + "\n" + txt;
+    }
+
+    private byte[] applianceHttpBytes(String host, int port, String path, String token) throws Exception {
+        java.net.URL url = new java.net.URL("http://" + host + ":" + port + path);
+        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) url.openConnection();
+        conn.setConnectTimeout(4500);
+        conn.setReadTimeout(8000);
+        if (token != null && !token.isEmpty()) {
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+        }
+        int code = conn.getResponseCode();
+        if (code != 200) throw new IllegalStateException("HTTP " + code);
+        try (java.io.InputStream in = conn.getInputStream();
+             java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) baos.write(buf, 0, n);
+            return baos.toByteArray();
+        }
+    }
+
+    private void showBtHidDialog() {
+        if (!BluetoothHidController.isSupported()) {
+            Toast.makeText(this, "Máy này không hỗ trợ Bluetooth HID (cần Android 9+).", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        TextView status = new TextView(this);
+        status.setTextColor(0xFF93C5FD);
+        status.setTextSize(12);
+        status.setText("Trạng thái: Chưa nối HID (0 cần ADB/Root — dùng mở PIN Google Wallet & DeX)");
+        if (btHid == null) {
+            btHid = new BluetoothHidController(this, (msg, connected) -> mainHandler.post(() -> status.setText(msg)));
+        }
+        if (!btHid.hasConnectPermission()) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                requestPermissions(new String[] { android.Manifest.permission.BLUETOOTH_CONNECT }, AgentDashboardController.REQ_AGENT_PERMS);
+            }
+            Toast.makeText(this, "Hãy cấp quyền BLUETOOTH_CONNECT rồi mở lại.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(12), dp(16), dp(8));
+        box.addView(status);
+
+        List<android.bluetooth.BluetoothDevice> bonded = btHid.getBondedDevices();
+        if (bonded.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("Chưa có thiết bị Bluetooth đã ghép nối. Hãy pair trong Settings → Bluetooth trước.");
+            empty.setTextColor(TEXT_SECONDARY);
+            empty.setPadding(0, dp(8), 0, dp(8));
+            box.addView(empty);
+        } else {
+            for (android.bluetooth.BluetoothDevice dev : bonded) {
+                String label;
+                try {
+                    label = (dev.getName() != null && !dev.getName().isEmpty() ? dev.getName() : dev.getAddress())
+                            + " (" + dev.getAddress() + ")";
+                } catch (SecurityException e) {
+                    continue;
+                }
+                Button b = makePillButton("Nối: " + label, R.drawable.ic_ui_link, ACCENT_BLUE, TEXT_PRIMARY);
+                b.setOnClickListener(v -> btHid.connect(dev.getAddress()));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
+                lp.topMargin = dp(4);
+                box.addView(b, lp);
+            }
+        }
+
+        EditText pinIn = new EditText(this);
+        pinIn.setHint("Nhập PIN mở khóa hoặc văn bản (ASCII)");
+        pinIn.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pinIn.setTextColor(TEXT_PRIMARY);
+        pinIn.setHintTextColor(TEXT_SECONDARY);
+        box.addView(pinIn);
+
+        Button sendBtn = makePillButton("Gửi văn bản + Enter", R.drawable.ic_ui_keyboard, 0xFF0F766E, TEXT_PRIMARY);
+        sendBtn.setOnClickListener(v -> {
+            final String txt = pinIn.getText().toString();
+            bgPool.execute(() -> btHid.sendText(txt, true));
+            pinIn.setText("");
+        });
+        box.addView(sendBtn);
+
+        LinearLayout padRow = new LinearLayout(this);
+        padRow.setOrientation(LinearLayout.HORIZONTAL);
+        padRow.setPadding(0, dp(8), 0, 0);
+        Button mLeft = makePillButton("Click trái", R.drawable.ic_ui_crosshair, ACCENT_SLATE, TEXT_PRIMARY);
+        mLeft.setOnClickListener(v -> bgPool.execute(() -> {
+            btHid.sendMouseMove(0, 0, 1, 0);
+            btHid.sendMouseMove(0, 0, 0, 0);
+        }));
+        Button mRight = makePillButton("Click phải", R.drawable.ic_ui_crosshair, ACCENT_SLATE, TEXT_PRIMARY);
+        mRight.setOnClickListener(v -> bgPool.execute(() -> {
+            btHid.sendMouseMove(0, 0, 2, 0);
+            btHid.sendMouseMove(0, 0, 0, 0);
+        }));
+        Button mEsc = makePillButton("ESC", R.drawable.ic_ui_arrow_left, ACCENT_SLATE, TEXT_PRIMARY);
+        mEsc.setOnClickListener(v -> bgPool.execute(() -> btHid.sendKeycode(0x29, 0)));
+        LinearLayout.LayoutParams lpm = new LinearLayout.LayoutParams(0, dp(34), 1.0f);
+        lpm.rightMargin = dp(4);
+        padRow.addView(mLeft, lpm);
+        LinearLayout.LayoutParams lpm2 = new LinearLayout.LayoutParams(0, dp(34), 1.0f);
+        lpm2.rightMargin = dp(4);
+        padRow.addView(mRight, lpm2);
+        padRow.addView(mEsc, new LinearLayout.LayoutParams(0, dp(34), 1.0f));
+        box.addView(padRow);
+
+        ScrollView sc = new ScrollView(this);
+        sc.addView(box);
+        new AlertDialog.Builder(this)
+                .setTitle("Chuột / Bàn phím Bluetooth HID")
+                .setView(sc)
+                .setNegativeButton("Ngắt HID", (d, w) -> {
+                    if (btHid != null) btHid.disconnect();
+                })
+                .setPositiveButton("Đóng", null)
+                .show();
     }
 
     private void sendClipboardToPeer(ContinuityPeer.PeerInfo peer) {

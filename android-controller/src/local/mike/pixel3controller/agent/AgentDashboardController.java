@@ -40,8 +40,10 @@ import local.mike.pixel3controller.R;
 import local.mike.pixel3controller.UiIcons;
 import local.mike.pixel3controller.VmSessionService;
 import local.mike.pixel3controller.WifiNetworkHelper;
+import local.mike.pixel3controller.core.ApplianceProtocol;
 import local.mike.pixel3controller.core.ContinuityPeer;
 import local.mike.pixel3controller.core.OmniPairCode;
+import local.mike.pixel3controller.core.PixelHardwareProfile;
 import local.mike.pixel3controller.core.PxdrProtocol;
 import local.mike.pixel3controller.core.QrCodeEncoder;
 
@@ -87,6 +89,10 @@ public final class AgentDashboardController implements AgentDaemonService.Status
     private TextView pxdrStatusView;
     private TextView peersListView;
     private TextView p2pRelayStatusView;
+    private TextView applianceStatusView;
+    private TextView applianceTokenView;
+    private Button applianceRecBtn;
+    private android.widget.CheckBox volumeTriggerCheck;
 
     private String lastQrPayload = "";
     private Bitmap cachedQrBitmap = null;
@@ -213,6 +219,99 @@ public final class AgentDashboardController implements AgentDaemonService.Status
         adbCard.addView(makeActionButton("Bật ADB & Lên lịch tự động", ACCENT_BLUE, R.drawable.ic_ui_zap, v -> applyAndRefresh()));
         adbCard.addView(makeActionButton("Kiểm tra Self-Heal (ADB Cycle)", ACCENT_SLATE, R.drawable.ic_ui_refresh_cw, v -> runSelfHealTest()));
         root.addView(adbCard);
+
+        // Card 2.5: Headless & Zero-ADB Appliance (Pixel 1..10 / Wallet Safe)
+        LinearLayout apCard = makeCard(BG_SUBCARD);
+        apCard.addView(makeSectionTitle("Headless & Zero-ADB Appliance (Quay Vlog / Micro-Server)"));
+        applianceStatusView = makeBodyText();
+        apCard.addView(applianceStatusView);
+
+        applianceTokenView = new TextView(activity);
+        applianceTokenView.setTextColor(0xFF93C5FD);
+        applianceTokenView.setTextSize(11.5f);
+        applianceTokenView.setTypeface(Typeface.MONOSPACE);
+        applianceTokenView.setPadding(0, dp(2), 0, dp(6));
+        apCard.addView(applianceTokenView);
+
+        LinearLayout tokRow = new LinearLayout(activity);
+        tokRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button copyTokBtn = makeActionButton("Sao chép Token", ACCENT_SLATE, R.drawable.ic_ui_clipboard, v -> {
+            String tok = AppliancePrefs.getOrCreateOwnerToken(activity);
+            ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("Omni-Cute Owner Token", tok));
+                Toast.makeText(activity, "Đã chép Owner Token", Toast.LENGTH_SHORT).show();
+            }
+        });
+        LinearLayout.LayoutParams lpT1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
+        lpT1.rightMargin = dp(6);
+        tokRow.addView(copyTokBtn, lpT1);
+        Button rotTokBtn = makeActionButton("Đổi Token", COLOR_DANGER, R.drawable.ic_ui_refresh_cw, v -> {
+            AppliancePrefs.rotateOwnerToken(activity);
+            refreshNow();
+            Toast.makeText(activity, "Đã xoay vòng Owner Token mới", Toast.LENGTH_SHORT).show();
+        });
+        tokRow.addView(rotTokBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+        apCard.addView(tokRow);
+
+        LinearLayout camRow = new LinearLayout(activity);
+        camRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button photoBtn = makeActionButton("Chụp ảnh Cam2", ACCENT_BLUE, R.drawable.ic_ui_camera, v -> {
+            new Thread(() -> {
+                String msg;
+                try {
+                    ApplianceCameraController cam = AgentDaemonService.ensureCameraController(activity);
+                    String res = cam.capturePhotoJson("back", false);
+                    msg = "Đã chụp: " + ApplianceProtocol.jsonStringField(res, "name", "OK");
+                } catch (Throwable t) {
+                    msg = "Lỗi chụp: " + t.getMessage();
+                }
+                final String out = msg;
+                mainHandler.post(() -> {
+                    Toast.makeText(activity, out, Toast.LENGTH_SHORT).show();
+                    refreshNow();
+                });
+            }, "ap-photo").start();
+        });
+        LinearLayout.LayoutParams lpC1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
+        lpC1.rightMargin = dp(6);
+        camRow.addView(photoBtn, lpC1);
+        applianceRecBtn = makeActionButton("Quay 1080p", 0xFF0F766E, R.drawable.ic_ui_film, v -> {
+            new Thread(() -> {
+                String msg;
+                try {
+                    ApplianceCameraController cam = AgentDaemonService.ensureCameraController(activity);
+                    if (cam.isRecording()) {
+                        String res = cam.stopRecordingJson();
+                        msg = "Đã dừng: " + ApplianceProtocol.jsonStringField(res, "name", "MP4");
+                    } else {
+                        String res = cam.startRecordingJson("back", 1920, 1080, 30, 16, true, 0, 1.0, false);
+                        msg = "Đang quay: " + ApplianceProtocol.jsonStringField(res, "name", "MP4");
+                    }
+                } catch (Throwable t) {
+                    msg = "Lỗi quay: " + t.getMessage();
+                }
+                final String out = msg;
+                mainHandler.post(() -> {
+                    Toast.makeText(activity, out, Toast.LENGTH_SHORT).show();
+                    refreshNow();
+                });
+            }, "ap-rec").start();
+        });
+        camRow.addView(applianceRecBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f));
+        apCard.addView(camRow);
+
+        volumeTriggerCheck = new android.widget.CheckBox(activity);
+        volumeTriggerCheck.setText("Nhấn giữ Volume+ (>=0.8s) để Bật/Tắt quay Vlog (rung phản hồi)");
+        volumeTriggerCheck.setTextColor(TEXT_PRIMARY);
+        volumeTriggerCheck.setTextSize(12);
+        volumeTriggerCheck.setChecked(AppliancePrefs.isVolumeTriggerEnabled(activity));
+        volumeTriggerCheck.setOnCheckedChangeListener((b, checked) ->
+                AppliancePrefs.setVolumeTriggerEnabled(activity, checked));
+        apCard.addView(volumeTriggerCheck);
+
+        apCard.addView(makeActionButton("Cấp quyền Camera / Mic / Bluetooth", ACCENT_SLATE, R.drawable.ic_ui_lock, v -> requestRuntimePermissions()));
+        root.addView(apCard);
 
         // Card 3: Notification Mirroring
         LinearLayout notifCard = makeCard(BG_SUBCARD);
@@ -501,6 +600,33 @@ public final class AgentDashboardController implements AgentDaemonService.Status
 
         // PXDR v2 + Relay card
         boolean daemonUp = AgentDaemonService.isServiceRunning();
+        if (applianceStatusView != null) {
+            PixelHardwareProfile hw = AgentDaemonService.currentHardwareProfile();
+            ApplianceProtocol.DevicePrivilegeTier tier = AgentDaemonService.currentPrivilegeTier(activity);
+            int apPort = AgentDaemonService.getBoundAppliancePort();
+            boolean isDo = DeviceOwnerManager.isDeviceOwner(activity);
+            ApplianceCameraController cam = AgentDaemonService.ensureCameraController(activity);
+            boolean rec = cam != null && cam.isRecording();
+            applianceStatusView.setText(
+                    "Thiết bị: " + hw.marketingName + " (" + hw.codename + ")\n"
+                            + "Bậc quyền: " + tier.wireName + " • Google Wallet: "
+                            + (tier == ApplianceProtocol.DevicePrivilegeTier.HEADLESS_ROOT ? "Cần chú ý (Root)" : "AN TOÀN") + "\n"
+                            + "Xuất hình: " + (hw.hasUsbCDpAltMode ? "USB-C DP Alt Mode (DeX)" : "Virtual Display / DisplayLink")
+                            + " • Vân tay lưng: " + (hw.hasRearFingerprint ? "Có" : "Không") + "\n"
+                            + "Server :5579: " + (apPort > 0 ? ("ĐANG CHẠY :" + apPort) : (agentOn ? "CHỜ" : "TẮT"))
+                            + " • Device Owner: " + (isDo ? "ĐÃ KÍCH HOẠT" : "Không (Tùy chọn)") + "\n"
+                            + "Camera2: " + (rec ? ("ĐANG QUAY " + cam.getActiveFileName()) : "Sẵn sàng")
+            );
+            if (applianceTokenView != null) {
+                applianceTokenView.setText("Owner Token: " + AppliancePrefs.maskToken(AppliancePrefs.getOrCreateOwnerToken(activity)));
+            }
+            if (applianceRecBtn != null) {
+                applianceRecBtn.setText(rec ? "Dừng quay" : "Quay 1080p");
+            }
+            if (volumeTriggerCheck != null && volumeTriggerCheck.isChecked() != AppliancePrefs.isVolumeTriggerEnabled(activity)) {
+                volumeTriggerCheck.setChecked(AppliancePrefs.isVolumeTriggerEnabled(activity));
+            }
+        }
         String ports = peer != null
                 ? ("TCP :" + peer.getBoundTcpPort() + " / UDP :" + peer.getBoundUdpPort())
                 : "Chưa mở";
@@ -683,8 +809,18 @@ public final class AgentDashboardController implements AgentDaemonService.Status
                 && activity.checkSelfPermission("android.permission.NEARBY_WIFI_DEVICES") != PackageManager.PERMISSION_GRANTED) {
             needed.add("android.permission.NEARBY_WIFI_DEVICES");
         }
+        if (activity.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.CAMERA);
+        }
+        if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.RECORD_AUDIO);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && activity.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.BLUETOOTH_CONNECT);
+        }
         if (needed.isEmpty()) {
-            Toast.makeText(activity, "Đã cấp đủ quyền Vị trí, Nearby Wi-Fi & Thông báo", Toast.LENGTH_SHORT).show();
+            Toast.makeText(activity, "Đã cấp đủ quyền Vị trí, Nearby Wi-Fi, Thông báo, Camera, Mic & Bluetooth", Toast.LENGTH_SHORT).show();
         } else {
             activity.requestPermissions(needed.toArray(new String[0]), REQ_AGENT_PERMS);
         }

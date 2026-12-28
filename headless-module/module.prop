@@ -1,0 +1,6 @@
+id=omni_cute_headless
+name=Omni-Cute Headless Appliance (Zero-ADB Full OS)
+version=v8.2.0
+versionCode=18
+author=Omni-Cute
+description=Runs authenticated udp-mirror-server.jar (:5580 HMAC-SHA256) at boot for Nexus & Pixel 1..10 without ADB debugging. Compatible with Magisk 24+ and KernelSU (Pixel 6..10).

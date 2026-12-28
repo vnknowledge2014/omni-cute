@@ -22,14 +22,19 @@ import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -101,6 +106,7 @@ public final class Server {
     private static final AtomicBoolean requestIdr = new AtomicBoolean(false);
     private static final AtomicBoolean reconfigNeeded = new AtomicBoolean(false);
     private static final AtomicBoolean localMode = new AtomicBoolean(false);
+    private static final AtomicBoolean headlessMode = new AtomicBoolean(false);
     private static final AtomicBoolean localVideoModeFlag = new AtomicBoolean(false);
     private static final AtomicBoolean ctrlConnected = new AtomicBoolean(false);
     private static final AtomicBoolean multicastActive = new AtomicBoolean(false);
@@ -342,6 +348,8 @@ public final class Server {
         boolean initIntraRefresh = true;
         int initThermalCapTenthsC = AeronRateController.DEFAULT_THERMAL_CAP_TENTHS_C;
         boolean initV7Negotiated = false;
+        int initHeadlessPort = 0;
+        String initOwnerTokenFile = "/data/adb/omni-cute/owner.token";
 
         for (int i = kvStartIdx; i < args.length; i++) {
             String a = args[i];
@@ -415,6 +423,11 @@ public final class Server {
                 if (initThermalCapTenthsC != AeronRateController.DEFAULT_THERMAL_CAP_TENTHS_C) {
                     initV7Negotiated = true;
                 }
+            } else if (a.startsWith("headless_port=")) {
+                initHeadlessPort = Math.max(0, Math.min(65535, parseIntSafe(a.substring("headless_port=".length()), 0)));
+            } else if (a.startsWith("owner_token_file=")) {
+                String v = a.substring("owner_token_file=".length()).trim();
+                if (!v.isEmpty()) initOwnerTokenFile = v;
             } else if (a.startsWith("mcast=")) {
                 String[] parts = a.substring("mcast=".length()).split(":");
                 if (parts.length >= 1 && !parts[0].isEmpty()) {
@@ -541,7 +554,22 @@ public final class Server {
 
         final LocalServerSocket localServer;
         final DatagramSocket udpCtrlSocket;
-        if (ctrlSpec.startsWith("localabstract:")) {
+        final int headlessPort = initHeadlessPort;
+        final String ownerTokenFile = initOwnerTokenFile;
+        if (headlessPort > 0) {
+            headlessMode.set(true);
+        }
+        if (headlessPort > 0 && "localabstract:udpmirror_ctrl".equals(ctrlSpec)) {
+            localMode.set(false);
+            localServer = null;
+            udpCtrlSocket = null;
+            Thread hThread = new Thread(
+                    () -> runHeadlessControlLoop(headlessPort, ownerTokenFile, inputInjector),
+                    "omni-headless-ctrl"
+            );
+            hThread.setDaemon(true);
+            hThread.start();
+        } else if (ctrlSpec.startsWith("localabstract:")) {
             localMode.set(true);
             localServer = new LocalServerSocket(ctrlSocketName);
             udpCtrlSocket = null;
@@ -553,6 +581,14 @@ public final class Server {
             udpCtrlSocket.setReceiveBufferSize(512 * 1024);
             udpCtrlSocket.setSoTimeout(500);
             UdpPacketizer.applyDscpTrafficClass(udpCtrlSocket);
+        }
+        if (headlessPort > 0 && !("localabstract:udpmirror_ctrl".equals(ctrlSpec))) {
+            Thread hThread = new Thread(
+                    () -> runHeadlessControlLoop(headlessPort, ownerTokenFile, inputInjector),
+                    "omni-headless-ctrl"
+            );
+            hThread.setDaemon(true);
+            hThread.start();
         }
 
         // Bind AudioEngine sockets BEFORE printing "UDPMirror control ready:" so clients can connect immediately
@@ -880,6 +916,8 @@ public final class Server {
                         } catch (Throwable ignored) {}
                     }
                 }
+            } else if (headlessMode.get()) {
+                // Keep Magisk/KernelSU headless daemon alive across idle periods and reconnects.
             } else {
                 if (now - startMs > 5000L && now - lastHeartbeatMs.get() > 20000L) {
                     System.err.println("UDPMirror watchdog timeout (no keepalive for 20s), exiting.");
@@ -944,6 +982,147 @@ public final class Server {
             }
             if ((tickCount % 10) == 0 && multicastActive.get()) {
                 requestSyncFrameNow();
+            }
+        }
+    }
+
+    public static String computeHeadlessHmac(String token, String nonceHex) {
+        return HeadlessAuth.computeHmac(token, nonceHex);
+    }
+
+    public static boolean verifyHeadlessHandshake(String expectedToken, String nonceHex, String clientHmacHex) {
+        return HeadlessAuth.verifyHandshake(expectedToken, nonceHex, clientHmacHex);
+    }
+
+    private static String readOwnerTokenFile(String path) {
+        if (path == null || path.trim().isEmpty()) return "";
+        try {
+            File f = new File(path.trim());
+            if (!f.isFile()) return "";
+            return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String readAsciiLine(java.io.InputStream in, int maxLen) throws IOException {
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream(64);
+        int prev = -1;
+        while (buf.size() < maxLen) {
+            int b = in.read();
+            if (b < 0) {
+                if (buf.size() == 0) return null;
+                break;
+            }
+            if (b == '\n') {
+                byte[] arr = buf.toByteArray();
+                int end = (prev == '\r' && arr.length > 0) ? arr.length - 1 : arr.length;
+                return new String(arr, 0, end, StandardCharsets.US_ASCII);
+            }
+            buf.write(b);
+            prev = b;
+        }
+        return new String(buf.toByteArray(), StandardCharsets.US_ASCII);
+    }
+
+    private static void runHeadlessControlLoop(int port, String tokenFile, InputInjector inputInjector) {
+        ServerSocket ss = null;
+        SecureRandom rng = new SecureRandom();
+        try {
+            ss = new ServerSocket(port);
+            ss.setReuseAddress(true);
+            System.out.println("UDPMirror headless ready: port=" + port);
+            while (running.get()) {
+                Socket sock = null;
+                try {
+                    sock = ss.accept();
+                    sock.setTcpNoDelay(true);
+                    sock.setSoTimeout(8_000);
+                    String expectedToken = readOwnerTokenFile(tokenFile);
+                    if (expectedToken.isEmpty()) {
+                        System.err.println("Headless auth rejected: missing owner token file " + tokenFile);
+                        continue;
+                    }
+                    byte[] nonceBytes = new byte[16];
+                    rng.nextBytes(nonceBytes);
+                    StringBuilder nsb = new StringBuilder(32);
+                    for (byte b : nonceBytes) nsb.append(String.format(java.util.Locale.ROOT, "%02x", b & 0xFF));
+                    String nonceHex = nsb.toString();
+
+                    DataOutputStream out = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream()));
+                    out.write(("OMNI-HEADLESS-V1 " + nonceHex + "\n").getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+
+                    DataInputStream in = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
+                    String authLine = readAsciiLine(in, 256);
+                    if (authLine == null || !authLine.startsWith("AUTH ")) {
+                        out.write("ERR AUTH_REQUIRED\n".getBytes(StandardCharsets.US_ASCII));
+                        out.flush();
+                        continue;
+                    }
+                    String providedHmac = authLine.substring(5).trim();
+                    if (!verifyHeadlessHandshake(expectedToken, nonceHex, providedHmac)) {
+                        out.write("ERR BAD_AUTH\n".getBytes(StandardCharsets.US_ASCII));
+                        out.flush();
+                        continue;
+                    }
+                    out.write("OK READY\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+
+                    sock.setSoTimeout(16_000);
+                    ctrlConnected.set(true);
+                    lastHeartbeatMs.set(System.currentTimeMillis());
+                    synchronized (out) {
+                        out.writeInt(REPLY_HELLO);
+                        out.flush();
+                    }
+                    activeCtrlOut = out;
+                    pushAudioStatusNow();
+                    pushTransportStatsNow();
+                    pushDeviceHealthNow();
+
+                    while (running.get()) {
+                        int magic;
+                        try {
+                            magic = in.readInt();
+                        } catch (SocketTimeoutException ste) {
+                            if (!running.get() || System.currentTimeMillis() - lastHeartbeatMs.get() > 15_000L) {
+                                break;
+                            }
+                            continue;
+                        }
+                        if (magic != CTRL_MAGIC) break;
+                        int seq = in.readInt();
+                        int cmd = in.readInt();
+                        int p1 = in.readInt();
+                        lastHeartbeatMs.set(System.currentTimeMillis());
+                        if (isVariableTextCmd(cmd)) {
+                            int textLen = Math.max(0, Math.min(p1, 65536));
+                            byte[] tb = new byte[textLen];
+                            if (textLen > 0) in.readFully(tb);
+                            handleVariableTextCommand(cmd, new String(tb, StandardCharsets.UTF_8), inputInjector);
+                            continue;
+                        }
+                        int p2 = in.readInt();
+                        int p3 = in.readInt();
+                        if (cmd == CMD_STOP) break;
+                        handleControlCommand(cmd, seq, p1, p2, p3, inputInjector, out);
+                    }
+                } catch (Throwable ignored) {
+                    // Stay alive for next reconnect/Wi-Fi switch!
+                } finally {
+                    activeCtrlOut = null;
+                    ctrlConnected.set(false);
+                    if (sock != null) {
+                        try { sock.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        } catch (IOException e) {
+            System.err.println("Headless control server failed on :" + port + ": " + e.getMessage());
+        } finally {
+            if (ss != null) {
+                try { ss.close(); } catch (Throwable ignored) {}
             }
         }
     }

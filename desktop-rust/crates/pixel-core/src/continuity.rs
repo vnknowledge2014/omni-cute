@@ -55,6 +55,14 @@ pub struct PeerInfo {
     pub adb_port: u16,
     #[serde(default, rename = "relayPort")]
     pub relay_port: u16,
+    #[serde(default, rename = "appliancePort")]
+    pub appliance_port: u16,
+    #[serde(default, rename = "headlessPort")]
+    pub headless_port: u16,
+    #[serde(default, rename = "privilegeTier")]
+    pub privilege_tier: String,
+    #[serde(default)]
+    pub codename: String,
     #[serde(default)]
     pub manual: bool,
     #[serde(skip)]
@@ -294,6 +302,14 @@ struct BeaconPacket {
     adb_port: u16,
     #[serde(default, rename = "relayPort")]
     relay_port: u16,
+    #[serde(default, rename = "appliancePort")]
+    appliance_port: u16,
+    #[serde(default, rename = "headlessPort")]
+    headless_port: u16,
+    #[serde(default, rename = "privilegeTier")]
+    privilege_tier: String,
+    #[serde(default)]
+    codename: String,
 }
 
 pub struct ContinuityPeer {
@@ -444,6 +460,10 @@ impl ContinuityPeer {
                                             role: beacon.role,
                                             adb_port: beacon.adb_port,
                                             relay_port: beacon.relay_port,
+                                            appliance_port: beacon.appliance_port,
+                                            headless_port: beacon.headless_port,
+                                            privilege_tier: beacon.privilege_tier,
+                                            codename: beacon.codename,
                                             manual: false,
                                             last_seen_ms: now,
                                         };
@@ -457,6 +477,10 @@ impl ContinuityPeer {
                                                         || p.role != next.role
                                                         || p.adb_port != next.adb_port
                                                         || p.relay_port != next.relay_port
+                                                        || p.appliance_port != next.appliance_port
+                                                        || p.headless_port != next.headless_port
+                                                        || p.privilege_tier != next.privilege_tier
+                                                        || p.codename != next.codename
                                                 }
                                             };
                                         guard.insert(beacon.id, next);
@@ -591,6 +615,10 @@ impl ContinuityPeer {
                     role: String::new(),
                     adb_port: 0,
                     relay_port: 0,
+                    appliance_port: 0,
+                    headless_port: 0,
+                    privilege_tier: String::new(),
+                    codename: String::new(),
                     manual: true,
                     last_seen_ms: now_ms(),
                 },
@@ -1272,6 +1300,10 @@ fn send_beacon(
         role: "desktop".to_string(),
         adb_port: 0,
         relay_port,
+        appliance_port: 0,
+        headless_port: 0,
+        privilege_tier: String::new(),
+        codename: String::new(),
     };
     let Ok(bytes) = serde_json::to_vec(&pkt) else {
         return;
@@ -1527,6 +1559,10 @@ mod tests {
             role: "agent".into(),
             adb_port: 5555,
             relay_port: 0,
+            appliance_port: 0,
+            headless_port: 0,
+            privilege_tier: String::new(),
+            codename: String::new(),
         })
         .unwrap();
         assert!(beacon_json.contains("\"tcpPort\":5567"));

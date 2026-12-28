@@ -720,6 +720,306 @@ private final class OmniDropDropCardView: OmniCardView {
     }
 }
 
+private final class HeadlessApplianceViewController: NSViewController {
+    private let initialHost: String
+    private let initialPort: Int
+    private let initialToken: String
+    private let fallbackSerial: String
+    private let onPersist: (String, Int, String) -> Void
+
+    private var hostField: NSTextField!
+    private var portField: NSTextField!
+    private var tokenField: NSSecureTextField!
+    private var healthLabel: NSTextField!
+    private var previewView: NSImageView!
+    private var lensPopup: NSPopUpButton!
+    private var torchCheck: NSButton!
+    private var pmCheck: NSButton!
+    private var dmCheck: NSButton!
+    private var filesLabel: NSTextField!
+    private var statusLabel: NSTextField!
+    private var lastFiles: [ApplianceFileEntry] = []
+
+    init(
+        initialHost: String,
+        initialPort: Int,
+        initialToken: String,
+        fallbackSerial: String,
+        onPersist: @escaping (String, Int, String) -> Void
+    ) {
+        self.initialHost = initialHost
+        self.initialPort = initialPort > 0 ? initialPort : PixelHardwareProfile.defaultAppliancePort
+        self.initialToken = initialToken
+        self.fallbackSerial = fallbackSerial
+        self.onPersist = onPersist
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 540))
+        root.wantsLayer = true
+        root.layer?.backgroundColor = OmniTheme.bgCard.cgColor
+        self.view = root
+
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        let doc = NSStackView()
+        doc.orientation = .vertical
+        doc.alignment = .leading
+        doc.spacing = 8
+        doc.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
+        doc.translatesAutoresizingMaskIntoConstraints = false
+
+        let title = NSTextField(labelWithString: "Headless / Zero-ADB Pixel Appliance Studio")
+        title.font = .systemFont(ofSize: 14, weight: .semibold)
+        title.textColor = OmniTheme.textPrimary
+        doc.addArrangedSubview(title)
+
+        hostField = NSTextField(string: initialHost)
+        hostField.placeholderString = "192.168.1.196"
+        portField = NSTextField(string: "\(initialPort)")
+        tokenField = NSSecureTextField(string: initialToken)
+        tokenField.placeholderString = "Owner Bearer Token (0600 secret)"
+        let checkBtn = NSButton(title: "Kiểm tra", target: self, action: #selector(onCheckHealth))
+        let rowHost = NSStackView(views: [NSTextField(labelWithString: "IP:"), hostField, NSTextField(labelWithString: "Port:"), portField, checkBtn])
+        rowHost.orientation = .horizontal
+        rowHost.spacing = 6
+        hostField.widthAnchor.constraint(equalToConstant: 150).isActive = true
+        portField.widthAnchor.constraint(equalToConstant: 56).isActive = true
+        doc.addArrangedSubview(rowHost)
+
+        let rowTok = NSStackView(views: [NSTextField(labelWithString: "Token:"), tokenField])
+        rowTok.orientation = .horizontal
+        rowTok.spacing = 6
+        tokenField.widthAnchor.constraint(equalToConstant: 360).isActive = true
+        doc.addArrangedSubview(rowTok)
+
+        healthLabel = NSTextField(wrappingLabelWithString: "Nhấn 'Kiểm tra' để đọc hồ sơ Pixel, bậc quyền & Google Wallet.")
+        healthLabel.font = .systemFont(ofSize: 11.5)
+        healthLabel.textColor = OmniTheme.accentGreen
+        doc.addArrangedSubview(healthLabel)
+
+        let camTitle = NSTextField(labelWithString: "Camera2 Vlog Studio (Zero MediaProjection)")
+        camTitle.font = .systemFont(ofSize: 12, weight: .semibold)
+        camTitle.textColor = OmniTheme.textPrimary
+        doc.addArrangedSubview(camTitle)
+
+        previewView = NSImageView()
+        previewView.imageScaling = .scaleProportionallyUpOrDown
+        previewView.wantsLayer = true
+        previewView.layer?.backgroundColor = NSColor.black.cgColor
+        previewView.heightAnchor.constraint(equalToConstant: 170).isActive = true
+        previewView.widthAnchor.constraint(equalToConstant: 480).isActive = true
+        doc.addArrangedSubview(previewView)
+
+        lensPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        lensPopup.addItems(withTitles: ["back", "front", "wide", "tele"])
+        torchCheck = NSButton(checkboxWithTitle: "Flash", target: nil, action: nil)
+        let rowCam1 = NSStackView(views: [
+            lensPopup,
+            torchCheck,
+            NSButton(title: "Viewfinder", target: self, action: #selector(onPreview)),
+            NSButton(title: "Chụp ảnh", target: self, action: #selector(onPhoto)),
+            NSButton(title: "Rung tìm máy", target: self, action: #selector(onHaptic)),
+        ])
+        rowCam1.orientation = .horizontal
+        rowCam1.spacing = 6
+        doc.addArrangedSubview(rowCam1)
+
+        let rowCam2 = NSStackView(views: [
+            NSButton(title: "Quay 1080p", target: self, action: #selector(onRec1080)),
+            NSButton(title: "Quay 4K", target: self, action: #selector(onRec4k)),
+            NSButton(title: "Dừng quay", target: self, action: #selector(onRecStop)),
+            NSButton(title: "Làm mới tệp", target: self, action: #selector(onListFiles)),
+            NSButton(title: "Tải tệp mới nhất", target: self, action: #selector(onDownloadLatest)),
+        ])
+        rowCam2.orientation = .horizontal
+        rowCam2.spacing = 6
+        doc.addArrangedSubview(rowCam2)
+
+        filesLabel = NSTextField(wrappingLabelWithString: "Chưa tải danh sách tệp.")
+        filesLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        filesLabel.textColor = OmniTheme.textSecondary
+        doc.addArrangedSubview(filesLabel)
+
+        let provTitle = NSTextField(labelWithString: "Headless Provisioner 1-Chạm (ADB -> Giữ Google Wallet)")
+        provTitle.font = .systemFont(ofSize: 12, weight: .semibold)
+        provTitle.textColor = OmniTheme.textPrimary
+        doc.addArrangedSubview(provTitle)
+
+        pmCheck = NSButton(checkboxWithTitle: "PROJECT_MEDIA (A10–13)", target: nil, action: nil)
+        pmCheck.state = .on
+        dmCheck = NSButton(checkboxWithTitle: "Desktop Mode (DeX)", target: nil, action: nil)
+        dmCheck.state = .on
+        let rowProv = NSStackView(views: [
+            pmCheck,
+            dmCheck,
+            NSButton(title: "Provision ADB 1-Chạm", target: self, action: #selector(onProvision)),
+        ])
+        rowProv.orientation = .horizontal
+        rowProv.spacing = 8
+        doc.addArrangedSubview(rowProv)
+
+        let hwNote = NSTextField(wrappingLabelWithString: "Module Root (tùy chọn): headless-module/build/omni-cute-headless-magisk-ksu.zip • BMS/NTC + Ferrite NFC • fastboot oem off-mode-charge 0")
+        hwNote.font = .systemFont(ofSize: 10.5)
+        hwNote.textColor = OmniTheme.textSecondary
+        doc.addArrangedSubview(hwNote)
+
+        statusLabel = NSTextField(wrappingLabelWithString: "Sẵn sàng.")
+        statusLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        statusLabel.textColor = OmniTheme.accentBlue
+        doc.addArrangedSubview(statusLabel)
+
+        let clip = NSClipView()
+        clip.drawsBackground = false
+        clip.documentView = doc
+        scroll.contentView = clip
+        root.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: root.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            doc.widthAnchor.constraint(equalTo: scroll.widthAnchor),
+        ])
+    }
+
+    private func makeClient() -> ApplianceClient {
+        let host = hostField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = Int(portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? PixelHardwareProfile.defaultAppliancePort
+        let tok = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        onPersist(host, port, tok)
+        return ApplianceClient(host: host, port: port, token: tok)
+    }
+
+    @objc private func onCheckHealth() {
+        statusLabel.stringValue = "Đang kiểm tra /api/v1/health..."
+        makeClient().fetchHealth { [weak self] res in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch res {
+                case .success(let h):
+                    let name = h.profile?.marketingName ?? h.model ?? "Pixel"
+                    let code = h.profile?.codename ?? "-"
+                    let dp = (h.profile?.hasUsbCDpAltMode == true) ? "USB-C DP Alt Mode (DeX)" : "Virtual Display / DisplayLink"
+                    let fp = (h.profile?.hasRearFingerprint == true) ? "Có" : "Không"
+                    self.healthLabel.stringValue = "\(name) (\(code)) • \(h.privilegeTier ?? "?") • Wallet: \(h.googleWalletSafe == true ? "AN TOÀN" : "Root") • Pin: \(h.batteryPct ?? 0)% • \(dp) • Vân tay lưng: \(fp)"
+                    self.statusLabel.stringValue = "Health OK."
+                case .failure(let e):
+                    self.statusLabel.stringValue = "Lỗi: \(e.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    @objc private func onPreview() {
+        let lens = lensPopup.titleOfSelectedItem ?? "back"
+        statusLabel.stringValue = "Đang lấy viewfinder..."
+        makeClient().fetchPreviewImage(lens: lens) { [weak self] res in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch res {
+                case .success(let img):
+                    self.previewView.image = img
+                    self.statusLabel.stringValue = "Viewfinder OK."
+                case .failure(let e):
+                    self.statusLabel.stringValue = "Lỗi viewfinder: \(e.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    @objc private func onPhoto() {
+        runPost("/api/v1/camera/photo", ["lens": lensPopup.titleOfSelectedItem ?? "back", "torch": torchCheck.state == .on])
+    }
+
+    @objc private func onRec1080() {
+        runPost("/api/v1/camera/record/start", ["lens": lensPopup.titleOfSelectedItem ?? "back", "width": 1920, "height": 1080, "fps": 30, "audio": true, "torch": torchCheck.state == .on])
+    }
+
+    @objc private func onRec4k() {
+        runPost("/api/v1/camera/record/start", ["lens": lensPopup.titleOfSelectedItem ?? "back", "width": 3840, "height": 2160, "fps": 30, "bitrateMbps": 35, "audio": true, "torch": torchCheck.state == .on])
+    }
+
+    @objc private func onRecStop() {
+        runPost("/api/v1/camera/record/stop", [:])
+    }
+
+    @objc private func onHaptic() {
+        runPost("/api/v1/system/haptic", ["pattern": "locate"])
+    }
+
+    private func runPost(_ path: String, _ payload: [String: Any]) {
+        statusLabel.stringValue = "Đang gọi \(path)..."
+        makeClient().postJson(path: path, payload: payload) { [weak self] res in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch res {
+                case .success(let txt): self.statusLabel.stringValue = txt
+                case .failure(let e): self.statusLabel.stringValue = "Lỗi: \(e.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    @objc private func onListFiles() {
+        statusLabel.stringValue = "Đang tải danh sách tệp..."
+        makeClient().listFiles { [weak self] res in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch res {
+                case .success(let list):
+                    self.lastFiles = list
+                    self.filesLabel.stringValue = list.isEmpty ? "Chưa có tệp quay/chụp." : list.prefix(6).map { "\($0.name) (\($0.sizeBytes / 1024) KB)" }.joined(separator: "\n")
+                    self.statusLabel.stringValue = "Tìm thấy \(list.count) tệp."
+                case .failure(let e):
+                    self.statusLabel.stringValue = "Lỗi: \(e.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    @objc private func onDownloadLatest() {
+        guard let first = lastFiles.first else {
+            statusLabel.stringValue = "Hãy bấm 'Làm mới tệp' trước."
+            return
+        }
+        statusLabel.stringValue = "Đang tải \(first.name)..."
+        makeClient().downloadFile(name: first.name, toDir: ContinuityPeer.defaultDownloadDir()) { [weak self] res in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch res {
+                case .success(let url): self.statusLabel.stringValue = "Đã tải về: \(url.path)"
+                case .failure(let e): self.statusLabel.stringValue = "Lỗi tải: \(e.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    @objc private func onProvision() {
+        let host = hostField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let serial = !fallbackSerial.isEmpty ? fallbackSerial : "\(host):5555"
+        statusLabel.stringValue = "Đang Provision \(serial)..."
+        HeadlessProvisioner.provisionViaHelper(
+            serial: serial,
+            grantProjectMedia: pmCheck.state == .on,
+            enableDesktopMode: dmCheck.state == .on
+        ) { [weak self] res in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch res {
+                case .success(let out): self.statusLabel.stringValue = out
+                case .failure(let e): self.statusLabel.stringValue = "Lỗi Provision: \(e.localizedDescription)"
+                }
+            }
+        }
+    }
+}
+
 private final class OEMGuidePopoverController: NSViewController {
     private var seg: OmniSegmentedBar!
     private var bodyLabel: NSTextField!
@@ -3679,6 +3979,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var awdlButton: OmniButton!
     private var watchMulticastBtn: OmniButton!
     private var oemGuideBtn: OmniButton!
+    private var headlessBtn: OmniButton!
+    private var headlessWindow: NSWindow?
     private var oemPopover: NSPopover?
     private var notifBellBtn: OmniButton!
     private var notifPopover: NSPopover?
@@ -3834,6 +4136,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         let compact = availW < 640.0
         watchMulticastBtn?.title = compact ? "" : "Multicast"
         oemGuideBtn?.title = compact ? "" : "OEM"
+        headlessBtn?.title = compact ? "" : "Headless"
     }
 
     private func qualitySettingsTitle(for prefs: MirrorPreferences) -> String {
@@ -4202,6 +4505,17 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             action: #selector(onOEMGuideClicked)
         )
 
+        headlessBtn = OmniButton.iconText(
+            "camera",
+            title: "Headless",
+            iconTint: OmniTheme.textPrimary,
+            height: 24,
+            fontSize: 12,
+            toolTip: "Headless / Zero-ADB Pixel Appliance Studio (Camera2 Vlog, Files, Provisioner)",
+            target: self,
+            action: #selector(onHeadlessStudioClicked)
+        )
+
         addQRBtn = OmniButton.iconText(
             "qr-code",
             title: "Quét QR",
@@ -4224,7 +4538,7 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             action: #selector(onRefreshClicked)
         )
 
-        let headerRight = NSStackView(views: [fleetGridBtn, agentToggleBtn, notifBellBtn, watchMulticastBtn, oemGuideBtn, addQRBtn, refreshBtn])
+        let headerRight = NSStackView(views: [fleetGridBtn, agentToggleBtn, notifBellBtn, watchMulticastBtn, oemGuideBtn, headlessBtn, addQRBtn, refreshBtn])
         headerRight.orientation = .horizontal
         headerRight.alignment = .centerY
         headerRight.spacing = 5
@@ -5256,7 +5570,8 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             } else {
                 roleBadge = ""
             }
-            let peerText = "\(p.name) (\(p.os.uppercased()) • \(p.ip)\(roleBadge))"
+            let apBadge = p.appliancePort > 0 ? " • Vlog :\(p.appliancePort)" : ""
+            let peerText = "\(p.name) (\(p.os.uppercased()) • \(p.ip)\(roleBadge)\(apBadge))"
             let lblFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
             let lbl = NSTextField(labelWithAttributedString: SvgIcons.attributedDot(
                 color: OmniTheme.accentGreen,
@@ -5295,7 +5610,21 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             )
             fileBtn.tag = idx
 
-            let btns = NSStackView(views: [clipBtn, imgBtn, fileBtn])
+            var rowBtns: [NSView] = []
+            if p.appliancePort > 0 {
+                let vlogBtn = OmniButton.iconSmall(
+                    "camera",
+                    title: "Vlog",
+                    iconTint: OmniTheme.accentBlue,
+                    toolTip: "Mở Headless / Zero-ADB Camera2 Vlog Studio",
+                    target: self,
+                    action: #selector(onOpenPeerVlogClicked(_:))
+                )
+                vlogBtn.tag = idx
+                rowBtns.append(vlogBtn)
+            }
+            rowBtns.append(contentsOf: [clipBtn, imgBtn, fileBtn])
+            let btns = NSStackView(views: rowBtns)
             btns.orientation = .horizontal
             btns.spacing = 4
             btns.setContentHuggingPriority(.required, for: .horizontal)
@@ -5436,6 +5765,57 @@ final class MirrorHubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 }
             }
         }
+    }
+
+    @objc private func onOpenPeerVlogClicked(_ sender: NSButton) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < continuityPeers.count else { return }
+        let p = continuityPeers[idx]
+        _ = store.updatePreferences { prefs in
+            prefs.applianceHost = p.ip
+            prefs.appliancePort = Int(p.appliancePort > 0 ? p.appliancePort : UInt16(PixelHardwareProfile.defaultAppliancePort))
+        }
+        onHeadlessStudioClicked()
+    }
+
+    @objc private func onHeadlessStudioClicked() {
+        let prefs = store.load().preferences
+        let secrets = GapSecretStore.load()
+        let serials = store.load().devices.filter { !$0.serial.isEmpty }.map { $0.serial }
+        let vc = HeadlessApplianceViewController(
+            initialHost: prefs.applianceHost,
+            initialPort: prefs.appliancePort,
+            initialToken: secrets.applianceToken,
+            fallbackSerial: serials.first ?? "",
+            onPersist: { [weak self] host, port, token in
+                _ = self?.store.updatePreferences { p in
+                    p.applianceHost = host
+                    p.appliancePort = port
+                }
+                var sec = GapSecretStore.load()
+                sec.applianceToken = token
+                GapSecretStore.save(sec)
+            }
+        )
+        if let existing = headlessWindow {
+            existing.contentViewController = vc
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 560),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Headless / Zero-ADB Pixel Appliance Studio"
+        win.appearance = NSAppearance(named: .darkAqua)
+        win.backgroundColor = OmniTheme.bgCard
+        win.isReleasedWhenClosed = false
+        win.contentViewController = vc
+        win.center()
+        win.makeKeyAndOrderFront(nil)
+        self.headlessWindow = win
     }
 
     @objc private func onOEMGuideClicked() {
@@ -7783,6 +8163,19 @@ struct MirrorHubEntry {
             }
             let tmpSecUrl = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("omni-cute-swift-gap-sec-\(ProcessInfo.processInfo.processIdentifier).json")
             let testSec = GapSecretStore.Secrets(llmApiKey: "test-llm-sec", s1ApiKey: "test-s1-sec")
+            guard PixelHardwareProfile.lookup("bullhead").hasRearFingerprint,
+                  PixelHardwareProfile.lookup("crosshatch").marketingName == "Pixel 3 XL",
+                  !PixelHardwareProfile.lookup("panther").hasUsbCDpAltMode,
+                  PixelHardwareProfile.lookup("shiba").hasUsbCDpAltMode,
+                  PixelHardwareProfile.lookup("frankel").hasUsbCDpAltMode,
+                  ApplianceClient.isSafeMediaFilename("VID_20261229_010000.mp4"),
+                  !ApplianceClient.isSafeMediaFilename("../secret"),
+                  DevicePrivilegeTier.detect(hasRootDaemon: true, adbEnabled: true, isDeviceOwner: true) == .headlessRoot,
+                  DevicePrivilegeTier.detect(hasRootDaemon: false, adbEnabled: false, isDeviceOwner: true) == .deviceOwnerZeroAdb,
+                  DevicePrivilegeTier.detect(hasRootDaemon: false, adbEnabled: false, isDeviceOwner: false) == .standardZeroAdb else {
+                fputs("ERROR: PixelHardwareProfile / ApplianceClient / DevicePrivilegeTier self-check failed\n", stderr)
+                exit(1)
+            }
             guard !testSec.description.contains("test-llm-sec"),
                   GapSecretStore.save(testSec, to: tmpSecUrl),
                   GapSecretStore.load(from: tmpSecUrl) == testSec else {

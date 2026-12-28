@@ -3194,8 +3194,8 @@ async fn q_local_peer_uds_stdio_and_no_http_zero_tcp_ports() {
     assert_eq!(desc.connector_id, "omni_cute");
     assert_eq!(
         desc.operations.len(),
-        32,
-        "expected full 32 operations (13 Query + 19 Mutation)"
+        36,
+        "expected full 36 operations (15 Query + 21 Mutation)"
     );
     let takeover = desc
         .operations
@@ -3322,7 +3322,7 @@ async fn q_local_peer_uds_stdio_and_no_http_zero_tcp_ports() {
         .description
         .expect("stdio description");
     assert_eq!(s_desc.connector_id, "omni_cute");
-    assert_eq!(s_desc.operations.len(), 32);
+    assert_eq!(s_desc.operations.len(), 36);
     let s_health = stdio_client
         .health(HealthRequest::default(), &scope)
         .await
@@ -3555,12 +3555,12 @@ async fn side_effect_truthfulness_tap_label_and_run_cua_goal_checkpoint() {
         .expect("describe")
         .description
         .expect("description");
-    assert_eq!(desc.operations.len(), 32);
+    assert_eq!(desc.operations.len(), 36);
     let queries: Vec<_> = desc.operations.iter().filter(|o| o.kind == OpKind::Query as i32).collect();
     let muts: Vec<_> = desc.operations.iter().filter(|o| o.kind == OpKind::Mutation as i32).collect();
     let mut_names: std::collections::HashSet<&str> = muts.iter().map(|m| m.name.as_str()).collect();
-    assert_eq!(queries.len(), 13);
-    assert_eq!(muts.len(), 19);
+    assert_eq!(queries.len(), 15);
+    assert_eq!(muts.len(), 21);
     for q in &queries {
         assert_eq!(q.side_effect_hint, SideEffectHint::SeNone as i32, "query {} must be SeNone", q.name);
     }
@@ -3822,8 +3822,9 @@ fn r_zero_port_in_process_agent_card_and_a2a_dispatch() {
 
     let card = rt.agent_card_json();
     assert_eq!(card["transportMode"], "local_in_process");
-    assert_eq!(card["operationsCount"], 32);
+    assert_eq!(card["operationsCount"], 36);
     assert_eq!(card["capabilities"]["localServerless"], true);
+    assert_eq!(card["capabilities"]["headlessAppliance"], true);
     assert_eq!(card["capabilities"]["runCuaGoal"], true);
     assert_eq!(card["capabilities"]["undoAction"], true);
 
@@ -3898,4 +3899,81 @@ fn s_zero_port_tolerates_peer_uds_addr_in_use_when_optional() {
     rt.shutdown();
     drop(_holder);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t_appliance_status_and_camera_action_mock() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock appliance");
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let (code, body) = if req.starts_with("GET /api/v1/health ") {
+                (
+                    200,
+                    r#"{"ok":true,"version":"8.2.0","privilegeTier":"STANDARD_ZERO_ADB","model":"Pixel 3 XL","batteryPct":88,"googleWalletSafe":true,"recording":false,"activeFile":"","tempC":31.5,"freeStorageMb":12000,"profile":{"codename":"crosshatch","marketingName":"Pixel 3 XL","generation":"pixel-3","hasRearFingerprint":true,"hasUsbCDpAltMode":false,"supportsProjectMediaOnA10To13":true,"externalDisplayMode":"virtual_display_or_displaylink","bootloaderNote":"","nfcHardwareNote":"","bmsBatteryNote":""}}"#,
+                )
+            } else if req.starts_with("POST /api/v1/camera/photo ")
+                && req.contains("Authorization: Bearer mock-owner-tok")
+            {
+                (200, r#"{"ok":true,"name":"IMG_MOCK.jpg","sizeBytes":4096}"#)
+            } else {
+                (401, r#"{"ok":false,"error":"unauthorized"}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        }
+    });
+
+    let cfg = GapAgentConfig {
+        enable_http: false,
+        http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        ipc_path: None,
+        peer_uds_path: None,
+        peer_uds_required: false,
+        enable_adb_mux: false,
+        safety_profile: GapSafetyProfile::Standard,
+        ..GapAgentConfig::default()
+    };
+    let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::demo()).expect("spawn zero-port runtime");
+    let q = format!(
+        "{{ applianceStatus(host: \"127.0.0.1\", port: {port}) {{ ok privilegeTier codename marketingName hasRearFingerprint hasUsbCDpAltMode googleWalletSafe batteryPct }} }}"
+    );
+    let q_res = serde_json::to_value(
+        rt.execute_graphql(&q, serde_json::Value::Null)
+            .expect("applianceStatus query"),
+    )
+    .expect("q_res json");
+    assert_eq!(q_res["data"]["applianceStatus"]["codename"], "crosshatch");
+    assert_eq!(q_res["data"]["applianceStatus"]["hasRearFingerprint"], true);
+    assert_eq!(q_res["data"]["applianceStatus"]["googleWalletSafe"], true);
+
+    let m = format!(
+        "mutation {{ applianceCameraAction(host: \"127.0.0.1\", port: {port}, token: \"mock-owner-tok\", action: \"photo\", lens: \"back\") {{ ok action message auditHash }} }}"
+    );
+    let m_res = serde_json::to_value(
+        rt.execute_graphql(&m, serde_json::Value::Null)
+            .expect("applianceCameraAction mut"),
+    )
+    .expect("m_res json");
+    assert_eq!(m_res["data"]["applianceCameraAction"]["ok"], true);
+    assert!(
+        m_res["data"]["applianceCameraAction"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("IMG_MOCK.jpg")
+    );
+
+    rt.shutdown();
+    srv.join().unwrap();
 }

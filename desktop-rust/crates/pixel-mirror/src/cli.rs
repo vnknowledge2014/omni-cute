@@ -84,6 +84,7 @@ pub fn try_run_cli(args: &[String]) -> Option<i32> {
         "agent" => Some(cmd_agent(&args[2..])),
         "adb" => Some(cmd_adb(&args[2..])),
         "adb-server" => Some(cmd_adb_server(&args[2..])),
+        "appliance" => Some(cmd_appliance(&args[2..])),
         "--help" | "-h" | "help" => {
             print_help();
             Some(0)
@@ -4535,6 +4536,245 @@ fn cmd_adb_server_takeover(args: &[String]) -> i32 {
             child_exited_err
                 .unwrap_or_else(|| "detached adb-server daemon did not become ready in time".to_string()),
         )
+    }
+}
+
+fn cmd_appliance(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!(
+            "Usage:\n\
+             \tpixel-mirror appliance status --host <ip> [--port 5579] [--token <t>]\n\
+             \tpixel-mirror appliance camera <photo|record-start|record-stop|preview|haptic> --host <ip> [--port 5579] [--token <t>] [--lens back|front|wide|tele] [--width 1920] [--height 1080] [--fps 30] [--out <path>]\n\
+             \tpixel-mirror appliance files <list|download|delete> --host <ip> [--port 5579] [--token <t>] [--name <file>] [--out-dir <dir>]\n\
+             \tpixel-mirror appliance provision --serial <id> [--project-media] [--desktop-mode]\n\
+             \tpixel-mirror appliance pixel-matrix [--codename <name>]"
+        );
+        return 1;
+    }
+    let get_opt = |flag: &str| -> Option<String> {
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if args[i] == flag {
+                return Some(args[i + 1].clone());
+            }
+            i += 1;
+        }
+        None
+    };
+    let has_flag = |flag: &str| args.iter().any(|a| a == flag);
+    let sub = args[0].as_str();
+    match sub {
+        "pixel-matrix" => {
+            if let Some(code) = get_opt("--codename") {
+                let p = pixel_core::lookup_pixel_profile(&code);
+                println!("{}", serde_json::to_string_pretty(&p).unwrap_or_default());
+            } else {
+                let list = pixel_core::known_pixel_profiles();
+                println!("{}", serde_json::to_string_pretty(&list).unwrap_or_default());
+            }
+            0
+        }
+        "status" => {
+            let Some(host) = get_opt("--host") else {
+                eprintln!("FAIL: missing --host <ip>");
+                return 1;
+            };
+            let port = get_opt("--port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(pixel_core::DEFAULT_APPLIANCE_PORT);
+            let token = get_opt("--token").unwrap_or_default();
+            let client = pixel_core::ApplianceClient::new(host, port, token);
+            match client.health() {
+                Ok(h) => {
+                    println!("{}", serde_json::to_string_pretty(&h).unwrap_or_default());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("FAIL appliance status: {e}");
+                    1
+                }
+            }
+        }
+        "camera" => {
+            if args.len() < 2 {
+                eprintln!("FAIL: missing camera action (photo|record-start|record-stop|preview|haptic)");
+                return 1;
+            }
+            let act = args[1].as_str();
+            let Some(host) = get_opt("--host") else {
+                eprintln!("FAIL: missing --host <ip>");
+                return 1;
+            };
+            let port = get_opt("--port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(pixel_core::DEFAULT_APPLIANCE_PORT);
+            let token = get_opt("--token").unwrap_or_default();
+            let lens = get_opt("--lens").unwrap_or_else(|| "back".to_string());
+            let width = get_opt("--width").and_then(|s| s.parse::<u32>().ok()).unwrap_or(1920);
+            let height = get_opt("--height").and_then(|s| s.parse::<u32>().ok()).unwrap_or(1080);
+            let fps = get_opt("--fps").and_then(|s| s.parse::<u32>().ok()).unwrap_or(30);
+            let client = pixel_core::ApplianceClient::new(host, port, token);
+            match act {
+                "preview" => {
+                    let out_path = get_opt("--out").unwrap_or_else(|| "preview.jpg".to_string());
+                    match client.camera_preview_jpeg(&lens, width.clamp(320, 1920)) {
+                        Ok(bytes) => {
+                            if let Err(e) = std::fs::write(&out_path, &bytes) {
+                                eprintln!("FAIL writing {out_path}: {e}");
+                                return 1;
+                            }
+                            println!("{{\"ok\":true,\"path\":\"{out_path}\",\"bytes\":{}}}", bytes.len());
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("FAIL camera preview: {e}");
+                            1
+                        }
+                    }
+                }
+                "photo" => match client.camera_photo(&lens, has_flag("--torch")) {
+                    Ok(r) => {
+                        println!("{}", r.raw);
+                        if r.ok { 0 } else { 1 }
+                    }
+                    Err(e) => {
+                        eprintln!("FAIL camera photo: {e}");
+                        1
+                    }
+                },
+                "record-start" => match client.camera_record_start(&lens, width, height, fps, 16, !has_flag("--no-audio"), 0, 1.0, has_flag("--torch")) {
+                    Ok(r) => {
+                        println!("{}", r.raw);
+                        if r.ok { 0 } else { 1 }
+                    }
+                    Err(e) => {
+                        eprintln!("FAIL camera record-start: {e}");
+                        1
+                    }
+                },
+                "record-stop" => match client.camera_record_stop() {
+                    Ok(r) => {
+                        println!("{}", r.raw);
+                        if r.ok { 0 } else { 1 }
+                    }
+                    Err(e) => {
+                        eprintln!("FAIL camera record-stop: {e}");
+                        1
+                    }
+                },
+                "haptic" => {
+                    let pat = get_opt("--pattern").unwrap_or_else(|| "locate".to_string());
+                    match client.haptic(&pat) {
+                        Ok(r) => {
+                            println!("{}", r.raw);
+                            if r.ok { 0 } else { 1 }
+                        }
+                        Err(e) => {
+                            eprintln!("FAIL haptic: {e}");
+                            1
+                        }
+                    }
+                }
+                other => {
+                    eprintln!("FAIL: unknown camera action `{other}`");
+                    1
+                }
+            }
+        }
+        "files" => {
+            if args.len() < 2 {
+                eprintln!("FAIL: missing files action (list|download|delete)");
+                return 1;
+            }
+            let act = args[1].as_str();
+            let Some(host) = get_opt("--host") else {
+                eprintln!("FAIL: missing --host <ip>");
+                return 1;
+            };
+            let port = get_opt("--port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(pixel_core::DEFAULT_APPLIANCE_PORT);
+            let token = get_opt("--token").unwrap_or_default();
+            let client = pixel_core::ApplianceClient::new(host, port, token);
+            match act {
+                "list" => match client.list_files() {
+                    Ok(files) => {
+                        println!("{}", serde_json::to_string_pretty(&files).unwrap_or_default());
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("FAIL files list: {e}");
+                        1
+                    }
+                },
+                "download" => {
+                    let Some(name) = get_opt("--name") else {
+                        eprintln!("FAIL: missing --name <file>");
+                        return 1;
+                    };
+                    let dir = get_opt("--out-dir")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| std::path::PathBuf::from("."));
+                    match client.download_file(&name, &dir) {
+                        Ok(p) => {
+                            println!("{{\"ok\":true,\"path\":\"{}\"}}", p.display());
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("FAIL files download: {e}");
+                            1
+                        }
+                    }
+                }
+                "delete" => {
+                    let Some(name) = get_opt("--name") else {
+                        eprintln!("FAIL: missing --name <file>");
+                        return 1;
+                    };
+                    match client.delete_file(&name) {
+                        Ok(r) => {
+                            println!("{}", r.raw);
+                            if r.ok { 0 } else { 1 }
+                        }
+                        Err(e) => {
+                            eprintln!("FAIL files delete: {e}");
+                            1
+                        }
+                    }
+                }
+                other => {
+                    eprintln!("FAIL: unknown files action `{other}`");
+                    1
+                }
+            }
+        }
+        "provision" => {
+            let Some(serial) = get_opt("--serial") else {
+                eprintln!("FAIL: missing --serial <id>");
+                return 1;
+            };
+            let grant_pm = has_flag("--project-media");
+            let enable_dm = has_flag("--desktop-mode");
+            let host_client = AdbHostClient::new(&serial);
+            match pixel_core::provision_device_over_adb(&serial, grant_pm, enable_dm, |cmd| {
+                host_client
+                    .exec_shell(cmd, Duration::from_secs(6))
+                    .map_err(|e| e.to_string())
+            }) {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                    if rep.ok { 0 } else { 1 }
+                }
+                Err(e) => {
+                    eprintln!("FAIL provision: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("FAIL: unknown appliance subcommand `{other}`");
+            1
+        }
     }
 }
 

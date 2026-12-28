@@ -324,6 +324,33 @@ type Query {
   adbLanes: [AdbLaneInfo!]! @cost(weight: 1)
   """Inspect Rotating Bloom Filter anti-replay and prefilter metrics."""
   adbBloomStats: AdbBloomStats! @cost(weight: 1)
+  """Inspect a Nexus/Pixel Zero-ADB or Headless Appliance (:5579) health, hardware profile, Google Wallet safety, and Camera2 status."""
+  applianceStatus(host: String!, port: Int, token: String): ApplianceStatusInfo! @cost(weight: 1)
+  """List recorded Camera2 photos and Vlog MP4 files on an Omni-Cute Appliance (:5579)."""
+  applianceFiles(host: String!, port: Int, token: String): [ApplianceFileInfo!]! @cost(weight: 1)
+}
+
+type ApplianceStatusInfo {
+  ok: Boolean!
+  privilegeTier: String!
+  model: String!
+  codename: String!
+  marketingName: String!
+  hasRearFingerprint: Boolean!
+  hasUsbCDpAltMode: Boolean!
+  googleWalletSafe: Boolean!
+  recording: Boolean!
+  activeFile: String!
+  batteryPct: Int!
+  tempC: Float!
+  freeStorageMb: Int!
+}
+
+type ApplianceFileInfo {
+  name: String!
+  sizeBytes: Int!
+  modifiedMs: Int!
+  contentType: String!
 }
 
 type CuaGoalStep {
@@ -401,6 +428,10 @@ type Mutation {
   adbPairNative(address: String!, pairingCode: String!, approved: Boolean): AdbPairReceipt! @cost(weight: 2) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
   """Best-effort rollback/compensation for a previous reversible action using its `compensationToken` (or `KEYCODE_BACK` on `deviceId`). Used automatically by GraphProtocol Saga `@compensate` (`FLOW-011`)."""
   undoAction(compensationToken: String, deviceId: String): ActionReceipt! @cost(weight: 1) @sideEffect(level: REVERSIBLE) @compensate(with: "triggerKillSwitch")
+  """Trigger Camera2 photo/record/haptic actions on a Zero-ADB or Headless Pixel Appliance (:5579). Actions: `photo` | `record_start` | `record_stop` | `haptic_locate`."""
+  applianceCameraAction(host: String!, port: Int, token: String, action: String!, lens: String, width: Int, height: Int, fps: Int): ActionReceipt! @cost(weight: 2) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
+  """Apply documented one-time headless provisioning over ADB (`adb_allowed_connection_time=0`, `WRITE_SECURE_SETTINGS`, optional `PROJECT_MEDIA` on A10..13, optional Desktop Mode)."""
+  applianceProvisionHeadless(deviceId: String!, enableDesktopMode: Boolean, grantProjectMedia: Boolean): ActionReceipt! @cost(weight: 2) @sideEffect(level: REVERSIBLE) @compensate(with: "undoAction")
   """IRREVERSIBLE (ApprovalGate): Take over loopback `:5037` from external Google adb into the Native Rust ADB multiplexer. Requires human `decideApproval` (four-eyes) when enforced and `approved: true`."""
   adbTakeoverServer(approved: Boolean): AdbTakeoverReceipt! @cost(weight: 2) @sideEffect(level: IRREVERSIBLE)
 }
@@ -950,6 +981,66 @@ impl OmniCuteDeviceConnector {
                 );
                 Ok(vec![m])
             }
+            "applianceStatus" => {
+                let host = required_str(&args, "host")?.to_owned();
+                let port = optional_i32(&args, "port")
+                    .map(|p| p.clamp(1, 65535) as u16)
+                    .unwrap_or(pixel_core::DEFAULT_APPLIANCE_PORT);
+                let token = args
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let client = pixel_core::ApplianceClient::new(host, port, token);
+                let h = client
+                    .health()
+                    .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Unavailable, e))?;
+                let prof = h
+                    .profile
+                    .unwrap_or_else(|| pixel_core::lookup_pixel_profile(""));
+                let mut m = Map::new();
+                m.insert("ok".to_owned(), Value::Bool(h.ok));
+                m.insert("privilegeTier".to_owned(), Value::String(h.privilege_tier));
+                m.insert("model".to_owned(), Value::String(h.model));
+                m.insert("codename".to_owned(), Value::String(prof.codename));
+                m.insert("marketingName".to_owned(), Value::String(prof.marketing_name));
+                m.insert("hasRearFingerprint".to_owned(), Value::Bool(prof.has_rear_fingerprint));
+                m.insert("hasUsbCDpAltMode".to_owned(), Value::Bool(prof.has_usb_c_dp_alt_mode));
+                m.insert("googleWalletSafe".to_owned(), Value::Bool(h.google_wallet_safe));
+                m.insert("recording".to_owned(), Value::Bool(h.recording));
+                m.insert("activeFile".to_owned(), Value::String(h.active_file));
+                m.insert("batteryPct".to_owned(), json!(h.battery_pct));
+                m.insert("tempC".to_owned(), json!(h.temp_c));
+                m.insert("freeStorageMb".to_owned(), json!(h.free_storage_mb));
+                Ok(vec![m])
+            }
+            "applianceFiles" => {
+                let host = required_str(&args, "host")?.to_owned();
+                let port = optional_i32(&args, "port")
+                    .map(|p| p.clamp(1, 65535) as u16)
+                    .unwrap_or(pixel_core::DEFAULT_APPLIANCE_PORT);
+                let token = args
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let client = pixel_core::ApplianceClient::new(host, port, token);
+                let files = client
+                    .list_files()
+                    .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Unavailable, e))?;
+                let rows = files
+                    .into_iter()
+                    .map(|f| {
+                        let mut m = Map::new();
+                        m.insert("name".to_owned(), Value::String(f.name));
+                        m.insert("sizeBytes".to_owned(), json!(f.size_bytes));
+                        m.insert("modifiedMs".to_owned(), json!(f.modified_ms));
+                        m.insert("contentType".to_owned(), Value::String(f.content_type));
+                        m
+                    })
+                    .collect();
+                Ok(rows)
+            }
             other => Err(NgcErrorInfo::new(
                 NgcErrorCode::NotFound,
                 format!("unknown query operation `{other}`"),
@@ -1453,6 +1544,123 @@ impl Connector for OmniCuteDeviceConnector {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(key, map.clone());
             }
+            return Ok(MutateResponse {
+                result: Some(json_map_to_prost_struct(&map)),
+                outcome: MutationOutcome::OutcomeApplied as i32,
+                was_replayed: false,
+                compensation_token: comp_token,
+                error: None,
+                dry_run_report: None,
+            });
+        }
+        if op == "applianceCameraAction" {
+            let host = required_str(&args, "host")?.to_owned();
+            let port = optional_i32(&args, "port")
+                .map(|p| p.clamp(1, 65535) as u16)
+                .unwrap_or(pixel_core::DEFAULT_APPLIANCE_PORT);
+            let token = args
+                .get("token")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let action = required_str(&args, "action")?.to_owned();
+            let lens = args
+                .get("lens")
+                .and_then(Value::as_str)
+                .unwrap_or("back")
+                .to_owned();
+            let width = optional_i32(&args, "width").unwrap_or(1920).clamp(640, 3840) as u32;
+            let height = optional_i32(&args, "height").unwrap_or(1080).clamp(360, 2160) as u32;
+            let fps = optional_i32(&args, "fps").unwrap_or(30).clamp(24, 60) as u32;
+            let target = format!("{host}:{port}");
+            if !request.dry_run {
+                self.cua_ctrl
+                    .consume_action()
+                    .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Cancelled, e))?;
+            }
+            let audit_hash = self
+                .guard
+                .check_action(
+                    "applianceCameraAction",
+                    &target,
+                    &action,
+                    std::iter::empty::<&str>(),
+                    false,
+                    true,
+                )
+                .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+            if request.dry_run {
+                return Ok(dry_run_response("applianceCameraAction", &target, &audit_hash));
+            }
+            let client = pixel_core::ApplianceClient::new(host, port, token);
+            let res = match action.trim().to_ascii_lowercase().as_str() {
+                "photo" => client.camera_photo(&lens, false),
+                "record_start" => client.camera_record_start(&lens, width, height, fps, 16, true, 0, 1.0, false),
+                "record_stop" => client.camera_record_stop(),
+                "haptic_locate" => client.haptic("locate"),
+                other => {
+                    return Err(NgcErrorInfo::new(
+                        NgcErrorCode::InvalidArgument,
+                        format!("unsupported applianceCameraAction `{other}` (expected photo|record_start|record_stop|haptic_locate)"),
+                    ));
+                }
+            }
+            .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Unavailable, e))?;
+            let msg = if res.raw.trim().is_empty() {
+                format!("applianceCameraAction `{action}` completed")
+            } else {
+                res.raw.clone()
+            };
+            let map = receipt_map(res.ok, &target, "applianceCameraAction", &msg, &audit_hash);
+            let comp_token = self.record_compensation(CompensationAction::AuditRollback {
+                device_id: target,
+                original_action: "applianceCameraAction".to_owned(),
+            });
+            return Ok(MutateResponse {
+                result: Some(json_map_to_prost_struct(&map)),
+                outcome: MutationOutcome::OutcomeApplied as i32,
+                was_replayed: false,
+                compensation_token: comp_token,
+                error: None,
+                dry_run_report: None,
+            });
+        }
+        if op == "applianceProvisionHeadless" {
+            let device_id = required_str(&args, "deviceId")?.to_owned();
+            let enable_dm = optional_bool(&args, "enableDesktopMode").unwrap_or(false);
+            let grant_pm = optional_bool(&args, "grantProjectMedia").unwrap_or(false);
+            if !request.dry_run {
+                self.cua_ctrl
+                    .consume_action()
+                    .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Cancelled, e))?;
+            }
+            let audit_hash = self
+                .guard
+                .check_action(
+                    "applianceProvisionHeadless",
+                    &device_id,
+                    "headless-provision",
+                    std::iter::empty::<&str>(),
+                    false,
+                    true,
+                )
+                .map_err(|d| NgcErrorInfo::new(NgcErrorCode::PermissionDenied, d.reason))?;
+            if request.dry_run {
+                return Ok(dry_run_response("applianceProvisionHeadless", &device_id, &audit_hash));
+            }
+            let host_client = pixel_core::AdbHostClient::new(&device_id);
+            let rep = pixel_core::provision_device_over_adb(&device_id, grant_pm, enable_dm, |cmd| {
+                host_client
+                    .exec_shell(cmd, std::time::Duration::from_secs(6))
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Unavailable, e))?;
+            let msg = serde_json::to_string(&rep).unwrap_or_else(|_| "provision complete".to_owned());
+            let map = receipt_map(rep.ok, &device_id, "applianceProvisionHeadless", &msg, &audit_hash);
+            let comp_token = self.record_compensation(CompensationAction::AuditRollback {
+                device_id,
+                original_action: "applianceProvisionHeadless".to_owned(),
+            });
             return Ok(MutateResponse {
                 result: Some(json_map_to_prost_struct(&map)),
                 outcome: MutationOutcome::OutcomeApplied as i32,
@@ -3252,6 +3460,54 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             None,
         ),
         mk_op_spec(
+            "applianceStatus",
+            OpKind::Query,
+            "Inspect a Nexus/Pixel Zero-ADB or Headless Appliance (:5579) health, hardware profile, Google Wallet safety, and Camera2 status",
+            1,
+            true,
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["host"],
+                "properties": {
+                    "host": { "type": "string", "description": "Appliance LAN IP or hostname." },
+                    "port": { "type": "integer", "description": "Appliance HTTP port (default 5579)." },
+                    "token": { "type": "string", "description": "Optional owner Bearer token." }
+                }
+            }),
+            vec![
+                ("check zero-adb pixel appliance status", "{ applianceStatus(host: \"192.168.1.196\", port: 5579) { ok privilegeTier marketingName hasRearFingerprint hasUsbCDpAltMode googleWalletSafe recording batteryPct } }"),
+            ],
+            false,
+            false,
+            None,
+        ),
+        mk_op_spec(
+            "applianceFiles",
+            OpKind::Query,
+            "List recorded Camera2 photos and Vlog MP4 files on an Omni-Cute Appliance (:5579)",
+            1,
+            true,
+            SideEffectHint::SeNone,
+            "",
+            json!({
+                "type": "object",
+                "required": ["host"],
+                "properties": {
+                    "host": { "type": "string", "description": "Appliance LAN IP or hostname." },
+                    "port": { "type": "integer", "description": "Appliance HTTP port (default 5579)." },
+                    "token": { "type": "string", "description": "Owner Bearer token." }
+                }
+            }),
+            vec![
+                ("list recorded vlog files", "{ applianceFiles(host: \"192.168.1.196\", port: 5579, token: \"...\") { name sizeBytes contentType } }"),
+            ],
+            false,
+            false,
+            None,
+        ),
+        mk_op_spec(
             "tap",
             OpKind::Mutation,
             "Tap device screen coordinates (x, y)",
@@ -3700,6 +3956,59 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
             vec![
                 ("rollback prior reversible action by token", "mutation { undoAction(compensationToken: \"comp-1\") { ok action message auditHash } }"),
                 ("best-effort back rollback on device", "mutation { undoAction(deviceId: \"pixel-demo-01\") { ok action message auditHash } }"),
+            ],
+            false,
+            false,
+            None,
+        ),
+        mk_op_spec(
+            "applianceCameraAction",
+            OpKind::Mutation,
+            "Trigger Camera2 photo, record_start, record_stop, or haptic_locate on a Zero-ADB or Headless Pixel Appliance (:5579)",
+            2,
+            false,
+            SideEffectHint::SeReversible,
+            "undoAction",
+            json!({
+                "type": "object",
+                "required": ["host", "action"],
+                "properties": {
+                    "host": { "type": "string" },
+                    "port": { "type": "integer" },
+                    "token": { "type": "string" },
+                    "action": { "type": "string", "enum": ["photo", "record_start", "record_stop", "haptic_locate"] },
+                    "lens": { "type": "string", "enum": ["back", "front", "wide", "tele"] },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "fps": { "type": "integer" }
+                }
+            }),
+            vec![
+                ("take photo on headless pixel", "mutation { applianceCameraAction(host: \"192.168.1.196\", token: \"...\", action: \"photo\", lens: \"back\") { ok action message auditHash } }"),
+            ],
+            false,
+            false,
+            None,
+        ),
+        mk_op_spec(
+            "applianceProvisionHeadless",
+            OpKind::Mutation,
+            "Apply documented one-time headless provisioning over ADB (adb_allowed_connection_time=0, WRITE_SECURE_SETTINGS, optional PROJECT_MEDIA A10..13, optional Desktop Mode)",
+            2,
+            false,
+            SideEffectHint::SeReversible,
+            "undoAction",
+            json!({
+                "type": "object",
+                "required": ["deviceId"],
+                "properties": {
+                    "deviceId": device_id_prop(),
+                    "enableDesktopMode": { "type": "boolean" },
+                    "grantProjectMedia": { "type": "boolean" }
+                }
+            }),
+            vec![
+                ("provision pixel 3 xl headless over adb", "mutation { applianceProvisionHeadless(deviceId: \"8B2Y0SWD9\", enableDesktopMode: true, grantProjectMedia: true) { ok action message auditHash } }"),
             ],
             false,
             false,

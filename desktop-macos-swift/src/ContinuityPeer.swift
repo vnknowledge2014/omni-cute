@@ -14,6 +14,10 @@ struct ContinuityPeerInfo: Equatable, Sendable {
     var adbPort: Int = 0
     var isManual: Bool = false
     var relayPort: UInt16 = 0
+    var appliancePort: UInt16 = 0
+    var headlessPort: UInt16 = 0
+    var privilegeTier: String = ""
+    var codename: String = ""
 }
 
 struct MirroredNotification: Equatable, Sendable {
@@ -918,6 +922,12 @@ final class ContinuityPeer: @unchecked Sendable {
             let padb = (json["adbPort"] as? NSNumber)?.intValue ?? 0
             let prelayInt = (json["relayPort"] as? NSNumber)?.intValue ?? 0
             let prelay: UInt16 = (prelayInt > 0 && prelayInt <= 65535) ? UInt16(prelayInt) : 0
+            let papInt = (json["appliancePort"] as? NSNumber)?.intValue ?? 0
+            let pap: UInt16 = (papInt > 0 && papInt <= 65535) ? UInt16(papInt) : 0
+            let phpInt = (json["headlessPort"] as? NSNumber)?.intValue ?? 0
+            let php: UInt16 = (phpInt > 0 && phpInt <= 65535) ? UInt16(phpInt) : 0
+            let ptier = (json["privilegeTier"] as? String) ?? ""
+            let pcode = (json["codename"] as? String) ?? ""
             let now = Self.nowMs()
 
             lock.lock()
@@ -936,7 +946,11 @@ final class ContinuityPeer: @unchecked Sendable {
                 role: prole,
                 adbPort: padb,
                 isManual: false,
-                relayPort: prelay
+                relayPort: prelay,
+                appliancePort: pap,
+                headlessPort: php,
+                privilegeTier: ptier,
+                codename: pcode
             )
             let changed = manualRemoved
                 || (prev?.ip != next.ip)
@@ -945,6 +959,10 @@ final class ContinuityPeer: @unchecked Sendable {
                 || (prev?.role != next.role)
                 || (prev?.adbPort != next.adbPort)
                 || (prev?.relayPort != next.relayPort)
+                || (prev?.appliancePort != next.appliancePort)
+                || (prev?.headlessPort != next.headlessPort)
+                || (prev?.privilegeTier != next.privilegeTier)
+                || (prev?.codename != next.codename)
             peers[pid] = next
             let sorted = changed ? Self.sortedPeers(peers) : nil
             lock.unlock()

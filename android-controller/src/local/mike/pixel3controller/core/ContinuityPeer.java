@@ -77,9 +77,13 @@ public final class ContinuityPeer {
         public final String role;
         public final int adbPort;
         public final int relayPort;
+        public final int appliancePort;
+        public final int headlessPort;
+        public final String privilegeTier;
+        public final String codename;
 
         public PeerInfo(String id, String name, String os, String ip, int tcpPort, long lastSeenMs) {
-            this(id, name, os, ip, tcpPort, lastSeenMs, "", 0, 0);
+            this(id, name, os, ip, tcpPort, lastSeenMs, "", 0, 0, 0, 0, "", "");
         }
 
         public PeerInfo(
@@ -92,7 +96,7 @@ public final class ContinuityPeer {
                 String role,
                 int adbPort
         ) {
-            this(id, name, os, ip, tcpPort, lastSeenMs, role, adbPort, 0);
+            this(id, name, os, ip, tcpPort, lastSeenMs, role, adbPort, 0, 0, 0, "", "");
         }
 
         public PeerInfo(
@@ -106,6 +110,24 @@ public final class ContinuityPeer {
                 int adbPort,
                 int relayPort
         ) {
+            this(id, name, os, ip, tcpPort, lastSeenMs, role, adbPort, relayPort, 0, 0, "", "");
+        }
+
+        public PeerInfo(
+                String id,
+                String name,
+                String os,
+                String ip,
+                int tcpPort,
+                long lastSeenMs,
+                String role,
+                int adbPort,
+                int relayPort,
+                int appliancePort,
+                int headlessPort,
+                String privilegeTier,
+                String codename
+        ) {
             this.id = id;
             this.name = name;
             this.os = os;
@@ -115,10 +137,18 @@ public final class ContinuityPeer {
             this.role = (role != null) ? role : "";
             this.adbPort = Math.max(0, adbPort);
             this.relayPort = Math.max(0, Math.min(65535, relayPort));
+            this.appliancePort = Math.max(0, Math.min(65535, appliancePort));
+            this.headlessPort = Math.max(0, Math.min(65535, headlessPort));
+            this.privilegeTier = (privilegeTier != null) ? privilegeTier : "";
+            this.codename = (codename != null) ? codename : "";
         }
 
         public boolean isAgent() {
-            return "agent".equalsIgnoreCase(role) && adbPort > 0;
+            return "agent".equalsIgnoreCase(role) && (adbPort > 0 || appliancePort > 0 || headlessPort > 0);
+        }
+
+        public boolean isApplianceCapable() {
+            return appliancePort > 0 && ip != null && !ip.isEmpty();
         }
 
         public boolean isRelayCapable() {
@@ -347,6 +377,10 @@ public final class ContinuityPeer {
     private volatile int actualUdpPort;
     private volatile String selfRole = "controller";
     private volatile int selfAdbPort = 0;
+    private volatile int selfAppliancePort = 0;
+    private volatile int selfHeadlessPort = 0;
+    private volatile String selfPrivilegeTier = "";
+    private volatile String selfCodename = "";
     private volatile String lastClipText = "";
     private volatile String lastClipImageDigest = "";
 
@@ -400,6 +434,24 @@ public final class ContinuityPeer {
         boolean changed = !nextRole.equals(this.selfRole) || nextAdbPort != this.selfAdbPort;
         this.selfRole = nextRole;
         this.selfAdbPort = nextAdbPort;
+        if (changed && running.get()) {
+            announceNow();
+        }
+    }
+
+    public void setApplianceAdvertising(int appliancePort, int headlessPort, String privilegeTier, String codename) {
+        int nextAp = Math.max(0, Math.min(65535, appliancePort));
+        int nextHp = Math.max(0, Math.min(65535, headlessPort));
+        String nextTier = privilegeTier != null ? privilegeTier.trim() : "";
+        String nextCode = codename != null ? codename.trim() : "";
+        boolean changed = nextAp != this.selfAppliancePort
+                || nextHp != this.selfHeadlessPort
+                || !nextTier.equals(this.selfPrivilegeTier)
+                || !nextCode.equals(this.selfCodename);
+        this.selfAppliancePort = nextAp;
+        this.selfHeadlessPort = nextHp;
+        this.selfPrivilegeTier = nextTier;
+        this.selfCodename = nextCode;
         if (changed && running.get()) {
             announceNow();
         }
@@ -1178,7 +1230,12 @@ public final class ContinuityPeer {
                 + "\",\"os\":\"" + escapeJson(selfOs)
                 + "\",\"tcpPort\":" + actualTcpPort
                 + ",\"role\":\"" + escapeJson(selfRole)
-                + "\",\"adbPort\":" + selfAdbPort + "}";
+                + "\",\"adbPort\":" + selfAdbPort
+                + ",\"appliancePort\":" + selfAppliancePort
+                + ",\"headlessPort\":" + selfHeadlessPort
+                + ",\"privilegeTier\":\"" + escapeJson(selfPrivilegeTier)
+                + "\",\"codename\":\"" + escapeJson(selfCodename)
+                + "\"}";
         byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
         int targetUdpPort = configuredUdpPort > 0 ? configuredUdpPort : DEFAULT_PORT;
 
@@ -1242,6 +1299,10 @@ public final class ContinuityPeer {
                 String role = jsonStr(obj, "role");
                 int adbPort = (int) jsonLong(obj, "adbPort", 0L);
                 int relayPort = (int) jsonLong(obj, "relayPort", 0L);
+                int appliancePort = (int) jsonLong(obj, "appliancePort", 0L);
+                int headlessPort = (int) jsonLong(obj, "headlessPort", 0L);
+                String privilegeTier = jsonStr(obj, "privilegeTier");
+                String codename = jsonStr(obj, "codename");
 
                 String senderIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";
                 if (senderIp == null || senderIp.isEmpty() || senderIp.startsWith("127.")) continue;
@@ -1256,7 +1317,11 @@ public final class ContinuityPeer {
                         System.currentTimeMillis(),
                         role,
                         adbPort,
-                        relayPort
+                        relayPort,
+                        appliancePort,
+                        headlessPort,
+                        privilegeTier,
+                        codename
                 );
                 peers.put(id, next);
                 boolean structuralChange = (prev == null)
@@ -1265,7 +1330,11 @@ public final class ContinuityPeer {
                         || !prev.name.equals(next.name)
                         || !prev.role.equals(next.role)
                         || prev.adbPort != next.adbPort
-                        || prev.relayPort != next.relayPort;
+                        || prev.relayPort != next.relayPort
+                        || prev.appliancePort != next.appliancePort
+                        || prev.headlessPort != next.headlessPort
+                        || !prev.privilegeTier.equals(next.privilegeTier)
+                        || !prev.codename.equals(next.codename);
                 if (structuralChange) {
                     notifyPeersChanged();
                 }

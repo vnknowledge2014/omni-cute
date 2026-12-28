@@ -355,12 +355,18 @@ impl PixelMirrorApp {
                                         } else {
                                             String::new()
                                         };
+                                        let ap_badge = if p.appliance_port > 0 {
+                                            format!(" • Vlog :{}", p.appliance_port)
+                                        } else {
+                                            String::new()
+                                        };
                                         let peer_full = format!(
-                                            "{} ({} • {}{})",
+                                            "{} ({} • {}{}{})",
                                             p.name,
                                             p.os.to_uppercase(),
                                             p.ip,
-                                            role_badge
+                                            role_badge,
+                                            ap_badge
                                         );
                                         ui.add(
                                             egui::Label::new(
@@ -374,6 +380,17 @@ impl PixelMirrorApp {
                                     },
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
+                                        if p.appliance_port > 0
+                                            && icons::icon_small_button(ui, Icon::Camera, ACCENT_BLUE, "Vlog")
+                                                .on_hover_text("Mở Headless / Zero-ADB Camera2 Vlog Studio")
+                                                .clicked()
+                                        {
+                                            self.v7_prefs.appliance_host = p.ip.clone();
+                                            self.v7_prefs.appliance_port = p.appliance_port;
+                                            let _ = self.v7_prefs.save_default();
+                                            self.close_dashboard_modals();
+                                            self.show_headless_modal = true;
+                                        }
                                         if icons::icon_small_button(ui, Icon::Clipboard, TEXT_PRIMARY, "Clip")
                                             .clicked()
                                         {
@@ -620,7 +637,7 @@ impl PixelMirrorApp {
                     ui,
                     "dash_header_row",
                     36.0,
-                    if compact_hdr { 320.0 } else { 410.0 },
+                    if compact_hdr { 352.0 } else { 490.0 },
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         if let Some(tid) = icon_id {
@@ -788,6 +805,19 @@ impl PixelMirrorApp {
                             let next = !self.show_oem_guide;
                             self.close_dashboard_modals();
                             self.show_oem_guide = next;
+                        }
+                        if icons::icon_button(
+                            ui,
+                            Icon::Camera,
+                            if self.show_headless_modal { ACCENT_BLUE } else { TEXT_PRIMARY },
+                            if compact_hdr { "" } else { "Headless" },
+                        )
+                        .on_hover_text("Headless / Zero-ADB Pixel Appliance Studio (Camera2 Vlog, Files, Provisioner)")
+                        .clicked()
+                        {
+                            let next = !self.show_headless_modal;
+                            self.close_dashboard_modals();
+                            self.show_headless_modal = next;
                         }
                         if icons::icon_text_button(
                             ui,

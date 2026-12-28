@@ -11,6 +11,7 @@ import local.mike.pixel3controller.core.CoordinateMapper;
 import local.mike.pixel3controller.core.DismissedDeviceSet;
 import local.mike.pixel3controller.core.GapA2aCore;
 import local.mike.pixel3controller.core.GapHttpClient;
+import local.mike.pixel3controller.core.PixelHardwareProfile;
 import local.mike.pixel3controller.core.HappyEyeballsRacer;
 import local.mike.pixel3controller.core.LanRelayClient;
 import local.mike.pixel3controller.core.MdnsUnicastProbe;
@@ -92,7 +93,8 @@ public final class ControllerSelfTest {
         testMdnsUnicastProbeBuildAndParse();
         testAdbX509AndSpake2PairingAndStls();
         testGapA2aCoreAndHttpClient();
-        System.out.println("OK: Omni-Cute v8.0 Unified All-in-One tests ALL PASSED (Controller + Agent Protocol + Dual-Role ContinuityPeer + Unicast-mDNS + Native SPAKE2/TLS1.3 Pairing & STLS + RS-FEC + ORLY v1/v2 + QR V1-V12 + DismissedDeviceSet + GapA2aCore/GapHttpClient)");
+        testPixelHardwareProfileAndApplianceHttpServer();
+        System.out.println("OK: Omni-Cute v8.2 Unified All-in-One tests ALL PASSED (Controller + Agent Protocol + Headless/Zero-ADB Appliance + Pixel Matrix + Dual-Role ContinuityPeer + Unicast-mDNS + Native SPAKE2/TLS1.3 Pairing & STLS + RS-FEC + ORLY v1/v2 + QR V1-V12 + DismissedDeviceSet + GapA2aCore/GapHttpClient)");
     }
 
     private static void assertTrue(boolean cond, String msg) {
@@ -3957,6 +3959,141 @@ public final class ControllerSelfTest {
             GapHttpClient.HttpResponse llm = GapHttpClient.testLlmConnection("ollama_local", base, "gemma4:31b-cloud", "", null);
             assertTrue(llm.isOk() && GapHttpClient.extractLlmText("ollama_local", llm.body).contains("health"), "ollama chat extract ok");
             srv.join(2000);
+        }
+    }
+
+    private static void testPixelHardwareProfileAndApplianceHttpServer() throws Exception {
+        PixelHardwareProfile n5x = PixelHardwareProfile.lookup("bullhead");
+        assertTrue("Nexus 5X".equals(n5x.marketingName) && n5x.hasRearFingerprint && !n5x.hasUsbCDpAltMode, "Nexus 5X profile");
+        PixelHardwareProfile p3xl = PixelHardwareProfile.lookup("crosshatch");
+        assertTrue("Pixel 3 XL".equals(p3xl.marketingName) && p3xl.hasRearFingerprint && p3xl.supportsProjectMediaOnA10To13 && !p3xl.hasUsbCDpAltMode, "Pixel 3 XL profile");
+        PixelHardwareProfile p7 = PixelHardwareProfile.lookup("panther");
+        assertTrue("Pixel 7".equals(p7.marketingName) && !p7.hasRearFingerprint && !p7.hasUsbCDpAltMode, "Pixel 7 profile");
+        PixelHardwareProfile p8 = PixelHardwareProfile.lookup("shiba");
+        assertTrue("Pixel 8".equals(p8.marketingName) && p8.hasUsbCDpAltMode && PixelHardwareProfile.DISPLAY_USB_C_DP_DEX.equals(p8.externalDisplayMode), "Pixel 8 DP Alt Mode profile");
+        PixelHardwareProfile p10 = PixelHardwareProfile.lookup("frankel");
+        assertTrue("Pixel 10".equals(p10.marketingName) && p10.hasUsbCDpAltMode, "Pixel 10 profile");
+        PixelHardwareProfile gen = PixelHardwareProfile.lookup("custom-board-x");
+        assertTrue("generic".equals(gen.generation), "Generic fallback profile");
+
+        local.mike.pixel3controller.core.ApplianceProtocol.DevicePrivilegeTier tRoot =
+                local.mike.pixel3controller.core.ApplianceProtocol.DevicePrivilegeTier.detect(true, true, true);
+        assertTrue(tRoot == local.mike.pixel3controller.core.ApplianceProtocol.DevicePrivilegeTier.HEADLESS_ROOT, "root tier precedence");
+        assertTrue(local.mike.pixel3controller.core.ApplianceProtocol.DevicePrivilegeTier.detect(false, true, true)
+                == local.mike.pixel3controller.core.ApplianceProtocol.DevicePrivilegeTier.ADB_SHELL, "adb tier precedence");
+        assertTrue(local.mike.pixel3controller.core.ApplianceProtocol.DevicePrivilegeTier.detect(false, false, true)
+                == local.mike.pixel3controller.core.ApplianceProtocol.DevicePrivilegeTier.DEVICE_OWNER_ZERO_ADB, "device owner tier");
+        assertTrue(local.mike.pixel3controller.core.ApplianceProtocol.DevicePrivilegeTier.detect(false, false, false)
+                == local.mike.pixel3controller.core.ApplianceProtocol.DevicePrivilegeTier.STANDARD_ZERO_ADB, "standard zero-adb tier");
+
+        assertTrue(local.mike.pixel3controller.core.ApplianceProtocol.isSafeMediaFilename("VID_20261229_010000.mp4"), "valid mp4");
+        assertTrue(!local.mike.pixel3controller.core.ApplianceProtocol.isSafeMediaFilename("../secret"), "reject traversal");
+        assertTrue(!local.mike.pixel3controller.core.ApplianceProtocol.isSafeMediaFilename("a/b.mp4"), "reject slash");
+        assertTrue(!local.mike.pixel3controller.core.ApplianceProtocol.isSafeMediaFilename(".hidden"), "reject dotfile");
+        assertTrue(local.mike.pixel3controller.core.ApplianceProtocol.verifyBearerToken("Bearer tok123456", "tok123456"), "bearer match");
+        assertTrue(!local.mike.pixel3controller.core.ApplianceProtocol.verifyBearerToken("Bearer wrong", "tok123456"), "bearer mismatch");
+        assertTrue(!local.mike.pixel3controller.core.ApplianceProtocol.verifyBearerToken(null, "tok123456"), "bearer missing");
+
+        final String secret = "test-owner-secret-abcdef1234567890";
+        final AtomicBoolean recState = new AtomicBoolean(false);
+        try (local.mike.pixel3controller.core.ApplianceProtocol.ApplianceHttpServer srv =
+                     new local.mike.pixel3controller.core.ApplianceProtocol.ApplianceHttpServer(
+                             InetAddress.getLoopbackAddress(),
+                             0,
+                             new local.mike.pixel3controller.core.ApplianceProtocol.Handler() {
+                                 @Override public String getExpectedOwnerToken() { return secret; }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleHealth() {
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.json(
+                                             200, "{\"ok\":true,\"privilegeTier\":\"STANDARD_ZERO_ADB\",\"profile\":" + p3xl.toJson() + "}");
+                                 }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleCameraPreview(Map<String, String> q) {
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.bytes(200, "image/jpeg", new byte[] { (byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xD9 });
+                                 }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleCameraPhoto(String b) {
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true,\"name\":\"IMG_1.jpg\"}");
+                                 }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleCameraRecordStart(String b) {
+                                     recState.set(true);
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true,\"name\":\"VID_1.mp4\"}");
+                                 }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleCameraRecordStop() {
+                                     recState.set(false);
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true,\"name\":\"VID_1.mp4\"}");
+                                 }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleCameraConfig(String b) {
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true}");
+                                 }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleFilesList() {
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true,\"files\":[{\"name\":\"VID_1.mp4\",\"sizeBytes\":42}]}");
+                                 }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleFileDownload(String n) {
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.bytes(200, "video/mp4", new byte[] { 1, 2, 3, 4 });
+                                 }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleFileDelete(String n) {
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true}");
+                                 }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleSystemHaptic(String b) {
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true}");
+                                 }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleSystemReboot(String b) {
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.error(403, "needs device owner");
+                                 }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleSystemWifi(String b) {
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true}");
+                                 }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleSystemPower(String b) {
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true}");
+                                 }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleA11yTree() {
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true,\"nodeCount\":0}");
+                                 }
+                                 @Override public local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse handleA11yAction(String b) {
+                                     return local.mike.pixel3controller.core.ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true}");
+                                 }
+                             })) {
+            srv.start();
+            int port = srv.getBoundPort();
+            String health = rawHttpCall(port, "GET", "/api/v1/health", null, "");
+            assertTrue(health.startsWith("200:") && health.contains("crosshatch") && !health.contains(secret), "health ok and no secret leak");
+            String unauth = rawHttpCall(port, "GET", "/api/v1/files", null, "");
+            assertTrue(unauth.startsWith("401:"), "unauthenticated files must return 401");
+            String badFile = rawHttpCall(port, "GET", "/api/v1/files/..%2Fsecret", "Bearer " + secret, "");
+            assertTrue(badFile.startsWith("400:"), "traversal filename must return 400");
+            String photo = rawHttpCall(port, "POST", "/api/v1/camera/photo", "Bearer " + secret, "{\"lens\":\"back\"}");
+            assertTrue(photo.startsWith("200:") && photo.contains("IMG_1.jpg"), "photo ok");
+            String rStart = rawHttpCall(port, "POST", "/api/v1/camera/record/start", "Bearer " + secret, "{\"width\":1920,\"height\":1080,\"fps\":30}");
+            assertTrue(rStart.startsWith("200:") && recState.get(), "record start ok");
+            String rStop = rawHttpCall(port, "POST", "/api/v1/camera/record/stop", "Bearer " + secret, "{}");
+            assertTrue(rStop.startsWith("200:") && !recState.get(), "record stop ok");
+            String files = rawHttpCall(port, "GET", "/api/v1/files", "Bearer " + secret, "");
+            assertTrue(files.startsWith("200:") && files.contains("VID_1.mp4"), "files list ok");
+            String hap = rawHttpCall(port, "POST", "/api/v1/system/haptic", "Bearer " + secret, "{\"pattern\":\"locate\"}");
+            assertTrue(hap.startsWith("200:"), "haptic ok");
+        }
+    }
+
+    private static String rawHttpCall(int port, String method, String path, String auth, String body) throws IOException {
+        try (Socket s = new Socket("127.0.0.1", port)) {
+            s.setSoTimeout(3000);
+            byte[] bb = body == null ? new byte[0] : body.getBytes(StandardCharsets.UTF_8);
+            StringBuilder req = new StringBuilder();
+            req.append(method).append(' ').append(path).append(" HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+            if (auth != null) req.append("Authorization: ").append(auth).append("\r\n");
+            req.append("Content-Length: ").append(bb.length).append("\r\nConnection: close\r\n\r\n");
+            OutputStream out = s.getOutputStream();
+            out.write(req.toString().getBytes(StandardCharsets.ISO_8859_1));
+            if (bb.length > 0) out.write(bb);
+            out.flush();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            InputStream in = s.getInputStream();
+            while ((n = in.read(buf)) != -1) baos.write(buf, 0, n);
+            String raw = baos.toString(StandardCharsets.UTF_8);
+            int sp1 = raw.indexOf(' ');
+            int sp2 = sp1 > 0 ? raw.indexOf(' ', sp1 + 1) : -1;
+            String code = (sp1 > 0 && sp2 > sp1) ? raw.substring(sp1 + 1, sp2) : "0";
+            return code + ":" + raw;
         }
     }
 

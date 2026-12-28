@@ -331,6 +331,8 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
     var fleetGridCols: Int
     var gapGatewayUrl: String
     var gapHttpEnabled: Bool
+    var applianceHost: String
+    var appliancePort: Int
     var gapSafetyProfile: String
     var gapAutoStart: Bool
     var gapS1Provider: String
@@ -392,6 +394,8 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         fleetGridCols: 0,
         gapGatewayUrl: "http://127.0.0.1:5577",
         gapHttpEnabled: false,
+        applianceHost: "",
+        appliancePort: 5579,
         gapSafetyProfile: GapSafetyProfile.standard.rawValue,
         gapAutoStart: false,
         gapS1Provider: "disabled",
@@ -452,6 +456,8 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         fleetGridCols: Int = 0,
         gapGatewayUrl: String = "http://127.0.0.1:5577",
         gapHttpEnabled: Bool = false,
+        applianceHost: String = "",
+        appliancePort: Int = 5579,
         gapSafetyProfile: String = GapSafetyProfile.standard.rawValue,
         gapAutoStart: Bool = false,
         gapS1Provider: String = "disabled",
@@ -512,6 +518,8 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         let trimmedGap = gapGatewayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         self.gapGatewayUrl = trimmedGap.isEmpty ? "http://127.0.0.1:5577" : trimmedGap
         self.gapHttpEnabled = gapHttpEnabled
+        self.applianceHost = applianceHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.appliancePort = (appliancePort > 0 && appliancePort <= 65535) ? appliancePort : 5579
         self.gapSafetyProfile = (GapSafetyProfile(rawValue: gapSafetyProfile) ?? .standard).rawValue
         self.gapAutoStart = gapAutoStart
         let s1Trim = gapS1Provider.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -598,6 +606,9 @@ struct MirrorPreferences: Codable, Equatable, Sendable {
         let rawGapUrl = (try c.decodeIfPresent(String.self, forKey: .gapGatewayUrl) ?? "http://127.0.0.1:5577").trimmingCharacters(in: .whitespacesAndNewlines)
         self.gapGatewayUrl = rawGapUrl.isEmpty ? "http://127.0.0.1:5577" : rawGapUrl
         self.gapHttpEnabled = try c.decodeIfPresent(Bool.self, forKey: .gapHttpEnabled) ?? false
+        self.applianceHost = (try c.decodeIfPresent(String.self, forKey: .applianceHost) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawApPort = try c.decodeIfPresent(Int.self, forKey: .appliancePort) ?? 5579
+        self.appliancePort = (rawApPort > 0 && rawApPort <= 65535) ? rawApPort : 5579
         let rawProfile = try c.decodeIfPresent(String.self, forKey: .gapSafetyProfile) ?? GapSafetyProfile.standard.rawValue
         self.gapSafetyProfile = (GapSafetyProfile(rawValue: rawProfile) ?? .standard).rawValue
         self.gapAutoStart = try c.decodeIfPresent(Bool.self, forKey: .gapAutoStart) ?? false

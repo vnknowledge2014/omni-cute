@@ -14,6 +14,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.KeyEvent;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
 import android.view.accessibility.AccessibilityEvent;
@@ -277,6 +278,49 @@ public final class SecureUiAccessibilityService extends AccessibilityService {
         return svc.performGlobalAction(ga);
     }
 
+    private volatile long volumeUpDownAtMs = 0L;
+    private volatile boolean volumeUpTriggered = false;
+
+    @Override
+    protected boolean onKeyEvent(KeyEvent event) {
+        if (event == null || !AppliancePrefs.isVolumeTriggerEnabled(this)) {
+            return false;
+        }
+        if (event.getKeyCode() != KeyEvent.KEYCODE_VOLUME_UP) {
+            return false;
+        }
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            if (volumeUpDownAtMs == 0L) {
+                volumeUpDownAtMs = System.currentTimeMillis();
+                volumeUpTriggered = false;
+            } else if (!volumeUpTriggered && (System.currentTimeMillis() - volumeUpDownAtMs) >= 800L) {
+                volumeUpTriggered = true;
+                new Thread(() -> {
+                    try {
+                        ApplianceCameraController cam = AgentDaemonService.ensureCameraController(getApplicationContext());
+                        if (cam == null) return;
+                        if (cam.isRecording()) {
+                            cam.stopRecordingJson();
+                        } else {
+                            cam.startRecordingJson("back", 1920, 1080, 30, 16, true, 0, 1.0, false);
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "Volume trigger vlog error: " + t.getMessage());
+                    }
+                }, "omni-vol-vlog").start();
+                return true;
+            }
+            return false;
+        }
+        if (event.getAction() == KeyEvent.ACTION_UP) {
+            boolean consumed = volumeUpTriggered;
+            volumeUpDownAtMs = 0L;
+            volumeUpTriggered = false;
+            return consumed;
+        }
+        return false;
+    }
+
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
@@ -292,7 +336,8 @@ public final class SecureUiAccessibilityService extends AccessibilityService {
             info.flags = AccessibilityServiceInfo.DEFAULT
                     | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
                     | AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
-                    | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+                    | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+                    | AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS;
             setServiceInfo(info);
         } catch (Throwable t) {
             Log.w(TAG, "setServiceInfo warning: " + t.getMessage());

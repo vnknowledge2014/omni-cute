@@ -1,4 +1,5 @@
 import local.mike.udpmirror.AeronRateController;
+import local.mike.udpmirror.HeadlessAuth;
 import local.mike.udpmirror.ReedSolomonGf256;
 import local.mike.udpmirror.UdpPacketizer;
 
@@ -23,6 +24,7 @@ public final class ServerV7SelfTest {
         testUdpPacketizerRsFecAndFallback();
         testAeronRateControllerAimdAndThermal();
         testAeronRateControllerTcpBackpressure();
+        testHeadlessHandshakeHmac();
         System.out.println("OK: ServerV7SelfTest ALL PASSED");
     }
 
@@ -391,6 +393,18 @@ public final class ServerV7SelfTest {
         }
         assertTrue(rc.getCurrentBitrateBps() <= rc.getEffectiveMaxBitrateBps(),
                 "TCP ABR exceeded thermal cap while hot");
+    }
+
+    private static void testHeadlessHandshakeHmac() {
+        String token = "owner-token-secret-0123456789abcdef";
+        String nonce = "aabbccddeeff00112233445566778899";
+        String sig = HeadlessAuth.computeHmac(token, nonce);
+        assertTrue(!sig.isEmpty() && sig.length() == 64, "Expected 64-char hex HMAC-SHA256");
+        assertTrue(HeadlessAuth.verifyHandshake(token, nonce, sig), "Valid headless HMAC must verify");
+        assertTrue(!HeadlessAuth.verifyHandshake(token, nonce, "00" + sig.substring(2)), "Tampered HMAC must reject");
+        assertTrue(!HeadlessAuth.verifyHandshake("wrong-token", nonce, sig), "Wrong token must reject");
+        assertTrue(!HeadlessAuth.verifyHandshake(token, "deadbeef", sig), "Wrong nonce must reject");
+        assertTrue(!HeadlessAuth.verifyHandshake("", nonce, sig), "Empty token must reject");
     }
 
     private static int readIntBE(byte[] b, int off) {

@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="omni_a11y_desc">Omni-Cute Secure UI Bridge — Extracts interactive UI nodes during lockscreen, password, and passkey prompts (FLAG_SECURE) for remote control.</string>
+    <string name="omni_admin_desc">Omni-Cute optional Device Owner for Zero-ADB non-root Pixel appliances (preserves Google Wallet integrity while allowing silent grants, Wi-Fi suggestions, and remote reboot).</string>
 </resources>

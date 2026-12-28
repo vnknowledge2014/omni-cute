@@ -7,7 +7,17 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.Manifest;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.os.BatteryManager;
+import android.os.StatFs;
+import java.io.File;
+import java.net.Socket;
+import java.util.Map;
+import local.mike.pixel3controller.core.ApplianceProtocol;
+import local.mike.pixel3controller.core.PixelHardwareProfile;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
@@ -60,8 +70,15 @@ public class AgentDaemonService extends Service {
     }
 
     private static final class Api34Fgs {
-        static void startForegroundDataSync(Service svc, int id, Notification n) {
-            svc.startForeground(id, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        static void startForegroundDynamic(Service svc, int id, Notification n) {
+            int fgsTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+            if (svc.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                fgsTypes |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+            }
+            if (svc.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                fgsTypes |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            }
+            svc.startForeground(id, n, fgsTypes);
         }
     }
 
@@ -71,6 +88,10 @@ public class AgentDaemonService extends Service {
     private static volatile AwareP2pBridge sharedAwareBridge;
     private static volatile OutboundRelayClient sharedRelayClient;
     private static volatile WifiDirectGroupBridge sharedDirectBridge;
+    private static volatile ApplianceCameraController sharedCameraCtrl;
+    private static volatile ApplianceProtocol.ApplianceHttpServer sharedApplianceServer;
+    private static volatile boolean cachedRootDaemonUp = false;
+    private static volatile long lastRootProbeMs = 0L;
     private static volatile AgentDaemonService activeService;
     private static volatile int lastObservedPeerCount = 0;
     private static final CopyOnWriteArrayList<StatusListener> statusListeners = new CopyOnWriteArrayList<>();
@@ -105,6 +126,55 @@ public class AgentDaemonService extends Service {
 
     public static WifiDirectGroupBridge getDirectBridge() {
         return sharedDirectBridge;
+    }
+
+    public static ApplianceCameraController ensureCameraController(Context context) {
+        if (context == null) return sharedCameraCtrl;
+        Context appCtx = context.getApplicationContext();
+        synchronized (sharedLock) {
+            if (sharedCameraCtrl == null) {
+                sharedCameraCtrl = new ApplianceCameraController(appCtx);
+            }
+            return sharedCameraCtrl;
+        }
+    }
+
+    public static int getBoundAppliancePort() {
+        ApplianceProtocol.ApplianceHttpServer srv = sharedApplianceServer;
+        return (srv != null && srv.isRunning()) ? srv.getBoundPort() : 0;
+    }
+
+    public static boolean detectHeadlessRootDaemon() {
+        long now = System.currentTimeMillis();
+        if (now - lastRootProbeMs < 5000L) {
+            return cachedRootDaemonUp;
+        }
+        lastRootProbeMs = now;
+        boolean up = false;
+        try {
+            if (new File("/data/adb/omni-cute/daemon.pid").exists()) {
+                up = true;
+            }
+        } catch (Throwable ignored) {}
+        if (!up) {
+            try (Socket s = new Socket()) {
+                s.connect(new InetSocketAddress("127.0.0.1", ApplianceProtocol.DEFAULT_HEADLESS_PORT), 250);
+                up = true;
+            } catch (Throwable ignored) {}
+        }
+        cachedRootDaemonUp = up;
+        return up;
+    }
+
+    public static ApplianceProtocol.DevicePrivilegeTier currentPrivilegeTier(Context ctx) {
+        boolean rootUp = detectHeadlessRootDaemon();
+        boolean adbOn = ctx != null && AdbAutoEnabler.isAdbWifiEnabled(ctx);
+        boolean isDo = ctx != null && DeviceOwnerManager.isDeviceOwner(ctx);
+        return ApplianceProtocol.DevicePrivilegeTier.detect(rootUp, adbOn, isDo);
+    }
+
+    public static PixelHardwareProfile currentHardwareProfile() {
+        return PixelHardwareProfile.lookup(Build.DEVICE);
     }
 
     public static void reloadCloudRelayConfig() {
@@ -196,6 +266,14 @@ public class AgentDaemonService extends Service {
         }
         SecureUiAccessibilityService.setStateListener(null);
         synchronized (sharedLock) {
+            if (sharedApplianceServer != null) {
+                sharedApplianceServer.close();
+                sharedApplianceServer = null;
+            }
+            if (sharedCameraCtrl != null) {
+                sharedCameraCtrl.close();
+                sharedCameraCtrl = null;
+            }
             if (sharedAwareBridge != null) {
                 sharedAwareBridge.stop();
                 sharedAwareBridge = null;
@@ -228,6 +306,14 @@ public class AgentDaemonService extends Service {
             appCtx.stopService(new Intent(appCtx, AgentDaemonService.class));
         } catch (Throwable ignored) {}
         synchronized (sharedLock) {
+            if (sharedApplianceServer != null) {
+                sharedApplianceServer.close();
+                sharedApplianceServer = null;
+            }
+            if (sharedCameraCtrl != null) {
+                sharedCameraCtrl.close();
+                sharedCameraCtrl = null;
+            }
             if (sharedAwareBridge != null) {
                 sharedAwareBridge.stop();
                 sharedAwareBridge = null;
@@ -346,6 +432,7 @@ public class AgentDaemonService extends Service {
         });
 
         startLocalUdpBridge();
+        startApplianceHttpServer();
         registerWifiRoamingCallback();
         startPeriodicWatch();
         updateDaemonNotification();
@@ -363,7 +450,11 @@ public class AgentDaemonService extends Service {
         startForegroundCompat(NOTIF_ID_DAEMON, buildDaemonNotification());
         ContinuityPeer peer = VmSessionService.ensureContinuityStarted(this);
         if (peer != null) {
-            peer.setAgentAdvertising(true, AdbAutoEnabler.detectAdbPort(this));
+            int adbPort = AdbAutoEnabler.detectAdbPort(this);
+            peer.setAgentAdvertising(true, adbPort);
+            int apPort = getBoundAppliancePort();
+            int hpPort = detectHeadlessRootDaemon() ? ApplianceProtocol.DEFAULT_HEADLESS_PORT : 0;
+            peer.setApplianceAdvertising(apPort, hpPort, currentPrivilegeTier(this).wireName, currentHardwareProfile().codename);
             peer.announceNow();
         }
         updateDaemonNotification();
@@ -372,9 +463,246 @@ public class AgentDaemonService extends Service {
 
     private void startForegroundCompat(int id, Notification n) {
         if (Build.VERSION.SDK_INT >= 34) {
-            Api34Fgs.startForegroundDataSync(this, id, n);
+            Api34Fgs.startForegroundDynamic(this, id, n);
         } else {
             startForeground(id, n);
+        }
+    }
+
+    private void startApplianceHttpServer() {
+        if (!AppliancePrefs.isApplianceEnabled(this)) return;
+        final Context appCtx = getApplicationContext();
+        final ApplianceCameraController cam = ensureCameraController(appCtx);
+        AppliancePrefs.getOrCreateOwnerToken(appCtx);
+        synchronized (sharedLock) {
+            if (sharedApplianceServer != null && sharedApplianceServer.isRunning()) {
+                return;
+            }
+            int port = AppliancePrefs.getAppliancePort(appCtx);
+            ApplianceProtocol.ApplianceHttpServer srv = new ApplianceProtocol.ApplianceHttpServer(
+                    port,
+                    new ApplianceProtocol.Handler() {
+                        @Override
+                        public String getExpectedOwnerToken() {
+                            return AppliancePrefs.getOrCreateOwnerToken(appCtx);
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleHealth() {
+                            PixelHardwareProfile hw = currentHardwareProfile();
+                            ApplianceProtocol.DevicePrivilegeTier tier = currentPrivilegeTier(appCtx);
+                            int batteryPct = 0;
+                            double tempC = 0.0;
+                            try {
+                                Intent bat = appCtx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                                if (bat != null) {
+                                    int lvl = bat.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                                    int scale = bat.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                                    if (lvl >= 0 && scale > 0) batteryPct = (lvl * 100) / scale;
+                                    tempC = bat.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10.0;
+                                }
+                            } catch (Throwable ignored) {}
+                            long freeMb = 0L;
+                            try {
+                                StatFs sf = new StatFs(cam.mediaDir().getAbsolutePath());
+                                freeMb = sf.getAvailableBytes() / (1024L * 1024L);
+                            } catch (Throwable ignored) {}
+                            boolean rootUp = detectHeadlessRootDaemon();
+                            boolean isDo = DeviceOwnerManager.isDeviceOwner(appCtx);
+                            boolean adbOn = AdbAutoEnabler.isAdbWifiEnabled(appCtx);
+                            boolean walletSafe = !rootUp;
+                            String json = "{"
+                                    + "\"ok\":true"
+                                    + ",\"version\":\"8.2.0\""
+                                    + ",\"privilegeTier\":\"" + tier.wireName + "\""
+                                    + ",\"headlessRootDaemon\":" + rootUp
+                                    + ",\"headlessPort\":" + (rootUp ? ApplianceProtocol.DEFAULT_HEADLESS_PORT : 0)
+                                    + ",\"appliancePort\":" + getBoundAppliancePort()
+                                    + ",\"adbEnabled\":" + adbOn
+                                    + ",\"deviceOwner\":" + isDo
+                                    + ",\"accessibilityConnected\":" + SecureUiAccessibilityService.isConnected()
+                                    + ",\"googleWalletSafe\":" + walletSafe
+                                    + ",\"volumeTriggerEnabled\":" + AppliancePrefs.isVolumeTriggerEnabled(appCtx)
+                                    + ",\"androidSdk\":" + Build.VERSION.SDK_INT
+                                    + ",\"model\":\"" + (Build.MODEL == null ? "Android" : Build.MODEL.replace("\"", "")) + "\""
+                                    + ",\"batteryPct\":" + batteryPct
+                                    + ",\"tempC\":" + String.format(java.util.Locale.ROOT, "%.1f", tempC)
+                                    + ",\"freeStorageMb\":" + freeMb
+                                    + ",\"profile\":" + hw.toJson()
+                                    + "," + cam.statusJsonFragment()
+                                    + "}";
+                            return ApplianceProtocol.HttpResponse.json(200, json);
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleCameraPreview(Map<String, String> query) {
+                            try {
+                                String lens = query.getOrDefault("lens", cam.getActiveLens());
+                                int maxW = 960;
+                                try {
+                                    if (query.containsKey("w")) maxW = Integer.parseInt(query.get("w"));
+                                } catch (NumberFormatException ignored) {}
+                                byte[] jpg = cam.capturePreviewJpeg(lens, maxW);
+                                return ApplianceProtocol.HttpResponse.bytes(200, "image/jpeg", jpg);
+                            } catch (SecurityException se) {
+                                return ApplianceProtocol.HttpResponse.error(403, se.getMessage());
+                            } catch (Exception e) {
+                                return ApplianceProtocol.HttpResponse.error(500, e.getMessage());
+                            }
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleCameraPhoto(String bodyJson) {
+                            try {
+                                String lens = ApplianceProtocol.jsonStringField(bodyJson, "lens", cam.getActiveLens());
+                                boolean torch = ApplianceProtocol.jsonBoolField(bodyJson, "torch", false);
+                                return ApplianceProtocol.HttpResponse.json(200, cam.capturePhotoJson(lens, torch));
+                            } catch (SecurityException se) {
+                                return ApplianceProtocol.HttpResponse.error(403, se.getMessage());
+                            } catch (Exception e) {
+                                return ApplianceProtocol.HttpResponse.error(500, e.getMessage());
+                            }
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleCameraRecordStart(String bodyJson) {
+                            try {
+                                String lens = ApplianceProtocol.jsonStringField(bodyJson, "lens", cam.getActiveLens());
+                                int w = ApplianceProtocol.jsonIntField(bodyJson, "width", 1920);
+                                int h = ApplianceProtocol.jsonIntField(bodyJson, "height", 1080);
+                                int fps = ApplianceProtocol.jsonIntField(bodyJson, "fps", 30);
+                                int mbps = ApplianceProtocol.jsonIntField(bodyJson, "bitrateMbps", w >= 3840 ? 35 : 16);
+                                boolean audio = ApplianceProtocol.jsonBoolField(bodyJson, "audio", true);
+                                int ev = ApplianceProtocol.jsonIntField(bodyJson, "ev", 0);
+                                double zoom = ApplianceProtocol.jsonDoubleField(bodyJson, "zoom", 1.0);
+                                boolean torch = ApplianceProtocol.jsonBoolField(bodyJson, "torch", false);
+                                return ApplianceProtocol.HttpResponse.json(
+                                        200, cam.startRecordingJson(lens, w, h, fps, mbps, audio, ev, zoom, torch));
+                            } catch (SecurityException se) {
+                                return ApplianceProtocol.HttpResponse.error(403, se.getMessage());
+                            } catch (Exception e) {
+                                return ApplianceProtocol.HttpResponse.error(500, e.getMessage());
+                            }
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleCameraRecordStop() {
+                            return ApplianceProtocol.HttpResponse.json(200, cam.stopRecordingJson());
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleCameraConfig(String bodyJson) {
+                            String lens = ApplianceProtocol.jsonStringField(bodyJson, "lens", cam.getActiveLens());
+                            double zoom = ApplianceProtocol.jsonDoubleField(bodyJson, "zoom", 0.0);
+                            int ev = ApplianceProtocol.jsonIntField(bodyJson, "ev", 0);
+                            Boolean torch = bodyJson.contains("\"torch\"")
+                                    ? ApplianceProtocol.jsonBoolField(bodyJson, "torch", false)
+                                    : null;
+                            return ApplianceProtocol.HttpResponse.json(200, cam.updateConfigJson(lens, zoom, ev, torch));
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleFilesList() {
+                            return ApplianceProtocol.HttpResponse.json(200, cam.listFilesJson());
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleFileDownload(String safeName) {
+                            File f = cam.resolveSafeFile(safeName);
+                            if (f == null || !f.isFile()) {
+                                return ApplianceProtocol.HttpResponse.error(404, "File not found");
+                            }
+                            return ApplianceProtocol.HttpResponse.file(f, ApplianceProtocol.contentTypeForMedia(safeName));
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleFileDelete(String safeName) {
+                            boolean ok = cam.deleteFile(safeName);
+                            return ok
+                                    ? ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true,\"deleted\":\"" + safeName + "\"}")
+                                    : ApplianceProtocol.HttpResponse.error(404, "File not found or currently recording");
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleSystemHaptic(String bodyJson) {
+                            String pat = ApplianceProtocol.jsonStringField(bodyJson, "pattern", "confirm");
+                            boolean ok = ApplianceCameraController.triggerHaptic(appCtx, pat);
+                            return ApplianceProtocol.HttpResponse.json(200, "{\"ok\":" + ok + ",\"pattern\":\"" + pat + "\"}");
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleSystemReboot(String bodyJson) {
+                            boolean ok = DeviceOwnerManager.rebootDevice(appCtx);
+                            if (ok) {
+                                return ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true,\"method\":\"device_owner\"}");
+                            }
+                            return ApplianceProtocol.HttpResponse.error(403, "Remote reboot requires Device Owner or Headless Root module");
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleSystemWifi(String bodyJson) {
+                            String ssid = ApplianceProtocol.jsonStringField(bodyJson, "ssid", "");
+                            String pass = ApplianceProtocol.jsonStringField(bodyJson, "password", "");
+                            String res = DeviceOwnerManager.addOrSuggestWifi(appCtx, ssid, pass);
+                            boolean ok = res.startsWith("ok:");
+                            return ApplianceProtocol.HttpResponse.json(ok ? 200 : 400,
+                                    "{\"ok\":" + ok + ",\"status\":\"" + res.replace("\"", "") + "\"}");
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleSystemPower(String bodyJson) {
+                            String action = ApplianceProtocol.jsonStringField(bodyJson, "action", "lock");
+                            if ("lock".equalsIgnoreCase(action)) {
+                                boolean ok = DeviceOwnerManager.lockScreenNow(appCtx);
+                                return ok
+                                        ? ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true,\"action\":\"lock\"}")
+                                        : ApplianceProtocol.HttpResponse.error(403, "lockNow requires Device Owner");
+                            }
+                            return ApplianceProtocol.HttpResponse.error(400, "Unsupported power action: " + action);
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleA11yTree() {
+                            local.mike.pixel3controller.core.GapA2aCore.ScreenTree tree =
+                                    SecureUiAccessibilityService.captureCurrentTreeSummary();
+                            return ApplianceProtocol.HttpResponse.json(200, "{\"ok\":true,\"packageName\":\""
+                                    + tree.packageName.replace("\"", "")
+                                    + "\",\"keyguardLocked\":" + tree.keyguardLocked
+                                    + ",\"secureScreen\":" + tree.secureScreen
+                                    + ",\"nodeCount\":" + tree.nodes.size() + "}");
+                        }
+
+                        @Override
+                        public ApplianceProtocol.HttpResponse handleA11yAction(String bodyJson) {
+                            String act = ApplianceProtocol.jsonStringField(bodyJson, "action", "");
+                            String label = ApplianceProtocol.jsonStringField(bodyJson, "label", "");
+                            int keycode = ApplianceProtocol.jsonIntField(bodyJson, "keycode", 0);
+                            boolean ok;
+                            if ("tapLabel".equalsIgnoreCase(act) && !label.isEmpty()) {
+                                ok = SecureUiAccessibilityService.clickNodeByLabel(label);
+                            } else if ("pressKey".equalsIgnoreCase(act) && keycode > 0) {
+                                ok = SecureUiAccessibilityService.performNavigationKeycode(keycode);
+                            } else if ("typeText".equalsIgnoreCase(act) && !label.isEmpty()) {
+                                ok = SecureUiAccessibilityService.inputTextToFocusedNode(label);
+                            } else {
+                                return ApplianceProtocol.HttpResponse.error(400, "Unsupported a11y action");
+                            }
+                            return ApplianceProtocol.HttpResponse.json(200, "{\"ok\":" + ok + "}");
+                        }
+                    }
+            );
+            try {
+                srv.start();
+                sharedApplianceServer = srv;
+                ContinuityPeer peer = VmSessionService.getSharedContinuityPeer();
+                if (peer != null) {
+                    int hpPort = detectHeadlessRootDaemon() ? ApplianceProtocol.DEFAULT_HEADLESS_PORT : 0;
+                    peer.setApplianceAdvertising(srv.getBoundPort(), hpPort, currentPrivilegeTier(appCtx).wireName, currentHardwareProfile().codename);
+                }
+                Log.i(TAG, "ApplianceHttpServer listening on :" + srv.getBoundPort());
+            } catch (IOException e) {
+                Log.w(TAG, "Failed to start ApplianceHttpServer on :" + port + ": " + e.getMessage());
+            }
         }
     }
 
@@ -396,6 +724,14 @@ public class AgentDaemonService extends Service {
         unregisterWifiRoamingCallback();
         SecureUiAccessibilityService.setStateListener(null);
         synchronized (sharedLock) {
+            if (sharedApplianceServer != null) {
+                sharedApplianceServer.close();
+                sharedApplianceServer = null;
+            }
+            if (sharedCameraCtrl != null) {
+                sharedCameraCtrl.close();
+                sharedCameraCtrl = null;
+            }
             if (sharedAwareBridge != null) {
                 sharedAwareBridge.stop();
                 sharedAwareBridge = null;
@@ -713,6 +1049,9 @@ public class AgentDaemonService extends Service {
             if (peer != null) {
                 peer.rebindUdpToActiveNetwork();
                 peer.setAgentAdvertising(AgentModePrefs.isAgentModeEnabled(this), adbPort);
+                int apPort = getBoundAppliancePort();
+                int hpPort = detectHeadlessRootDaemon() ? ApplianceProtocol.DEFAULT_HEADLESS_PORT : 0;
+                peer.setApplianceAdvertising(apPort, hpPort, currentPrivilegeTier(this).wireName, currentHardwareProfile().codename);
                 peer.announceNow();
                 OutboundRelayClient rc = sharedRelayClient;
                 if (rc != null) {

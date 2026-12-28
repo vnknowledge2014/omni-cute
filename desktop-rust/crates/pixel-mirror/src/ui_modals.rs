@@ -28,7 +28,7 @@ use pixel_gap::policy::GuardDecision;
 #[cfg(feature = "gap-agent")]
 use pixel_gap::{LLM_PROVIDER_PRESETS, S1ProviderPreset, S1_PROVIDER_PRESETS};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn draw_graphite_card_header(
@@ -1624,6 +1624,66 @@ impl PixelMirrorApp {
                 });
             if close {
                 self.show_oem_guide = false;
+                esc_available = false;
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // D2. Headless / Zero-ADB Pixel Appliance Studio (v8.2)
+        // -------------------------------------------------------------------
+        if self.show_headless_modal {
+            let mut close = esc_available;
+            let scr = ctx.screen_rect();
+            let mod_w = (scr.width() - 28.0).clamp(320.0, 560.0);
+            let mod_h = (scr.height() - 36.0).clamp(280.0, 560.0);
+            egui::Area::new(egui::Id::new("headless_appliance_modal"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(BG_CARD)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(12.0)
+                        .inner_margin(egui::Margin::same(12.0))
+                        .shadow(egui::epaint::Shadow {
+                            offset: egui::vec2(0.0, 8.0),
+                            blur: 24.0,
+                            spread: 0.0,
+                            color: egui::Color32::from_black_alpha(150),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(mod_w - 24.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("headless_modal_scroll")
+                                .max_height(mod_h - 24.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    let close_clicked = render_headless_appliance_body(
+                                        ui,
+                                        &mut self.v7_prefs,
+                                        &mut self.gap_secrets,
+                                        &mut self.headless_lens,
+                                        &mut self.headless_torch,
+                                        &mut self.headless_grant_pm,
+                                        &mut self.headless_enable_dm,
+                                        self.headless_busy,
+                                        self.headless_health.as_ref(),
+                                        &self.headless_files,
+                                        self.headless_preview_tex.as_ref(),
+                                        &self.headless_log,
+                                        &self.events,
+                                        &self.devices,
+                                        ctx,
+                                        &mut self.headless_busy,
+                                    );
+                                    if close_clicked {
+                                        close = true;
+                                    }
+                                });
+                        });
+                });
+            if close {
+                self.show_headless_modal = false;
                 esc_available = false;
             }
         }
@@ -4535,6 +4595,287 @@ pub(crate) fn render_gap_agent_body(
     (send_btn_rect, console_card_rect)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_headless_appliance_body(
+    ui: &mut egui::Ui,
+    v7_prefs: &mut crate::v7_prefs::V7Prefs,
+    gap_secrets: &mut crate::v7_prefs::GapSecrets,
+    lens: &mut String,
+    torch: &mut bool,
+    grant_pm: &mut bool,
+    enable_dm: &mut bool,
+    busy_snapshot: bool,
+    health: Option<&pixel_core::ApplianceHealth>,
+    files: &[pixel_core::ApplianceFileEntry],
+    preview_tex: Option<&egui::TextureHandle>,
+    status_log: &str,
+    events: &Arc<Mutex<std::collections::VecDeque<UiEvent>>>,
+    devices: &[pixel_core::discovery::SavedDevice],
+    ctx: &egui::Context,
+    busy_out: &mut bool,
+) -> bool {
+    let mut close_clicked = false;
+    ui.horizontal(|ui| {
+        let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        icons::draw_icon(ui.painter(), icon_rect, Icon::Camera, ACCENT_BLUE);
+        ui.label(
+            egui::RichText::new("Headless / Zero-ADB Pixel Appliance Studio")
+                .font(font_semibold(13.5))
+                .color(TEXT_PRIMARY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icons::macos_text_button(ui, "Đóng", 22.0, 11.0, false, 58.0).clicked() {
+                close_clicked = true;
+            }
+        });
+    });
+    ui.add_space(6.0);
+
+    // Host / Port / Token bar
+    let mut prefs_dirty = false;
+    let mut secrets_dirty = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("IP:").size(11.0).color(TEXT_SECONDARY));
+        if ui.add(egui::TextEdit::singleline(&mut v7_prefs.appliance_host).hint_text("192.168.1.196").desired_width(120.0)).changed() {
+            prefs_dirty = true;
+        }
+        let mut port_s = v7_prefs.appliance_port.to_string();
+        ui.label(egui::RichText::new("Port:").size(11.0).color(TEXT_SECONDARY));
+        if ui.add(egui::TextEdit::singleline(&mut port_s).desired_width(48.0)).changed() {
+            if let Ok(p) = port_s.trim().parse::<u16>() {
+                if p > 0 {
+                    v7_prefs.appliance_port = p;
+                    prefs_dirty = true;
+                }
+            }
+        }
+        if icons::macos_text_button(ui, "Kiểm tra", 22.0, 11.0, true, 68.0).clicked() && !busy_snapshot {
+            let client = pixel_core::ApplianceClient::new(&v7_prefs.appliance_host, v7_prefs.appliance_port, &gap_secrets.appliance_token);
+            let ev = Arc::clone(events);
+            let cc = ctx.clone();
+            *busy_out = true;
+            std::thread::spawn(move || {
+                ev.lock().unwrap().push_back(UiEvent::ApplianceHealth(client.health()));
+                cc.request_repaint();
+            });
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Token:").size(11.0).color(TEXT_SECONDARY));
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut gap_secrets.appliance_token)
+                    .password(true)
+                    .hint_text("Owner Bearer token (0600 secret)")
+                    .desired_width((ui.available_width() - 8.0).max(120.0)),
+            )
+            .changed()
+        {
+            secrets_dirty = true;
+        }
+    });
+    if prefs_dirty {
+        let _ = v7_prefs.save_default();
+    }
+    if secrets_dirty {
+        let _ = gap_secrets.save_default();
+    }
+
+    ui.add_space(4.0);
+    // Hardware profile & 4-tier badge
+    if let Some(h) = health {
+        let prof_name = h.profile.as_ref().map(|p| p.marketing_name.as_str()).unwrap_or(&h.model);
+        let code = h.profile.as_ref().map(|p| p.codename.as_str()).unwrap_or("-");
+        let dp = h.profile.as_ref().is_some_and(|p| p.has_usb_c_dp_alt_mode);
+        let rfp = h.profile.as_ref().is_some_and(|p| p.has_rear_fingerprint);
+        ui.label(
+            egui::RichText::new(format!(
+                "{prof_name} ({code}) • {} • Wallet: {} • Pin: {}% ({:.1}C)",
+                h.privilege_tier,
+                if h.google_wallet_safe { "AN TOÀN" } else { "Root" },
+                h.battery_pct,
+                h.temp_c,
+            ))
+            .size(11.0)
+            .color(ACCENT_GREEN),
+        );
+        ui.label(
+            egui::RichText::new(format!(
+                "Xuất hình: {} • Vân tay lưng: {} • Camera2: {}",
+                if dp { "USB-C DP Alt Mode (DeX)" } else { "Virtual Display / DisplayLink" },
+                if rfp { "Có" } else { "Không" },
+                if h.recording { format!("ĐANG QUAY {}", h.active_file) } else { "Sẵn sàng".to_string() },
+            ))
+            .size(10.5)
+            .color(TEXT_SECONDARY),
+        );
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.label(egui::RichText::new("Camera2 Vlog Studio (Zero MediaProjection)").font(font_semibold(11.5)).color(TEXT_PRIMARY));
+    if let Some(tex) = preview_tex {
+        let avail = ui.available_width().clamp(180.0, 420.0);
+        ui.image((tex.id(), egui::vec2(avail, (avail * 0.5625).min(180.0))));
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+        egui::ComboBox::from_id_salt("headless_lens_combo")
+            .selected_text(lens.as_str())
+            .width(70.0)
+            .show_ui(ui, |ui| {
+                for l in ["back", "front", "wide", "tele"] {
+                    if ui.selectable_label(lens.as_str() == l, l).clicked() {
+                        *lens = l.to_string();
+                    }
+                }
+            });
+        ui.checkbox(torch, "Flash");
+        let spawn_cam = |busy_flag: &mut bool, ev_arc: &Arc<Mutex<std::collections::VecDeque<UiEvent>>>, mode: &'static str, w: u32, h: u32| {
+            let client = pixel_core::ApplianceClient::new(&v7_prefs.appliance_host, v7_prefs.appliance_port, &gap_secrets.appliance_token);
+            let ln = lens.clone();
+            let tr = *torch;
+            let ev = Arc::clone(ev_arc);
+            let cc = ctx.clone();
+            *busy_flag = true;
+            std::thread::spawn(move || {
+                let evt = match mode {
+                    "preview" => UiEvent::AppliancePreview(client.camera_preview_jpeg(&ln, 960)),
+                    "photo" => UiEvent::ApplianceLog(match client.camera_photo(&ln, tr) {
+                        Ok(r) => format!("Chụp ảnh: {}", r.raw),
+                        Err(e) => format!("Lỗi chụp: {e}"),
+                    }),
+                    "rec" => UiEvent::ApplianceLog(match client.camera_record_start(&ln, w, h, 30, if w >= 3840 { 35 } else { 16 }, true, 0, 1.0, tr) {
+                        Ok(r) => format!("Đang quay: {}", r.raw),
+                        Err(e) => format!("Lỗi quay: {e}"),
+                    }),
+                    "stop" => UiEvent::ApplianceLog(match client.camera_record_stop() {
+                        Ok(r) => format!("Đã dừng: {}", r.raw),
+                        Err(e) => format!("Lỗi dừng: {e}"),
+                    }),
+                    "haptic" => UiEvent::ApplianceLog(match client.haptic("locate") {
+                        Ok(r) => format!("Rung tìm máy: {}", r.raw),
+                        Err(e) => format!("Lỗi rung: {e}"),
+                    }),
+                    _ => UiEvent::ApplianceLog("OK".to_string()),
+                };
+                ev.lock().unwrap().push_back(evt);
+                cc.request_repaint();
+            });
+        };
+        if icons::macos_text_button(ui, "Viewfinder", 22.0, 11.0, false, 72.0).clicked() && !busy_snapshot {
+            spawn_cam(busy_out, events, "preview", 960, 540);
+        }
+        if icons::macos_text_button(ui, "Chụp ảnh", 22.0, 11.0, false, 68.0).clicked() && !busy_snapshot {
+            spawn_cam(busy_out, events, "photo", 1920, 1080);
+        }
+        if icons::macos_text_button(ui, "Quay 1080p", 22.0, 11.0, true, 78.0).clicked() && !busy_snapshot {
+            spawn_cam(busy_out, events, "rec", 1920, 1080);
+        }
+        if icons::macos_text_button(ui, "Quay 4K", 22.0, 11.0, false, 64.0).clicked() && !busy_snapshot {
+            spawn_cam(busy_out, events, "rec", 3840, 2160);
+        }
+        if icons::macos_text_button(ui, "Dừng quay", 22.0, 11.0, false, 70.0).clicked() && !busy_snapshot {
+            spawn_cam(busy_out, events, "stop", 0, 0);
+        }
+        if icons::macos_text_button(ui, "Rung tìm máy", 22.0, 11.0, false, 84.0).clicked() && !busy_snapshot {
+            spawn_cam(busy_out, events, "haptic", 0, 0);
+        }
+        if icons::macos_text_button(ui, "Làm mới tệp", 22.0, 11.0, false, 80.0).clicked() && !busy_snapshot {
+            let client = pixel_core::ApplianceClient::new(&v7_prefs.appliance_host, v7_prefs.appliance_port, &gap_secrets.appliance_token);
+            let ev = Arc::clone(events);
+            let cc = ctx.clone();
+            *busy_out = true;
+            std::thread::spawn(move || {
+                ev.lock().unwrap().push_back(UiEvent::ApplianceFiles(client.list_files()));
+                cc.request_repaint();
+            });
+        }
+    });
+
+    if !files.is_empty() {
+        ui.add_space(4.0);
+        for f in files.iter().take(6) {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} ({} KB)", f.name, f.size_bytes / 1024))
+                        .size(10.5)
+                        .color(TEXT_PRIMARY),
+                );
+                if icons::icon_small_button(ui, Icon::Download, ACCENT_BLUE, "Tải về").clicked() && !busy_snapshot {
+                    let client = pixel_core::ApplianceClient::new(&v7_prefs.appliance_host, v7_prefs.appliance_port, &gap_secrets.appliance_token);
+                    let fname = f.name.clone();
+                    let ev = Arc::clone(events);
+                    let cc = ctx.clone();
+                    *busy_out = true;
+                    std::thread::spawn(move || {
+                        let dl = ContinuityPeer::default_download_dir();
+                        let msg = match client.download_file(&fname, &dl) {
+                            Ok(p) => format!("Đã tải về: {}", p.display()),
+                            Err(e) => format!("Lỗi tải {fname}: {e}"),
+                        };
+                        ev.lock().unwrap().push_back(UiEvent::ApplianceLog(msg));
+                        cc.request_repaint();
+                    });
+                }
+            });
+        }
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.label(egui::RichText::new("Headless Provisioner 1-Chạm (ADB -> Giữ Google Wallet)").font(font_semibold(11.5)).color(TEXT_PRIMARY));
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(grant_pm, "PROJECT_MEDIA (A10–13)");
+        ui.checkbox(enable_dm, "Desktop Mode (DeX)");
+        if icons::macos_text_button(ui, "Provision ADB 1-Chạm", 22.0, 11.0, true, 134.0).clicked() && !busy_snapshot {
+            let preferred_host = v7_prefs.appliance_host.trim().to_string();
+            let serial_opt = devices
+                .iter()
+                .find(|d| d.online && !preferred_host.is_empty() && d.ip == preferred_host)
+                .or_else(|| devices.iter().find(|d| d.online))
+                .map(|d| {
+                    if !d.ip.is_empty() && d.port > 0 {
+                        pixel_core::discovery::format_host_port(&d.ip, d.port)
+                    } else {
+                        d.serial.clone()
+                    }
+                });
+            let pm = *grant_pm;
+            let dm = *enable_dm;
+            let ev = Arc::clone(events);
+            let cc = ctx.clone();
+            *busy_out = true;
+            std::thread::spawn(move || {
+                let serial = serial_opt.unwrap_or_else(|| {
+                    pixel_core::adb_usb::list_usb_devices()
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|u| u.state == "device"))
+                        .map(|u| u.serial)
+                        .unwrap_or_else(|| format!("{preferred_host}:5555"))
+                });
+                let hc = pixel_core::AdbHostClient::new(&serial);
+                let msg = match pixel_core::provision_device_over_adb(&serial, pm, dm, |cmd| {
+                    hc.exec_shell(cmd, Duration::from_secs(6)).map_err(|e| e.to_string())
+                }) {
+                    Ok(rep) => format!("Provision OK ({}): {}", rep.profile.marketing_name, rep.steps.join(" | ")),
+                    Err(e) => format!("Lỗi Provision: {e}"),
+                };
+                ev.lock().unwrap().push_back(UiEvent::ApplianceLog(msg));
+                cc.request_repaint();
+            });
+        }
+    });
+    ui.label(
+        egui::RichText::new("Module Root (tùy chọn): headless-module/build/omni-cute-headless-magisk-ksu.zip • BMS/NTC + Ferrite NFC • fastboot oem off-mode-charge 0")
+            .size(10.0)
+            .color(TEXT_SECONDARY),
+    );
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(status_log).font(font_mono(10.0)).color(ACCENT_BLUE));
+    close_clicked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5294,6 +5635,56 @@ mod tests {
             assert!(
                 r.max.x <= banner_area_rect.max.x + 0.5 && r.width() <= banner_w + 0.5,
                 "banner card[{i}] overflowed banner_w={banner_w}: {r:?} in {banner_area_rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_modal_fits_620x520_and_709x635_without_clipping() {
+        let ctx = egui::Context::default();
+        crate::fonts::configure_vietnamese_fonts(&ctx);
+        for (vw, vh) in [(620.0_f32, 520.0_f32), (709.0_f32, 635.0_f32)] {
+            let mut prefs = crate::v7_prefs::V7Prefs::default();
+            let mut secs = crate::v7_prefs::GapSecrets::default();
+            let mut lens = "back".to_string();
+            let mut torch = false;
+            let mut gpm = true;
+            let mut edm = true;
+            let mut busy = false;
+            let ev = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(vw, vh))),
+                ..Default::default()
+            };
+            let mut rect = egui::Rect::NOTHING;
+            let _ = ctx.run(raw, |ctx| {
+                let mod_w = (ctx.screen_rect().width() - 28.0).clamp(320.0, 560.0);
+                let out = egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(mod_w - 24.0);
+                    let _ = render_headless_appliance_body(
+                        ui,
+                        &mut prefs,
+                        &mut secs,
+                        &mut lens,
+                        &mut torch,
+                        &mut gpm,
+                        &mut edm,
+                        false,
+                        None,
+                        &[],
+                        None,
+                        "OK",
+                        &ev,
+                        &[],
+                        ctx,
+                        &mut busy,
+                    );
+                });
+                rect = out.response.rect;
+            });
+            assert!(
+                rect.width() <= vw + 1.0 && rect.height() <= vh + 1.0,
+                "headless modal overflowed {vw}x{vh}: {rect:?}"
             );
         }
     }
