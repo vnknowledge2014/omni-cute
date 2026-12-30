@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and attach artifacts to (e.g. v8.0.0)'
+        description: 'Release tag to build and attach artifacts to (e.g. v8.2.1)'
         required: true
         type: string
       platforms:
@@ -30,10 +30,62 @@ permissions:
   contents: write
 
 jobs:
+  prepare-release:
+    name: Preflight Version Parity & Ensure Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REF: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh auth setup-git
+          git clone --depth=1 --branch "$TARGET_REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git rev-parse --show-object-format HEAD
+
+      - name: Validate tag format & desktop version parity
+        env:
+          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VER="${TARGET_TAG#v}"
+          if ! [[ "$TARGET_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid release tag '$TARGET_TAG' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          python3 - "$VER" <<'PY'
+          import pathlib, plistlib, re, sys
+          ver = sys.argv[1]
+          swift_v = plistlib.loads(pathlib.Path("desktop-macos-swift/Info.plist").read_bytes())["CFBundleShortVersionString"]
+          rust_v = plistlib.loads(pathlib.Path("desktop-rust/packaging/macos/Info.plist").read_bytes())["CFBundleShortVersionString"]
+          deb_m = re.search(r'VERSION="\$\{VERSION:-([^}]+)\}"', pathlib.Path("desktop-rust/packaging/debian/build-deb.sh").read_text())
+          arch_m = re.search(r'^pkgver=(.+)$', pathlib.Path("desktop-rust/packaging/arch/PKGBUILD").read_text(), re.M)
+          found = {
+              "desktop-macos-swift/Info.plist": swift_v,
+              "desktop-rust/packaging/macos/Info.plist": rust_v,
+              "desktop-rust/packaging/debian/build-deb.sh": deb_m.group(1) if deb_m else "",
+              "desktop-rust/packaging/arch/PKGBUILD": arch_m.group(1).strip() if arch_m else "",
+          }
+          mismatch = {k: v for k, v in found.items() if v != ver}
+          if mismatch:
+              sys.exit(f"Version mismatch against tag {ver}: {mismatch} (all: {found})")
+          print(f"Version parity OK: {found}")
+          PY
+
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes --latest
+
   build-macos-universal2:
     name: macOS Universal2 (Swift + Rust .app/.zip)
+    needs: prepare-release
     if: github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'macos'
     runs-on: macos-15
+    timeout-minutes: 90
     steps:
       - name: Checkout SHA-256 repository
         shell: bash
@@ -69,26 +121,29 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-universal2-cargo-
 
-      - name: Run Rust unit tests
+      - name: Run Rust workspace tests
         working-directory: desktop-rust
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Build Rust Universal2 (.app + .zip)
         run: |
           mkdir -p dist
-          ARCH_MODE=universal2 APP_DIR="$PWD/dist/Omni-Cute Rust.app" bash desktop-rust/scripts/build-macos-universal.sh
+          MACOSX_DEPLOYMENT_TARGET=13.0 ARCH_MODE=universal2 APP_DIR="$PWD/dist/Omni-Cute Rust.app" bash desktop-rust/scripts/build-macos-universal.sh
           lipo -info "$PWD/dist/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror"
           ditto -c -k --sequesterRsrc --keepParent "$PWD/dist/Omni-Cute Rust.app" "dist/Omni-Cute-Rust-macOS-universal2.zip"
           cp "$PWD/dist/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror" "dist/pixel-mirror-macos-universal2"
           ls -lh dist/
 
-      - name: Build Swift Universal2 (.app + .zip)
+      - name: Build Swift Universal2 (.app + .zip) & smoke-test GAP local-rpc
         run: |
           mkdir -p dist
           SKIP_LEGACY_SYNC=1 ARCH_MODE=universal2 GAP_SIDECAR_BIN="$PWD/dist/Omni-Cute Rust.app/Contents/MacOS/pixel-mirror" APP_DIR="$PWD/dist/Omni-Cute.app" bash desktop-macos-swift/build.sh
           lipo -info "$PWD/dist/Omni-Cute.app/Contents/MacOS/mirror-hub"
           lipo -info "$PWD/dist/Omni-Cute.app/Contents/Helpers/pixel-mirror-gap"
           "$PWD/dist/Omni-Cute.app/Contents/Helpers/pixel-mirror-gap" agent doctor
+          printf '{"id":"1","method":"agentCard"}\n{"id":"2","method":"shutdown"}\n' \
+            | "$PWD/dist/Omni-Cute.app/Contents/Helpers/pixel-mirror-gap" agent local-rpc --no-http --profile standard \
+            | grep -q '"operationsCount":36'
           ditto -c -k --sequesterRsrc --keepParent "$PWD/dist/Omni-Cute.app" "dist/Omni-Cute-macOS-universal2.zip"
           cp "$PWD/dist/Omni-Cute.app/Contents/MacOS/mirror-hub" "dist/mirror-hub-macos-universal2"
           ls -lh dist/
@@ -98,8 +153,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
-            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes || true
           gh release upload "$TARGET_TAG" \
             --repo "${{ github.repository }}" \
             "dist/Omni-Cute-macOS-universal2.zip" \
@@ -110,6 +163,7 @@ jobs:
 
   build-windows-x86_64:
     name: Windows x86_64 (.exe + .zip)
+    needs: prepare-release
     if: github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'non-macos' || inputs.platforms == 'linux-windows'
     runs-on: windows-latest
     steps:
@@ -144,9 +198,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-x86_64-cargo-
 
-      - name: Run Rust unit tests
+      - name: Run Rust workspace tests
         working-directory: desktop-rust
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Build Windows x86_64 release binary
         working-directory: desktop-rust
@@ -174,8 +228,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
-            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes || true
           gh release upload "$TARGET_TAG" \
             --repo "${{ github.repository }}" \
             "dist/pixel-mirror-windows-x86_64.exe" \
@@ -184,6 +236,7 @@ jobs:
 
   build-windows-arm64:
     name: Windows ARM64 (.exe + .zip)
+    needs: prepare-release
     if: github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'non-macos' || inputs.platforms == 'linux-windows'
     runs-on: windows-latest
     steps:
@@ -241,8 +294,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
-            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes || true
           gh release upload "$TARGET_TAG" \
             --repo "${{ github.repository }}" \
             "dist/pixel-mirror-windows-arm64.exe" \
@@ -251,6 +302,7 @@ jobs:
 
   build-linux-x86_64:
     name: Linux x86_64 (.deb + .tar.gz)
+    needs: prepare-release
     if: github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'non-macos' || inputs.platforms == 'linux-windows'
     runs-on: ubuntu-latest
     steps:
@@ -287,9 +339,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-x86_64-cargo-
 
-      - name: Run Rust unit tests
+      - name: Run Rust workspace tests
         working-directory: desktop-rust
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Build Linux x86_64 release binary, .deb & .tar.gz
         working-directory: desktop-rust
@@ -320,8 +372,6 @@ jobs:
           TARGET_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           PKG_VERSION="${TARGET_TAG#v}"
-          gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
-            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes || true
           gh release upload "$TARGET_TAG" \
             --repo "${{ github.repository }}" \
             "desktop-rust/dist/pixel-mirror_${PKG_VERSION}_amd64.deb" \
@@ -330,6 +380,7 @@ jobs:
 
   build-linux-arm64:
     name: Linux ARM64 (.deb + .tar.gz)
+    needs: prepare-release
     if: github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'non-macos' || inputs.platforms == 'linux-windows'
     runs-on: ubuntu-24.04-arm
     steps:
@@ -393,8 +444,6 @@ jobs:
           TARGET_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           PKG_VERSION="${TARGET_TAG#v}"
-          gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
-            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes || true
           gh release upload "$TARGET_TAG" \
             --repo "${{ github.repository }}" \
             "desktop-rust/dist/pixel-mirror_${PKG_VERSION}_arm64.deb" \
@@ -402,7 +451,8 @@ jobs:
             --clobber
 
   build-android:
-    name: Android Server & Controller APKs
+    name: Android Server, Unified APK & Headless Module
+    needs: prepare-release
     if: github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'non-macos' || inputs.platforms == 'android'
     runs-on: ubuntu-latest
     steps:
@@ -437,24 +487,54 @@ jobs:
           echo "ANDROID_BUILD_TOOLS=$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_ENV"
           echo "ANDROID_JAR=$SDK_ROOT/platforms/android-34/android.jar" >> "$GITHUB_ENV"
 
-      - name: Build Android Server & Unified Omni-Cute APK
+      - name: Build Android Server, Unified Omni-Cute APK & Magisk/KernelSU Module
         run: |
           SKIP_ASSET_SYNC=1 bash android-server/build.sh
           bash android-controller/build.sh
+          bash headless-module/build-module.sh
           mkdir -p dist
           cp android-server/build/udp-mirror-server.jar dist/udp-mirror-server.jar
           cp android-controller/build/Omni-Cute.apk dist/Omni-Cute.apk
+          cp headless-module/build/omni-cute-headless-magisk-ksu.zip dist/omni-cute-headless-magisk-ksu.zip
           ls -lh dist/
 
-      - name: Upload Android artifacts to GitHub Release
+      - name: Upload Android & Root Module artifacts to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
-            gh release create "$TARGET_TAG" --repo "${{ github.repository }}" --title "Omni-Cute $TARGET_TAG" --generate-notes || true
           gh release upload "$TARGET_TAG" \
             --repo "${{ github.repository }}" \
             dist/udp-mirror-server.jar \
             dist/Omni-Cute.apk \
+            dist/omni-cute-headless-magisk-ksu.zip \
             --clobber
+
+  publish-checksums:
+    name: Compute & Upload SHA256SUMS.txt
+    if: always() && !cancelled()
+    needs:
+      - build-macos-universal2
+      - build-windows-x86_64
+      - build-windows-arm64
+      - build-linux-x86_64
+      - build-linux-arm64
+      - build-android
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release assets & publish deterministic SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p rel-assets
+          gh release download "$TARGET_TAG" --repo "${{ github.repository }}" --dir rel-assets --clobber
+          rm -f rel-assets/SHA256SUMS.txt
+          cd rel-assets
+          if ! compgen -G "*" >/dev/null; then
+            echo "ERROR: No release assets found for $TARGET_TAG" >&2
+            exit 1
+          fi
+          LC_ALL=C sha256sum * | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TARGET_TAG" --repo "${{ github.repository }}" SHA256SUMS.txt --clobber

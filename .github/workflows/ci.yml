@@ -1,4 +1,4 @@
-name: CI (Linux Rust + Android JVM)
+name: CI (Rust + Android + Website)
 
 on:
   push:
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   rust-linux-ci:
-    name: Rust Workspace Tests & Check (ubuntu-latest)
+    name: Rust Workspace Tests & Zero-Warning Check (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout SHA-256 repository
@@ -53,16 +53,18 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-ci-cargo-
 
-      - name: Check workspace
+      - name: Check workspace with -D warnings
         working-directory: desktop-rust
-        run: cargo check --workspace --locked
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --workspace --all-targets --locked
 
       - name: Run workspace unit & integration tests
         working-directory: desktop-rust
         run: cargo test --workspace --locked
 
   android-jvm-test:
-    name: Android Server & ControllerSelfTest (ubuntu-latest)
+    name: Android Server, ControllerSelfTest & Headless Module (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout SHA-256 repository
@@ -96,7 +98,50 @@ jobs:
           echo "ANDROID_BUILD_TOOLS=$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_ENV"
           echo "ANDROID_JAR=$SDK_ROOT/platforms/android-34/android.jar" >> "$GITHUB_ENV"
 
-      - name: Build Android Server & Controller APK (runs ControllerSelfTest)
+      - name: Build Android Server, Controller APK & Magisk/KernelSU Module
         run: |
           SKIP_ASSET_SYNC=1 bash android-server/build.sh
           bash android-controller/build.sh
+          bash headless-module/build-module.sh
+
+  website-and-design-ci:
+    name: Website & Design Hygiene (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REF: ${{ github.head_ref || github.ref_name }}
+        run: |
+          gh auth setup-git
+          git clone --depth=1 --branch "$TARGET_REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
+
+      - name: Verify docs/, assets, JS syntax & release script
+        run: |
+          test -f docs/index.html
+          test -f docs/.nojekyll
+          test -f docs/styles.css
+          test -f docs/app.js
+          test -f DESIGN.md
+          node --check docs/app.js
+          bash -n scripts/release.sh
+          for img in \
+            docs/assets/pixel-headless-rig.jpg \
+            docs/assets/pixel-rig-alt.jpg \
+            docs/assets/pixel-camera-detail.jpg \
+            docs/assets/pixel-usbc-workbench.jpg \
+            docs/assets/pixel-battery-bms.jpg; do
+            test -s "$img"
+          done
+          python3 - <<'PY'
+          import pathlib, re, sys
+          emoji = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+          bad = []
+          for p in [pathlib.Path("docs/index.html"), pathlib.Path("docs/styles.css"), pathlib.Path("docs/app.js")]:
+              if emoji.search(p.read_text(encoding="utf-8")):
+                  bad.append(str(p))
+          if bad:
+              sys.exit(f"Emoji detected in UI chrome: {bad}")
+          print("Docs hygiene OK: zero emojis, assets present.")
+          PY
