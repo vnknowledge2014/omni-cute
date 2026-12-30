@@ -6,6 +6,7 @@
       nav_hardware: "Phần cứng",
       nav_workflow: "Quy trình",
       nav_bench: "Cấu hình",
+      nav_nixos: "NixOS",
       nav_faq: "Hỏi đáp",
       nav_download: "Tải v8.2.1",
       hero_title: "Tái sinh Pixel\nhỏng màn hình.",
@@ -71,6 +72,18 @@
       w_prov: "Provision",
       w_vlog: "Quay Vlog 4K",
       w_gap: "GAP ArtifactRef",
+      w_nixos: "NixOS Flake",
+      nix_heading: "Cài đặt trên NixOS.",
+      nix_lead: "Flake đi kèm tự bọc Wayland, Vulkan, GStreamer và PipeWire; dùng URL tarball+https:// vì repo lưu Git SHA-256.",
+      nix_tab_flake: "Flake + Module",
+      nix_tab_run: "nix run / Clone",
+      nix_tab_nixld: "nix-ld (.tar.gz)",
+      nix_m1_t: "USB Direct (udev)",
+      nix_m1_d: "Cấp udev rule Google Pixel (18d1) và thêm user vào nhóm adbusers cho Native Rust ADB (nusb).",
+      nix_m2_t: "Video & Âm thanh",
+      nix_m2_d: "Wrap sẵn GStreamer libav/plugins-bad cùng services.pipewire.pulse.enable = true hoặc ALSA.",
+      nix_m3_t: "Tường lửa LAN",
+      nix_m3_d: "TCP 5567, 5571, 5579 và UDP 5353, 5600–5601. Hai cổng :5037 và :5577 luôn giữ loopback.",
       b_lbl_wallet: "Google Wallet",
       b_lbl_display: "Xuất hình rời",
       b_lbl_fp: "Vân tay lưng",
@@ -86,8 +99,10 @@
       a3: "Luôn giữ lại mạch bảo vệ BMS và cảm biến nhiệt NTC nguyên bản từ viên pin cũ để tránh sập nguồn hoặc lỗi báo pin 0%. Đặt tấm ferrite giữa cuộn dây NFC và cell pin mới để giữ độ nhạy thanh toán chạm.",
       q4: "AI Agent gọi vào máy như thế nào không mở port?",
       a4: "Chạy pixel-mirror agent local-rpc --no-http hoặc serve-stdio để giao tiếp qua stdin/stdout và Unix Domain Socket (hub.sock quyền 0600). GAP v2.2.0 phục vụ đủ 36 thao tác, ArtifactRef không chứa base64 và kiểm soát quyền bằng Cedar cùng chữ ký BLAKE3.",
+      q5: "Vì sao NixOS dùng tarball+https:// thay vì github:?",
+      a5: "Kho mã này dùng định dạng Git SHA-256 nên trình tải flake github:/git+https: hiện báo lệch độ dài SHA-1. Dùng tarball+https:// cho cấu hình từ xa hoặc path:. khi đã clone về máy.",
       cta_title: "Sẵn sàng để chạy.",
-      cta_text: "Tải bản macOS Universal2, APK hợp nhất hoặc module root Magisk/KernelSU để tái sinh thiết bị ngay hôm nay.",
+      cta_text: "Tải bản macOS Universal2, NixOS Flake, gói Linux/Windows, APK hợp nhất hoặc module root Magisk/KernelSU ngay hôm nay.",
       cta_btn: "Tải bản v8.2.1",
       cta_src: "Mã nguồn GitHub →",
       ft_left: "Omni-Cute · Rust & Swift",
@@ -100,6 +115,7 @@
       nav_hardware: "Hardware",
       nav_workflow: "Workflow",
       nav_bench: "Bench",
+      nav_nixos: "NixOS",
       nav_faq: "FAQ",
       nav_download: "Get v8.2.1",
       hero_title: "Screenless Pixels,\nreborn.",
@@ -165,6 +181,18 @@
       w_prov: "Provision",
       w_vlog: "4K Vlog",
       w_gap: "GAP ArtifactRef",
+      w_nixos: "NixOS Flake",
+      nix_heading: "Run on NixOS.",
+      nix_lead: "The bundled flake wraps Wayland, Vulkan, GStreamer, and PipeWire automatically. Use tarball+https:// because the repo uses Git SHA-256.",
+      nix_tab_flake: "Flake + Module",
+      nix_tab_run: "nix run / Clone",
+      nix_tab_nixld: "nix-ld (.tar.gz)",
+      nix_m1_t: "USB Direct (udev)",
+      nix_m1_d: "Adds a Google Pixel (18d1) udev rule and puts listed users in adbusers for Native Rust ADB (nusb).",
+      nix_m2_t: "Video & Audio",
+      nix_m2_d: "Wraps GStreamer libav/plugins-bad alongside services.pipewire.pulse.enable = true or ALSA.",
+      nix_m3_t: "LAN Firewall",
+      nix_m3_d: "TCP 5567, 5571, 5579 and UDP 5353, 5600–5601. Loopback ports :5037 and :5577 stay closed.",
       b_lbl_wallet: "Google Wallet",
       b_lbl_display: "External display",
       b_lbl_fp: "Rear fingerprint",
@@ -180,8 +208,10 @@
       a3: "Always transplant the original BMS protection PCB and NTC thermistor from the factory battery to prevent sudden shutoffs or 0% readings. Place a ferrite sheet between the NFC coil and the new cell.",
       q4: "How can AI agents drive the phone with zero open ports?",
       a4: "Run pixel-mirror agent local-rpc --no-http or serve-stdio over stdin/stdout and 0600 Unix Domain Sockets (hub.sock). GAP v2.2.0 exposes 36 operations, zero-blob ArtifactRefs, Cedar policy enforcement, and BLAKE3 audit chains.",
+      q5: "Why does NixOS use tarball+https:// instead of github:?",
+      a5: "This repository uses Git SHA-256 object format, so current Nix github: and git+https: fetchers reject the commit hash length. Use tarball+https:// remotely or path:. from a local clone.",
       cta_title: "Ready to run.",
-      cta_text: "Download Universal2 macOS apps, the unified APK, or the Magisk/KernelSU module today.",
+      cta_text: "Download Universal2 macOS apps, the NixOS flake, Linux/Windows builds, the unified APK, or the Magisk/KernelSU module today.",
       cta_btn: "Download v8.2.1",
       cta_src: "GitHub repository →",
       ft_left: "Omni-Cute · Rust & Swift",
@@ -240,8 +270,60 @@
     root: { badge: "HEADLESS_ROOT", wallet_vi: "Mở BL (giới hạn)", wallet_en: "Unlocked BL (limited)" },
   };
 
+  const NIX_SNIPPETS = {
+    flake: `{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    omni-cute.url = "https://github.com/vnknowledge2014/omni-cute/archive/refs/heads/main.tar.gz";
+  };
+
+  outputs = { nixpkgs, omni-cute, ... }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        ./configuration.nix
+        omni-cute.nixosModules.default
+        {
+          programs.omni-cute = {
+            enable = true;
+            users = [ "your-user" ];
+            openFirewall = true;
+            avahi.enable = true;
+          };
+          services.pipewire.enable = true;
+          services.pipewire.pulse.enable = true;
+        }
+      ];
+    };
+  };
+}`,
+    run: `# Remote run (tarball+https:// for Git SHA-256 compatibility)
+nix run tarball+https://github.com/vnknowledge2014/omni-cute/archive/refs/heads/main.tar.gz
+
+# Or from a local clone
+git clone https://github.com/vnknowledge2014/omni-cute.git
+cd omni-cute
+nix run path:.
+nix develop path:.`,
+    nixld: `# Prebuilt release archive (configuration.nix)
+programs.nix-ld.enable = true;
+programs.nix-ld.libraries = with pkgs; [
+  wayland libxkbcommon libGL vulkan-loader
+  libx11 libxcursor libxrandr libxi
+  dbus udev libpulseaudio alsa-lib
+  gst_all_1.gstreamer gst_all_1.gst-plugins-base
+];
+services.udev.extraRules = ''
+  SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0660", GROUP="adbusers", TAG+="uaccess"
+'';
+users.groups.adbusers = {};
+users.users.your-user.extraGroups = [ "adbusers" ];
+services.pipewire.enable = true;
+services.pipewire.pulse.enable = true;`,
+  };
+
   let lang = "vi";
-  const state = { gen: "pixel3xl", tier: "adb", work: "provision", a2a: "lite", faq: 0 };
+  const state = { gen: "pixel3xl", tier: "adb", work: "provision", a2a: "lite", faq: 0, nixTab: "flake" };
 
   /* Dark mode toggle following Modern Web Guidance */
   const metaScheme = document.querySelector('meta[name="color-scheme"]');
@@ -350,6 +432,9 @@
     const p = PROFILES[state.gen];
     const flagA2a = state.a2a === "enterprise" ? " --a2a-profile enterprise --fleet-introspection" : "";
     const cedar = state.a2a === "enterprise" ? "strict" : "standard";
+    if (state.work === "nixos") {
+      return `nix run tarball+https://github.com/vnknowledge2014/omni-cute/archive/refs/heads/main.tar.gz`;
+    }
     if (state.work === "vlog") {
       return `pixel-mirror appliance camera record-start --host 192.168.1.196 --port 5579 --lens back --width 3840 --height 2160 --fps 30`;
     }
@@ -509,5 +594,41 @@
     }, 80);
   }
 
+  /* NixOS installation tabs */
+  const nixTabs = Array.from(document.querySelectorAll(".nix-tab"));
+  const nixCode = document.getElementById("nix-code");
+  const nixCopy = document.getElementById("nix-copy-btn");
+  const nixPanel = document.getElementById("nix-tabpanel");
+
+  function renderNixSnippet() {
+    const code = NIX_SNIPPETS[state.nixTab] || NIX_SNIPPETS.flake;
+    if (nixCode) nixCode.textContent = code;
+    if (nixCopy) nixCopy.setAttribute("data-copy", code);
+  }
+
+  function selectNixTab(tab) {
+    const key = tab.dataset.nixTab || "flake";
+    state.nixTab = key;
+    for (const t of nixTabs) {
+      const active = t === tab;
+      t.setAttribute("aria-selected", active ? "true" : "false");
+      t.setAttribute("tabindex", active ? "0" : "-1");
+    }
+    if (nixPanel) nixPanel.setAttribute("aria-labelledby", tab.id);
+    renderNixSnippet();
+  }
+
+  nixTabs.forEach((tab, idx) => {
+    tab.addEventListener("click", () => selectNixTab(tab));
+    tab.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+      e.preventDefault();
+      const next = e.key === "ArrowRight" ? (idx + 1) % nixTabs.length : (idx - 1 + nixTabs.length) % nixTabs.length;
+      nixTabs[next].focus();
+      selectNixTab(nixTabs[next]);
+    });
+  });
+
   renderBench();
+  renderNixSnippet();
 })();

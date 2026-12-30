@@ -2,7 +2,7 @@
 
 > **English** · [Tiếng Việt](README.vi.md) · [Project Website (GitHub Pages)](https://vnknowledge2014.github.io/omni-cute/) · [Releases](https://github.com/vnknowledge2014/omni-cute/releases/latest)
 
-**Omni-Cute (`v8.2.1`)** turns retired or screenless **Nexus (5/5X/6/6P) & Pixel (1–10)** phones into **Zero-ADB 4K vlog cameras**, **local micro-servers**, **low-latency mirrored Android nodes**, and **GraphProtocol `GAP v2.2.0` AI endpoints** — controlled natively from **macOS Universal2 (Rust + Swift)**, **Windows (x64 + ARM64)**, **Linux (x64 + ARM64)**, and **Android-to-Android**.
+**Omni-Cute (`v8.2.1`)** turns retired or screenless **Nexus (5/5X/6/6P) & Pixel (1–10)** phones into **Zero-ADB 4K vlog cameras**, **local micro-servers**, **low-latency mirrored Android nodes**, and **GraphProtocol `GAP v2.2.0` AI endpoints** — controlled natively from **macOS Universal2 (Rust + Swift)**, **Windows (x64 + ARM64)**, **Linux / NixOS (x64 + ARM64)**, and **Android-to-Android**.
 
 ---
 
@@ -68,6 +68,121 @@ cd ../desktop-macos-swift && ARCH_MODE=universal2 ./build.sh
 ./headless-module/build-module.sh
 ```
 
+### NixOS Installation
+
+> **SHA-256 Git repo note**: This repository uses the Git SHA-256 object format. Current Nix flake fetchers reject `github:` and `git+https:` URLs with a SHA-1 hash mismatch, so remote consumers should use the tarball URL (`tarball+https://...`) and local clones should use `path:.`.
+
+#### 1. Flake + NixOS Module (Recommended)
+
+The bundled `flake.nix` uses `oxalica/rust-overlay` (for Rust `edition = "2024"` / MSRV `1.98.1` required by `GraphProtocol v2.2.0`), wraps Wayland/X11/OpenGL/Vulkan/D-Bus/PulseAudio/ALSA/GStreamer automatically, installs desktop entries and icons, and configures a Google Pixel (`18d1`) udev rule plus optional LAN firewall ports via `programs.omni-cute`:
+
+```nix
+# In your system flake.nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    omni-cute.url = "https://github.com/vnknowledge2014/omni-cute/archive/refs/heads/main.tar.gz";
+    # Or pin a release tag:
+    # omni-cute.url = "https://github.com/vnknowledge2014/omni-cute/archive/refs/tags/v8.2.1.tar.gz";
+  };
+
+  outputs = { nixpkgs, omni-cute, ... }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        ./configuration.nix
+        omni-cute.nixosModules.default
+        {
+          programs.omni-cute = {
+            enable = true;
+            users = [ "your-user" ]; # Adds user to adbusers for USB Direct (nusb)
+            openFirewall = true;     # TCP 5567/5571/5579, UDP 5353/5600/5601
+            avahi.enable = true;     # Optional mDNS daemon (nssmdns4)
+          };
+          # Audio runtime (PipeWire PulseAudio compat):
+          services.pipewire.enable = true;
+          services.pipewire.pulse.enable = true;
+        }
+      ];
+    };
+  };
+}
+```
+
+#### 2. Run Directly (`nix run`) & DevShell (`nix develop`)
+
+```bash
+# Run directly from GitHub tarball (uses tarball+https:// for SHA-256 repo compatibility)
+nix run tarball+https://github.com/vnknowledge2014/omni-cute/archive/refs/heads/main.tar.gz
+
+# Or from a local clone
+git clone https://github.com/vnknowledge2014/omni-cute.git
+cd omni-cute
+nix run path:.
+nix develop path:.
+```
+
+#### 3. Prebuilt Release `.tar.gz` via `programs.nix-ld`
+
+If you prefer extracting the prebuilt `pixel-mirror-linux-x86_64.tar.gz` or `pixel-mirror-linux-arm64.tar.gz` release archive instead of building from source, enable `programs.nix-ld` with all dynamic runtime libraries loaded by `pixel-mirror`:
+
+```nix
+# configuration.nix
+{ pkgs, ... }: {
+  programs.nix-ld.enable = true;
+  programs.nix-ld.libraries = with pkgs; [
+    wayland
+    libxkbcommon
+    libGL
+    vulkan-loader
+    libx11
+    libxcursor
+    libxrandr
+    libxi
+    dbus
+    udev
+    libpulseaudio
+    alsa-lib
+    gst_all_1.gstreamer
+    gst_all_1.gst-plugins-base
+  ];
+
+  # Hardware/software GStreamer decode plugins
+  environment.sessionVariables.GST_PLUGIN_SYSTEM_PATH_1_0 =
+    pkgs.lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" (with pkgs.gst_all_1; [
+      gstreamer
+      gst-plugins-base
+      gst-plugins-good
+      gst-plugins-bad
+      gst-plugins-ugly
+      gst-libav
+    ]);
+
+  # Non-root USB Direct access (Native Rust ADB via nusb; systemd uaccess replaced android-udev-rules in Nixpkgs 26.11)
+  services.udev.extraRules = ''
+    SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0660", GROUP="adbusers", TAG+="uaccess"
+  '';
+  users.groups.adbusers = {};
+  users.users.your-user.extraGroups = [ "adbusers" ];
+
+  # PipeWire PulseAudio compatibility for remote audio
+  services.pipewire.enable = true;
+  services.pipewire.pulse.enable = true;
+}
+```
+
+#### LAN Firewall Ports
+
+| Port | Protocol | Purpose |
+| :--- | :--- | :--- |
+| `5567` | TCP | Continuity / OmniDrop peer transport |
+| `5571` | TCP | `ORLY` Desktop LAN Relay |
+| `5579` | TCP | Zero-ADB Camera2 Appliance HTTP server |
+| `5353` | UDP | mDNS device discovery |
+| `5600`–`5601` | UDP | Multicast `1->N` video & audio |
+
+> Loopback-only ports (`:5037` ADB multiplexer and `:5577` local GAP agent gateway) stay unexposed and are never opened by `programs.omni-cute.openFirewall`.
+
 ---
 
 ## CI/CD & Release Automation
@@ -88,6 +203,7 @@ cd ../desktop-macos-swift && ARCH_MODE=universal2 ./build.sh
 | `android-controller/` | Unified Controller + Agent APK (`Omni-Cute.apk`, Camera2 Vlog, `:5579` micro-server, Device Owner, BT HID) |
 | `android-server/` | Embedded mirror/input server (`udp-mirror-server.jar`, `:5580` HMAC-SHA256 headless mode) |
 | `headless-module/` | Magisk 24+ / KernelSU module (`omni-cute-headless-magisk-ksu.zip`) |
+| `flake.nix`, `nix/` | NixOS Flake, wrapped package (`pixel-mirror` / `omni-cute`), `devShell`, and `programs.omni-cute` NixOS module |
 | `docs/` | GitHub Pages website (`DESIGN.md` — Quiet Hardware Instrument, Bottle Ink & Yellow, EN/VI) |
 | `scripts/release.sh` | Reproducible local build, tag, checksum, and GitHub Release publisher |
 

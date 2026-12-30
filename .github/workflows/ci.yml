@@ -117,13 +117,17 @@ jobs:
           gh auth setup-git
           git clone --depth=1 --branch "$TARGET_REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
 
-      - name: Verify docs/, assets, JS syntax & release script
+      - name: Verify docs/, NixOS flake files, assets, JS syntax & release script
         run: |
           test -f docs/index.html
           test -f docs/.nojekyll
           test -f docs/styles.css
           test -f docs/app.js
           test -f DESIGN.md
+          test -f flake.nix
+          test -f flake.lock
+          test -f nix/package.nix
+          test -f nix/nixos-module.nix
           node --check docs/app.js
           bash -n scripts/release.sh
           for img in \

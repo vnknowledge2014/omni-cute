@@ -2,7 +2,7 @@
 
 > [English](README.md) · **Tiếng Việt** · [Trang giới thiệu (GitHub Pages)](https://vnknowledge2014.github.io/omni-cute/) · [Bản phát hành](https://github.com/vnknowledge2014/omni-cute/releases/latest)
 
-**Omni-Cute (`v8.2.1`)** giúp tái sinh các thiết bị **Nexus (5/5X/6/6P) và Pixel (1–10)** hỏng màn hình thành **camera quay vlog 4K không cần ADB**, **máy chủ mini nội bộ**, **thiết bị chiếu màn hình độ trễ thấp**, và **nút AI GraphProtocol `GAP v2.2.0`** — điều khiển từ **macOS Universal2 (Rust + Swift)**, **Windows (x64 + ARM64)**, **Linux (x64 + ARM64)** và **Android-to-Android**.
+**Omni-Cute (`v8.2.1`)** giúp tái sinh các thiết bị **Nexus (5/5X/6/6P) và Pixel (1–10)** hỏng màn hình thành **camera quay vlog 4K không cần ADB**, **máy chủ mini nội bộ**, **thiết bị chiếu màn hình độ trễ thấp**, và **nút AI GraphProtocol `GAP v2.2.0`** — điều khiển từ **macOS Universal2 (Rust + Swift)**, **Windows (x64 + ARM64)**, **Linux / NixOS (x64 + ARM64)** và **Android-to-Android**.
 
 ---
 
@@ -67,6 +67,121 @@ cd ../desktop-macos-swift && ARCH_MODE=universal2 ./build.sh
 ./android-controller/build.sh
 ./headless-module/build-module.sh
 ```
+
+### Cài đặt trên NixOS
+
+> **Lưu ý repo Git SHA-256**: Repo này dùng định dạng object Git SHA-256. Trình tải flake hiện tại của Nix từ chối URL `github:` và `git+https:` do lệch độ dài hash SHA-1, vì vậy khi dùng từ xa hãy dùng URL tarball (`tarball+https://...`), còn khi clone về máy hãy dùng `path:.`.
+
+#### 1. Flake + NixOS Module (Khuyến nghị)
+
+`flake.nix` có sẵn dùng `oxalica/rust-overlay` (cung cấp Rust `edition = "2024"` / MSRV `1.98.1` cho `GraphProtocol v2.2.0`), tự bọc đầy đủ thư viện động Wayland/X11/OpenGL/Vulkan/D-Bus/PulseAudio/ALSA/GStreamer, cài file `.desktop`/icon, đồng thời cấp module `programs.omni-cute` cấu hình udev rule cho Google Pixel (`18d1`) và tường lửa LAN:
+
+```nix
+# Trong flake.nix của hệ thống NixOS
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    omni-cute.url = "https://github.com/vnknowledge2014/omni-cute/archive/refs/heads/main.tar.gz";
+    # Hoặc ghim theo bản phát hành:
+    # omni-cute.url = "https://github.com/vnknowledge2014/omni-cute/archive/refs/tags/v8.2.1.tar.gz";
+  };
+
+  outputs = { nixpkgs, omni-cute, ... }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        ./configuration.nix
+        omni-cute.nixosModules.default
+        {
+          programs.omni-cute = {
+            enable = true;
+            users = [ "your-user" ]; # Thêm user vào nhóm adbusers cho USB Direct (nusb)
+            openFirewall = true;     # TCP 5567/5571/5579, UDP 5353/5600/5601
+            avahi.enable = true;     # Bật mDNS (nssmdns4) nếu cần
+          };
+          # Âm thanh (tương thích PulseAudio qua PipeWire):
+          services.pipewire.enable = true;
+          services.pipewire.pulse.enable = true;
+        }
+      ];
+    };
+  };
+}
+```
+
+#### 2. Chạy trực tiếp (`nix run`) & DevShell (`nix develop`)
+
+```bash
+# Chạy trực tiếp từ tarball GitHub (dùng tarball+https:// cho repo SHA-256)
+nix run tarball+https://github.com/vnknowledge2014/omni-cute/archive/refs/heads/main.tar.gz
+
+# Hoặc sau khi clone về máy
+git clone https://github.com/vnknowledge2014/omni-cute.git
+cd omni-cute
+nix run path:.
+nix develop path:.
+```
+
+#### 3. Chạy bản `.tar.gz` phát hành sẵn qua `programs.nix-ld`
+
+Nếu tải trực tiếp `pixel-mirror-linux-x86_64.tar.gz` hoặc `pixel-mirror-linux-arm64.tar.gz` từ Releases thay vì build từ mã nguồn, hãy bật `programs.nix-ld` kèm các thư viện mà `pixel-mirror` nạp động (`dlopen`):
+
+```nix
+# configuration.nix
+{ pkgs, ... }: {
+  programs.nix-ld.enable = true;
+  programs.nix-ld.libraries = with pkgs; [
+    wayland
+    libxkbcommon
+    libGL
+    vulkan-loader
+    libx11
+    libxcursor
+    libxrandr
+    libxi
+    dbus
+    udev
+    libpulseaudio
+    alsa-lib
+    gst_all_1.gstreamer
+    gst_all_1.gst-plugins-base
+  ];
+
+  # Plugin GStreamer cho giải mã video phần cứng/phần mềm
+  environment.sessionVariables.GST_PLUGIN_SYSTEM_PATH_1_0 =
+    pkgs.lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" (with pkgs.gst_all_1; [
+      gstreamer
+      gst-plugins-base
+      gst-plugins-good
+      gst-plugins-bad
+      gst-plugins-ugly
+      gst-libav
+    ]);
+
+  # Quyền USB Direct không cần root (Native Rust ADB qua nusb; systemd uaccess thay thế android-udev-rules trên Nixpkgs 26.11)
+  services.udev.extraRules = ''
+    SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0660", GROUP="adbusers", TAG+="uaccess"
+  '';
+  users.groups.adbusers = {};
+  users.users.your-user.extraGroups = [ "adbusers" ];
+
+  # PipeWire tương thích PulseAudio cho âm thanh từ xa
+  services.pipewire.enable = true;
+  services.pipewire.pulse.enable = true;
+}
+```
+
+#### Các cổng tường lửa LAN
+
+| Cổng | Giao thức | Mục đích |
+| :--- | :--- | :--- |
+| `5567` | TCP | Continuity / OmniDrop |
+| `5571` | TCP | `ORLY` Desktop LAN Relay |
+| `5579` | TCP | Máy chủ Camera2 Zero-ADB HTTP |
+| `5353` | UDP | Dò tìm thiết bị mDNS |
+| `5600`–`5601` | UDP | Multicast `1->N` video & âm thanh |
+
+> Hai cổng loopback nội bộ (`:5037` ADB multiplexer và `:5577` cổng GAP agent cục bộ) luôn đóng đối với mạng ngoài và không bao giờ được mở bởi `programs.omni-cute.openFirewall`.
 
 ---
 

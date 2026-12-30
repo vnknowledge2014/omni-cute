@@ -56,6 +56,7 @@
           <li><a href="#hardware" data-i18n="nav_hardware">Phần cứng</a></li>
           <li><a href="#workflow" data-i18n="nav_workflow">Quy trình</a></li>
           <li><a href="#bench" data-i18n="nav_bench">Cấu hình</a></li>
+          <li><a href="#nixos" data-i18n="nav_nixos">NixOS</a></li>
           <li><a href="#faq" data-i18n="nav_faq">Hỏi đáp</a></li>
           <li class="menu-divider-item">
             <button type="button" class="tool-btn" id="lang-toggle" aria-label="Switch language to English">EN</button>
@@ -411,6 +412,7 @@
               <button type="button" class="seg-btn" data-work="provision" aria-pressed="true" data-i18n="w_prov">Provision</button>
               <button type="button" class="seg-btn" data-work="vlog" aria-pressed="false" data-i18n="w_vlog">Quay Vlog 4K</button>
               <button type="button" class="seg-btn" data-work="gap" aria-pressed="false" data-i18n="w_gap">GAP ArtifactRef</button>
+              <button type="button" class="seg-btn" data-work="nixos" aria-pressed="false" data-i18n="w_nixos">NixOS Flake</button>
             </div>
           </div>
 
@@ -421,6 +423,43 @@
               <button type="button" class="seg-btn" data-a2a="lite" aria-pressed="true">lite · Standard</button>
               <button type="button" class="seg-btn" data-a2a="enterprise" aria-pressed="false">enterprise · Strict</button>
             </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="nixos" id="nixos" aria-labelledby="nixos-heading">
+      <div class="container nixos-grid">
+        <div class="nixos-intro">
+          <h2 id="nixos-heading" data-reveal data-i18n="nix_heading">Cài đặt trên NixOS.</h2>
+          <p class="nix-lead" data-reveal data-i18n="nix_lead">Flake đi kèm tự bọc Wayland, Vulkan, GStreamer và PipeWire; dùng URL tarball+https:// vì repo lưu Git SHA-256.</p>
+
+          <dl class="nix-meta-grid" data-reveal>
+            <div class="nix-meta-item">
+              <dt data-i18n="nix_m1_t">USB Direct (udev)</dt>
+              <dd data-i18n="nix_m1_d">Cấp udev rule Google Pixel (18d1) và thêm user vào nhóm adbusers cho Native Rust ADB (nusb).</dd>
+            </div>
+            <div class="nix-meta-item">
+              <dt data-i18n="nix_m2_t">Video &amp; Âm thanh</dt>
+              <dd data-i18n="nix_m2_d">Wrap sẵn GStreamer libav/plugins-bad cùng services.pipewire.pulse.enable = true hoặc ALSA.</dd>
+            </div>
+            <div class="nix-meta-item">
+              <dt data-i18n="nix_m3_t">Tường lửa LAN</dt>
+              <dd data-i18n="nix_m3_d">TCP 5567, 5571, 5579 và UDP 5353, 5600–5601. Hai cổng :5037 và :5577 luôn giữ loopback.</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div class="nixos-code-col" data-reveal>
+          <div class="nix-tabs" role="tablist" aria-label="NixOS installation methods">
+            <button type="button" class="nix-tab" role="tab" id="nix-tab-flake" aria-controls="nix-tabpanel" aria-selected="true" data-nix-tab="flake" data-i18n="nix_tab_flake">Flake + Module</button>
+            <button type="button" class="nix-tab" role="tab" id="nix-tab-run" aria-controls="nix-tabpanel" aria-selected="false" tabindex="-1" data-nix-tab="run" data-i18n="nix_tab_run">nix run / Clone</button>
+            <button type="button" class="nix-tab" role="tab" id="nix-tab-nixld" aria-controls="nix-tabpanel" aria-selected="false" tabindex="-1" data-nix-tab="nixld" data-i18n="nix_tab_nixld">nix-ld (.tar.gz)</button>
+          </div>
+
+          <div class="nix-panel" id="nix-tabpanel" role="tabpanel" aria-labelledby="nix-tab-flake" data-ui>
+            <pre><code id="nix-code"></code></pre>
+            <button type="button" class="copy-btn nix-copy" id="nix-copy-btn" data-copy="" data-i18n="copy">Sao chép</button>
           </div>
         </div>
       </div>
@@ -462,6 +501,12 @@
                   <span data-i18n="q4">AI Agent gọi vào máy như thế nào không mở port?</span>
                 </button>
               </li>
+              <li>
+                <button type="button" class="faq-q" data-faq="5" aria-selected="false">
+                  <span class="faq-dot" aria-hidden="true"></span>
+                  <span data-i18n="q5">Vì sao NixOS dùng tarball+https:// thay vì github:?</span>
+                </button>
+              </li>
             </ul>
           </div>
           <div class="faq-answer-pane" aria-live="polite">
@@ -490,6 +535,10 @@
             <summary data-i18n="q4">AI Agent gọi vào máy như thế nào không mở port?</summary>
             <p data-i18n="a4">Chạy pixel-mirror agent local-rpc --no-http hoặc serve-stdio để giao tiếp qua stdin/stdout và Unix Domain Socket (hub.sock quyền 0600). GAP v2.2.0 phục vụ đủ 36 thao tác, ArtifactRef không chứa base64 và kiểm soát quyền bằng Cedar cùng chữ ký BLAKE3.</p>
           </details>
+          <details>
+            <summary data-i18n="q5">Vì sao NixOS dùng tarball+https:// thay vì github:?</summary>
+            <p data-i18n="a5">Kho mã này dùng định dạng Git SHA-256 nên trình tải flake github:/git+https: hiện báo lệch độ dài SHA-1. Dùng tarball+https:// cho cấu hình từ xa hoặc path:. khi đã clone về máy.</p>
+          </details>
         </div>
       </div>
     </section>
@@ -497,7 +546,7 @@
     <section class="cta-end" aria-labelledby="cta-heading">
       <div class="container cta-inner" data-reveal>
         <h2 id="cta-heading" class="cta-sentence" data-i18n="cta_title">Sẵn sàng để chạy.</h2>
-        <p class="cta-desc" data-i18n="cta_text">Tải bản macOS Universal2, APK hợp nhất hoặc module root Magisk/KernelSU để tái sinh thiết bị ngay hôm nay.</p>
+        <p class="cta-desc" data-i18n="cta_text">Tải bản macOS Universal2, NixOS Flake, gói Linux/Windows, APK hợp nhất hoặc module root Magisk/KernelSU ngay hôm nay.</p>
         <div class="cta-actions">
           <a class="btn-primary" href="https://github.com/vnknowledge2014/omni-cute/releases/latest" rel="noopener" data-i18n="cta_btn">Tải bản v8.2.1</a>
           <a class="link-quiet" href="https://github.com/vnknowledge2014/omni-cute" rel="noopener" data-i18n="cta_src">Mã nguồn GitHub →</a>
@@ -513,6 +562,7 @@
         <a href="https://github.com/vnknowledge2014/omni-cute" rel="noopener">GitHub</a>
         <a href="https://github.com/vnknowledge2014/omni-cute/releases" rel="noopener">Releases</a>
         <a href="https://github.com/vnknowledge2014/omni-cute/blob/main/README.vi.md" rel="noopener">README</a>
+        <a href="#nixos">NixOS</a>
         <a href="#workflow">GAP v2.2.0</a>
       </nav>
       <span class="footer-right">2026 · Apache-2.0</span>
