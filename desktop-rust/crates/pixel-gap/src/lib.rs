@@ -6,6 +6,7 @@ pub mod adb_control;
 pub mod bridge;
 pub mod connector;
 pub mod cua;
+pub mod fleet;
 pub mod live_adb;
 pub mod llm;
 pub mod policy;
@@ -34,6 +35,7 @@ pub use cua::{
     extract_all_pending_approvals, looks_like_graphql_document, resolve_secret_ref,
     run_gap_doctor, run_gap_doctor_with_adb,
 };
+pub use fleet::OmniCuteFleetRuntimeProvider;
 pub use live_adb::LiveAdbDeviceBridge;
 pub use llm::{
     GapLlmConfig, LLM_PROVIDER_PRESETS, LlmClient, LlmHealthCheck, LlmPlanOutput, LlmPlannedAction,

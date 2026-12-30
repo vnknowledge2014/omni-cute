@@ -3134,7 +3134,7 @@ fn render_gap_agent_modal(
                         ui,
                         Icon::Cpu,
                         ACCENT_GREEN,
-                        "GraphProtocol AI Agent (GAP v2.0.1)",
+                        "GraphProtocol AI Agent (GAP v2.2.0)",
                         close,
                     );
 
@@ -3883,7 +3883,7 @@ pub(crate) fn render_gap_agent_body(
                                 );
                             });
 
-                            // 3b. Computer Use (GAP v2.0.1 CUA: Browser AX/WebMCP • Desktop AX • KillSwitch • Doctor • Decide • Macro)
+                            // 3b. Computer Use (GAP v2.2.0 CUA: Browser AX/WebMCP • Desktop AX • KillSwitch • Doctor • Decide • Macro)
                             gap_well_frame().show(ui, |ui| {
                                 ui.set_width(frame_inner_w);
                                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -4854,10 +4854,7 @@ fn render_headless_appliance_body(
                         .map(|u| u.serial)
                         .unwrap_or_else(|| format!("{preferred_host}:5555"))
                 });
-                let hc = pixel_core::AdbHostClient::new(&serial);
-                let msg = match pixel_core::provision_device_over_adb(&serial, pm, dm, |cmd| {
-                    hc.exec_shell(cmd, Duration::from_secs(6)).map_err(|e| e.to_string())
-                }) {
+                let msg = match pixel_core::provision_device_over_native_adb(&serial, pm, dm) {
                     Ok(rep) => format!("Provision OK ({}): {}", rep.profile.marketing_name, rep.steps.join(" | ")),
                     Err(e) => format!("Lỗi Provision: {e}"),
                 };

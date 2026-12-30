@@ -1,5 +1,5 @@
 pkgname=pixel-mirror
-pkgver=8.2.0
+pkgver=8.2.1
 pkgrel=1
 pkgdesc="Omni-Cute v8.2: Native Rust ADB, Zero-Copy Multi-GPU Android VM mirroring (HEVC/AV1 + RS-FEC), System Tray, GraphProtocol GAP v2.0.1 AI Agent & Continuity suite"
 arch=('x86_64' 'aarch64')

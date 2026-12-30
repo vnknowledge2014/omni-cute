@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use futures_util::stream;
+use gap_core::artifact::ArtifactRef;
 use gap_core::error::{NgcErrorCode, NgcErrorInfo};
+use gap_core::snapshot::TrustTier;
 use gap_ngc_sdk::connector::{BoxStream, CallScope, Connector, NgcResult};
 use gap_ngc_sdk::error::{json_map_to_prost_struct, prost_struct_to_json_map_strict};
 use gap_proto::NGC_WIRE_VERSION;
@@ -132,6 +134,20 @@ type DeviceNotification {
   taintedPayload: String!
 }
 
+type ArtifactRefInfo {
+  artifactId: String!
+  uri: String!
+  mimeType: String!
+  byteSize: Int!
+  blake3Digest: String!
+  durationMs: Int
+  width: Int
+  height: Int
+  fps: Float
+  ttlSecs: Int!
+  trustTier: String!
+}
+
 type ScreenshotResult {
   deviceId: String!
   mimeType: String!
@@ -145,6 +161,7 @@ type ScreenshotResult {
   cacheable: Boolean!
   cacheControl: String!
   marks: [SetOfMarkEntry!]!
+  artifact: ArtifactRefInfo!
 }
 
 type ActionReceipt {
@@ -189,6 +206,8 @@ type AgentConfigInfo {
   fastPathEnabled: Boolean!
   microBatchEnabled: Boolean!
   responseCacheEnabled: Boolean!
+  a2aRuntimeProfile: String!
+  fleetIntrospectionEnabled: Boolean!
 }
 
 type AdbLaneInfo {
@@ -312,11 +331,11 @@ type Query {
   installedApps(deviceId: String!): [String!]! @cost(weight: 1)
   """Read Android clipboard text (guarded on FLAG_SECURE)."""
   clipboard(deviceId: String!, approved: Boolean): String! @cost(weight: 1)
-  """Capture bounded non-cacheable Android screenshot (<=2 MiB) with BLAKE3 digest and optional Set-of-Mark overlays (CUA-007)."""
-  screenshot(deviceId: String!, approved: Boolean, includeSetOfMark: Boolean): ScreenshotResult! @cost(weight: 3)
-  """Inspect active GAP v2.0.1, CUA, LMAX fast_path/micro_batch, S1 Decision Router, and S2 LLM configuration (zero secrets)."""
+  """Capture bounded non-cacheable Android screenshot (<=2 MiB) with BLAKE3 digest, validated ArtifactRef, and optional Set-of-Mark overlays (CUA-007, MED-001..003). Set inlineBase64=false to omit inline base64 bytes."""
+  screenshot(deviceId: String!, approved: Boolean, includeSetOfMark: Boolean, inlineBase64: Boolean): ScreenshotResult! @cost(weight: 3)
+  """Inspect active GAP v2.2.0, A2A runtime profile, CUA, LMAX fast_path/micro_batch, S1 Decision Router, and S2 LLM configuration (zero secrets)."""
   agentConfig: AgentConfigInfo! @cost(weight: 1)
-  """Inspect GAP v2.0.1 CUA KillSwitch and bounded session action counter (CUA-010)."""
+  """Inspect GAP v2.2.0 CUA KillSwitch and bounded session action counter (CUA-010)."""
   cuaStatus: CuaStatusInfo! @cost(weight: 1)
   """Inspect Hybrid Native Rust ADB Control-Plane owner, UDS/TCP status, Dual-Lane counts, Bloom metrics, and active Cedar profile."""
   adbControlPlaneStatus: AdbControlPlaneStatus! @cost(weight: 1)
@@ -351,6 +370,7 @@ type ApplianceFileInfo {
   sizeBytes: Int!
   modifiedMs: Int!
   contentType: String!
+  artifact: ArtifactRefInfo!
 }
 
 type CuaGoalStep {
@@ -482,6 +502,8 @@ pub struct AgentConfigSnapshot {
     pub fast_path_enabled: bool,
     pub micro_batch_enabled: bool,
     pub response_cache_enabled: bool,
+    pub a2a_runtime_profile: String,
+    pub fleet_introspection_enabled: bool,
 }
 
 impl Default for AgentConfigSnapshot {
@@ -500,8 +522,108 @@ impl Default for AgentConfigSnapshot {
             fast_path_enabled: true,
             micro_batch_enabled: true,
             response_cache_enabled: false,
+            a2a_runtime_profile: "lite".to_owned(),
+            fleet_introspection_enabled: false,
         }
     }
+}
+
+fn sanitize_artifact_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let cleaned = out.replace("..", "_");
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '_');
+    if trimmed.is_empty() {
+        "device".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn build_validated_artifact_ref(
+    artifact_id: String,
+    uri: String,
+    mime_type: String,
+    byte_size: u64,
+    blake3_digest: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    ttl_secs: u64,
+    trust_tier: TrustTier,
+) -> NgcResult<ArtifactRef> {
+    let art = ArtifactRef {
+        artifact_id,
+        uri,
+        mime_type,
+        byte_size,
+        blake3_digest,
+        duration_ms: None,
+        width,
+        height,
+        fps: None,
+        ttl_secs,
+        trust_tier,
+    };
+    art.validate()
+        .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Internal, format!("invalid ArtifactRef: {e}")))?;
+    Ok(art)
+}
+
+fn artifact_ref_to_graphql_map(art: &ArtifactRef) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("artifactId".to_owned(), Value::String(art.artifact_id.clone()));
+    m.insert("uri".to_owned(), Value::String(art.uri.clone()));
+    m.insert("mimeType".to_owned(), Value::String(art.mime_type.clone()));
+    m.insert(
+        "byteSize".to_owned(),
+        json!(i32::try_from(art.byte_size).unwrap_or(i32::MAX)),
+    );
+    m.insert(
+        "blake3Digest".to_owned(),
+        Value::String(art.blake3_digest.clone()),
+    );
+    m.insert(
+        "durationMs".to_owned(),
+        art.duration_ms
+            .map(|d| json!(i32::try_from(d).unwrap_or(i32::MAX)))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "width".to_owned(),
+        art.width
+            .map(|w| json!(i32::try_from(w).unwrap_or(i32::MAX)))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "height".to_owned(),
+        art.height
+            .map(|h| json!(i32::try_from(h).unwrap_or(i32::MAX)))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "fps".to_owned(),
+        art.fps.map(|f| json!(f)).unwrap_or(Value::Null),
+    );
+    m.insert(
+        "ttlSecs".to_owned(),
+        json!(i32::try_from(art.ttl_secs).unwrap_or(i32::MAX)),
+    );
+    let tier = match art.trust_tier {
+        TrustTier::T0 => "T0",
+        TrustTier::T1 => "T1",
+        TrustTier::T2 => "T2",
+    };
+    m.insert("trustTier".to_owned(), Value::String(tier.to_owned()));
+    m
 }
 
 /// Native Graph Connector (`gap_ngc_sdk::connector::Connector`) exposing Omni-Cute Android
@@ -803,6 +925,7 @@ impl OmniCuteDeviceConnector {
                 let device_id = required_str(args, "deviceId")?;
                 let approved = optional_bool(args, "approved").unwrap_or(false);
                 let include_som = optional_bool(args, "includeSetOfMark").unwrap_or(false);
+                let inline_base64 = optional_bool(args, "inlineBase64").unwrap_or(true);
                 let shot = self
                     .bridge
                     .screenshot(device_id)
@@ -834,7 +957,45 @@ impl OmniCuteDeviceConnector {
                 } else {
                     Vec::new()
                 };
-                Ok(vec![shot.to_graphql_map_with_marks(&marks)])
+                let digest_lc = if shot.blake3_digest.len() == 64
+                    && shot.blake3_digest.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    shot.blake3_digest.to_ascii_lowercase()
+                } else {
+                    blake3::hash(&shot.bytes).to_hex().to_string()
+                };
+                let short_digest = &digest_lc[..16];
+                let mime_lc = shot.mime_type.to_ascii_lowercase();
+                let ext = if mime_lc.contains("png") {
+                    "png"
+                } else if mime_lc.contains("jpeg") || mime_lc.contains("jpg") {
+                    "jpg"
+                } else {
+                    "bin"
+                };
+                let art = build_validated_artifact_ref(
+                    format!("shot-{short_digest}"),
+                    format!(
+                        "artifact://omni-cute/screenshots/{}/{short_digest}.{ext}",
+                        sanitize_artifact_segment(device_id)
+                    ),
+                    shot.mime_type.clone(),
+                    shot.bytes.len() as u64,
+                    digest_lc,
+                    (shot.width > 0).then_some(shot.width as u32),
+                    (shot.height > 0).then_some(shot.height as u32),
+                    300,
+                    TrustTier::T1,
+                )?;
+                let mut map = shot.to_graphql_map_with_marks(&marks);
+                if !inline_base64 {
+                    map.insert("base64".to_owned(), Value::String(String::new()));
+                }
+                map.insert(
+                    "artifact".to_owned(),
+                    Value::Object(artifact_ref_to_graphql_map(&art)),
+                );
+                Ok(vec![map])
             }
             "cuaStatus" => Ok(vec![cua_status_map(&self.cua_ctrl)]),
             "adbControlPlaneStatus" => {
@@ -979,6 +1140,18 @@ impl OmniCuteDeviceConnector {
                     "responseCacheEnabled".to_owned(),
                     Value::Bool(snap.response_cache_enabled),
                 );
+                m.insert(
+                    "a2aRuntimeProfile".to_owned(),
+                    Value::String(if snap.a2a_runtime_profile.is_empty() {
+                        "lite".to_owned()
+                    } else {
+                        snap.a2a_runtime_profile
+                    }),
+                );
+                m.insert(
+                    "fleetIntrospectionEnabled".to_owned(),
+                    Value::Bool(snap.fleet_introspection_enabled),
+                );
                 Ok(vec![m])
             }
             "applianceStatus" => {
@@ -1024,21 +1197,58 @@ impl OmniCuteDeviceConnector {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                let client = pixel_core::ApplianceClient::new(host, port, token);
+                let client = pixel_core::ApplianceClient::new(host.clone(), port, token);
                 let files = client
                     .list_files()
                     .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Unavailable, e))?;
-                let rows = files
-                    .into_iter()
-                    .map(|f| {
-                        let mut m = Map::new();
-                        m.insert("name".to_owned(), Value::String(f.name));
-                        m.insert("sizeBytes".to_owned(), json!(f.size_bytes));
-                        m.insert("modifiedMs".to_owned(), json!(f.modified_ms));
-                        m.insert("contentType".to_owned(), Value::String(f.content_type));
-                        m
-                    })
-                    .collect();
+                let host_seg = sanitize_artifact_segment(&host);
+                let mut rows = Vec::with_capacity(files.len());
+                for f in files {
+                    if !pixel_core::is_safe_media_filename(&f.name) {
+                        return Err(NgcErrorInfo::new(
+                            NgcErrorCode::PermissionDenied,
+                            format!("unsafe appliance media filename rejected: {}", f.name),
+                        ));
+                    }
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update(b"omni-cute:appliance-file:v1\0");
+                    hasher.update(host.as_bytes());
+                    hasher.update(b":");
+                    hasher.update(port.to_string().as_bytes());
+                    hasher.update(b"/");
+                    hasher.update(f.name.as_bytes());
+                    hasher.update(b":");
+                    hasher.update(f.size_bytes.to_string().as_bytes());
+                    hasher.update(b":");
+                    hasher.update(f.modified_ms.to_string().as_bytes());
+                    let digest = hasher.finalize().to_hex().to_string();
+                    let mime = if f.content_type.contains('/') {
+                        f.content_type.clone()
+                    } else {
+                        "application/octet-stream".to_owned()
+                    };
+                    let art = build_validated_artifact_ref(
+                        format!("vlog-{}", &digest[..16]),
+                        format!("artifact://omni-cute/appliance/{host_seg}_{port}/{}", f.name),
+                        mime,
+                        f.size_bytes,
+                        digest,
+                        None,
+                        None,
+                        3600,
+                        TrustTier::T1,
+                    )?;
+                    let mut m = Map::new();
+                    m.insert("name".to_owned(), Value::String(f.name));
+                    m.insert("sizeBytes".to_owned(), json!(f.size_bytes));
+                    m.insert("modifiedMs".to_owned(), json!(f.modified_ms));
+                    m.insert("contentType".to_owned(), Value::String(f.content_type));
+                    m.insert(
+                        "artifact".to_owned(),
+                        Value::Object(artifact_ref_to_graphql_map(&art)),
+                    );
+                    rows.push(m);
+                }
                 Ok(rows)
             }
             other => Err(NgcErrorInfo::new(
@@ -1648,13 +1858,8 @@ impl Connector for OmniCuteDeviceConnector {
             if request.dry_run {
                 return Ok(dry_run_response("applianceProvisionHeadless", &device_id, &audit_hash));
             }
-            let host_client = pixel_core::AdbHostClient::new(&device_id);
-            let rep = pixel_core::provision_device_over_adb(&device_id, grant_pm, enable_dm, |cmd| {
-                host_client
-                    .exec_shell(cmd, std::time::Duration::from_secs(6))
-                    .map_err(|e| e.to_string())
-            })
-            .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Unavailable, e))?;
+            let rep = pixel_core::provision_device_over_native_adb(&device_id, grant_pm, enable_dm)
+                .map_err(|e| NgcErrorInfo::new(NgcErrorCode::Unavailable, e))?;
             let msg = serde_json::to_string(&rep).unwrap_or_else(|_| "provision complete".to_owned());
             let map = receipt_map(rep.ok, &device_id, "applianceProvisionHeadless", &msg, &audit_hash);
             let comp_token = self.record_compensation(CompensationAction::AuditRollback {
@@ -3357,7 +3562,7 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
         mk_op_spec(
             "screenshot",
             OpKind::Query,
-            "Capture bounded non-cacheable Android screenshot (<=2 MiB) with BLAKE3 digest and optional Set-of-Mark overlays (CUA-007)",
+            "Capture bounded non-cacheable Android screenshot (<=2 MiB) with BLAKE3 digest, validated ArtifactRef, and optional Set-of-Mark overlays (CUA-007, MED-001..003)",
             3,
             true,
             SideEffectHint::SeNone,
@@ -3368,12 +3573,13 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
                 "properties": {
                     "deviceId": device_id_prop(),
                     "approved": approved_prop(),
-                    "includeSetOfMark": { "type": "boolean", "default": false, "description": "Overlay Set-of-Mark clickable element bounds." }
+                    "includeSetOfMark": { "type": "boolean", "default": false, "description": "Overlay Set-of-Mark clickable element bounds." },
+                    "inlineBase64": { "type": "boolean", "default": true, "description": "Include base64 bytes inline (set false for zero-blob ArtifactRef mode per MED-002)." }
                 }
             }),
             vec![
-                ("take android screenshot with set-of-mark", "{ screenshot(deviceId: \"pixel-demo-01\", includeSetOfMark: true) { mimeType width height byteLen blake3Digest cacheControl marks { markId nodeId normBounds } } }"),
-                ("take plain screenshot", "{ screenshot(deviceId: \"pixel-demo-01\") { mimeType width height byteLen base64 } }"),
+                ("take android screenshot as ArtifactRef only", "{ screenshot(deviceId: \"pixel-demo-01\", inlineBase64: false, includeSetOfMark: true) { mimeType width height byteLen blake3Digest artifact { artifactId uri mimeType byteSize blake3Digest ttlSecs trustTier } marks { markId nodeId normBounds } } }"),
+                ("take plain screenshot with inline base64", "{ screenshot(deviceId: \"pixel-demo-01\") { mimeType width height byteLen base64 artifact { artifactId uri } } }"),
             ],
             false,
             true,
@@ -3382,14 +3588,14 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
         mk_op_spec(
             "agentConfig",
             OpKind::Query,
-            "Inspect active GAP v2.0.1, CUA, LMAX fast_path/micro_batch, S1 Decision Router, and S2 LLM configuration (redacted, zero secrets)",
+            "Inspect active GAP v2.2.0, A2A runtime profile, CUA, LMAX fast_path/micro_batch, S1 Decision Router, and S2 LLM configuration (redacted, zero secrets)",
             1,
             true,
             SideEffectHint::SeNone,
             "",
             empty_obj_schema(),
             vec![
-                ("inspect agent model config", "{ agentConfig { gapVersion safetyProfile s1Provider s1RouterId usingS1 llmProvider llmModel browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled } }"),
+                ("inspect agent model config", "{ agentConfig { gapVersion safetyProfile a2aRuntimeProfile fleetIntrospectionEnabled s1Provider s1RouterId usingS1 llmProvider llmModel browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled } }"),
             ],
             false,
             false,
@@ -3398,7 +3604,7 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
         mk_op_spec(
             "cuaStatus",
             OpKind::Query,
-            "Inspect GAP v2.0.1 CUA KillSwitch and bounded action counter (CUA-010)",
+            "Inspect GAP v2.2.0 CUA KillSwitch and bounded action counter (CUA-010)",
             1,
             true,
             SideEffectHint::SeNone,
@@ -3486,7 +3692,7 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
         mk_op_spec(
             "applianceFiles",
             OpKind::Query,
-            "List recorded Camera2 photos and Vlog MP4 files on an Omni-Cute Appliance (:5579)",
+            "List recorded Camera2 photos and Vlog MP4 files on an Omni-Cute Appliance (:5579) with validated ArtifactRef envelopes (MED-001..003)",
             1,
             true,
             SideEffectHint::SeNone,
@@ -3501,7 +3707,7 @@ fn build_operation_descriptors() -> Vec<OperationDescriptor> {
                 }
             }),
             vec![
-                ("list recorded vlog files", "{ applianceFiles(host: \"192.168.1.196\", port: 5579, token: \"...\") { name sizeBytes contentType } }"),
+                ("list recorded vlog files", "{ applianceFiles(host: \"192.168.1.196\", port: 5579, token: \"...\") { name sizeBytes contentType artifact { artifactId uri mimeType byteSize blake3Digest ttlSecs trustTier } } }"),
             ],
             false,
             false,

@@ -627,6 +627,59 @@ where
     })
 }
 
+/// Returns `true` when `serial` targets a network ADB endpoint (`ip:port`, `[ipv6]:port`, or IP)
+/// rather than a raw USB hardware serial such as `8B2Y0SWD9`.
+pub fn is_network_adb_target(serial: &str) -> bool {
+    let trimmed = serial.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.contains(':') || trimmed.parse::<std::net::IpAddr>().is_ok() || trimmed.contains('.')
+}
+
+/// Applies one-time headless provisioning commands preferring direct Native Rust ADB sessions
+/// (TLS/plain TCP for network targets, hybrid UDS/host `:5037` for USB hardware serials).
+pub fn provision_device_over_native_adb(
+    serial: &str,
+    grant_project_media: bool,
+    enable_desktop_mode: bool,
+) -> Result<HeadlessProvisionReport, String> {
+    let target = serial.trim();
+    if target.is_empty() {
+        return Err("ADB serial/target is empty".to_string());
+    }
+    if is_network_adb_target(target) {
+        let (ip, port) = crate::discovery::split_host_port(target, 5555);
+        let session = crate::adb_usb::connect_wifi_preferred(
+            &ip,
+            port,
+            Duration::from_secs(10),
+            None,
+        )?;
+        provision_device_over_adb(target, grant_project_media, enable_desktop_mode, |cmd| {
+            session
+                .exec_shell(cmd, Duration::from_secs(6))
+                .map_err(|e| e.to_string())
+        })
+    } else {
+        let auth = crate::adb_filter::AdbSessionAuth::load_default_or_create().ok();
+        let host_client = crate::adb_usb::AdbHostClient::with_uds_and_addr(
+            crate::adb_filter::default_uds_socket_path(),
+            crate::adb_usb::default_adb_host_addr(),
+            target.to_string(),
+            auth,
+            false,
+        );
+        let rep = provision_device_over_adb(target, grant_project_media, enable_desktop_mode, |cmd| {
+            host_client
+                .exec_shell(cmd, Duration::from_secs(6))
+                .map_err(|e| e.to_string())
+        });
+        host_client.close();
+        rep
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,9 +741,9 @@ mod tests {
         let handle = std::thread::spawn(move || {
             for _ in 0..4 {
                 let (mut s, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut req = String::new();
+                let _ = s.read_to_string(&mut req);
                 let (code, body) = if req.starts_with("GET /api/v1/health ") {
                     (200, r#"{"ok":true,"version":"8.2.0","privilegeTier":"STANDARD_ZERO_ADB","model":"Pixel 3 XL","batteryPct":91}"#)
                 } else if !req.contains(&format!("Authorization: Bearer {expected}")) {
@@ -752,5 +805,14 @@ mod tests {
         assert!(rep.desktop_mode_enabled);
         assert!(cmds.iter().any(|c| c.contains("adb_allowed_connection_time 0")));
         assert!(cmds.iter().any(|c| c.contains("PROJECT_MEDIA allow")));
+    }
+
+    #[test]
+    fn network_adb_target_classification() {
+        assert!(is_network_adb_target("192.168.1.196:39651"));
+        assert!(is_network_adb_target("[::1]:5555"));
+        assert!(is_network_adb_target("192.168.1.196"));
+        assert!(!is_network_adb_target("8B2Y0SWD9"));
+        assert!(!is_network_adb_target(""));
     }
 }

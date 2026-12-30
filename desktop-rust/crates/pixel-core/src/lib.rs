@@ -63,10 +63,10 @@ pub use adb_usb_direct::{
     UsbDirectClient, UsbDirectDeviceInfo, UsbDirectStream,
 };
 pub use appliance::{
-    is_safe_media_filename, known_pixel_profiles, lookup_pixel_profile, provision_device_over_adb,
-    ApplianceActionResult, ApplianceClient, ApplianceFileEntry, ApplianceHealth,
-    DevicePrivilegeTier, HeadlessProvisionReport, PixelHardwareProfile, DEFAULT_APPLIANCE_PORT,
-    DEFAULT_HEADLESS_PORT,
+    is_network_adb_target, is_safe_media_filename, known_pixel_profiles, lookup_pixel_profile,
+    provision_device_over_adb, provision_device_over_native_adb, ApplianceActionResult,
+    ApplianceClient, ApplianceFileEntry, ApplianceHealth, DevicePrivilegeTier,
+    HeadlessProvisionReport, PixelHardwareProfile, DEFAULT_APPLIANCE_PORT, DEFAULT_HEADLESS_PORT,
 };
 pub use audio_proto::{
     AudioHeader, AudioJitterRing, AudioListener, ImaAdpcm, StreamAudioReceiver, UdpAudioReceiver,

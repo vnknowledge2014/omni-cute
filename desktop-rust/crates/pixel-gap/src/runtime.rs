@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use gap_core::config::{DEFAULT_CUA_DENIED_APPS, GapConfig};
+use gap_core::config::{A2aRuntimeProfile, DEFAULT_CUA_DENIED_APPS, GapConfig};
 use gap_core::context::{Budget, Principal, PrincipalKind, RequestContext, TraceCtx};
 use gap_core::decision::{
     DecideBatchRequest, DecisionBatchView, DecisionCriterionInput, DecisionQuestionInput,
@@ -36,6 +36,7 @@ use crate::cua::{
     GapDoctorReport, GapPendingApproval, compile_android_macro, extract_all_pending_approvals,
     run_gap_doctor_with_adb,
 };
+use crate::fleet::OmniCuteFleetRuntimeProvider;
 use crate::llm::{GapLlmConfig, LlmHealthCheck};
 use crate::policy::{AuditRecord, GapAdbPolicyHook, GapSafetyProfile, SensitiveActionGuard};
 use crate::s1_bridge::{
@@ -67,7 +68,7 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
-/// Optional GAP `v2.0.1` System-1 (`Laya` / `Jev` / `Gemini Decisions`) router configuration.
+/// Optional GAP `v2.2.0` System-1 (`Laya` / `Jev` / `Gemini Decisions`) router configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GapRouterConfig {
@@ -156,7 +157,7 @@ pub struct GapAgentConfig {
     pub api_key: Option<String>,
     /// Optional explicit TLS certificate/key material for `offline_lan`.
     pub lan_tls_material: Option<LanPqcServerMaterial>,
-    /// Optional GAP `v2.0.1` System-1 Decision Router v2 configuration (`[router]`).
+    /// Optional GAP `v2.2.0` System-1 Decision Router v2 configuration (`[router]`).
     pub router: Option<GapRouterConfig>,
     /// Optional System-2 LLM Planner configuration (LiteLLM, OpenRouter, 9Router, Anthropic, OpenAI, Ollama, Gemini).
     pub llm: Option<GapLlmConfig>,
@@ -186,6 +187,10 @@ pub struct GapAgentConfig {
     /// Enables inbound NGC peer federation RPCs (`/gap/ngc/v1/Describe`, `/gap/ngc/v1/*`).
     /// Enabled by default under `profile = "dev"` so peer agents can discover schema & metadata.
     pub enable_peer_federation: bool,
+    /// Dual-tier GAP `v2.2.0` A2A runtime profile (`"lite"` default or `"enterprise"`, `PROF-001`).
+    pub a2a_runtime_profile: String,
+    /// Opt-in `T0/T1` fleet introspection (`PROF-005`; only active when `a2a_runtime_profile = "enterprise"`).
+    pub enable_fleet_introspection: bool,
 }
 
 impl fmt::Debug for GapAgentConfig {
@@ -216,6 +221,8 @@ impl fmt::Debug for GapAgentConfig {
             .field("adb_tcp_addr", &self.adb_tcp_addr)
             .field("adb_uds_path", &self.adb_uds_path)
             .field("enable_peer_federation", &self.enable_peer_federation)
+            .field("a2a_runtime_profile", &self.a2a_runtime_profile)
+            .field("enable_fleet_introspection", &self.enable_fleet_introspection)
             .finish()
     }
 }
@@ -248,6 +255,8 @@ impl Default for GapAgentConfig {
             adb_tcp_addr: None,
             adb_uds_path: None,
             enable_peer_federation: true,
+            a2a_runtime_profile: "lite".to_owned(),
+            enable_fleet_introspection: false,
         }
     }
 }
@@ -282,6 +291,8 @@ pub struct GapAgentStatus {
     pub fast_path_enabled: bool,
     pub micro_batch_enabled: bool,
     pub response_cache_enabled: bool,
+    pub a2a_runtime_profile: String,
+    pub fleet_introspection_enabled: bool,
 }
 
 /// Isolated background Tokio runtime hosting an embedded GAP gateway for Omni-Cute.
@@ -306,6 +317,8 @@ pub struct GapAgentRuntime {
     fast_path_enabled: bool,
     micro_batch_enabled: bool,
     response_cache_enabled: bool,
+    a2a_runtime_profile: String,
+    fleet_introspection_enabled: bool,
     warnings: Vec<String>,
     shutdown_tx: Mutex<Option<mpsc::Sender<()>>>,
     host_thread: Mutex<Option<JoinHandle<()>>>,
@@ -462,6 +475,14 @@ impl GapAgentRuntime {
             .map(|r| canonical_s1_provider_id(&r.provider).to_owned())
             .filter(|s| s != "disabled")
             .unwrap_or_else(|| "disabled".to_owned());
+        let a2a_profile_str = parse_a2a_profile_str(&config.a2a_runtime_profile)?;
+        let a2a_profile_enum = match a2a_profile_str {
+            "enterprise" => A2aRuntimeProfile::Enterprise,
+            _ => A2aRuntimeProfile::Lite,
+        };
+        let fleet_introspection_enabled =
+            a2a_profile_str == "enterprise" && config.enable_fleet_introspection;
+
         let init_snapshot = AgentConfigSnapshot {
             gap_version: GAP_PROTOCOL_VERSION.to_owned(),
             s1_provider: init_s1_provider.clone(),
@@ -500,6 +521,8 @@ impl GapAgentRuntime {
             fast_path_enabled,
             micro_batch_enabled,
             response_cache_enabled,
+            a2a_runtime_profile: a2a_profile_str.to_owned(),
+            fleet_introspection_enabled,
         };
         let config_snapshot = Arc::new(RwLock::new(init_snapshot));
 
@@ -538,6 +561,7 @@ impl GapAgentRuntime {
         let ps_clone = Arc::clone(&policy_store);
         let a2a_clone = a2a_agent.clone();
         let cfg_clone = config.clone();
+        let bridge_clone_for_fleet = bridge.clone();
         let orig_router_clone = orig_router.clone();
         let state_dir_clone = state_dir.clone();
         let snap_clone = Arc::clone(&config_snapshot);
@@ -623,6 +647,12 @@ impl GapAgentRuntime {
                         let gap_cfg_arc = Arc::new(gap_cfg.clone());
 
                         let peer_connector = connector.clone();
+                        let fleet_provider = Arc::new(OmniCuteFleetRuntimeProvider::new(
+                            cfg_clone.node_id.clone(),
+                            a2a_profile_enum,
+                            bridge_clone_for_fleet,
+                            Arc::clone(&snap_clone),
+                        ));
                         let gw = EmbeddedGatewayBuilder::from_config(gap_cfg)
                             .with_base_dir(&state_dir_clone)
                             .with_sqlite_path(state_dir_clone.join("context.db"))
@@ -630,6 +660,7 @@ impl GapAgentRuntime {
                             .map_err(|e| RuntimeError::Gateway(e.to_string()))?
                             .with_a2a_text_agent(Arc::new(a2a_clone.clone()))
                             .with_a2a_base_url(a2a_base_url)
+                            .with_a2a_fleet_provider(fleet_provider)
                             .with_policy_store(ps_clone)
                             .build()
                             .await
@@ -902,6 +933,8 @@ impl GapAgentRuntime {
             fast_path_enabled,
             micro_batch_enabled,
             response_cache_enabled,
+            a2a_runtime_profile: a2a_profile_str.to_owned(),
+            fleet_introspection_enabled,
             warnings: ready.warnings,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             host_thread: Mutex::new(Some(host_thread)),
@@ -977,6 +1010,8 @@ impl GapAgentRuntime {
             fast_path_enabled: self.fast_path_enabled,
             micro_batch_enabled: self.micro_batch_enabled,
             response_cache_enabled: self.response_cache_enabled,
+            a2a_runtime_profile: self.a2a_runtime_profile.clone(),
+            fleet_introspection_enabled: self.fleet_introspection_enabled,
         }
     }
 
@@ -984,6 +1019,12 @@ impl GapAgentRuntime {
     #[must_use]
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    /// Returns the currently pinned gateway snapshot handle for caller-constructed [`RequestContext`]s.
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<gap_core::snapshot::Snapshot> {
+        self.gateway.assembled().snapshot_handle.pin()
     }
 
     /// Borrows the shared [`SharedDeviceBridge`].
@@ -1029,7 +1070,7 @@ impl GapAgentRuntime {
             .map_err(RuntimeError::Transport)
     }
 
-    /// Borrows the shared CUA v2.0.1 [`CuaSessionControl`] (`KillSwitch` + action budget).
+    /// Borrows the shared CUA v2.2.0 [`CuaSessionControl`] (`KillSwitch` + action budget).
     #[must_use]
     pub const fn cua_control(&self) -> &CuaSessionControl {
         &self.cua_ctrl
@@ -1111,7 +1152,7 @@ impl GapAgentRuntime {
         }
     }
 
-    /// Runs GAP `v2.0.1` doctor diagnostics across CUA branches, LMAX engine, S1 router, KillSwitch,
+    /// Runs GAP `v2.2.0` doctor diagnostics across CUA branches, LMAX engine, S1 router, KillSwitch,
     /// Native Rust ADB Control-Plane/Cedar policy hook, and BLAKE3 audit (`CUA-016`).
     #[must_use]
     pub fn doctor_report(&self) -> GapDoctorReport {
@@ -1363,6 +1404,9 @@ impl GapAgentRuntime {
                 "runCuaGoal": true,
                 "undoAction": true,
                 "headlessAppliance": true,
+                "artifactRefs": true,
+                "a2aProfile": st.a2a_runtime_profile,
+                "fleetIntrospection": st.fleet_introspection_enabled,
             },
             "skills": [
                 {
@@ -1928,6 +1972,8 @@ pub fn serve_connector_stdio_with_brains(
         fast_path_enabled: true,
         micro_batch_enabled: true,
         response_cache_enabled: false,
+        a2a_runtime_profile: "lite".to_owned(),
+        fleet_introspection_enabled: false,
     }));
     let a2a_agent = OmniCuteA2aAgent::with_cua_runtime(
         bridge.clone(),
@@ -1961,12 +2007,23 @@ pub fn serve_connector_stdio_with_brains(
         .map_err(|e| RuntimeError::Transport(format!("stdio NGC server failed: {e}")))
 }
 
-/// Validates that `config` yields a valid GAP `v2.0.1` `GapConfig` (including `[router]`).
+/// Validates that `config` yields a valid GAP `v2.2.0` `GapConfig` (including `[router]`).
 pub fn validate_gap_config(config: &GapAgentConfig) -> Result<(), RuntimeError> {
     let temp = std::env::temp_dir().join("pixel-gap-validate");
     let cfg = build_gap_config(config, &temp)?;
     cfg.validate()
         .map_err(|e| RuntimeError::Config(format!("GapConfig validation failed: {e}")))
+}
+
+fn parse_a2a_profile_str(raw: &str) -> Result<&'static str, RuntimeError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "" | "lite" => Ok("lite"),
+        "enterprise" => Ok("enterprise"),
+        other => Err(RuntimeError::Config(format!(
+            "invalid a2a_runtime_profile `{other}` (expected `lite` or `enterprise`, PROF-001)"
+        ))),
+    }
 }
 
 fn toml_escape(raw: &str) -> String {
@@ -2271,6 +2328,21 @@ pqc_tls_mode = "{escaped_pqc}"
             }
         }
     }
+
+    let a2a_profile = parse_a2a_profile_str(&config.a2a_runtime_profile)?;
+    let fleet_enabled = a2a_profile == "enterprise" && config.enable_fleet_introspection;
+    toml.push_str(&format!(
+        r#"
+[a2a]
+runtime_profile = "{a2a_profile}"
+
+[a2a.fleet_introspection]
+enabled = {fleet_enabled}
+require_mtls_or_ipc = true
+max_trust_tier = "T1"
+max_entries = 64
+"#
+    ));
 
     let mut cfg = GapConfig::from_toml_str(&toml)
         .map_err(|e| RuntimeError::Config(format!("invalid GapConfig: {e}")))?;

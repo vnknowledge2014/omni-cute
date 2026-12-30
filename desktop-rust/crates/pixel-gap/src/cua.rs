@@ -1,4 +1,4 @@
-//! GraphProtocol GAP `v2.0.1` Semantic-First Computer Use (`CUA-001`..`CUA-016`) helpers:
+//! GraphProtocol GAP `v2.2.0` Semantic-First Computer Use (`CUA-001`..`CUA-016`) helpers:
 //! - Browser (`gap-ngc-browser`) and Desktop (`gap-ngc-computer`) branch configuration
 //! - Cooperative `CuaSessionControl` (`KillSwitch` + bounded action budget, `CUA-010`)
 //! - Secret-free `env://` `SecretRef` resolution (`CUA-005`, `INV-15`)
@@ -16,7 +16,7 @@ use gap_core::config::{
 use serde::{Deserialize, Serialize};
 
 /// Supported GraphProtocol GAP specification version targeted by Omni-Cute.
-pub const GAP_PROTOCOL_VERSION: &str = "2.0.1";
+pub const GAP_PROTOCOL_VERSION: &str = "2.2.0";
 
 /// Pending GAP ApprovalGate item extracted from GraphQL `errors[]`, `pendingApproval(s)`,
 /// or `gap { tasks(filter: { state: [INPUT_REQUIRED] }) }` responses.
@@ -34,7 +34,7 @@ pub struct GapPendingApproval {
 }
 
 fn parse_approval_required_error_message(msg: &str) -> Option<(String, String, String)> {
-    // Format from GAP v2.0.1 `direct_mutation.rs`:
+    // Format from GAP v2.2.0 `direct_mutation.rs`:
     //   approval required for `<op>` (taskId=<tid>, approvalId=<aid>)
     let tid_marker = "taskId=";
     let aid_marker = "approvalId=";
@@ -1251,7 +1251,7 @@ pub fn run_gap_doctor(
     )
 }
 
-/// Extended GAP `v2.0.1` doctor report including Native Rust ADB Control-Plane and Cedar transport
+/// Extended GAP `v2.2.0` doctor report including Native Rust ADB Control-Plane and Cedar transport
 /// policy hook diagnostics.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
@@ -1466,7 +1466,7 @@ pub fn run_gap_doctor_with_adb(
         );
     }
 
-    // 7. M21 Adaptive Engine profile & probabilistic acceleration checks (GAP v2.0.1)
+    // 7. M21 Adaptive Engine profile & probabilistic acceleration checks (GAP v2.2.0)
     let hw = gap_core::hw_profile::HardwareProfile::detect();
     let eng = &gap_cfg.engine;
     let eng_valid = eng.validate().is_ok();

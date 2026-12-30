@@ -95,10 +95,10 @@ pub fn try_run_cli(args: &[String]) -> Option<i32> {
 
 fn print_help() {
     println!(
-        "Omni-Cute v8.0 (pixel-mirror v0.5.0 • Native Rust ADB + Zero-Copy Metal/HEVC/AV1 + RS-FEC + GraphProtocol GAP v2.0.1 + Tray)\n\
+        "Omni-Cute v8.0 (pixel-mirror v0.5.0 • Native Rust ADB + Zero-Copy Metal/HEVC/AV1 + RS-FEC + GraphProtocol GAP v2.2.0 + Tray)\n\
          Usage:\n\
          \tpixel-mirror                             Launch GUI dashboard & mirror (wgpu)\n\
-         \tpixel-mirror --check                     Verify decoder, RS-FEC, Zero-Copy Metal, Tray, Gamepad, GAP v2.0.1 & continuity\n\
+         \tpixel-mirror --check                     Verify decoder, RS-FEC, Zero-Copy Metal, Tray, Gamepad, GAP v2.2.0 & continuity\n\
          \tpixel-mirror gpu-info                    List onboard iGPU, discrete dGPU & video decoder\n\
          \tpixel-mirror scan                        Scan USB ADB + LAN :5555 + mDNS for Android devices\n\
          \tpixel-mirror probe-mdns [hint_ip...]     Probe _adb-tls-pairing/_adb-tls-connect/_adb via RFC 6762 §6.7 unicast DNS-SD\n\
@@ -110,7 +110,7 @@ fn print_help() {
          \tpixel-mirror drop <peer-ip[:port]> <file> Send file via Continuity (OmniDrop)\n\
          \tpixel-mirror clip <peer-ip[:port]> <text> Send clipboard via Continuity\n\
          \tpixel-mirror relay <serve|list> [opts]   Run or inspect ORLY v2 Outbound Reverse Relay server\n\
-         \tpixel-mirror agent <serve|serve-stdio|prompt|gql|approvals|approve|endpoints|status|doctor|decide|kill|test-llm|test-s1|audit|help> [opts] Drive GraphProtocol GAP v2.0.1 AI Agent\n\
+         \tpixel-mirror agent <serve|serve-stdio|prompt|gql|approvals|approve|endpoints|status|doctor|decide|kill|test-llm|test-s1|audit|help> [opts] Drive GraphProtocol GAP v2.2.0 AI Agent\n\
          \tpixel-mirror adb <pair|connect|devices|shell> [opts] 100% Native Rust ADB (SPAKE2+TLS1.3/USB/UDS, zero external adb)\n\
          \tpixel-mirror adb-server <serve|status|takeover> [opts] Hybrid Native Rust ADB Multiplexer (:5037 + adb.sock)\n\
          \tpixel-mirror live-probe <ip[:port]|--usb [serial]> [--gpu auto|discrete|integrated|cpu] [--audio-mode 0|1|2]"
@@ -1771,6 +1771,8 @@ fn cmd_agent(args: &[String]) -> i32 {
         let mut peer_uds_explicit = false;
         let mut use_demo_bridge = false;
         let mut profile_str = prefs.gap_safety_profile.clone();
+        let mut a2a_profile_str = "lite".to_string();
+        let mut fleet_introspection = false;
         let mut pqc_lan = prefs.gap_lan_pqc;
         let mut s1_provider = prefs.gap_s1_provider.clone();
         let mut s1_endpoint = prefs.gap_s1_endpoint.clone();
@@ -1833,6 +1835,14 @@ fn cmd_agent(args: &[String]) -> i32 {
                 "--profile" if i + 1 < args.len() => {
                     profile_str = args[i + 1].clone();
                     i += 2;
+                }
+                "--a2a-profile" if i + 1 < args.len() => {
+                    a2a_profile_str = args[i + 1].clone();
+                    i += 2;
+                }
+                "--fleet-introspection" => {
+                    fleet_introspection = true;
+                    i += 1;
                 }
                 "--s1-provider" if i + 1 < args.len() => {
                     s1_provider = args[i + 1].clone();
@@ -2238,6 +2248,8 @@ fn cmd_agent(args: &[String]) -> i32 {
                     browser_cua,
                     computer_cua,
                     enable_adb_mux: false,
+                    a2a_runtime_profile: a2a_profile_str.clone(),
+                    enable_fleet_introspection: fleet_introspection,
                     ..GapAgentConfig::default()
                 };
                 let rt = match GapAgentRuntime::spawn(cfg, bridge) {
@@ -2465,6 +2477,8 @@ fn cmd_agent(args: &[String]) -> i32 {
                     } else {
                         None
                     },
+                    a2a_runtime_profile: a2a_profile_str.clone(),
+                    enable_fleet_introspection: fleet_introspection,
                     ..GapAgentConfig::default()
                 };
                 let rt = match GapAgentRuntime::spawn(cfg, make_bridge()) {
@@ -4755,12 +4769,7 @@ fn cmd_appliance(args: &[String]) -> i32 {
             };
             let grant_pm = has_flag("--project-media");
             let enable_dm = has_flag("--desktop-mode");
-            let host_client = AdbHostClient::new(&serial);
-            match pixel_core::provision_device_over_adb(&serial, grant_pm, enable_dm, |cmd| {
-                host_client
-                    .exec_shell(cmd, Duration::from_secs(6))
-                    .map_err(|e| e.to_string())
-            }) {
+            match pixel_core::provision_device_over_native_adb(&serial, grant_pm, enable_dm) {
                 Ok(rep) => {
                     println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                     if rep.ok { 0 } else { 1 }

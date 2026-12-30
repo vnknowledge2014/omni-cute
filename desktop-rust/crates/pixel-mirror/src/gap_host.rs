@@ -1754,12 +1754,12 @@ mod imp {
         let doc = rt.doctor_report();
         if !doc.ok {
             rt.shutdown();
-            return Err(format!("GAP v2.0.1 doctor failed: {:?}", doc.checks));
+            return Err(format!("GAP v2.2.0 doctor failed: {:?}", doc.checks));
         }
         let _ = rt.trigger_kill_switch("self-check");
         if !rt.cua_control().is_triggered() {
             rt.shutdown();
-            return Err("GAP v2.0.1 KillSwitch failed to trigger".to_string());
+            return Err("GAP v2.2.0 KillSwitch failed to trigger".to_string());
         }
         let _ = rt.reset_kill_switch();
         let diff = rt
@@ -1767,10 +1767,10 @@ mod imp {
                 "{ screenTreeDiff(deviceId: \"pixel-demo-01\") { baseSeq nextSeq removed } adbControlPlaneStatus { owner mode udsActive tcp5037Bound cedarProfile policyHookMounted } }",
                 serde_json::Value::Null,
             )
-            .map_err(|e| format!("GAP v2.0.1 screenTreeDiff/adbControlPlaneStatus failed: {e}"))?;
+            .map_err(|e| format!("GAP v2.2.0 screenTreeDiff/adbControlPlaneStatus failed: {e}"))?;
         if !diff.errors.is_empty() {
             rt.shutdown();
-            return Err(format!("GAP v2.0.1 GraphQL errors: {:?}", diff.errors));
+            return Err(format!("GAP v2.2.0 GraphQL errors: {:?}", diff.errors));
         }
         if diff
             .data
@@ -1784,7 +1784,7 @@ mod imp {
         let ep = status.http_endpoint.unwrap_or_default();
         rt.shutdown();
         Ok(format!(
-            "GAP v2.0.1 gateway ({ep}) + Native ADB Mux + CUA + LMAX + GraphQL + A2A + Cedar Strict/Standard + BLAKE3 audit OK"
+            "GAP v2.2.0 gateway ({ep}) + Native ADB Mux + CUA + LMAX + GraphQL + A2A + Cedar Strict/Standard + BLAKE3 audit OK"
         ))
     }
 

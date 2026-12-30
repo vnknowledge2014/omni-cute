@@ -988,7 +988,7 @@ pub fn parse_all_devices_l(raw: &str) -> Vec<UsbAdbDevice> {
     out
 }
 
-fn default_adb_host_addr() -> SocketAddr {
+pub(crate) fn default_adb_host_addr() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ADB_HOST_DEFAULT_PORT)
 }
 

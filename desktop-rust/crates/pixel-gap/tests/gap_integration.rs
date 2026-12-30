@@ -2016,9 +2016,9 @@ async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decid
 
     let mock = MockDeviceBridge::with_demo_device();
     let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::new(mock.clone()))
-        .expect("spawn GAP v2.0.1 runtime with browser + computer CUA");
+        .expect("spawn GAP v2.2.0 runtime with browser + computer CUA");
     let st = rt.status();
-    assert_eq!(st.gap_version, "2.0.1");
+    assert_eq!(st.gap_version, "2.2.0");
     assert!(st.browser_cua_enabled);
     assert!(st.computer_cua_enabled);
     assert!(st.fast_path_enabled);
@@ -2046,7 +2046,7 @@ async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decid
     assert!(cmp_desc.operations.iter().any(|op| op.id.name() == "computerSnapshotTree"));
     assert!(cmp_desc.operations.iter().any(|op| op.id.name() == "computerTypeSecret"));
 
-    // 2. Verify GraphQL agentConfig v2.0.1 fields.
+    // 2. Verify GraphQL agentConfig v2.2.0 fields.
     let cfg_gql = rt
         .execute_graphql(
             "{ agentConfig { gapVersion browserCuaEnabled computerCuaEnabled killSwitchTriggered cuaActionsUsed cuaMaxActions fastPathEnabled microBatchEnabled responseCacheEnabled } }",
@@ -2055,7 +2055,7 @@ async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decid
         .expect("agentConfig");
     assert!(cfg_gql.errors.is_empty(), "agentConfig errors: {:?}", cfg_gql.errors);
     let cfg_data = cfg_gql.data.expect("agentConfig data");
-    assert_eq!(cfg_data["agentConfig"]["gapVersion"], "2.0.1");
+    assert_eq!(cfg_data["agentConfig"]["gapVersion"], "2.2.0");
     assert_eq!(cfg_data["agentConfig"]["browserCuaEnabled"], true);
     assert_eq!(cfg_data["agentConfig"]["computerCuaEnabled"], true);
     assert_eq!(cfg_data["agentConfig"]["fastPathEnabled"], true);
@@ -2268,7 +2268,7 @@ async fn k_gap_v150_cua_browser_computer_kill_switch_secret_macro_diff_and_decid
     // 10. CUA Doctor diagnostics (`CUA-016`).
     let doc = rt.doctor_report();
     assert!(doc.ok, "doctor checks failed: {:?}", doc.checks);
-    assert_eq!(doc.gap_version, "2.0.1");
+    assert_eq!(doc.gap_version, "2.2.0");
     let doc_a2a = post_a2a("cuaDoctor", "doctor", json!({}), 14).await;
     assert_eq!(
         doc_a2a["result"]["task"]["artifacts"][0]["parts"][1]["data"]["ok"],
@@ -2748,10 +2748,10 @@ fn n_gap_runtime_explicit_uds_uses_persistent_session_auth_key() {
 fn o_gap_v201_adaptive_engine_doctor_and_m20_fragment_bomb_rejection() {
     let cfg = ephemeral_http_config(GapSafetyProfile::Standard);
     let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::demo())
-        .expect("spawn GAP v2.0.1 runtime");
+        .expect("spawn GAP v2.2.0 runtime");
 
     let doc = rt.doctor_report();
-    assert_eq!(doc.gap_version, "2.0.1");
+    assert_eq!(doc.gap_version, "2.2.0");
     assert!(doc.ok, "doctor checks failed: {:?}", doc.checks);
     assert_eq!(doc.passed, 12, "expected 12/12 doctor checks, got {:?}", doc.checks);
     assert!(
@@ -2775,7 +2775,7 @@ fn o_gap_v201_adaptive_engine_doctor_and_m20_fragment_bomb_rejection() {
         .expect("execute undefined fragment query");
     assert!(
         !undef_res.errors.is_empty(),
-        "undefined fragment must be rejected by GAP v2.0.1: {undef_res:?}"
+        "undefined fragment must be rejected by GAP v2.2.0: {undef_res:?}"
     );
 
     let cyclic_res = rt
@@ -2786,7 +2786,7 @@ fn o_gap_v201_adaptive_engine_doctor_and_m20_fragment_bomb_rejection() {
         .expect("execute cyclic fragment bomb query");
     assert!(
         !cyclic_res.errors.is_empty(),
-        "cyclic fragment bomb must be rejected by GAP v2.0.1: {cyclic_res:?}"
+        "cyclic fragment bomb must be rejected by GAP v2.2.0: {cyclic_res:?}"
     );
 
     rt.shutdown();
@@ -2798,7 +2798,7 @@ async fn p_blackbox_all_protocols_graphql_mcp_a2a_agui_peer_describe_and_multi_a
         ephemeral_http_config(GapSafetyProfile::Standard),
         SharedDeviceBridge::demo(),
     )
-    .expect("spawn GAP v2.0.1 runtime for all-protocol black-box test");
+    .expect("spawn GAP v2.2.0 runtime for all-protocol black-box test");
     let base_url = rt
         .status()
         .http_endpoint
@@ -3019,8 +3019,8 @@ async fn p_blackbox_all_protocols_graphql_mcp_a2a_agui_peer_describe_and_multi_a
         .and_then(Value::as_str);
     assert_eq!(
         conn_ver,
-        Some("2.0.1"),
-        "expected upgraded GraphProtocol v2.0.1 connectorVersion on /gap/ngc/v1/Describe: {desc_val}"
+        Some("2.2.0"),
+        "expected upgraded GraphProtocol v2.2.0 connectorVersion on /gap/ngc/v1/Describe: {desc_val}"
     );
     let unix_peer_cfg = gap_core::config::GapConfig::from_toml_str(
         r#"
@@ -3911,9 +3911,9 @@ fn t_appliance_status_and_camera_action_mock() {
     let srv = std::thread::spawn(move || {
         for _ in 0..2 {
             let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let n = s.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let mut req = String::new();
+            let _ = s.read_to_string(&mut req);
             let (code, body) = if req.starts_with("GET /api/v1/health ") {
                 (
                     200,
@@ -3976,4 +3976,273 @@ fn t_appliance_status_and_camera_action_mock() {
 
     rt.shutdown();
     srv.join().unwrap();
+}
+
+#[test]
+fn u_gap_v220_artifact_ref_screenshot_and_appliance_files() {
+    use gap_core::artifact::ArtifactRef;
+    use gap_core::snapshot::TrustTier;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock appliance");
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+        let mut req = String::new();
+        let _ = s.read_to_string(&mut req);
+        let (code, body) = if req.starts_with("GET /api/v1/files ")
+            && req.contains("Authorization: Bearer secret-tok-xyz")
+        {
+            (
+                200,
+                r#"{"ok":true,"files":[{"name":"VID_VLOG_01.mp4","sizeBytes":40960,"modifiedMs":1700000,"contentType":"video/mp4"}]}"#,
+            )
+        } else {
+            (401, r#"{"ok":false,"error":"unauthorized"}"#)
+        };
+        let resp = format!(
+            "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = s.write_all(resp.as_bytes());
+        let _ = s.flush();
+    });
+
+    let cfg = GapAgentConfig {
+        enable_http: false,
+        http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        ipc_path: None,
+        peer_uds_path: None,
+        peer_uds_required: false,
+        enable_adb_mux: false,
+        safety_profile: GapSafetyProfile::Standard,
+        ..GapAgentConfig::default()
+    };
+    let rt = GapAgentRuntime::spawn(cfg, SharedDeviceBridge::demo()).expect("spawn runtime");
+
+    // 1. Zero-inline-base64 screenshot returns validated ArtifactRef (MED-001..003).
+    let q_no_blob = r#"{ screenshot(deviceId: "pixel-demo-01", inlineBase64: false) { base64 byteLen blake3Digest artifact { artifactId uri mimeType byteSize blake3Digest width height ttlSecs trustTier } } }"#;
+    let res_no_blob = serde_json::to_value(
+        rt.execute_graphql(q_no_blob, serde_json::Value::Null)
+            .expect("screenshot inlineBase64:false"),
+    )
+    .expect("json");
+    let shot = &res_no_blob["data"]["screenshot"];
+    assert_eq!(shot["base64"], "");
+    assert!(shot["byteLen"].as_i64().unwrap_or(0) > 0);
+    let art_json = &shot["artifact"];
+    let art_ref = ArtifactRef {
+        artifact_id: art_json["artifactId"].as_str().unwrap().to_owned(),
+        uri: art_json["uri"].as_str().unwrap().to_owned(),
+        mime_type: art_json["mimeType"].as_str().unwrap().to_owned(),
+        byte_size: art_json["byteSize"].as_u64().unwrap(),
+        blake3_digest: art_json["blake3Digest"].as_str().unwrap().to_owned(),
+        duration_ms: None,
+        width: art_json["width"].as_u64().map(|v| v as u32),
+        height: art_json["height"].as_u64().map(|v| v as u32),
+        fps: None,
+        ttl_secs: art_json["ttlSecs"].as_u64().unwrap(),
+        trust_tier: TrustTier::T1,
+    };
+    art_ref.validate().expect("screenshot ArtifactRef must validate");
+    assert!(art_ref.uri.starts_with("artifact://omni-cute/screenshots/"));
+    assert_eq!(art_json["ttlSecs"], 300);
+    assert_eq!(art_json["trustTier"], "T1");
+
+    // 2. Default screenshot still includes inline base64 + artifact (backward compatible).
+    let q_default = r#"{ screenshot(deviceId: "pixel-demo-01") { base64 artifact { artifactId uri } } }"#;
+    let res_default = serde_json::to_value(
+        rt.execute_graphql(q_default, serde_json::Value::Null)
+            .expect("screenshot default"),
+    )
+    .expect("json");
+    assert!(
+        !res_default["data"]["screenshot"]["base64"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+    assert!(
+        res_default["data"]["screenshot"]["artifact"]["uri"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("artifact://omni-cute/screenshots/")
+    );
+
+    // 3. applianceFiles returns validated ArtifactRef with zero secret leakage in URI.
+    let q_files = format!(
+        "{{ applianceFiles(host: \"127.0.0.1\", port: {port}, token: \"secret-tok-xyz\") {{ name sizeBytes contentType artifact {{ artifactId uri mimeType byteSize blake3Digest ttlSecs trustTier }} }} }}"
+    );
+    let res_files = serde_json::to_value(
+        rt.execute_graphql(&q_files, serde_json::Value::Null)
+            .expect("applianceFiles"),
+    )
+    .expect("json");
+    let f0 = &res_files["data"]["applianceFiles"][0];
+    assert_eq!(f0["name"], "VID_VLOG_01.mp4");
+    let fa = &f0["artifact"];
+    let file_art = ArtifactRef {
+        artifact_id: fa["artifactId"].as_str().unwrap().to_owned(),
+        uri: fa["uri"].as_str().unwrap().to_owned(),
+        mime_type: fa["mimeType"].as_str().unwrap().to_owned(),
+        byte_size: fa["byteSize"].as_u64().unwrap(),
+        blake3_digest: fa["blake3Digest"].as_str().unwrap().to_owned(),
+        duration_ms: None,
+        width: None,
+        height: None,
+        fps: None,
+        ttl_secs: fa["ttlSecs"].as_u64().unwrap(),
+        trust_tier: TrustTier::T1,
+    };
+    file_art.validate().expect("appliance file ArtifactRef must validate");
+    assert!(file_art.uri.starts_with("artifact://omni-cute/appliance/"));
+    assert!(!file_art.uri.contains("secret-tok-xyz"));
+    assert_eq!(file_art.mime_type, "video/mp4");
+
+    rt.shutdown();
+    srv.join().unwrap();
+}
+
+#[test]
+fn v_gap_v220_a2a_dual_tier_profiles_and_fleet_introspection() {
+    use gap_core::config::A2aRuntimeProfile;
+    use gap_core::context::{Budget, Principal, PrincipalKind, RequestContext, TraceCtx};
+    use gap_core::ids::TenantId;
+    use gap_core::snapshot::TrustTier;
+    use gap_server::{FleetRuntimeProvider, Uuid};
+    use pixel_gap::OmniCuteFleetRuntimeProvider;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::{Arc, RwLock};
+    use std::time::{Duration, Instant};
+
+    let raw_http_get = |endpoint: &str, path: &str| -> (u16, String) {
+        let host_port = endpoint
+            .strip_prefix("http://")
+            .unwrap_or(endpoint)
+            .trim_end_matches('/');
+        let addr: SocketAddr = host_port.parse().expect("parse endpoint addr");
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).expect("connect");
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).expect("write GET");
+        let mut raw = String::new();
+        let _ = s.read_to_string(&mut raw);
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(500);
+        (code, body.to_owned())
+    };
+
+    // 1. Default `lite` profile hides `/a2a/v1/fleet/runtime` (404).
+    let lite_cfg = GapAgentConfig {
+        enable_http: true,
+        http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        ipc_path: None,
+        peer_uds_path: None,
+        peer_uds_required: false,
+        enable_adb_mux: false,
+        ..GapAgentConfig::default()
+    };
+    let lite_rt = GapAgentRuntime::spawn(lite_cfg, SharedDeviceBridge::demo()).expect("spawn lite");
+    let lite_st = lite_rt.status();
+    assert_eq!(lite_st.a2a_runtime_profile, "lite");
+    assert!(!lite_st.fleet_introspection_enabled);
+    let lite_cfg_gql = serde_json::to_value(
+        lite_rt
+            .execute_graphql(
+                "{ agentConfig { gapVersion a2aRuntimeProfile fleetIntrospectionEnabled } }",
+                serde_json::Value::Null,
+            )
+            .expect("agentConfig lite"),
+    )
+    .expect("json");
+    assert_eq!(lite_cfg_gql["data"]["agentConfig"]["gapVersion"], "2.2.0");
+    assert_eq!(lite_cfg_gql["data"]["agentConfig"]["a2aRuntimeProfile"], "lite");
+    assert_eq!(
+        lite_cfg_gql["data"]["agentConfig"]["fleetIntrospectionEnabled"],
+        false
+    );
+    let lite_ep = lite_st.http_endpoint.as_deref().unwrap();
+    let (lite_code, _) = raw_http_get(lite_ep, "/a2a/v1/fleet/runtime");
+    assert_eq!(lite_code, 404, "lite profile must suppress /a2a/v1/fleet/runtime");
+    lite_rt.shutdown();
+
+    // 2. `enterprise` + fleet introspection fails closed on plain HTTP (401/403, require_mtls_or_ipc = true).
+    let ent_cfg = GapAgentConfig {
+        enable_http: true,
+        http_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        ipc_path: None,
+        peer_uds_path: None,
+        peer_uds_required: false,
+        enable_adb_mux: false,
+        a2a_runtime_profile: "enterprise".to_owned(),
+        enable_fleet_introspection: true,
+        ..GapAgentConfig::default()
+    };
+    let ent_rt =
+        GapAgentRuntime::spawn(ent_cfg, SharedDeviceBridge::demo()).expect("spawn enterprise");
+    let ent_st = ent_rt.status();
+    assert_eq!(ent_st.a2a_runtime_profile, "enterprise");
+    assert!(ent_st.fleet_introspection_enabled);
+    let ent_ep = ent_st.http_endpoint.as_deref().unwrap();
+    let (ent_code, _) = raw_http_get(ent_ep, "/a2a/v1/fleet/runtime");
+    assert!(
+        ent_code == 401 || ent_code == 403,
+        "enterprise plain HTTP without mTLS/IPC must fail closed, got {ent_code}"
+    );
+
+    // 3. Direct provider check: T0 gateway + T1 Android devices spotlighted with `<gap:untrusted>`.
+    let snap_cfg = Arc::new(RwLock::new(pixel_gap::AgentConfigSnapshot::default()));
+    let provider = OmniCuteFleetRuntimeProvider::new(
+        "omni-cute-test",
+        A2aRuntimeProfile::Enterprise,
+        SharedDeviceBridge::demo(),
+        snap_cfg,
+    );
+    let tenant = TenantId::new("default").expect("tenant");
+    let mut principal = Principal::new("op-1", PrincipalKind::Human, tenant.clone());
+    principal.scopes.insert("read:all".to_owned());
+    let ctx = RequestContext::try_new(
+        Uuid::now_v7(),
+        tenant,
+        principal,
+        Instant::now() + Duration::from_secs(10),
+        Budget::new(100),
+        TraceCtx::generate_root(true),
+        0,
+        None,
+        ent_rt.snapshot(),
+    )
+    .expect("valid RequestContext");
+    let rt_tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let descs = rt_tokio
+        .block_on(provider.collect_fleet_runtimes(&ctx))
+        .expect("collect_fleet_runtimes");
+    assert!(descs.len() >= 2, "expected T0 gateway + at least one T1 Android device");
+    assert_eq!(descs[0].trust_tier, TrustTier::T0);
+    assert_eq!(descs[0].provider, "omni-cute-gap");
+    assert_eq!(descs[1].trust_tier, TrustTier::T1);
+    assert!(descs[1].node_id.starts_with("android:"));
+    assert!(
+        descs[1]
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .contains("<gap:untrusted"),
+        "T1 peer description must be spotlighted: {:?}",
+        descs[1].description
+    );
+    ent_rt.shutdown();
 }
