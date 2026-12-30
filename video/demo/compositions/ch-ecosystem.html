@@ -1,0 +1,127 @@
+<template>
+  <style>
+    * { box-sizing: border-box; }
+    #root {
+      position: absolute;
+      inset: 0;
+      padding: 44px 64px;
+      background: #0b1410;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+      display: grid;
+      align-content: center;
+      gap: 22px;
+    }
+    #ec-kicker {
+      font-size: 19px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      color: #f6e016;
+    }
+    #ec-title {
+      font-size: 44px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      color: #eef3f0;
+      margin-top: 6px;
+    }
+    #ec-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+    }
+    .ec-card {
+      background: #13201a;
+      border-radius: 8px;
+      padding: 22px 24px;
+      display: grid;
+      gap: 8px;
+    }
+    .ec-label {
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: #f6e016;
+    }
+    .ec-head {
+      font-size: 24px;
+      font-weight: 700;
+      color: #eef3f0;
+      letter-spacing: -0.015em;
+    }
+    .ec-code {
+      font-family: "JetBrains Mono", Menlo, monospace;
+      font-size: 15px;
+      color: #c8d6ce;
+      line-height: 1.45;
+      background: #080f0c;
+      padding: 12px 14px;
+      border-radius: 4px;
+      word-break: break-all;
+    }
+    #ec-cta {
+      margin-top: 4px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: #f6e016;
+      color: #0d2a1c;
+      border-radius: 8px;
+      padding: 18px 26px;
+    }
+    #ec-cta-t {
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+    #ec-cta-u {
+      font-family: "JetBrains Mono", Menlo, monospace;
+      font-size: 19px;
+      font-weight: 600;
+    }
+  </style>
+  <div id="root" data-composition-id="ch-ecosystem" data-width="1280" data-height="720">
+    <div id="ec-head" class="clip" data-start="0.05" data-duration="6.9">
+      <div id="ec-kicker">CHAPTER 4 · 0:21</div>
+      <div id="ec-title">NixOS Flake, macOS Universal2 &amp; Zero-Copy</div>
+    </div>
+
+    <div id="ec-grid">
+      <div id="ec-1" class="ec-card clip" data-start="0.25" data-duration="6.7">
+        <span class="ec-label">NIXOS FLAKE (SHA-256 TARBALL)</span>
+        <span class="ec-head">One-command wrapped runtime</span>
+        <span class="ec-code">nix run tarball+https://github.com/vnknowledge2014/omni-cute/archive/refs/heads/main.tar.gz</span>
+      </div>
+      <div id="ec-2" class="ec-card clip" data-start="0.55" data-duration="6.4">
+        <span class="ec-label">MACOS UNIVERSAL2</span>
+        <span class="ec-head">Swift &amp; Rust 1:1 UI Parity</span>
+        <span class="ec-code">IOSurface → Metal · VideoToolbox NV12 · Zero Emoji Vectors</span>
+      </div>
+      <div id="ec-3" class="ec-card clip" data-start="0.85" data-duration="6.1">
+        <span class="ec-label">TRANSPORT RESILIENCE</span>
+        <span class="ec-head">HEVC + Cauchy GF(2^8) RS-FEC</span>
+        <span class="ec-code">Recovers 4 consecutive burst drops · Idle-Zero VRR · DSCP 0xB8</span>
+      </div>
+      <div id="ec-4" class="ec-card clip" data-start="1.15" data-duration="5.8">
+        <span class="ec-label">ZERO-PORT LOCAL AI</span>
+        <span class="ec-head">0 Open TCP Ports</span>
+        <span class="ec-code">pixel-mirror agent local-rpc --no-http --profile standard</span>
+      </div>
+    </div>
+
+    <div id="ec-cta" class="clip" data-start="2.4" data-duration="4.55">
+      <span id="ec-cta-t">Omni-Cute v8.2.1 — Open Source</span>
+      <span id="ec-cta-u">vnknowledge2014.github.io/omni-cute</span>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#ec-head", { opacity: 0, y: 16 }, { opacity: 1, y: 0, duration: 0.3, ease: "power4.out" }, 0.05);
+    tl.fromTo("#ec-1", { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 0.3, ease: "power4.out" }, 0.25);
+    tl.fromTo("#ec-2", { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 0.3, ease: "power4.out" }, 0.55);
+    tl.fromTo("#ec-3", { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 0.3, ease: "power4.out" }, 0.85);
+    tl.fromTo("#ec-4", { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 0.3, ease: "power4.out" }, 1.15);
+    tl.fromTo("#ec-cta", { opacity: 0, y: 18, scale: 0.98 }, { opacity: 1, y: 0, scale: 1, duration: 0.35, ease: "power4.out" }, 2.4);
+    window.__timelines = window.__timelines || {};
+    window.__timelines["ch-ecosystem"] = tl;
+  </script>
+</template>

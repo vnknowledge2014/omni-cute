@@ -6,6 +6,7 @@
   <title>Omni-Cute — Tái sinh Pixel hỏng màn hình</title>
   <meta name="description" content="Biến điện thoại Nexus và Pixel 1–10 hỏng màn hình thành camera quay vlog 4K không cần ADB, máy chủ mini và nút AI GraphProtocol GAP v2.2.0.">
   <meta name="color-scheme" content="light dark">
+  <script>document.documentElement.classList.add("js");</script>
   <script>
     try {
       const saved = localStorage.getItem("color-scheme");
@@ -18,6 +19,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="scenes/stage.css">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -53,7 +55,7 @@
         </button>
 
         <ul id="site-menu" class="site-menu" popover="auto">
-          <li><a href="#hardware" data-i18n="nav_hardware">Phần cứng</a></li>
+          <li><a href="#demo" data-i18n="nav_demo">Phim &amp; Demo</a></li>
           <li><a href="#workflow" data-i18n="nav_workflow">Quy trình</a></li>
           <li><a href="#bench" data-i18n="nav_bench">Cấu hình</a></li>
           <li><a href="#nixos" data-i18n="nav_nixos">NixOS</a></li>
@@ -83,47 +85,150 @@
 
   <main id="main-content">
     <section class="hero" id="top" aria-labelledby="hero-heading">
-      <div class="container hero-grid">
-        <div class="hero-copy">
+      <div class="container hero-stack">
+        <div class="hero-head-row">
           <h1 id="hero-heading" data-reveal data-i18n="hero_title">Tái sinh Pixel<br>hỏng màn hình.</h1>
-          <p class="hero-lead" data-reveal data-i18n="hero_lead">Biến máy Nexus và Pixel 1–10 cũ thành camera quay vlog 4K không cần ADB, máy chủ mini và nút điều khiển AI qua Native Rust ADB cùng GraphProtocol v2.2.0.</p>
-          <div class="hero-actions" data-reveal>
-            <a class="btn-primary" href="https://github.com/vnknowledge2014/omni-cute/releases/latest" rel="noopener" data-i18n="hero_cta">Tải bản v8.2.1</a>
-            <a class="link-quiet" href="#workflow" data-i18n="hero_link">Xem kiến trúc GAP →</a>
+          <div class="hero-side" data-reveal>
+            <p class="hero-lead" data-i18n="hero_lead">Biến máy Nexus và Pixel 1–10 cũ thành camera quay vlog 4K không cần ADB, máy chủ mini và nút AI GraphProtocol v2.2.0.</p>
+            <div class="hero-actions">
+              <a class="btn-primary" href="https://github.com/vnknowledge2014/omni-cute/releases/latest" rel="noopener" data-i18n="hero_cta">Tải bản v8.2.1</a>
+              <a class="link-quiet" href="#demo" data-i18n="hero_link">Xem demo tính năng ↓</a>
+            </div>
           </div>
         </div>
 
-        <aside class="hero-panel" data-ui data-reveal aria-label="Live telemetry snapshot from Pixel 3 XL">
-          <div class="panel-top">
-            <span class="panel-title">Pixel 3 XL (crosshatch)</span>
-            <span class="status-tag">
-              <span class="dot-ok" aria-hidden="true"></span>
-              <span>ADB_SHELL</span>
-            </span>
+        <figure class="cinema-card" data-ui data-reveal aria-label="Omni-Cute product launch film">
+          <div class="video-viewport">
+            <video
+              id="launch-video"
+              autoplay
+              muted
+              loop
+              playsinline
+              preload="metadata"
+              width="1280"
+              height="720"
+              poster="assets/omni-cute-launch-poster.jpg"
+            >
+              <source src="assets/omni-cute-launch.mp4" type="video/mp4">
+            </video>
           </div>
-          <div class="panel-metrics">
-            <div class="panel-metric">
-              <span class="metric-label" data-i18n="hero_m_wallet">Google Wallet</span>
-              <span class="metric-value ok-text" data-i18n="hero_m_safe">An toàn (BL khóa)</span>
+          <div class="cinema-bar">
+            <button type="button" class="cinema-btn" id="launch-play" aria-label="Tạm dừng hoặc phát phim giới thiệu" data-i18n="vid_pause">Tạm dừng</button>
+            <button type="button" class="cinema-btn" id="launch-mute" aria-label="Bật hoặc tắt âm thanh" data-i18n="vid_unmute">Bật tiếng</button>
+            <div class="cinema-progress-wrap">
+              <input type="range" class="cinema-seek" id="launch-seek" min="0" max="27" step="0.1" value="0" aria-label="Tua phim giới thiệu">
+              <span class="cinema-time tabular" id="launch-time">0:00 / 0:27</span>
             </div>
-            <div class="panel-metric">
-              <span class="metric-label" data-i18n="hero_m_battery">Pin &amp; nhiệt độ</span>
-              <span class="metric-value tabular">100% · 38.6°C</span>
+            <button type="button" class="cinema-btn" id="launch-fs" aria-label="Mở toàn màn hình" data-i18n="vid_fs">Toàn màn hình</button>
+          </div>
+          <div class="hero-strip">
+            <div class="strip-cell">
+              <span class="strip-label" data-i18n="hero_m_dev">Thiết bị đo</span>
+              <span class="strip-value"><span class="dot-ok" aria-hidden="true"></span>Pixel 3 XL · ADB_SHELL</span>
             </div>
-            <div class="panel-metric">
-              <span class="metric-label" data-i18n="hero_m_storage">Bộ nhớ trống</span>
-              <span class="metric-value tabular">78.1 GB</span>
+            <div class="strip-cell">
+              <span class="strip-label" data-i18n="hero_m_wallet">Google Wallet</span>
+              <span class="strip-value ok-text" data-i18n="hero_m_safe">An toàn (BL khóa)</span>
             </div>
-            <div class="panel-metric">
-              <span class="metric-label" data-i18n="hero_m_camera">Camera2 &amp; GAP</span>
-              <span class="metric-value tabular">4K · v2.2.0</span>
+            <div class="strip-cell">
+              <span class="strip-label" data-i18n="hero_m_battery">Pin &amp; nhiệt độ</span>
+              <span class="strip-value tabular">100% · 38.6°C · 78.1 GB</span>
+            </div>
+            <div class="strip-cell">
+              <span class="strip-label" data-i18n="hero_m_camera">Camera2 &amp; GAP</span>
+              <span class="strip-value tabular">4K :5579 · v2.2.0</span>
             </div>
           </div>
-          <div class="panel-foot">
-            <span>HTTP :5579 /api/v1/health</span>
-            <span data-i18n="hero_verified">Đã đo trên SDK 31</span>
+        </figure>
+      </div>
+    </section>
+
+    <section class="scene hardware-scene" id="story" data-scene="hardware-reveal" data-options='{"hold": 3}' aria-labelledby="story-heading">
+      <div class="scene-stage">
+        <div class="hr-head">
+          <h2 id="story-heading" class="hr-heading" data-i18n="story_heading">Bên trong khung máy.</h2>
+          <span class="hr-count tabular">1 / 3</span>
+        </div>
+
+        <div class="hr-frames">
+          <figure class="hr-frame" data-move>
+            <img src="assets/hero-obsidian-rig.jpg" width="1280" height="720" alt="Khung camera Pixel không màn hình màu đen mờ trên nền đá obsidian với đèn LED xanh lá và dây đeo vàng" decoding="async">
+            <figcaption class="hr-cap" data-move>
+              <span class="hr-cap-title" data-i18n="st_b0_t">Tháo tấm nền vỡ. Giữ trọn bộ não Pixel.</span>
+              <span class="hr-cap-sub" data-i18n="st_b0_s">Vỏ in 3D thoáng nhiệt, giữ cảm biến vân tay sau lưng cho Pixel 1–5.</span>
+            </figcaption>
+          </figure>
+
+          <figure class="hr-frame" data-move>
+            <img src="assets/optic-rim-macro.jpg" width="1280" height="720" alt="Cận cảnh vòng nhôm ống kính camera sau và thấu kính sapphire trên khung máy đen mờ" decoding="async">
+            <figcaption class="hr-cap" data-move>
+              <span class="hr-cap-title" data-i18n="st_b1_t">Camera2 4K chạy độc lập không cần ADB.</span>
+              <span class="hr-cap-sub" data-i18n="st_b1_s">Ghi hình H.265 nội bộ và phát Live JPEG qua máy chủ :5579.</span>
+            </figcaption>
+          </figure>
+
+          <figure class="hr-frame" data-move>
+            <img src="assets/exploded-chassis-dark.jpg" width="1280" height="720" alt="Ảnh tách lớp 3 tầng gồm vỏ in 3D thoáng khí, bo mạch chính Pixel mạ đồng vàng và cell pin kèm mạch BMS/NFC" decoding="async">
+            <figcaption class="hr-cap" data-move>
+              <span class="hr-cap-title" data-i18n="st_b2_t">Pin dung lượng lớn. Google Wallet nguyên vẹn.</span>
+              <span class="hr-cap-sub" data-i18n="st_b2_s">Giữ nguyên mạch BMS/NTC gốc cùng tấm ferrite dưới cuộn NFC.</span>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="demo-cinema" id="demo" aria-labelledby="demo-heading">
+      <div class="container demo-stack">
+        <div class="demo-head-row" data-reveal>
+          <h2 id="demo-heading" data-i18n="demo_heading">Xem thực tế từng tính năng.</h2>
+          <p class="demo-lead" data-i18n="demo_lead">Chuyển nhanh giữa 4 chương demo: cài qua Native Rust ADB, Camera2 không ADB, GraphProtocol ArtifactRef và NixOS Flake.</p>
+        </div>
+
+        <figure class="cinema-card" data-ui data-reveal aria-label="Omni-Cute four-chapter feature demo">
+          <div class="video-viewport">
+            <video
+              id="demo-video"
+              muted
+              loop
+              playsinline
+              preload="metadata"
+              width="1280"
+              height="720"
+              poster="assets/omni-cute-demo-poster.jpg"
+            >
+              <source src="assets/omni-cute-demo.mp4" type="video/mp4">
+            </video>
           </div>
-        </aside>
+          <div class="cinema-bar">
+            <button type="button" class="cinema-btn" id="demo-play" aria-label="Phát hoặc tạm dừng video demo" data-i18n="vid_play">Phát demo</button>
+            <button type="button" class="cinema-btn" id="demo-mute" aria-label="Bật hoặc tắt âm thanh demo" data-i18n="vid_unmute">Bật tiếng</button>
+            <div class="cinema-progress-wrap">
+              <input type="range" class="cinema-seek" id="demo-seek" min="0" max="28" step="0.1" value="0" aria-label="Tua video demo tính năng">
+              <span class="cinema-time tabular" id="demo-time">0:00 / 0:28</span>
+            </div>
+            <button type="button" class="cinema-btn" id="demo-fs" aria-label="Mở toàn màn hình demo" data-i18n="vid_fs">Toàn màn hình</button>
+          </div>
+          <div class="chapter-rail" role="tablist" aria-label="Demo chapters">
+            <button type="button" class="chapter-btn" role="tab" aria-selected="true" data-seek="0" data-ch="0">
+              <span class="ch-time tabular">0:00</span>
+              <span class="ch-name" data-i18n="ch_0">Native Rust ADB</span>
+            </button>
+            <button type="button" class="chapter-btn" role="tab" aria-selected="false" data-seek="7" data-ch="1">
+              <span class="ch-time tabular">0:07</span>
+              <span class="ch-name" data-i18n="ch_1">Zero-ADB Camera2</span>
+            </button>
+            <button type="button" class="chapter-btn" role="tab" aria-selected="false" data-seek="14" data-ch="2">
+              <span class="ch-time tabular">0:14</span>
+              <span class="ch-name" data-i18n="ch_2">GAP v2.2.0 ArtifactRef</span>
+            </button>
+            <button type="button" class="chapter-btn" role="tab" aria-selected="false" data-seek="21" data-ch="3">
+              <span class="ch-time tabular">0:21</span>
+              <span class="ch-name" data-i18n="ch_3">NixOS &amp; macOS Suite</span>
+            </button>
+          </div>
+        </figure>
       </div>
     </section>
 
@@ -141,8 +246,8 @@
         <div class="frame-run">
           <figure class="frame frame-lifted" data-reveal>
             <div class="crossfade-stage" id="rig-crossfade">
-              <img class="xfade-a" src="assets/pixel-headless-rig.jpg" width="1280" height="720" alt="Bo mạch Pixel 3 XL bỏ màn hình gắn trong vỏ camera in 3D màu than chì trên bàn sáng dịu" decoding="async">
-              <img class="xfade-b" src="assets/pixel-rig-alt.jpg" width="1280" height="720" alt="Cùng khung camera Pixel không màn hình dưới ánh chiều ấm với đèn báo quay màu xanh lá" decoding="async">
+              <img class="xfade-a" src="assets/pixel-headless-rig.jpg" width="1280" height="720" loading="lazy" alt="Bo mạch Pixel 3 XL bỏ màn hình gắn trong vỏ camera in 3D màu than chì trên bàn sáng dịu" decoding="async">
+              <img class="xfade-b" src="assets/pixel-rig-alt.jpg" width="1280" height="720" loading="lazy" alt="Cùng khung camera Pixel không màn hình dưới ánh chiều ấm với đèn báo quay màu xanh lá" decoding="async">
             </div>
             <figcaption>
               <span data-i18n="cap_1_name">Khung Pixel không màn hình</span>
@@ -569,6 +674,11 @@
     </div>
   </footer>
 
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/ScrollTrigger.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/lenis@1.3.26/dist/lenis.min.js" defer></script>
+  <script src="scenes/stage.js" defer></script>
+  <script src="scenes/hardware-reveal.js" defer></script>
   <script src="app.js" defer></script>
 </body>
 </html>

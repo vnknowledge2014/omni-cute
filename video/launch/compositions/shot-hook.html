@@ -1,0 +1,48 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      background: #050a08;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    }
+    .mask {
+      overflow: hidden;
+      padding: 6px 16px;
+    }
+    .line {
+      font-size: 92px;
+      font-weight: 700;
+      letter-spacing: -0.035em;
+      line-height: 1.05;
+      color: #eef3f0;
+      text-align: center;
+    }
+    #hook-b {
+      color: #f6e016;
+    }
+    .hook-wrap {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+    }
+  </style>
+  <div id="root" data-composition-id="shot-hook" data-width="1280" data-height="720">
+    <div id="hook-clip-a" class="hook-wrap clip" data-start="0" data-duration="1.0">
+      <div class="mask"><div id="hook-a" class="line">Broken OLED.</div></div>
+    </div>
+    <div id="hook-clip-b" class="hook-wrap clip" data-start="1.0" data-duration="1.0">
+      <div class="mask"><div id="hook-b" class="line">Living Silicon.</div></div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#hook-a", { y: 88, opacity: 0 }, { y: 0, opacity: 1, duration: 0.27, ease: "power4.out" }, 0.02);
+    tl.fromTo("#hook-b", { y: 88, opacity: 0 }, { y: 0, opacity: 1, duration: 0.27, ease: "power4.out" }, 1.02);
+    window.__timelines = window.__timelines || {};
+    window.__timelines["shot-hook"] = tl;
+  </script>
+</template>

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Omni-Cute Feature Demo</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #0b1410;
+      color: #eef3f0;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+      overflow: hidden;
+    }
+    #root {
+      position: relative;
+      width: 1280px;
+      height: 720px;
+      overflow: hidden;
+      background: #0b1410;
+    }
+    .scene-host {
+      position: absolute;
+      inset: 0;
+    }
+  </style>
+</head>
+<body>
+  <div id="root" data-composition-id="demo-main" data-start="0" data-duration="28" data-width="1280" data-height="720">
+    <div id="ch-adb" class="scene-host" data-composition-id="ch-adb" data-composition-src="compositions/ch-adb.html" data-start="0" data-duration="7" data-track-index="1" data-width="1280" data-height="720"></div>
+    <div id="ch-camera" class="scene-host" data-composition-id="ch-camera" data-composition-src="compositions/ch-camera.html" data-start="7" data-duration="7" data-track-index="1" data-width="1280" data-height="720"></div>
+    <div id="ch-gap" class="scene-host" data-composition-id="ch-gap" data-composition-src="compositions/ch-gap.html" data-start="14" data-duration="7" data-track-index="1" data-width="1280" data-height="720"></div>
+    <div id="ch-ecosystem" class="scene-host" data-composition-id="ch-ecosystem" data-composition-src="compositions/ch-ecosystem.html" data-start="21" data-duration="7" data-track-index="1" data-width="1280" data-height="720"></div>
+
+    <audio id="demo-music" src="assets/music-demo.wav" data-start="0" data-duration="28" data-volume="0.9"></audio>
+    <audio id="demo-click-1" src="assets/sfx/click.wav" data-start="2.4" data-duration="0.065" data-volume="0.5"></audio>
+    <audio id="demo-shutter" src="assets/sfx/shutter.wav" data-start="10.2" data-duration="0.18" data-volume="0.72"></audio>
+    <audio id="demo-whoosh-gap" src="assets/sfx/whoosh.wav" data-start="13.85" data-duration="0.46" data-volume="0.4"></audio>
+    <audio id="demo-click-2" src="assets/sfx/click.wav" data-start="21.05" data-duration="0.065" data-volume="0.45"></audio>
+  </div>
+  <script src="assets/gsap.min.js"></script>
+  <script>
+    window.__timelines = window.__timelines || {};
+    window.__timelines["demo-main"] = gsap.timeline({ paused: true });
+  </script>
+</body>
+</html>

@@ -1,0 +1,125 @@
+<template>
+  <style>
+    * { box-sizing: border-box; }
+    #root {
+      position: absolute;
+      inset: 0;
+      padding: 48px 64px;
+      background: #0b1410;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+      display: grid;
+      align-content: center;
+      gap: 24px;
+    }
+    #gp-kicker {
+      font-size: 19px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      color: #f6e016;
+    }
+    #gp-title {
+      font-size: 44px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      color: #eef3f0;
+      margin-top: 6px;
+    }
+    #gp-query {
+      background: #080f0c;
+      border-radius: 8px;
+      padding: 20px 26px;
+      font-family: "JetBrains Mono", Menlo, monospace;
+      font-size: 19px;
+      color: #eef3f0;
+    }
+    .gq-kw { color: #f6e016; font-weight: 600; }
+    #gp-flow-wrap {
+      background: #13201a;
+      border-radius: 8px;
+      padding: 22px 24px;
+    }
+    #gp-svg {
+      width: 100%;
+      height: 150px;
+      display: block;
+    }
+    .hop-line {
+      stroke: #f6e016;
+      stroke-width: 2.5;
+      fill: none;
+      stroke-dasharray: 100 120;
+      stroke-dashoffset: 110;
+    }
+    #gp-resp {
+      background: #080f0c;
+      border-radius: 8px;
+      padding: 22px 28px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 24px;
+    }
+    #gp-uri {
+      font-family: "JetBrains Mono", Menlo, monospace;
+      font-size: 19px;
+      color: #eef3f0;
+    }
+    #gp-badge {
+      font-size: 18px;
+      font-weight: 700;
+      color: #4cd48c;
+      white-space: nowrap;
+    }
+  </style>
+  <div id="root" data-composition-id="ch-gap" data-width="1280" data-height="720">
+    <div id="gp-head" class="clip" data-start="0.05" data-duration="6.9">
+      <div id="gp-kicker">CHAPTER 3 · 0:14</div>
+      <div id="gp-title">GraphProtocol GAP v2.2.0 &amp; ArtifactRef</div>
+    </div>
+
+    <div id="gp-query" class="clip" data-start="0.3" data-duration="6.65">
+      { <span class="gq-kw">screenshot</span>(deviceId: "crosshatch", inlineBase64: <span class="gq-kw">false</span>) { byteLen artifact { uri blake3Digest ttlSecs } } }
+    </div>
+
+    <div id="gp-flow-wrap" class="clip" data-start="0.7" data-duration="6.25">
+      <svg id="gp-svg" viewBox="0 0 1080 150" aria-hidden="true">
+        <path id="hl-1" class="hop-line" pathLength="100" d="M 192 75 L 284 75"/>
+        <path id="hl-2" class="hop-line" pathLength="100" d="M 484 75 L 576 75"/>
+        <path id="hl-3" class="hop-line" pathLength="100" d="M 784 75 L 876 75"/>
+
+        <rect x="8" y="34" width="184" height="82" rx="6" fill="#0b1410" stroke="#eef3f0" stroke-width="1.5"/>
+        <text x="100" y="68" text-anchor="middle" font-size="16" font-weight="700" fill="#eef3f0">Pixel :5579</text>
+        <text x="100" y="92" text-anchor="middle" font-size="13" fill="#9ab0a4">Camera2 / Screen</text>
+
+        <rect x="284" y="34" width="200" height="82" rx="6" fill="#0b1410" stroke="#eef3f0" stroke-width="1.5"/>
+        <text x="384" y="68" text-anchor="middle" font-size="16" font-weight="700" fill="#eef3f0">Native Rust ADB</text>
+        <text x="384" y="92" text-anchor="middle" font-size="13" fill="#9ab0a4">SPAKE2 + Bloom Mux</text>
+
+        <rect x="576" y="34" width="208" height="82" rx="6" fill="#f6e016" stroke="#f6e016" stroke-width="1.5"/>
+        <text x="680" y="68" text-anchor="middle" font-size="16" font-weight="700" fill="#0d2a1c">GAP Hub (36 ops)</text>
+        <text x="680" y="92" text-anchor="middle" font-size="13" fill="#0d2a1c">GraphQL · MCP · A2A</text>
+
+        <rect x="876" y="34" width="196" height="82" rx="6" fill="#0b1410" stroke="#4cd48c" stroke-width="1.5"/>
+        <text x="974" y="68" text-anchor="middle" font-size="16" font-weight="700" fill="#4cd48c">Cedar + BLAKE3</text>
+        <text x="974" y="92" text-anchor="middle" font-size="13" fill="#9ab0a4">AllowSecure Audit</text>
+      </svg>
+    </div>
+
+    <div id="gp-resp" class="clip" data-start="3.5" data-duration="3.45">
+      <span id="gp-uri">artifact://omni-cute/screenshots/crosshatch/9a4f1c8e.png</span>
+      <span id="gp-badge">0 B inline · TTL 300s · Verified</span>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#gp-head", { opacity: 0, y: 16 }, { opacity: 1, y: 0, duration: 0.3, ease: "power4.out" }, 0.05);
+    tl.fromTo("#gp-query", { opacity: 0, y: 14 }, { opacity: 1, y: 0, duration: 0.3, ease: "power4.out" }, 0.3);
+    tl.fromTo("#gp-flow-wrap", { opacity: 0, scale: 0.98 }, { opacity: 1, scale: 1, duration: 0.35, ease: "power4.out" }, 0.7);
+    tl.to("#hl-1", { strokeDashoffset: 0, autoRound: false, duration: 0.5, ease: "power2.out" }, 1.2);
+    tl.to("#hl-2", { strokeDashoffset: 0, autoRound: false, duration: 0.5, ease: "power2.out" }, 1.9);
+    tl.to("#hl-3", { strokeDashoffset: 0, autoRound: false, duration: 0.5, ease: "power2.out" }, 2.6);
+    tl.fromTo("#gp-resp", { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 0.35, ease: "power4.out" }, 3.5);
+    window.__timelines = window.__timelines || {};
+    window.__timelines["ch-gap"] = tl;
+  </script>
+</template>

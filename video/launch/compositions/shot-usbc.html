@@ -1,0 +1,57 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: #050a08;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    }
+    #usbc-img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform-origin: 50% 50%;
+    }
+    #usbc-bar {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      padding: 28px 64px;
+      background: rgba(5,10,8,0.88);
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 24px;
+    }
+    #usbc-title {
+      font-size: 36px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #eef3f0;
+    }
+    #usbc-meta {
+      font-size: 20px;
+      font-weight: 500;
+      color: #f6e016;
+      letter-spacing: 0.01em;
+    }
+  </style>
+  <div id="root" data-composition-id="shot-usbc" data-width="1280" data-height="720" data-layout-allow-overflow>
+    <img id="usbc-img" src="assets/pixel-usbc-workbench.jpg" alt="Pixel workbench over USB-C" data-layout-allow-overflow>
+    <div id="usbc-bar" class="clip" data-start="0.1" data-duration="2.35">
+      <span id="usbc-title">Native Rust ADB</span>
+      <span id="usbc-meta">SPAKE2 + TLS 1.3 · USB-C DP Alt Mode</span>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#usbc-img", { scale: 1.0, y: 0 }, { scale: 1.11, y: -14, duration: 2.5, ease: "power1.inOut" }, 0);
+    tl.fromTo("#usbc-bar", { y: 40, opacity: 0 }, { y: 0, opacity: 1, duration: 0.3, ease: "power4.out" }, 0.1);
+    window.__timelines = window.__timelines || {};
+    window.__timelines["shot-usbc"] = tl;
+  </script>
+</template>

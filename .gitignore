@@ -22,3 +22,11 @@ dist/
 .DS_Store
 *.swp
 *.log
+
+# Video render intermediates
+video/node_modules/
+video/**/out/
+video/**/.hyperframes/
+video/audio_raw/
+video/*/assets/*.wav
+video/*/assets/sfx/*.wav

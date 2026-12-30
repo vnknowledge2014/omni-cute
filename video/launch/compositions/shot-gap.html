@@ -1,0 +1,56 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+      background: #050a08;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    }
+    #gap-stage {
+      text-align: center;
+    }
+    #gap-num {
+      font-size: 164px;
+      font-weight: 800;
+      letter-spacing: -0.045em;
+      line-height: 0.95;
+      color: #eef3f0;
+    }
+    #gap-accent {
+      color: #f6e016;
+    }
+    #gap-title {
+      margin-top: 24px;
+      font-size: 40px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: #eef3f0;
+    }
+    #gap-sub {
+      margin-top: 10px;
+      font-size: 20px;
+      font-weight: 500;
+      color: #9ab0a4;
+      letter-spacing: 0.02em;
+    }
+  </style>
+  <div id="root" data-composition-id="shot-gap" data-width="1280" data-height="720" data-layout-allow-overflow>
+    <div id="gap-stage" class="clip" data-start="0" data-duration="1.95">
+      <div id="gap-num">36 <span id="gap-accent">ops</span></div>
+      <div id="gap-title">GraphProtocol GAP v2.2.0</div>
+      <div id="gap-sub">ArtifactRef · Cedar · BLAKE3</div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#gap-stage", { x: -96, opacity: 0.4 }, { x: 0, opacity: 1, duration: 0.24, ease: "power4.out" }, 0);
+    tl.fromTo("#gap-num", { scale: 1.09 }, { scale: 1.0, duration: 0.32, ease: "power4.out" }, 0);
+    tl.fromTo("#gap-title", { opacity: 0, y: 14 }, { opacity: 1, y: 0, duration: 0.2, ease: "power4.out" }, 0.08);
+    tl.fromTo("#gap-sub", { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: 0.2, ease: "power4.out" }, 0.14);
+    window.__timelines = window.__timelines || {};
+    window.__timelines["shot-gap"] = tl;
+  </script>
+</template>

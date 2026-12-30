@@ -1,0 +1,83 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      align-content: center;
+      padding: 0 72px;
+      background: #0b1410;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    }
+    #plat-head {
+      font-size: 48px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      color: #eef3f0;
+      margin-bottom: 48px;
+    }
+    #plat-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 20px;
+    }
+    .plat-card {
+      background: #13201a;
+      border-radius: 8px;
+      padding: 32px 24px;
+    }
+    .plat-top {
+      width: 36px;
+      height: 4px;
+      background: #f6e016;
+      margin-bottom: 24px;
+    }
+    .plat-name {
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: #eef3f0;
+      margin-bottom: 10px;
+    }
+    .plat-desc {
+      font-size: 20px;
+      line-height: 1.45;
+      color: #9ab0a4;
+    }
+  </style>
+  <div id="root" data-composition-id="shot-platforms" data-width="1280" data-height="720">
+    <div id="plat-head" class="clip" data-start="0.0" data-duration="2.95">One core. Every desk.</div>
+    <div id="plat-grid">
+      <div id="pc-1" class="plat-card clip" data-start="0.2" data-duration="2.75">
+        <div class="plat-top"></div>
+        <div class="plat-name">macOS Universal2</div>
+        <div class="plat-desc">Swift &amp; Rust 1:1 · Metal Zero-Copy</div>
+      </div>
+      <div id="pc-2" class="plat-card clip" data-start="0.38" data-duration="2.57">
+        <div class="plat-top"></div>
+        <div class="plat-name">NixOS Flake</div>
+        <div class="plat-desc">Wrapped GStreamer · Pixel udev rule</div>
+      </div>
+      <div id="pc-3" class="plat-card clip" data-start="0.56" data-duration="2.39">
+        <div class="plat-top"></div>
+        <div class="plat-name">Linux &amp; Windows</div>
+        <div class="plat-desc">x64 &amp; ARM64 · .deb · .tar.gz</div>
+      </div>
+      <div id="pc-4" class="plat-card clip" data-start="0.74" data-duration="2.21">
+        <div class="plat-top"></div>
+        <div class="plat-name">Android APK</div>
+        <div class="plat-desc">Unified v8.2 · Magisk / KernelSU</div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#plat-head", { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 0.3, ease: "power4.out" }, 0.02);
+    tl.fromTo("#pc-1", { opacity: 0, y: 28 }, { opacity: 1, y: 0, duration: 0.32, ease: "power4.out" }, 0.2);
+    tl.fromTo("#pc-2", { opacity: 0, y: 28 }, { opacity: 1, y: 0, duration: 0.32, ease: "power4.out" }, 0.38);
+    tl.fromTo("#pc-3", { opacity: 0, y: 28 }, { opacity: 1, y: 0, duration: 0.32, ease: "power4.out" }, 0.56);
+    tl.fromTo("#pc-4", { opacity: 0, y: 28 }, { opacity: 1, y: 0, duration: 0.32, ease: "power4.out" }, 0.74);
+    window.__timelines = window.__timelines || {};
+    window.__timelines["shot-platforms"] = tl;
+  </script>
+</template>

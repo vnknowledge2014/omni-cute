@@ -1,0 +1,65 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: #050a08;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    }
+    .rb-img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform-origin: 50% 50%;
+    }
+    #rb-scrim {
+      position: absolute;
+      inset: 0;
+      background: rgba(5,10,8,0.46);
+    }
+    #rb-copy {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      align-content: center;
+      justify-items: center;
+      text-align: center;
+      padding: 0 80px;
+    }
+    #rb-title {
+      font-size: 68px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.05;
+      color: #eef3f0;
+    }
+    #rb-sub {
+      margin-top: 18px;
+      font-size: 28px;
+      font-weight: 500;
+      color: #f6e016;
+      letter-spacing: -0.01em;
+    }
+  </style>
+  <div id="root" data-composition-id="shot-reborn" data-width="1280" data-height="720" data-layout-allow-overflow>
+    <img id="rb-dark" class="rb-img clip" data-start="0" data-duration="2.1" src="assets/hero-obsidian-rig.jpg" alt="Screenless Pixel dark studio" data-layout-allow-overflow>
+    <img id="rb-warm" class="rb-img clip" data-start="2.1" data-duration="2.4" src="assets/pixel-rig-alt.jpg" alt="Screenless Pixel warm daylight" data-layout-allow-overflow>
+    <div id="rb-scrim"></div>
+    <div id="rb-copy" class="clip" data-start="0.2" data-duration="4.2">
+      <div id="rb-title">Nexus 5 to Pixel 10.</div>
+      <div id="rb-sub">Keep the hardware. Skip the e-waste.</div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#rb-dark", { scale: 1.02 }, { scale: 1.12, duration: 2.1, ease: "none" }, 0);
+    tl.fromTo("#rb-warm", { scale: 1.02 }, { scale: 1.12, duration: 2.4, ease: "none" }, 2.1);
+    tl.fromTo("#rb-title", { opacity: 0, y: 24 }, { opacity: 1, y: 0, duration: 0.35, ease: "power4.out" }, 0.25);
+    tl.fromTo("#rb-sub", { opacity: 0, y: 18 }, { opacity: 1, y: 0, duration: 0.35, ease: "power4.out" }, 0.65);
+    window.__timelines = window.__timelines || {};
+    window.__timelines["shot-reborn"] = tl;
+  </script>
+</template>

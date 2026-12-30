@@ -3,22 +3,39 @@
     vi: {
       skip: "Chuyển tới nội dung chính",
       nav_menu: "Menu",
-      nav_hardware: "Phần cứng",
+      nav_demo: "Phim & Demo",
       nav_workflow: "Quy trình",
       nav_bench: "Cấu hình",
       nav_nixos: "NixOS",
       nav_faq: "Hỏi đáp",
       nav_download: "Tải v8.2.1",
       hero_title: "Tái sinh Pixel\nhỏng màn hình.",
-      hero_lead: "Biến máy Nexus và Pixel 1–10 cũ thành camera quay vlog 4K không cần ADB, máy chủ mini và nút điều khiển AI qua Native Rust ADB cùng GraphProtocol v2.2.0.",
+      hero_lead: "Biến máy Nexus và Pixel 1–10 cũ thành camera quay vlog 4K không cần ADB, máy chủ mini và nút AI GraphProtocol v2.2.0.",
       hero_cta: "Tải bản v8.2.1",
-      hero_link: "Xem kiến trúc GAP →",
+      hero_link: "Xem demo tính năng ↓",
+      hero_m_dev: "Thiết bị đo",
       hero_m_wallet: "Google Wallet",
       hero_m_safe: "An toàn (BL khóa)",
       hero_m_battery: "Pin & nhiệt độ",
-      hero_m_storage: "Bộ nhớ trống",
       hero_m_camera: "Camera2 & GAP",
-      hero_verified: "Đã đo trên SDK 31",
+      vid_play: "Phát",
+      vid_pause: "Tạm dừng",
+      vid_mute: "Tắt tiếng",
+      vid_unmute: "Bật tiếng",
+      vid_fs: "Toàn màn hình",
+      story_heading: "Bên trong khung máy.",
+      st_b0_t: "Tháo tấm nền vỡ. Giữ trọn bộ não Pixel.",
+      st_b0_s: "Vỏ in 3D thoáng nhiệt, giữ cảm biến vân tay sau lưng cho Pixel 1–5.",
+      st_b1_t: "Camera2 4K chạy độc lập không cần ADB.",
+      st_b1_s: "Ghi hình H.265 nội bộ và phát Live JPEG qua máy chủ :5579.",
+      st_b2_t: "Pin dung lượng lớn. Google Wallet nguyên vẹn.",
+      st_b2_s: "Giữ nguyên mạch BMS/NTC gốc cùng tấm ferrite dưới cuộn NFC.",
+      demo_heading: "Xem thực tế từng tính năng.",
+      demo_lead: "Chuyển nhanh giữa 4 chương demo: cài qua Native Rust ADB, Camera2 không ADB, GraphProtocol ArtifactRef và NixOS Flake.",
+      ch_0: "Native Rust ADB",
+      ch_1: "Zero-ADB Camera2",
+      ch_2: "GAP v2.2.0 ArtifactRef",
+      ch_3: "NixOS & macOS Suite",
       hw_heading: "Bốn mảnh\nphần cứng.",
       hw_link: "Tải gói phát hành →",
       hw_note_1: "Gỡ bỏ tấm nền OLED vỡ và đặt bo mạch Pixel vào vỏ in 3D thoáng nhiệt, giữ nguyên cảm biến vân tay sau lưng cho các dòng Pixel 1–5.",
@@ -112,22 +129,39 @@
     en: {
       skip: "Skip to main content",
       nav_menu: "Menu",
-      nav_hardware: "Hardware",
+      nav_demo: "Film & Demo",
       nav_workflow: "Workflow",
       nav_bench: "Bench",
       nav_nixos: "NixOS",
       nav_faq: "FAQ",
       nav_download: "Get v8.2.1",
       hero_title: "Screenless Pixels,\nreborn.",
-      hero_lead: "Turn retired Nexus and Pixel 1–10 phones into Zero-ADB 4K vlog cameras, micro-servers, and GraphProtocol GAP v2.2.0 nodes over Native Rust ADB.",
+      hero_lead: "Turn retired Nexus and Pixel 1–10 phones into Zero-ADB 4K vlog cameras, micro-servers, and GraphProtocol GAP v2.2.0 nodes.",
       hero_cta: "Download v8.2.1",
-      hero_link: "Inspect GAP flow →",
+      hero_link: "Watch feature demo ↓",
+      hero_m_dev: "Measured unit",
       hero_m_wallet: "Google Wallet",
       hero_m_safe: "Safe (BL locked)",
       hero_m_battery: "Battery & thermal",
-      hero_m_storage: "Free storage",
       hero_m_camera: "Camera2 & GAP",
-      hero_verified: "Measured on SDK 31",
+      vid_play: "Play",
+      vid_pause: "Pause",
+      vid_mute: "Mute",
+      vid_unmute: "Sound on",
+      vid_fs: "Fullscreen",
+      story_heading: "Inside the enclosure.",
+      st_b0_t: "Drop the cracked OLED. Keep the Pixel brain.",
+      st_b0_s: "Vented 3D-printed shell retaining rear fingerprint access on Pixel 1–5.",
+      st_b1_t: "Camera2 4K capture with zero ADB required.",
+      st_b1_s: "On-device H.265 recording and Live JPEG preview over HTTP :5579.",
+      st_b2_t: "High-capacity battery. Google Wallet intact.",
+      st_b2_s: "Transplant original BMS/NTC protection and keep the NFC ferrite sheet.",
+      demo_heading: "See every feature live.",
+      demo_lead: "Jump between four demo chapters: Native Rust ADB install, Zero-ADB Camera2, GraphProtocol ArtifactRef, and NixOS Flake.",
+      ch_0: "Native Rust ADB",
+      ch_1: "Zero-ADB Camera2",
+      ch_2: "GAP v2.2.0 ArtifactRef",
+      ch_3: "NixOS & macOS Suite",
       hw_heading: "Four hardware\nframes.",
       hw_link: "Open releases →",
       hw_note_1: "Remove the cracked OLED panel and mount the Pixel board inside a vented 3D-printed shell while keeping the rear fingerprint sensor on Pixel 1–5.",
@@ -390,6 +424,119 @@ services.pipewire.pulse.enable = true;`,
     syncNavbarLayout();
   }
 
+  /* Cinema Video Player helper */
+  function fmtTime(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const m = Math.floor(s / 60);
+    return `${m}:${String(s % 60).padStart(2, "0")}`; // taste-skill-ignore video clock mm:ss
+  }
+
+  const videoSyncFns = [];
+
+  function bindCinemaPlayer(prefix, totalFallback, onTimeUpdate) {
+    const video = document.getElementById(`${prefix}-video`);
+    const playBtn = document.getElementById(`${prefix}-play`);
+    const muteBtn = document.getElementById(`${prefix}-mute`);
+    const seek = document.getElementById(`${prefix}-seek`);
+    const timeEl = document.getElementById(`${prefix}-time`);
+    const fsBtn = document.getElementById(`${prefix}-fs`);
+    if (!video) return null;
+
+    function syncLabels() {
+      const dict = I18N[lang];
+      if (playBtn) playBtn.textContent = video.paused ? dict.vid_play : dict.vid_pause;
+      if (muteBtn) muteBtn.textContent = video.muted ? dict.vid_unmute : dict.vid_mute;
+      if (fsBtn) fsBtn.textContent = dict.vid_fs;
+    }
+
+    function updateProgress() {
+      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : totalFallback;
+      if (seek) {
+        seek.max = String(dur.toFixed(1));
+        seek.value = String(video.currentTime.toFixed(1));
+      }
+      if (timeEl) timeEl.textContent = `${fmtTime(video.currentTime)} / ${fmtTime(dur)}`;
+      if (onTimeUpdate) onTimeUpdate(video.currentTime);
+    }
+
+    if (playBtn) {
+      playBtn.addEventListener("click", () => {
+        if (video.paused) video.play().catch(() => {});
+        else video.pause();
+        syncLabels();
+      });
+    }
+    if (muteBtn) {
+      muteBtn.addEventListener("click", () => {
+        video.muted = !video.muted;
+        if (!video.muted && video.paused) video.play().catch(() => {});
+        syncLabels();
+      });
+    }
+    if (seek) {
+      seek.addEventListener("input", () => {
+        const next = Number(seek.value || "0");
+        if (Number.isFinite(next)) video.currentTime = next;
+        updateProgress();
+      });
+    }
+    if (fsBtn) {
+      fsBtn.addEventListener("click", () => {
+        if (video.requestFullscreen) video.requestFullscreen().catch(() => {});
+      });
+    }
+
+    video.addEventListener("play", syncLabels);
+    video.addEventListener("pause", syncLabels);
+    video.addEventListener("volumechange", syncLabels);
+    video.addEventListener("loadedmetadata", updateProgress);
+    video.addEventListener("timeupdate", updateProgress);
+    videoSyncFns.push(syncLabels);
+    syncLabels();
+    updateProgress();
+    return video;
+  }
+
+  bindCinemaPlayer("launch", 27);
+
+  const chapterBtns = Array.from(document.querySelectorAll(".chapter-btn"));
+  function setActiveChapter(idx) {
+    chapterBtns.forEach((btn, i) => {
+      btn.setAttribute("aria-selected", i === idx ? "true" : "false");
+    });
+  }
+
+  const demoVideo = bindCinemaPlayer("demo", 28, (t) => {
+    const idx = Math.min(3, Math.max(0, Math.floor(t / 7)));
+    setActiveChapter(idx);
+  });
+
+  chapterBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = Number(btn.dataset.seek || "0");
+      if (demoVideo) {
+        demoVideo.currentTime = target;
+        demoVideo.play().catch(() => {});
+      }
+      setActiveChapter(Number(btn.dataset.ch || "0"));
+    });
+  });
+
+  /* Auto-play demo video when scrolled into view (muted only) */
+  const reducedMq = window.matchMedia("(prefers-reduced-motion: reduce)");
+  if (demoVideo && !reducedMq.matches && typeof IntersectionObserver !== "undefined") {
+    const vidIo = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) demoVideo.play().catch(() => {});
+          else demoVideo.pause();
+        }
+      },
+      { threshold: 0.35 }
+    );
+    vidIo.observe(demoVideo);
+  }
+
   /* Language switcher */
   function applyLang() {
     const dict = I18N[lang];
@@ -414,6 +561,7 @@ services.pipewire.pulse.enable = true;`,
       langBtn.textContent = dict.lang_btn;
       langBtn.setAttribute("aria-label", dict.lang_aria);
     }
+    videoSyncFns.forEach((fn) => fn());
     renderBench();
     renderFaqAnswer();
     syncNavbarLayout();
@@ -534,9 +682,8 @@ services.pipewire.pulse.enable = true;`,
     btn.addEventListener("focus", select);
   }
 
-  /* Slow crossfade signature move on lifted hardware photo */
+  /* Slow crossfade signature move on hardware gallery */
   const xfade = document.getElementById("rig-crossfade");
-  const reducedMq = window.matchMedia("(prefers-reduced-motion: reduce)");
   let xfadeTimer = null;
 
   function startXfade() {
@@ -586,7 +733,6 @@ services.pipewire.pulse.enable = true;`,
       { threshold: 0.08, rootMargin: "0px 0px -40px 0px" }
     );
     for (const el of reveals) io.observe(el);
-    /* Guarantee hero content settles promptly on first frame */
     setTimeout(() => {
       for (const el of document.querySelectorAll(".hero [data-reveal]")) {
         el.classList.add("is-in");
@@ -631,4 +777,12 @@ services.pipewire.pulse.enable = true;`,
 
   renderBench();
   renderNixSnippet();
+
+  /* Initialize Taste Skill GSAP Stage + Lenis smooth scroll safely */
+  if (window.Stage && typeof window.Stage.init === "function") {
+    try {
+      window.Stage.smooth();
+      window.Stage.init();
+    } catch (_) {}
+  }
 })();

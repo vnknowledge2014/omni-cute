@@ -1,0 +1,169 @@
+<template>
+  <style>
+    * { box-sizing: border-box; }
+    #root {
+      position: absolute;
+      inset: 0;
+      padding: 48px 64px;
+      background: #0b1410;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+      display: grid;
+      align-content: center;
+      gap: 24px;
+    }
+    #cam-kicker {
+      font-size: 19px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      color: #f6e016;
+    }
+    #cam-title {
+      font-size: 44px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      color: #eef3f0;
+      margin-top: 6px;
+    }
+    #cam-split {
+      display: grid;
+      grid-template-columns: 1.25fr 0.75fr;
+      gap: 28px;
+      align-items: stretch;
+    }
+    #cam-frame {
+      position: relative;
+      height: 430px;
+      border-radius: 8px;
+      overflow: hidden;
+      background: #050a08;
+    }
+    #cam-img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    #cam-flash {
+      position: absolute;
+      inset: 0;
+      background: #eef3f0;
+      opacity: 0;
+      pointer-events: none;
+    }
+    #cam-hud {
+      position: absolute;
+      top: 18px;
+      left: 20px;
+      right: 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-family: "JetBrains Mono", Menlo, monospace;
+      font-size: 15px;
+      font-weight: 600;
+      color: #eef3f0;
+      background: rgba(5,10,8,0.72);
+      padding: 8px 14px;
+      border-radius: 4px;
+    }
+    #cam-rec-dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #4cd48c;
+      margin-right: 8px;
+      vertical-align: middle;
+    }
+    #cam-reticle {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    #cam-stats {
+      background: #13201a;
+      border-radius: 8px;
+      padding: 28px;
+      display: grid;
+      align-content: space-between;
+      gap: 16px;
+    }
+    .st-row {
+      background: #080f0c;
+      border-radius: 6px;
+      padding: 16px 18px;
+      display: grid;
+      gap: 4px;
+    }
+    .st-l {
+      font-size: 13px;
+      color: #9ab0a4;
+      letter-spacing: 0.05em;
+    }
+    .st-v {
+      font-size: 22px;
+      font-weight: 700;
+      color: #eef3f0;
+      font-variant-numeric: tabular-nums;
+    }
+    .st-green { color: #4cd48c; }
+    .st-yellow { color: #f6e016; }
+  </style>
+  <div id="root" data-composition-id="ch-camera" data-width="1280" data-height="720" data-layout-allow-overflow>
+    <div id="cam-head" class="clip" data-start="0.05" data-duration="6.9">
+      <div id="cam-kicker">CHAPTER 2 · 0:07</div>
+      <div id="cam-title">Zero-ADB 4K Camera2 &amp; :5579 Viewfinder</div>
+    </div>
+
+    <div id="cam-split">
+      <div id="cam-frame" class="clip" data-start="0.2" data-duration="6.75">
+        <img id="cam-img" src="assets/pixel-headless-rig.jpg" alt="Camera2 viewfinder preview" data-layout-allow-overflow>
+        <svg id="cam-reticle" viewBox="0 0 700 430" aria-hidden="true">
+          <rect x="240" y="135" width="220" height="160" fill="none" stroke="rgba(246,224,22,0.72)" stroke-width="1.5" stroke-dasharray="16 12"/>
+          <circle cx="350" cy="215" r="4" fill="#f6e016"/>
+        </svg>
+        <div id="cam-hud">
+          <span><span id="cam-rec-dot"></span>REC <span id="cam-timer">00:00.0</span></span>
+          <span>3840×2160 · 30fps · H.265</span>
+        </div>
+        <div id="cam-flash"></div>
+      </div>
+
+      <div id="cam-stats" class="clip" data-start="0.35" data-duration="6.6">
+        <div id="cs-1" class="st-row"><span class="st-l">ADB DEBUGGING</span><span class="st-v st-yellow">OFF · STANDARD_ZERO_ADB</span></div>
+        <div id="cs-2" class="st-row"><span class="st-l">GOOGLE WALLET</span><span class="st-v st-green">MEETS_STRONG_INTEGRITY</span></div>
+        <div id="cs-3" class="st-row"><span class="st-l">BATTERY &amp; STORAGE</span><span class="st-v">100% · 38.6°C · 78.1 GB</span></div>
+        <div id="cs-4" class="st-row"><span class="st-l">MEDIA SERVER</span><span class="st-v">GET :5579/api/v1/health → 200</span></div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    const timerProxy = { s: 0 };
+    const timerEl = document.getElementById("cam-timer");
+    tl.fromTo("#cam-head", { opacity: 0, y: 16 }, { opacity: 1, y: 0, duration: 0.3, ease: "power4.out" }, 0.05);
+    tl.fromTo("#cam-frame", { opacity: 0, scale: 0.98 }, { opacity: 1, scale: 1, duration: 0.35, ease: "power4.out" }, 0.2);
+    tl.fromTo("#cam-img", { scale: 1.0 }, { scale: 1.08, duration: 6.7, ease: "none" }, 0.2);
+    tl.fromTo(timerProxy, { s: 0 }, {
+      s: 6.4,
+      duration: 6.4,
+      ease: "none",
+      onUpdate: () => {
+        const secs = timerProxy.s.toFixed(1).padStart(4, "0");
+        timerEl.textContent = "00:" + secs;
+      }
+    }, 0.3);
+    // Crisp Camera2 shutter flash synced with sfx/shutter.wav at global 10.2s (local 3.2s)
+    tl.fromTo("#cam-flash", { opacity: 0 }, { opacity: 0.65, duration: 0.06, ease: "power2.out" }, 3.2);
+    tl.to("#cam-flash", { opacity: 0, duration: 0.24, ease: "power3.out" }, 3.26);
+    tl.fromTo("#cs-1", { opacity: 0, x: 16 }, { opacity: 1, x: 0, duration: 0.28, ease: "power3.out" }, 0.45);
+    tl.fromTo("#cs-2", { opacity: 0, x: 16 }, { opacity: 1, x: 0, duration: 0.28, ease: "power3.out" }, 0.65);
+    tl.fromTo("#cs-3", { opacity: 0, x: 16 }, { opacity: 1, x: 0, duration: 0.28, ease: "power3.out" }, 0.85);
+    tl.fromTo("#cs-4", { opacity: 0, x: 16 }, { opacity: 1, x: 0, duration: 0.28, ease: "power3.out" }, 1.05);
+    window.__timelines = window.__timelines || {};
+    window.__timelines["ch-camera"] = tl;
+  </script>
+</template>

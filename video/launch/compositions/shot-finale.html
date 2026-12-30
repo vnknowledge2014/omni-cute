@@ -1,0 +1,59 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      background: #050a08;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    }
+    #fin-wrap {
+      display: grid;
+      justify-items: center;
+      text-align: center;
+      gap: 20px;
+    }
+    .fin-stroke {
+      stroke: #f6e016;
+      stroke-width: 1.8;
+      fill: none;
+      stroke-dasharray: 100 120;
+      stroke-dashoffset: 110;
+    }
+    #fin-word {
+      font-size: 112px;
+      font-weight: 800;
+      letter-spacing: -0.04em;
+      line-height: 0.98;
+      color: #eef3f0;
+    }
+    #fin-meta {
+      font-size: 20px;
+      font-weight: 500;
+      letter-spacing: 0.04em;
+      color: #9ab0a4;
+    }
+  </style>
+  <div id="root" data-composition-id="shot-finale" data-width="1280" data-height="720">
+    <div id="fin-wrap" class="clip" data-start="0" data-duration="2.95">
+      <svg id="fin-mark" width="84" height="84" viewBox="0 0 24 24" aria-hidden="true">
+        <rect id="fm-body" class="fin-stroke" pathLength="100" x="3" y="5" width="18" height="14" rx="2.5"/>
+        <circle id="fm-lens" class="fin-stroke" pathLength="100" cx="12" cy="12" r="3.5"/>
+        <rect id="fm-led" x="16" y="8" width="2.5" height="2" rx="0.5" fill="#4cd48c" opacity="0"/>
+      </svg>
+      <div id="fin-word">Omni-Cute</div>
+      <div id="fin-meta">v8.2.1 · Apache-2.0 · Open Source</div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.to("#fm-body", { strokeDashoffset: 0, autoRound: false, duration: 0.5, ease: "power3.out" }, 0.0);
+    tl.to("#fm-lens", { strokeDashoffset: 0, autoRound: false, duration: 0.45, ease: "power3.out" }, 0.16);
+    tl.fromTo("#fm-led", { opacity: 0 }, { opacity: 1, duration: 0.25, ease: "power2.out" }, 0.45);
+    tl.fromTo("#fin-word", { scale: 1.13, opacity: 0.2 }, { scale: 1.0, opacity: 1, duration: 0.36, ease: "power4.out" }, 0.05);
+    tl.fromTo("#fin-meta", { opacity: 0, y: 12 }, { opacity: 1, y: 0, duration: 0.3, ease: "power3.out" }, 0.45);
+    window.__timelines = window.__timelines || {};
+    window.__timelines["shot-finale"] = tl;
+  </script>
+</template>

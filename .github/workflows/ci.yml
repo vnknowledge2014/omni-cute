@@ -131,6 +131,13 @@ jobs:
           node --check docs/app.js
           bash -n scripts/release.sh
           for img in \
+            docs/assets/hero-obsidian-rig.jpg \
+            docs/assets/optic-rim-macro.jpg \
+            docs/assets/exploded-chassis-dark.jpg \
+            docs/assets/omni-cute-launch-poster.jpg \
+            docs/assets/omni-cute-demo-poster.jpg \
+            docs/assets/omni-cute-launch.mp4 \
+            docs/assets/omni-cute-demo.mp4 \
             docs/assets/pixel-headless-rig.jpg \
             docs/assets/pixel-rig-alt.jpg \
             docs/assets/pixel-camera-detail.jpg \
